@@ -32,7 +32,6 @@ pub enum Tab {
     File,
     Home,
     Insert,
-    Report,
     Model,
     Design,
     Analyze,
@@ -45,11 +44,10 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 13] = [
+    pub const ALL: [Tab; 12] = [
         Tab::File,
         Tab::Home,
         Tab::Insert,
-        Tab::Report,
         Tab::Model,
         Tab::Design,
         Tab::Analyze,
@@ -72,7 +70,6 @@ impl Tab {
             Tab::File => l.t("File", "Fichier"),
             Tab::Home => l.t("Home", "Accueil"),
             Tab::Insert => l.t("Insert", "Insertion"),
-            Tab::Report => l.t("Report", "Rapport"),
             // the model's commands, in every view (the view rail shows the Model view)
             Tab::Model => l.t("Modeling", "Modélisation"),
             Tab::Design => l.t("Design", "Conception"),
@@ -103,8 +100,15 @@ pub enum Menu {
 /// Where a command's button lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum At {
-    Ribbon { tab: Tab, group: &'static str },
+    Ribbon {
+        tab: Tab,
+        group: &'static str,
+    },
+    /// The title row: Undo, Redo and Undo's menu.
+    TitleRow,
     Menu(Menu),
+    /// A pane, a view's own bar or a window, by its English name.
+    Pane(&'static str),
     Palette,
 }
 
@@ -233,21 +237,28 @@ impl Cmd {
         Some(k)
     }
 
-    /// The tooltip: what it does, its shortcut (the browser's chord in a browser, in `os`'s key
-    /// names), and why it is disabled.
+    /// The tooltip: what it does ([`crate::command_tips`]; the button's text when it has no
+    /// ribbon button), its shortcut (the browser's chord in a browser, in `os`'s key names), and
+    /// why it is disabled. A developer (File › Options, Diagnostics) reads the id too.
     pub fn tooltip(
         &self,
         l: Lang,
         state: &Result<(), String>,
         browser: bool,
         os: egui::os::OperatingSystem,
+        developer: bool,
     ) -> String {
-        let mut s = self.label.to_string();
+        let mut s = crate::command_tips::of(self.id, l)
+            .unwrap_or_else(|| self.text(l))
+            .to_string();
         if let Some(k) = self.shortcut_for(browser) {
             s.push_str(&format!(" ({})", crate::chord_label::label(k, os)));
         }
-        s.push_str(&format!("\n{}", self.id));
+        if developer {
+            s.push_str(&format!("\n{}", self.id));
+        }
         if let Err(why) = state {
+            let why = reason_text(why, l);
             s.push_str(&format!("\n{} {why}", l.t("Unavailable:", "Indisponible :")));
         }
         s
@@ -336,7 +347,7 @@ pub fn enabled(id: &str, cx: Context<'_>) -> Result<(), String> {
     }
 }
 
-fn dirty(snap: Option<&Value>) -> bool {
+pub fn dirty(snap: Option<&Value>) -> bool {
     snap.is_some_and(|s| {
         ["model", "report", "queries"]
             .iter()
@@ -383,12 +394,12 @@ fn reason(n: Need) -> &'static str {
     }
 }
 
-/// A ribbon group's caption in `l`.
+/// A ribbon group's caption, or a pane's name ([`At::Pane`]), in `l`.
 pub fn group_text(group: &'static str, l: Lang) -> &'static str {
     l.t(group, group_fr(group).unwrap_or(group))
 }
 
-/// A ribbon group's French caption.
+/// A ribbon group's or a pane's French name.
 pub fn group_fr(group: &str) -> Option<&'static str> {
     Some(match group {
         "File" => "Fichier",
@@ -403,24 +414,33 @@ pub fn group_fr(group: &str) -> Option<&'static str> {
         "Parameters" => "Paramètres",
         "Groups" => "Groupes",
         "Queries" => "Requêtes",
-        "Undo" => "Annuler",
-        "Report" => "Rapport",
+        "Visualizations pane" => "Volet Visualisations",
+        "Format pane" => "Volet Mise en forme",
+        "Filters pane" => "Volet Filtres",
+        "Selection pane" => "Volet Sélection",
+        "Bookmarks pane" => "Volet Signets",
+        "Problems pane" => "Volet Problèmes",
+        "Properties pane" => "Volet Propriétés",
+        "Mobile layout pane" => "Volet de la disposition mobile",
+        "DAX query view" => "Vue de requête DAX",
+        "TMDL view" => "Vue TMDL",
+        "Customize theme window" => "Fenêtre Personnaliser le thème",
+        "Insert" => "Insérer",
+        "Options" => "Options",
         "Visuals" => "Visuels",
         "Report measures" => "Mesures du rapport",
-        "Spec" => "Spécification",
         "Pages" => "Pages",
         "Properties" => "Propriétés",
         "Relationships" => "Relations",
-        "Calculation groups" => "Groupes de calcul",
         "Security" => "Sécurité",
-        "Layouts" => "Dispositions",
+        "Calendars" => "Calendriers",
+        "Custom visuals" => "Visuels personnalisés",
         "Translations" => "Traductions",
         "Value styles" => "Styles des valeurs",
         "BIcraft deployment" => "Déploiement BIcraft",
         "Customize page" => "Personnaliser la page",
         "Storage" => "Stockage",
-        "DAX" => "DAX",
-        "TMDL" => "TMDL",
+        "DAX engine" => "Moteur DAX",
         "Validate" => "Valider",
         "Usage" => "Utilisation",
         "Performance" => "Performances",
@@ -436,12 +456,33 @@ pub fn group_fr(group: &str) -> Option<&'static str> {
         "Type" => "Type",
         "Arrange" => "Organiser",
         "Format" => "Mise en forme",
-        "Filters" => "Filtres",
-        "Analytics" => "Analytique",
+        "Show" => "Afficher",
+        "Drill actions" => "Exploration",
+        "Data groups" => "Groupes de données",
+        "Page options" => "Options de page",
+        "Show panes" => "Afficher les volets",
+        "Display" => "Affichage",
+        "Reading" => "Lecture",
+        "Phone page" => "Page du téléphone",
+        // the Power Query editor's ribbon
+        "Query" => "Requête",
+        "Rows" => "Lignes",
+        "Combine" => "Combiner",
+        "Transform" => "Transformer",
+        "Data preview" => "Aperçu des données",
+        "Step" => "Étape",
+        "Step changes" => "Modifications de l'étape",
+        "Dependencies" => "Dépendances",
+        "Advanced" => "Avancé",
+        "Table" => "Table",
+        "Any column" => "Toute colonne",
+        "Text" => "Texte",
+        "Number" => "Nombre",
+        "Statistics" => "Statistiques",
+        "Date and time" => "Date et heure",
+        "General" => "Général",
         "Interactions" => "Interactions",
-        "Bookmarks" => "Signets",
         "Columns" => "Colonnes",
-        "Hierarchies" => "Hiérarchies",
         "Structure" => "Structure",
         "Clipboard" => "Presse-papiers",
         "Elements" => "Éléments",
@@ -627,12 +668,12 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "theme.set_visual_style" => "Styles des visuels",
         "theme.customize" => "Personnaliser le thème actuel",
         "visual.set_position" => "Position et taille",
-        "visual.place" => "Aligner sur la grille",
+        "visual.place" => "Caler sur la grille",
         "visual.order" => "Ordre des calques",
         "visual.set_hidden" => "Afficher ou masquer",
         "visual.rename_group" => "Renommer le groupe",
         "visual.tab_order" => "Ordre de tabulation",
-        "visual.mobile" => "Disposition mobile",
+        "visual.mobile" => "Placer sur la disposition téléphone",
         "visual.mobile_format" => "Mise en forme mobile",
         "visual.mobile_auto" => "Création automatique",
         "visual.mobile_remove_all" => "Tout retirer",
@@ -835,20 +876,24 @@ impl Cmd {
             At::Ribbon { tab, group } => format!("{} › {}", tab.caption(l), group_text(group, l)),
             // the Power Query editor is a window, not a right-click menu
             At::Menu(Menu::QueryEditor) => Menu::QueryEditor.caption(l).to_string(),
+            At::TitleRow => l.t("Title row", "Ligne de titre").to_string(),
             At::Menu(m) => crate::tr!(l, "{caption} (menu)", "{caption} (menu)", caption = m.caption(l)),
+            At::Pane(p) => group_text(p, l).to_string(),
             At::Palette => l.t("Palette", "Palette").to_string(),
         }
     }
 
-    /// Order of its place in the palette's list: the ribbon tabs in tab-row order, the context
-    /// menus, then the palette-only commands.
+    /// Order of its place in the palette's list: the ribbon tabs in tab-row order, the title
+    /// row, the context menus, the panes, then the palette-only commands.
     pub fn place_rank(&self) -> usize {
         match self.at {
             At::Ribbon { tab, .. } => Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0),
+            At::TitleRow => 19,
             At::Menu(Menu::Page) => 20,
             At::Menu(Menu::Visual) => 21,
             At::Menu(Menu::ModelObject) => 22,
             At::Menu(Menu::QueryEditor) => 23,
+            At::Pane(_) => 24,
             At::Palette => 40,
         }
     }

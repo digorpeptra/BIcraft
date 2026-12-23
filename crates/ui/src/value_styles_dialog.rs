@@ -494,7 +494,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(760.0);
-            body(app, ui, &mut d, l, &mut close);
+            widgets::dialog_body(ui, "bicraft-value-styles-body", |ui| body(app, ui, &mut d, l));
+            footer(app, ui, &mut d, l, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -634,7 +635,10 @@ fn icon_slot(
     );
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &name));
     let typed = row.icon.trim().to_string();
-    if !typed.is_empty() && bicraft_lucide::get(&typed).is_none() {
+    if !typed.is_empty()
+        && crate::parts::ready(ui, l, bicraft_parts::ICONS)
+        && bicraft_lucide::get(&typed).is_none()
+    {
         for icon in bicraft_lucide::search(&typed).into_iter().take(ICON_SUGGESTIONS) {
             let pick = format!("{name}: {}", icon.name);
             let b = ui.small_button(icon.name.as_str()).on_hover_text(&pick);
@@ -711,7 +715,55 @@ pub fn image_url(bytes: &[u8], l: Lang) -> Result<String, String> {
         .into())
 }
 
-fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
+/// Remove styles at the left, then OK and Cancel.
+fn footer(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
+    if let Some(p) = &d.problem {
+        let t = Tokens::of(app.prefs.theme);
+        ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
+    }
+    let primary = widgets::Primary {
+        label: l.t("OK", "OK"),
+        enabled: d.loaded,
+        why: l.t("Reading the column…", "Lecture de la colonne…"),
+    };
+    let loaded = d.loaded;
+    let mut remove = false;
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |ui| {
+        remove = ui
+            .add_enabled(
+                loaded,
+                egui::Button::new(l.t("Remove styles", "Supprimer les styles")),
+            )
+            .on_hover_text(l.t(
+                "Remove the column's value styles and the colours they wrote",
+                "Supprimer les styles des valeurs de la colonne et les couleurs qu'ils ont écrites",
+            ))
+            .clicked();
+    });
+    if footer.ok() {
+        match call(d, l) {
+            Ok(c) => {
+                d.problem = None;
+                app.cmd.value_styles = Some(d.clone());
+                app.run(c, Then::ValueStyles(Step::Save));
+            }
+            Err(e) => d.problem = Some(e),
+        }
+    }
+    if remove {
+        app.cmd.value_styles = Some(d.clone());
+        app.run(
+            Call {
+                id: SET,
+                params: json!({"table": d.table, "column": d.column, "styles": null}),
+            },
+            Then::ValueStyles(Step::Save),
+        );
+    }
+    *close |= footer.cancel.clicked();
+}
+
+fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
     let t = Tokens::of(app.prefs.theme);
     let sw = swatches(app);
     labelled(ui, l.t("Column", "Colonne"), |ui, _| {
@@ -1024,45 +1076,6 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
         "Apply the styles when they change and when a visual gets the column",
         "Appliquer les styles quand ils changent et quand un visuel reçoit la colonne",
     ));
-    if let Some(p) = &d.problem {
-        ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
-    }
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, l.t("OK", "OK"), d.loaded, "").clicked() {
-            match call(d, l) {
-                Ok(c) => {
-                    d.problem = None;
-                    app.cmd.value_styles = Some(d.clone());
-                    app.run(c, Then::ValueStyles(Step::Save));
-                }
-                Err(e) => d.problem = Some(e),
-            }
-        }
-        if ui
-            .add_enabled(
-                d.loaded,
-                egui::Button::new(l.t("Remove styles", "Supprimer les styles")),
-            )
-            .on_hover_text(l.t(
-                "Remove the column's value styles and the colours they wrote",
-                "Supprimer les styles des valeurs de la colonne et les couleurs qu'ils ont écrites",
-            ))
-            .clicked()
-        {
-            app.cmd.value_styles = Some(d.clone());
-            app.run(
-                Call {
-                    id: SET,
-                    params: json!({"table": d.table, "column": d.column, "styles": null}),
-                },
-                Then::ValueStyles(Step::Save),
-            );
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
-    });
 }
 
 fn swatch(ui: &mut Ui, hex: Option<&str>, t: &Tokens) {

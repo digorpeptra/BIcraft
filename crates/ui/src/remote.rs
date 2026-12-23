@@ -205,6 +205,24 @@ pub fn view_read(id: &str, params: &Value) -> Option<(Value, &'static str)> {
     Some((Value::Object(body), action))
 }
 
+/// Whether engine command `id` goes through the client's own view: a read ([`view_read`]) or an
+/// export whose file the viewer offers to the page (`bicraft_engine::view_export_request`).
+/// `bicraft-cli view` runs no other command for its page.
+pub fn through_view(id: &str) -> bool {
+    matches!(
+        id,
+        "visual.rows"
+            | "visual.records"
+            | "visual.export_data"
+            | "report.export_pdf"
+            | "report.print"
+            | "report.render"
+            | "model.document"
+            | "file.convert"
+            | "file.redact"
+    )
+}
+
 /// The body of a `tools/call` of `run_command {command: id, params}` on the workspace's MCP
 /// endpoint (docs/mcp.md), with the revision's `_meta`.
 pub fn command_body(id: &str, params: &Value) -> String {

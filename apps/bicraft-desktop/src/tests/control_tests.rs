@@ -295,7 +295,7 @@ fn drive(gpu: bool) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let log = client.join().unwrap();
-    assert_eq!(log[0], "shop.pbip · rev 0");
+    assert_eq!(log[0], "shop.pbip");
     assert!(log[1].as_str().unwrap().starts_with("● shop.pbip"), "{}", log[1]);
     let shot = &log[2];
     // the same command reached the engine as a click would

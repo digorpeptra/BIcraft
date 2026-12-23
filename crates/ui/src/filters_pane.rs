@@ -40,7 +40,7 @@ use crate::actions::Call;
 use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
-use crate::panes::{Drag, Field, column_text, measure_text};
+use crate::panes::{Drag, Field, column_text, measure_text, reason};
 use crate::ribbon;
 use crate::theme::{self, Tokens};
 use crate::widgets;
@@ -66,6 +66,20 @@ pub fn visible_to_readers(app: &App) -> bool {
         .and_then(|l| l.snap.pointer("/report/settings/filter_pane_visible"))
         .and_then(Value::as_bool)
         .unwrap_or(true)
+}
+
+/// Whether the page shown has a filter its reader sees without selecting a visual: a card of the
+/// page or of the report that is not hidden.
+pub fn page_has_filters(app: &App) -> bool {
+    let Some(snap) = app.loaded.as_ref().map(|l| &l.snap) else {
+        return false;
+    };
+    [
+        snap.pointer(&format!("/report/pages/{}/filters", app.active_page())),
+        snap.pointer("/report/filters"),
+    ]
+    .into_iter()
+    .any(|cards| cards_of(cards).iter().any(|c| !c.hidden))
 }
 
 /// Whether the Filters pane has its search box: the report's "Enable search for the Filters
@@ -1202,7 +1216,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
             // Desktop's eye next to Filters: whether readers see the pane (a report setting)
             if !app.reads_only() {
                 let shown = visible_to_readers(app);
-                let can = ribbon::state(app, "report.settings").is_ok();
+                let can = ribbon::state(app, "report.settings");
                 let (icon, tip) = if shown {
                     (
                         Icon::Eye,
@@ -1220,7 +1234,9 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
                         ),
                     )
                 };
-                if widgets::icon_toggle_tinted(ui, icon, tip, can, !shown, style.pane.foreground).clicked() {
+                let r =
+                    widgets::icon_toggle_tinted(ui, icon, tip, can.is_ok(), !shown, style.pane.foreground);
+                if reason(r, l, &can).clicked() {
                     eye = Some(!shown);
                 }
             }
@@ -1233,8 +1249,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
         );
     }
     if collapse {
-        app.prefs.panes.filters = false;
-        app.save_prefs();
+        crate::panes::close_pane(app, crate::panes::Pane::Filters);
         return;
     }
     ui.add_space(4.0);
@@ -1381,6 +1396,19 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
             }
         }
         ui.add_space(4.0);
+    }
+    // a reader adds no filter: no heading over an empty section, nor its drop slot
+    if reader {
+        sections.retain(|(_, cards)| !cards.is_empty());
+        if sections.is_empty() {
+            ui.label(
+                egui::RichText::new(l.t(
+                    "No filter on this page. Select a visual to see its filters.",
+                    "Aucun filtre sur cette page. Sélectionnez un visuel pour voir les siens.",
+                ))
+                .color(pane_fg),
+            );
+        }
     }
     let q = ui_state.find.trim().to_lowercase();
     egui::ScrollArea::vertical()
@@ -1541,6 +1569,9 @@ fn section(
         ui.add_space(4.0);
     }
     drop_card(ui, cx, &placed, acts);
+    if cx.reader {
+        return;
+    }
     // the drop slot: a field dragged here adds an empty card
     let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
     let field = match cx.payload {
@@ -1992,7 +2023,7 @@ fn card_body(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filt
             .color(t.text_dim),
     );
     let shown = modes.iter().find(|(m, _)| *m == d.mode).map_or("", |m| m.1);
-    ui.add_enabled_ui(enabled, |ui| {
+    let r = ui.add_enabled_ui(enabled, |ui| {
         let r = egui::ComboBox::from_id_salt(("bicraft-filter-type", key))
             .selected_text(shown)
             .width((ui.available_width() - 4.0).max(60.0))
@@ -2012,6 +2043,7 @@ fn card_body(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filt
         r.response
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, &name));
     });
+    reason(r.response, l, cx.edit);
     ui.add_space(4.0);
     let from = acts.len();
     match d.mode {
@@ -2140,7 +2172,7 @@ fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filte
     };
     let all_on = values.iter().all(|v| checked(c, v));
     let mut clicked: Option<Option<Value>> = None;
-    ui.add_enabled_ui(enabled, |ui| {
+    let r = ui.add_enabled_ui(enabled, |ui| {
         let mut on = all_on;
         let r = ui.checkbox(&mut on, l.t("Select all", "Sélectionner tout"));
         if r.clicked() && !all_on {
@@ -2166,6 +2198,7 @@ fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filte
             ui.label(egui::RichText::new(l.t("No values.", "Aucune valeur.")).color(t.text_faint));
         }
     });
+    reason(r.response, l, cx.edit);
     if *cut {
         ui.label(
             egui::RichText::new(l.t(
@@ -2223,12 +2256,15 @@ fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filte
                     .color(t.text_dim),
             );
             if cx.defer == Defer::PerCard
-                && ui
-                    .add_enabled(
+                && reason(
+                    ui.add_enabled(
                         enabled,
                         egui::Button::new(l.t("Apply filter", "Appliquer le filtre")),
-                    )
-                    .clicked()
+                    ),
+                    l,
+                    cx.edit,
+                )
+                .clicked()
                 && let Some(q) = st.queued.remove(key)
             {
                 acts.push(Act::Run(q.id, q.params));
@@ -2281,7 +2317,7 @@ fn advanced_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &
     let enabled = cx.edit.is_ok();
     let numeric = c.kind != "column" || c.condition.get("value").is_some_and(Value::is_number);
     let name = card_label(c, l);
-    ui.add_enabled_ui(enabled, |ui| {
+    let r = ui.add_enabled_ui(enabled, |ui| {
         ui.label(
             egui::RichText::new(l.t(
                 "Show items when the value",
@@ -2323,6 +2359,7 @@ fn advanced_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &
         }
         apply_row(ui, cx, c, d, numeric, acts);
     });
+    reason(r.response, l, cx.edit);
 }
 
 fn top_n_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &mut Vec<Act>) {
@@ -2330,7 +2367,7 @@ fn top_n_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &mut
     let t = Tokens::get(ui.ctx());
     let enabled = cx.edit.is_ok();
     let name = card_label(c, l);
-    ui.add_enabled_ui(enabled, |ui| {
+    let r = ui.add_enabled_ui(enabled, |ui| {
         ui.label(
             egui::RichText::new(l.t("Show items", "Afficher les éléments"))
                 .size(11.0)
@@ -2382,6 +2419,7 @@ fn top_n_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &mut
         }
         apply_row(ui, cx, c, d, true, acts);
     });
+    reason(r.response, l, cx.edit);
 }
 
 /// A combo box over `(code, text)` choices, labelled `label` for the accessibility tree.
@@ -2416,7 +2454,7 @@ fn relative_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &
     if !REL_RANGES.contains(&d.rel_range.as_str()) {
         d.rel_range = "last".into();
     }
-    ui.add_enabled_ui(enabled, |ui| {
+    let r = ui.add_enabled_ui(enabled, |ui| {
         ui.label(
             egui::RichText::new(l.t(
                 "Show items when the value",
@@ -2464,6 +2502,7 @@ fn relative_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &
         }
         apply_row(ui, cx, c, d, false, acts);
     });
+    reason(r.response, l, cx.edit);
 }
 
 /// How a field dropped on Top N's By value is ranked: a measure as is, a column summed (counted

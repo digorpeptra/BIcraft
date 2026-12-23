@@ -136,11 +136,13 @@ pub fn decode(bytes: &[u8]) -> Option<Answer> {
 /// An answer kept: the request it is for, and its bytes.
 type Kept = (String, Arc<Vec<u8>>);
 
-/// What a server answers [`ROUTE`] from: the fonts of its folders, then its system's.
+/// What a server answers [`ROUTE`] from: the fonts of its folders, then its system's, then the
+/// faces it holds itself ([`FaceServer::with_last`]).
 #[derive(Debug, Default)]
 pub struct FaceServer {
     dirs: Vec<PathBuf>,
     system: bool,
+    last: Vec<Arc<FoundFace>>,
     /// The latest answers, the most recently used last. Held while one is made, so one search
     /// runs at a time.
     kept: Mutex<VecDeque<Kept>>,
@@ -151,8 +153,27 @@ impl FaceServer {
         FaceServer {
             dirs,
             system,
+            last: Vec::new(),
             kept: Mutex::default(),
         }
+    }
+
+    /// Faces for the characters no font file has, the best first: a server without any font still
+    /// gives what they draw.
+    #[must_use]
+    pub fn with_last(mut self, faces: &[&'static [u8]]) -> FaceServer {
+        self.last = faces
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                Arc::new(FoundFace {
+                    name: format!("held {i}"),
+                    data: Arc::new(f.to_vec()),
+                    index: 0,
+                })
+            })
+            .collect();
+        self
     }
 
     /// The bytes answering the end of a request's path; `None` when it is malformed.
@@ -166,7 +187,21 @@ impl FaceServer {
             kept.push_back(hit);
             return Some(bytes);
         }
-        let found = fallback::search_for(&ask, &self.dirs, self.system, may_serve);
+        let mut found = fallback::search_for(&ask, &self.dirs, self.system, may_serve);
+        for face in &self.last {
+            let Some(loaded) = LoadedFace::new(Arc::clone(&face.data), face.index) else {
+                continue;
+            };
+            let without = |c: &char| !found.iter().any(|(_, has)| has.contains(c));
+            let has: Vec<char> = ask.chars.iter().copied().filter(without).collect();
+            let has: Vec<char> = has
+                .into_iter()
+                .filter(|c| may_serve(face, *c) && loaded.draws(*c))
+                .collect();
+            if !has.is_empty() {
+                found.push((Arc::clone(face), has));
+            }
+        }
         let mut left = MAX_ANSWER;
         let mut answer: Answer = Vec::new();
         for (face, chars) in found {
@@ -447,6 +482,26 @@ mod tests {
             0
         );
         assert!(server.answer("../../secret").is_none());
+    }
+
+    /// The faces a server holds itself serve what its font files lack, and only that.
+    #[test]
+    fn a_servers_own_faces_come_after_its_files() {
+        let held: &'static [u8] = stand_in("Held", &[ZHONG, WEN], 'W').unwrap().leak();
+        let dir = Dir::new(
+            "held",
+            &[("yu.ttf", stand_in("Yu Gothic UI", &[ZHONG], 'W').unwrap())],
+        );
+        let given = |server: FaceServer| -> Vec<Vec<char>> {
+            let bytes = server.answer(&ask(&[ZHONG, WEN])).unwrap();
+            decode(&bytes).unwrap().into_iter().map(|(_, c)| c).collect()
+        };
+        assert_eq!(given(dir.server()), [[ZHONG]]);
+        assert_eq!(given(dir.server().with_last(&[held])), [[ZHONG], [WEN]]);
+        assert_eq!(
+            given(FaceServer::new(Vec::new(), false).with_last(&[held])),
+            [[ZHONG, WEN]]
+        );
     }
 
     #[test]

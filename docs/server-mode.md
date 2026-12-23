@@ -277,7 +277,8 @@ states and their bytes also have a `workspace` series (`bicraft_workspace_secure
 `bicraft_workspace_secured_state_bytes`, 2026-12-13, 1024 workspaces at most), which add up to
 the process' totals.
 
-The browser app (`…/view/app/`, since 2026-12-12) exports through the same route, for readers
+The browser app (`…/view/app/`, since 2026-12-12; since 2026-12-23 the page `…/view/` opens, `serve
+--ui html` keeping the HTML page for one version) exports through the same route, for readers
 and editors alike: its Export data dialog and File › Export › Export to PDF post the export to
 `api/interact` of the tab's view (the app page's view, or a workspace tab's document view), then
 fetch the offered file with the view's token and save it as a browser download

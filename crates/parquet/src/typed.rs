@@ -60,6 +60,35 @@ impl Validity {
         self.rows = self.rows.saturating_add(1);
     }
 
+    /// Adds `n` rows that hold a value.
+    fn push_valid(&mut self, n: usize) {
+        let mut left = n;
+        while left > 0 && !self.rows.is_multiple_of(64) {
+            self.push(true);
+            left -= 1;
+        }
+        self.bits.resize(self.bits.len() + left / 64, u64::MAX);
+        self.rows = self.rows.saturating_add(left / 64 * 64);
+        for _ in 0..left % 64 {
+            self.push(true);
+        }
+    }
+
+    /// `rows` rows that all hold a value.
+    fn all(rows: usize) -> Self {
+        let mut valid = Self::default();
+        valid.push_valid(rows);
+        valid
+    }
+
+    /// Adds a page's rows: `n` that hold a value, or those `levels` describes.
+    fn push_page(&mut self, levels: Option<&[u32]>, n: usize) {
+        match levels {
+            None => self.push_valid(n),
+            Some(levels) => levels.iter().for_each(|l| self.push(*l == 1)),
+        }
+    }
+
     /// Keeps the first `rows` rows.
     fn truncate(&mut self, rows: usize) {
         if rows >= self.rows {
@@ -165,13 +194,58 @@ pub enum ColumnValues {
         values: Vec<Vec<u8>>,
         valid: Validity,
     },
+    /// Rows given by their codes ([`crate::Reader::read_group_coded`] only): 0 for a blank row, else
+    /// one more than the place of its value in `entries`, integers, doubles, decimals or dates
+    /// without a blank, in the order the rows first use them (then any no row uses).
+    Coded {
+        entries: Box<ColumnValues>,
+        codes: Vec<u32>,
+    },
+}
+
+/// The value of each row that `codes` does not say is blank.
+fn decoded<T: Copy>(entries: &[T], codes: &[u32]) -> Vec<T> {
+    let entry = |code: &u32| entries.get((*code as usize).checked_sub(1)?).copied();
+    codes.iter().filter_map(entry).collect()
 }
 
 impl ColumnValues {
+    /// One value per row that holds one, of a column given by its codes; another column as it is.
+    pub fn decode(self) -> ColumnValues {
+        let ColumnValues::Coded { entries, codes } = self else {
+            return self;
+        };
+        let mut valid = Validity::default();
+        codes.iter().for_each(|code| valid.push(*code != 0));
+        match *entries {
+            ColumnValues::Int { values, .. } => ColumnValues::Int {
+                values: decoded(&values, &codes),
+                valid,
+            },
+            ColumnValues::Double { values, .. } => ColumnValues::Double {
+                values: decoded(&values, &codes),
+                valid,
+            },
+            ColumnValues::Date { days, .. } => ColumnValues::Date {
+                days: decoded(&days, &codes),
+                valid,
+            },
+            ColumnValues::Decimal { unscaled, scale, .. } => ColumnValues::Decimal {
+                unscaled: decoded(&unscaled, &codes),
+                wide: Vec::new(),
+                scale,
+                valid,
+            },
+            // no other column is given by its codes
+            other => other,
+        }
+    }
+
     /// The rows described.
     pub fn rows(&self) -> usize {
         match self {
             ColumnValues::Null { rows } => *rows,
+            ColumnValues::Coded { codes, .. } => codes.len(),
             ColumnValues::Text(t) => t.rows(),
             ColumnValues::Bool { valid, .. }
             | ColumnValues::Int { valid, .. }
@@ -188,6 +262,7 @@ impl ColumnValues {
     pub fn nulls(&self) -> usize {
         match self {
             ColumnValues::Null { rows } => *rows,
+            ColumnValues::Coded { codes, .. } => codes.iter().filter(|code| **code == 0).count(),
             ColumnValues::Text(t) => t.validity().nulls(),
             ColumnValues::Bool { valid, .. }
             | ColumnValues::Int { valid, .. }
@@ -206,6 +281,7 @@ impl ColumnValues {
         let mut out = Vec::with_capacity(rows);
         match self {
             ColumnValues::Null { .. } => out.resize(rows, Value::Null),
+            ColumnValues::Coded { .. } => return self.clone().decode().to_values(),
             ColumnValues::Bool { values, valid } => {
                 for_each(values, valid, rows, |v| Value::Bool(*v), &mut out);
             }
@@ -312,11 +388,23 @@ fn plain_at<'a>(offsets: &[u32], bytes: &'a [u8], row: usize) -> Option<&'a [u8]
     bytes.get(start..end)
 }
 
-/// A column chunk's dictionary: text entries (held by the builder) or the physical values.
+/// A column chunk's dictionary: text entries (held by the builder), the column's own values where
+/// each entry has one, or the physical values.
 pub(crate) enum Dict {
     Text,
+    Ints(Vec<i64>),
+    Doubles(Vec<f64>),
+    Days(Vec<i32>),
+    Decimals(Vec<i128>),
     Phys(Phys),
 }
+
+/// Rows reserved for a column at most before any is read (a file may announce more than it
+/// holds).
+const RESERVED: usize = 1 << 20;
+
+/// The rows for each entry of a dictionary from which a column is given by its codes.
+const ROWS_PER_ENTRY: usize = 32;
 
 /// A text column's buffers while a chunk is decoded.
 struct TextBuffers {
@@ -377,26 +465,86 @@ enum Buffers {
     Bytes(Vec<Vec<u8>>),
 }
 
+/// The rows of a column all of whose pages so far give indices into a small dictionary
+/// ([`ColumnValues::Coded`]); the column's buffer then holds the entries the rows use.
+struct Codes {
+    /// The code of each entry of the dictionary, 0 for one no row has used yet.
+    places: Vec<u32>,
+    rows: Vec<u32>,
+}
+
+impl Codes {
+    /// A page's `nn` indices of `w` bits into `dict`; an entry met for the first time goes to
+    /// `used`.
+    fn page<T: Copy>(
+        &mut self,
+        cur: &mut Cur,
+        w: u32,
+        nn: usize,
+        dict: &[T],
+        used: &mut Vec<T>,
+        levels: Option<&[u32]>,
+    ) -> Result<()> {
+        let first = self.rows.len();
+        let places = &mut self.places;
+        enc::hybrid_into(cur, w, nn, &mut self.rows, |index| {
+            let place = places.get_mut(index as usize)?;
+            if *place == 0 {
+                used.push(*dict.get(index as usize)?);
+                *place = u32::try_from(used.len()).ok()?;
+            }
+            Some(*place)
+        })?;
+        let Some(levels) = levels else {
+            return Ok(());
+        };
+        // the codes to their rows, the last first
+        self.rows.resize(first.saturating_add(levels.len()), 0);
+        let rows = self.rows.get_mut(first..).unwrap_or_default();
+        let mut left = nn;
+        for (row, level) in levels.iter().enumerate().rev() {
+            let code = if *level == 1 {
+                left = left
+                    .checked_sub(1)
+                    .ok_or_else(|| bad("fewer values than definition levels"))?;
+                rows.get(left).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            if let Some(slot) = rows.get_mut(row) {
+                *slot = code;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The typed target of a column chunk's pages.
 pub(crate) struct AsTyped {
     phys: PhysType,
     conv: Conv,
     buffers: Buffers,
     valid: Validity,
+    /// The rows to read when a column may be given by its codes, else none.
+    coded: Option<usize>,
+    codes: Option<Codes>,
 }
 
 impl AsTyped {
-    pub(crate) fn new(leaf: &Leaf) -> Self {
+    /// The buffers of a chunk of which `rows` rows are read.
+    pub(crate) fn new(leaf: &Leaf, rows: usize, coded: bool) -> Self {
+        let coded = coded.then_some(rows);
+        let rows = rows.min(RESERVED);
         let buffers = match leaf.conv {
             Conv::Null => Buffers::Null,
             Conv::Bool => Buffers::Bool(Vec::new()),
-            Conv::Int | Conv::UInt32 => Buffers::Int(Vec::new()),
-            Conv::Float => Buffers::Double(Vec::new()),
+            Conv::Int | Conv::UInt32 => Buffers::Int(Vec::with_capacity(rows)),
+            Conv::Float => Buffers::Double(Vec::with_capacity(rows)),
             Conv::Decimal(_) | Conv::UInt64 => Buffers::Decimal {
                 unscaled: Vec::new(),
                 wide: Vec::new(),
             },
-            Conv::Date => Buffers::Date(Vec::new()),
+            Conv::Date => Buffers::Date(Vec::with_capacity(rows)),
             Conv::Time(_) => Buffers::Time(Vec::new()),
             Conv::Timestamp(_) | Conv::Int96 => Buffers::Timestamp(Vec::new()),
             Conv::Text | Conv::Uuid => Buffers::Text(TextBuffers::new()),
@@ -407,6 +555,43 @@ impl AsTyped {
             conv: leaf.conv,
             buffers,
             valid: Validity::default(),
+            coded,
+            codes: None,
+        }
+    }
+
+    /// Starts to keep codes, when the column may be given by them, its dictionary comes before
+    /// its rows and is small beside them (each entry a load keeps is looked up once).
+    fn start_codes(&mut self, dict: &Dict) {
+        let len = match dict {
+            Dict::Ints(d) if matches!(self.buffers, Buffers::Int(_)) => d.len(),
+            Dict::Doubles(d) => d.len(),
+            Dict::Days(d) => d.len(),
+            Dict::Decimals(d) => d.len(),
+            _ => return,
+        };
+        let Some(rows) = self.coded else {
+            return;
+        };
+        if self.valid.rows() == 0 && len <= rows / ROWS_PER_ENTRY {
+            self.codes = Some(Codes {
+                places: vec![0; len],
+                rows: Vec::with_capacity(rows.min(RESERVED)),
+            });
+        }
+    }
+
+    /// Goes on with one value per row that holds one, from the codes kept so far.
+    fn stop_codes(&mut self) {
+        let Some(Codes { rows, .. }) = self.codes.take() else {
+            return;
+        };
+        match &mut self.buffers {
+            Buffers::Int(v) => *v = decoded(v, &rows),
+            Buffers::Double(v) => *v = decoded(v, &rows),
+            Buffers::Date(v) => *v = decoded(v, &rows),
+            Buffers::Decimal { unscaled, .. } => *unscaled = decoded(unscaled, &rows),
+            _ => {}
         }
     }
 }
@@ -448,7 +633,35 @@ impl Target for AsTyped {
                 }
                 Ok(Dict::Phys(phys))
             }
-            _ => Ok(Dict::Phys(phys)),
+            conv => {
+                let values = 0..phys.len();
+                let dict = match conv {
+                    Conv::Int | Conv::UInt32 => {
+                        Dict::Ints(values.map(|i| int_at(&phys, i, conv)).collect::<Result<_>>()?)
+                    }
+                    Conv::Timestamp(_) => Dict::Ints(
+                        values
+                            .map(|i| timestamp_at(&phys, i, conv))
+                            .collect::<Result<_>>()?,
+                    ),
+                    Conv::Float => Dict::Doubles(values.map(|i| float_at(&phys, i)).collect::<Result<_>>()?),
+                    Conv::Date => Dict::Days(values.map(|i| day_at(&phys, i, conv)).collect::<Result<_>>()?),
+                    Conv::Decimal(scale) => {
+                        let exact = |i| match decimal_at(&phys, i, scale) {
+                            Ok(DecAt::Unscaled(v)) => Some(v),
+                            _ => None,
+                        };
+                        // a value of more than 128 bits is a double, kept by row
+                        match values.map(exact).collect() {
+                            Some(values) => Dict::Decimals(values),
+                            None => Dict::Phys(phys),
+                        }
+                    }
+                    _ => Dict::Phys(phys),
+                };
+                self.start_codes(&dict);
+                Ok(dict)
+            }
         }
     }
 
@@ -467,15 +680,70 @@ impl Target for AsTyped {
             // no values: the `Value` decode reads nothing from such a page (not even a
             // dictionary page's bit width)
             push_blanks(&mut self.buffers, &mut self.valid, rows);
+            if let Some(codes) = &mut self.codes {
+                codes.rows.resize(self.valid.rows(), 0);
+            }
             return Ok(());
         }
-        if matches!(encoding, enc::PLAIN_DICTIONARY | enc::RLE_DICTIONARY) {
+        let indices = matches!(encoding, enc::PLAIN_DICTIONARY | enc::RLE_DICTIONARY);
+        if !indices {
+            self.stop_codes();
+        }
+        if indices {
             let Some(dict) = dict else {
                 return Err(bad("a dictionary-encoded page without a dictionary page"));
             };
-            let w = *cur.take(1)?.first().ok_or_else(|| bad("truncated"))?;
-            let codes = enc::hybrid(cur, u32::from(w), nn)?;
-            return self.push_codes(&codes, dict, levels, rows, budget);
+            let w = u32::from(*cur.take(1)?.first().ok_or_else(|| bad("truncated"))?);
+            if let Some(codes) = &mut self.codes {
+                match (&mut self.buffers, dict) {
+                    (Buffers::Int(used), Dict::Ints(d)) => codes.page(cur, w, nn, d, used, levels)?,
+                    (Buffers::Double(used), Dict::Doubles(d)) => codes.page(cur, w, nn, d, used, levels)?,
+                    (Buffers::Date(used), Dict::Days(d)) => codes.page(cur, w, nn, d, used, levels)?,
+                    (Buffers::Decimal { unscaled, .. }, Dict::Decimals(d)) => {
+                        codes.page(cur, w, nn, d, unscaled, levels)?;
+                    }
+                    _ => return Err(bad("a dictionary of another type")),
+                }
+                self.valid.push_page(levels, nn);
+                return Ok(());
+            }
+            // the entries straight into the column where they are its values
+            match (&mut self.buffers, dict) {
+                (Buffers::Int(out) | Buffers::Timestamp(out), Dict::Ints(d)) => entries(cur, w, nn, d, out)?,
+                (Buffers::Double(out), Dict::Doubles(d)) => entries(cur, w, nn, d, out)?,
+                (Buffers::Date(out), Dict::Days(d)) => entries(cur, w, nn, d, out)?,
+                (Buffers::Decimal { unscaled, .. }, Dict::Decimals(d)) => entries(cur, w, nn, d, unscaled)?,
+                _ => {
+                    let codes = enc::hybrid(cur, w, nn)?;
+                    return self.push_codes(&codes, dict, levels, rows, budget);
+                }
+            }
+            self.valid.push_page(levels, nn);
+            return Ok(());
+        }
+        if encoding == enc::PLAIN {
+            let read = match (&mut self.buffers, self.phys, self.conv) {
+                (Buffers::Int(out), PhysType::Int64, _) => {
+                    enc::fixed_into(cur, nn, out, i64::from_le_bytes).map(|()| true)
+                }
+                (Buffers::Int(out), PhysType::Int32, Conv::UInt32) => {
+                    enc::fixed_into(cur, nn, out, |b| i64::from(u32::from_le_bytes(b))).map(|()| true)
+                }
+                (Buffers::Int(out), PhysType::Int32, _) => {
+                    enc::fixed_into(cur, nn, out, |b| i64::from(i32::from_le_bytes(b))).map(|()| true)
+                }
+                (Buffers::Double(out), PhysType::Double, _) => {
+                    enc::fixed_into(cur, nn, out, f64::from_le_bytes).map(|()| true)
+                }
+                (Buffers::Date(out), PhysType::Int32, _) => {
+                    enc::fixed_into(cur, nn, out, i32::from_le_bytes).map(|()| true)
+                }
+                _ => Ok(false),
+            }?;
+            if read {
+                self.valid.push_page(levels, nn);
+                return Ok(());
+            }
         }
         match self.buffers {
             Buffers::Null => {
@@ -525,7 +793,7 @@ impl Target for AsTyped {
             Buffers::Date(ref mut values) => {
                 let p = page_phys(cur, encoding, self.phys, nn, budget)?;
                 push_compact(values, &mut self.valid, levels, nn, |k, _| {
-                    i32::try_from(int_at(&p, k, self.conv)?).map_err(|_| bad("a date out of range"))
+                    day_at(&p, k, self.conv)
                 })
             }
             Buffers::Time(ref mut values) => {
@@ -577,6 +845,11 @@ impl Target for AsTyped {
     fn truncate(&mut self, rows: usize) {
         let have = self.valid.rows();
         if rows >= have {
+            return;
+        }
+        if let Some(codes) = &mut self.codes {
+            codes.rows.truncate(rows);
+            self.valid.truncate(rows);
             return;
         }
         let mut defined = 0usize;
@@ -721,7 +994,7 @@ impl AsTyped {
             }
             Buffers::Date(ref mut values) => {
                 push_compact(values, &mut self.valid, levels, codes.len(), |k, _| {
-                    i32::try_from(int_at(p, index(k)?, conv)?).map_err(|_| bad("a date out of range"))
+                    day_at(p, index(k)?, conv)
                 })
             }
             Buffers::Time(ref mut values) => {
@@ -760,7 +1033,20 @@ impl AsTyped {
     }
 
     /// The column's values as typed buffers.
-    pub(crate) fn finish(self) -> ColumnValues {
+    pub(crate) fn finish(mut self) -> ColumnValues {
+        if let Some(Codes { rows: codes, .. }) = self.codes.take() {
+            self.valid = Validity::all(match &self.buffers {
+                Buffers::Int(v) => v.len(),
+                Buffers::Double(v) => v.len(),
+                Buffers::Date(v) => v.len(),
+                Buffers::Decimal { unscaled, .. } => unscaled.len(),
+                _ => 0,
+            });
+            return ColumnValues::Coded {
+                entries: Box::new(self.finish()),
+                codes,
+            };
+        }
         let valid = self.valid;
         match self.buffers {
             Buffers::Null => ColumnValues::Null { rows: valid.rows() },
@@ -911,6 +1197,11 @@ fn push_blanks(buffers: &mut Buffers, valid: &mut Validity, rows: usize) {
     }
 }
 
+/// The `n` dictionary entries a page's indices of `w` bits name, appended to `out`.
+fn entries<T: Copy>(cur: &mut Cur, w: u32, n: usize, dict: &[T], out: &mut Vec<T>) -> Result<()> {
+    enc::hybrid_into(cur, w, n, out, |code| dict.get(code as usize).copied())
+}
+
 /// Puts the `nn` values `val` gives into `buf`, one per row the levels say holds a value.
 fn push_compact<T>(
     buf: &mut Vec<T>,
@@ -962,6 +1253,11 @@ fn int_at(p: &Phys, i: usize, conv: Conv) -> Result<i64> {
             .ok_or_else(|| bad("fewer values than definition levels"))?,
         _ => return Err(bad("values of another physical type")),
     })
+}
+
+/// A date of a page's or a dictionary's values.
+fn day_at(p: &Phys, i: usize, conv: Conv) -> Result<i32> {
+    i32::try_from(int_at(p, i, conv)?).map_err(|_| bad("a date out of range"))
 }
 
 fn float_at(p: &Phys, i: usize) -> Result<f64> {

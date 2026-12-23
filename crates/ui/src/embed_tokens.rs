@@ -365,10 +365,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(520.0);
-            egui::ScrollArea::vertical()
-                .id_salt("bicraft-embed-tokens-body")
-                .max_height((ui.ctx().content_rect().height() - 160.0).max(200.0))
-                .show(ui, |ui| body(ui, &mut d, l, &mut act));
+            widgets::dialog_body(ui, "bicraft-embed-tokens-body", |ui| {
+                body(ui, &mut d, l, &mut act)
+            });
+            let idle = d.waiting.is_none();
+            let make = widgets::Primary {
+                label: l.t("Make a token", "Créer un jeton"),
+                enabled: idle,
+                why: l.t("Waiting for the server…", "En attente du serveur…"),
+            };
+            let footer = widgets::dialog_footer(ui, Some(make), l.t("Close", "Fermer"), |_| {});
+            if footer.ok() {
+                act = Some(Act::Issue);
+            }
+            if footer.cancel.clicked() {
+                act = Some(Act::Close);
+            }
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 act = Some(Act::Close);
             }
@@ -486,16 +498,6 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, act: &mut Option<Act>) {
             "Autoriser l'export des données d'un visuel",
         ),
     );
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        let idle = d.waiting.is_none();
-        if widgets::primary(ui, l.t("Make a token", "Créer un jeton"), idle, "").clicked() && idle {
-            *act = Some(Act::Issue);
-        }
-        if ui.button(l.t("Close", "Fermer")).clicked() {
-            *act = Some(Act::Close);
-        }
-    });
     if let Some(e) = &d.error {
         ui.label(RichText::new(format!("✕ {e}")).color(t.text));
     }

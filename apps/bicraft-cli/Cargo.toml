@@ -29,6 +29,8 @@ bicraft-mem.workspace = true
 bicraft-view.workspace = true
 # The fonts `--font-dir` serves the browser app.
 bicraft-render.workspace = true
+# egui's fallback faces, for the characters no font of the server has (licences: deny.toml).
+epaint_default_fonts = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 # The UI control channel's token file (`bicraft-cli view --control`, owner-only).
 bicraft-http.workspace = true
 bicraft-controller.workspace = true

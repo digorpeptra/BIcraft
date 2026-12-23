@@ -92,7 +92,7 @@ fn events(h: &Harness<'_, App>) -> Vec<Value> {
 }
 
 fn open_pane(h: &mut Harness<'_, App>, button: &str) {
-    h.state_mut().ribbon_tab = RTab::Analyze;
+    h.state_mut().ribbon_tab = RTab::Optimize;
     steps(h, 3);
     h.get_by_role_and_label(egui::accesskit::Role::Button, button)
         .click();

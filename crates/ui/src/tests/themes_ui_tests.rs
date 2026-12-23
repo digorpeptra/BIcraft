@@ -286,13 +286,14 @@ fn theme_set_without_a_theme_opens_its_form() {
     assert_eq!(h.state().form.as_ref().map(|f| f.id), Some("theme.set"));
 }
 
-/// Home › High contrast switches the app to the high-contrast tokens and the pages to the
+/// High contrast, in the theme button's menu, switches the app to the high-contrast tokens and the pages to the
 /// high-contrast palette; View › High-contrast colours turns the pages back, Light turns both
 /// off, and the file never changes.
 #[test]
 fn high_contrast_in_the_app_and_for_the_report() {
     let mut h = app("en-US");
-    show_ribbon(&mut h, RTab::Home);
+    h.get_by_label("Theme options").click();
+    steps(&mut h, 3);
     h.get_by_label("High contrast").click();
     steps(&mut h, 3);
     assert_eq!(h.state().prefs.theme, Brightness::HighContrast);
@@ -316,7 +317,8 @@ fn high_contrast_in_the_app_and_for_the_report() {
     h.get_by_label("High-contrast colours").click();
     steps(&mut h, 3);
     assert!(h.state().prefs.report_contrast);
-    show_ribbon(&mut h, RTab::Home);
+    h.get_by_label("Theme options").click();
+    steps(&mut h, 3);
     h.get_by_label("Light").click();
     steps(&mut h, 3);
     assert_eq!(Tokens::get(&h.ctx), Tokens::light());

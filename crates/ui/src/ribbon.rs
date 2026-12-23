@@ -1,14 +1,12 @@
-//! The ribbon built from the engine's command registry (ROADMAP M11, docs/design.md §5): the tab
-//! row's tabs (Home, Insert, Report, Modeling, Design, Analyze, View, Optimize, then the
-//! contextual Visual, Table and Measure tabs a selection shows), every ribbon-placed command as a
-//! button of its tab and group (label in the UI's language, icon, tooltip with the reason when it
-//! is greyed), the registry's
-//! shortcuts, and what a click does: the File view's own flows, the parameters form when the
-//! command needs values ([`crate::form::open`]), else the command itself on the active
-//! document's source.
+//! The ribbon (ROADMAP M11, docs/design.md §5): the tab row's tabs (Home, Insert, Modeling,
+//! Design, Analyze, View, Optimize, then the contextual Format, Visual, Table and Measure tabs a
+//! selection shows), each tab's named groups as [`crate::ribbon_layout`] orders them, every
+//! command as a button or a menu's item (label in the UI's language, icon, tooltip with the
+//! reason when it is greyed), the registry's shortcuts, and what a click does: the File view's
+//! own flows, the pane or dialog that does the job, the parameters form when the command needs
+//! values ([`crate::form::open`]), else the command itself on the active document's source.
 //!
-//! The view's own controls (zoom, fit, previous and next page, the Validation view) stay pure UI
-//! state, in groups before the commands'. The File tab is the Backstage (`backstage.rs`).
+//! The File tab is the Backstage (`backstage.rs`); Save, Undo and Redo are in the title row.
 
 use egui::{RichText, Ui};
 use serde_json::{Map, Value, json};
@@ -16,30 +14,26 @@ use serde_json::{Map, Value, json};
 use crate::actions::{self, Call};
 use crate::app::{App, Tab as View, Then};
 use crate::backstage::{self, Backstage};
+use crate::format_pane::Tab as FormatTab;
 use crate::i18n::Lang;
+use crate::icons::Icon;
 use crate::model_view::{Item, Sel};
-use crate::registry::{self, Cmd, Context, Effect, Kind, Obj, Tab};
+use crate::object_menus::Extra;
+use crate::panes::Pane;
+use crate::registry::{self, At, Cmd, Context, Effect, Kind, Obj, Tab};
+use crate::ribbon_layout::{self, Item as Button, MenuButton, Own};
 use crate::widgets;
 
 /// The fixed tabs after File, in tab-row order.
-pub const TABS: [Tab; 8] = [
+pub const TABS: [Tab; 7] = [
     Tab::Home,
     Tab::Insert,
-    Tab::Report,
     Tab::Model,
     Tab::Design,
     Tab::Analyze,
     Tab::View,
     Tab::Optimize,
 ];
-
-/// The View tab's command groups shown before its view groups, in this order (Desktop's View
-/// ribbon starts with Page view; Themes are on the Design tab).
-const VIEW_FIRST: [&str; 1] = ["Page view"];
-
-/// The Analyze tab's group of BIcraft's own deployment commands (the stored data file, the
-/// environment profiles), drawn last.
-pub const DEPLOYMENT: &str = "BIcraft deployment";
 
 /// A visual selected on the canvas.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +57,8 @@ pub struct DocUi {
     pub result: Option<(&'static str, Option<Result<Value, String>>)>,
     /// That answer read for display (built on its first frame; dropped with a new run).
     pub view: Option<crate::answer::Answer>,
+    /// The objects unticked in Remove unused's list ([`crate::analyze_ui::unused_ui`]).
+    pub keep_unused: std::collections::BTreeSet<String>,
     /// The Edit interactions mode (`interactions.rs`): the selected visual is the source.
     pub edit_interactions: bool,
     /// The Export data dialog of a visual, while it is open.
@@ -130,6 +126,10 @@ pub struct DocUi {
     pub aggs: Option<crate::aggs_dialog::Dialog>,
     /// The Performance analyzer pane (`crate::perf_pane`).
     pub perf: crate::perf_pane::PerfUi,
+    /// What another caller just changed, lit up for a moment (`crate::flash`).
+    pub flash: crate::flash::Flash,
+    /// The reader's own page in a viewer that cannot click (`crate::follow`).
+    pub follow: crate::follow::Follow,
     /// The Problems pane (`crate::problems_pane`).
     pub problems: crate::problems_pane::ProblemsUi,
     /// Get data's gallery and Navigator, while open (`crate::get_data`).
@@ -177,7 +177,7 @@ pub fn contextual(app: &App) -> Vec<Tab> {
 /// The view a ribbon tab shows (none: the tab keeps the current view).
 pub fn view_of(tab: Tab) -> Option<View> {
     match tab {
-        Tab::Report | Tab::Insert | Tab::Design | Tab::Format | Tab::Visual => Some(View::Report),
+        Tab::Insert | Tab::Design | Tab::Format | Tab::Visual => Some(View::Report),
         // the Measure tab goes with a measure of the Model view; the Modeling tab (`Tab::Model`)
         // holds commands for every view and keeps the view shown: the view rail shows the Model
         // view (`crate::view_rail`)
@@ -191,13 +191,11 @@ pub fn view_of(tab: Tab) -> Option<View> {
 /// The ribbon tab of a view (the Validation view is Analyze's).
 pub fn tab_of(view: View) -> Tab {
     match view {
-        View::Report => Tab::Report,
-        // Desktop's Data view shows Home and the Table tools: the view rail switches to it
-        View::Data => Tab::Home,
+        // Desktop's Data view shows Home and the Table tools: the view rail switches to it; the
+        // DAX query view has its own bar
+        View::Report | View::Data | View::Query => Tab::Home,
         View::Model => Tab::Model,
-        // the DAX commands (Run DAX query, Update model with changes) are Analyze's
-        View::Query | View::Validation => Tab::Analyze,
-        // Script TMDL and Apply are the Modeling tab's
+        View::Validation => Tab::Analyze,
         View::Tmdl => Tab::Model,
     }
 }
@@ -207,6 +205,15 @@ pub fn tab_of(view: View) -> Tab {
 pub fn state(app: &App, id: &str) -> Result<(), String> {
     if let Some(why) = crate::reading::frame_refusal(app, id) {
         return Err(why.to_string());
+    }
+    if app.shell.no_commands && !(crate::remote::through_view(id) && !app.shell.view_only) {
+        return Err(app
+            .lang
+            .t(
+                "this page follows the file: edit it in the BIcraft app or with bicraft-cli",
+                "cette page suit le fichier : modifiez-le dans l'application BIcraft ou avec bicraft-cli",
+            )
+            .to_string());
     }
     registry::enabled(
         id,
@@ -219,115 +226,128 @@ pub fn state(app: &App, id: &str) -> Result<(), String> {
     .map_err(|why| registry::reason_text(&why, app.lang))
 }
 
-/// The ribbon card's content for `tab`: the view's own groups, then the commands' groups.
+/// The ribbon card's content for `tab`: its groups in order ([`crate::ribbon_layout`]).
 pub fn show(app: &mut App, ui: &mut Ui, tab: Tab) {
-    match tab {
-        Tab::Home => app.home_ribbon(ui),
-        // Insert › Pages: New page, where Desktop's Insert tab starts (its registry place is
-        // Report › Pages; G127)
-        Tab::Insert => {
-            if let Some(c) = registry::find(NEW_PAGE) {
-                widgets::group(ui, |ui| button(app, ui, c, true));
+    let l = app.lang;
+    if tab == Tab::Table && app.tab == View::Data {
+        crate::data_view::column_tools(app, ui);
+    }
+    for group in ribbon_layout::groups(tab).iter().filter(|g| !g.items.is_empty()) {
+        if !group.shows(app) {
+            continue;
+        }
+        widgets::group(ui, l, registry::group_text(group.name, l), |ui| {
+            for item in group.items {
+                draw(app, ui, item);
             }
-        }
-        Tab::Report => app.report_ribbon(ui),
-        // the diagram's zoom, in the Model view only
-        Tab::Model if app.tab == View::Model => app.model_ribbon(ui),
-        Tab::View => {
-            // Desktop's order: Page view, Mobile layout, Page options, then the rest
-            for first in VIEW_FIRST {
-                command_groups_where(app, ui, tab, |g| g == first);
-            }
-            crate::mobile::view_group(app, ui);
-            crate::canvas::view_group(app, ui);
-            crate::reading::view_group(app, ui);
-            command_groups_where(app, ui, tab, |g| {
-                !VIEW_FIRST.contains(&g) && g != crate::mobile::GROUP
-            });
-            return;
-        }
-        Tab::Table if app.tab == View::Data => crate::data_view::column_tools(app, ui),
-        Tab::Analyze => {
-            let l = app.lang;
-            widgets::group(ui, |ui| {
-                let on = app.tab == View::Validation;
-                let label = l.t("Show validation", "Afficher la validation");
-                if widgets::big_button(ui, crate::icons::Icon::Validate, label, true)
-                    .on_hover_text(l.t(
-                        "Every problem of the model and the report",
-                        "Tous les problèmes du modèle et du rapport",
-                    ))
-                    .clicked()
-                    && !on
-                {
-                    app.show_tab(View::Validation);
-                }
-            });
-        }
-        _ => {}
-    }
-    if tab == Tab::Analyze {
-        command_groups_where(app, ui, tab, |g| g != DEPLOYMENT);
-        app.validation_ribbon(ui);
-        command_groups_where(app, ui, tab, |g| g == DEPLOYMENT);
-        return;
-    }
-    if tab == Tab::Model {
-        // Desktop's order: Relationships, Calculations, then Calendars, then the rest
-        command_groups_where(app, ui, tab, |g| MODEL_FIRST.contains(&g));
-        calendars(app, ui);
-        command_groups_where(app, ui, tab, |g| !MODEL_FIRST.contains(&g));
-        // View as (Desktop's Modeling › Security): the ribbon's last group
-        crate::view_as::ribbon(app, ui);
-        return;
-    }
-    if tab == Tab::Format {
-        // Desktop's order: Interactions, then Arrange
-        command_groups_where(app, ui, tab, |g| g == INTERACTIONS);
-        command_groups_where(app, ui, tab, |g| g != INTERACTIONS);
-        return;
-    }
-    command_groups(app, ui, tab);
-    // Optimize: the Performance analyzer, as Desktop's Optimize tab repeats it
-    if tab == Tab::Optimize {
-        crate::optimize_ui::performance_group(app, ui);
+        });
     }
 }
 
-/// The Format tab's group drawn first.
-const INTERACTIONS: &str = "Interactions";
+fn draw(app: &mut App, ui: &mut Ui, item: &Button) {
+    match item {
+        Button::Big(id) => command(app, ui, id, true),
+        Button::Split(id, ids) => {
+            command(app, ui, id, true);
+            arrow(app, ui, id, ids);
+        }
+        Button::Small(ids) => {
+            for chunk in ids.chunks(3) {
+                widgets::rows(ui, |ui| {
+                    for id in chunk {
+                        command(app, ui, id, false);
+                    }
+                });
+            }
+        }
+        Button::Menu(m) => menu_of(app, ui, m),
+        Button::Own(own, _) => self::own(app, ui, *own),
+    }
+}
 
-/// The Modeling tab's groups drawn before Calendars.
-const MODEL_FIRST: [&str; 3] = ["Properties", "Relationships", "Calculations"];
+fn command(app: &mut App, ui: &mut Ui, id: &str, big: bool) {
+    if let Some(c) = registry::find(id) {
+        button(app, ui, c, big);
+    }
+}
 
-/// New page's command, also on Insert › Pages.
-pub const NEW_PAGE: &str = "page.add";
+/// Runs the menu item picked, as its button does.
+fn run_picked(app: &mut App, picked: Option<&'static str>) {
+    if let Some(c) = picked.and_then(registry::find) {
+        let p = prefill(app, c, None);
+        invoke(app, c.id, p);
+    }
+}
 
-/// Modeling › Calendars: Mark as date table, Desktop's place for it (G127): `table.set`'s form with
-/// the date category set and the selected table, the column to pick (Table tab › Properties has
-/// the same command with all its fields).
-fn calendars(app: &mut App, ui: &mut Ui) {
+/// The arrow of a button with a menu: each of `ids` runs as its button does, greyed with the
+/// reason when it cannot run.
+fn arrow(app: &mut App, ui: &mut Ui, id: &str, ids: &'static [&'static str]) {
+    let l = app.lang;
+    let name = registry::find(id).map_or("", |c| c.text(l));
+    let label = crate::tr!(l, "{name} options", "Options : {name}", name);
+    let r = widgets::split_arrow(ui, &label, widgets::RIBBON_H - 2.0);
+    let picked = egui::Popup::menu(&r).show(|ui| crate::menus::items(app, ui, ids));
+    run_picked(app, picked.and_then(|r| r.inner));
+}
+
+/// A button that opens a menu of commands; greyed when none of them can run.
+fn menu_of(app: &mut App, ui: &mut Ui, m: &'static MenuButton) {
+    let l = app.lang;
+    let states: Vec<Result<(), String>> = m.ids.iter().map(|id| state(app, id)).collect();
+    let on = states.iter().any(Result::is_ok);
+    let r = widgets::menu_button(ui, m.icon, m.text(l), on);
+    let tipped = crate::key_tips::button(app, ui, m.key, &r);
+    if !on {
+        let why = states.into_iter().find_map(Result::err).unwrap_or_default();
+        r.on_hover_text(format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+        return;
+    }
+    let picked = crate::key_tips::menu(app, &r, tipped).show(|ui| crate::menus::items(app, ui, m.ids));
+    run_picked(app, picked.and_then(|r| r.inner));
+}
+
+/// The parts of a tab the app draws itself.
+fn own(app: &mut App, ui: &mut Ui, own: Own) {
+    match own {
+        Own::MarkDateTable => mark_date_table(app, ui),
+        Own::ViewAs => crate::view_as::ribbon(app, ui),
+        Own::Check => check(app, ui),
+        Own::Mobile => crate::mobile::view_group(app, ui),
+        Own::PageOptions => crate::canvas::page_options(app, ui),
+        Own::ShowPanes => crate::panes::toggles(app, ui),
+        Own::Contrast => crate::canvas::contrast(app, ui),
+        Own::Reading => crate::reading::view_group(app, ui),
+        Own::ShowAsTable => crate::focus::table_button(app, ui),
+        Own::Drill => crate::drill::ribbon(app, ui),
+        Own::DataGroups => data_groups(app, ui),
+        Own::MeasureName => crate::measure_tools::name_and_table(app, ui),
+        Own::MeasureFormat => crate::measure_tools::format(app, ui),
+    }
+}
+
+/// The type of the visual New visual adds.
+const NEW_VISUAL: &str = "columnChart";
+
+/// Mark as date table: `table.set`'s form with the date category set and the selected table, the
+/// column to pick.
+fn mark_date_table(app: &mut App, ui: &mut Ui) {
     let Some(c) = registry::find("table.set") else {
         return;
     };
     let l = app.lang;
     let st = state(app, c.id);
     let label = l.t("Mark as date table", "Marquer comme table de dates");
-    let mut clicked = false;
-    widgets::group(ui, |ui| {
-        let r = widgets::big_button(ui, crate::icons::Icon::Calendar, label, st.is_ok());
-        let tip = match &st {
-            Ok(()) => l
-                .t(
-                    "Mark a table as the model's date table: pick its date column",
-                    "Marquer une table comme table de dates du modèle : choisissez sa colonne de dates",
-                )
-                .to_string(),
-            Err(why) => why.clone(),
-        };
-        clicked = r.on_hover_text(tip).clicked() && st.is_ok();
-    });
-    if clicked {
+    let r = widgets::big_button(ui, Icon::Calendar, label, st.is_ok());
+    let tip = match &st {
+        Ok(()) => l
+            .t(
+                "Mark a table as the model's date table: pick its date column",
+                "Marquer une table comme table de dates du modèle : choisissez sa colonne de dates",
+            )
+            .to_string(),
+        Err(why) => why.clone(),
+    };
+    if r.on_hover_text(tip).clicked() && st.is_ok() {
         let mut p = prefill(app, c, None);
         if let Some(o) = p.as_object_mut() {
             o.insert("data_category".into(), json!("Time"));
@@ -336,131 +356,88 @@ fn calendars(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// The buttons of every group of `tab` that the registry places there: one or two big buttons,
-/// or columns of three small ones.
-pub fn command_groups(app: &mut App, ui: &mut Ui, tab: Tab) {
-    command_groups_where(app, ui, tab, |_| true);
-}
-
-/// The groups of `tab` whose name `keep` accepts, in the registry's order.
-fn command_groups_where(app: &mut App, ui: &mut Ui, tab: Tab, keep: impl Fn(&str) -> bool) {
-    for (group, cmds) in registry::ribbon_groups(tab) {
-        if !keep(group) {
-            continue;
-        }
-        // Model › TMDL (Apply, Format, Preview TMDL script): only while the TMDL view is shown
-        if tab == Tab::Model && group == crate::tmdl_view::GROUP && app.tab != View::Tmdl {
-            continue;
-        }
-        widgets::group(ui, |ui| {
-            // Model › Parameters: one New parameter button with a menu, as in Desktop
-            if tab == Tab::Model && group == crate::param_dialog::GROUP {
-                crate::param_dialog::ribbon_button(app, ui, &cmds);
-            } else if tab == Tab::Home && group == QUERIES {
-                queries_group(app, ui, &cmds);
-            } else if tab == Tab::Home && group == "Data" {
-                // Home › Data: Get data and Enter data big, as in Desktop; the others small
-                let (big, small): (Vec<_>, Vec<_>) = cmds
-                    .iter()
-                    .partition(|c| matches!(c.id, "source.navigate" | "table.enter_data"));
-                for c in big {
-                    button(app, ui, c, true);
-                }
-                widgets::rows(ui, |ui| {
-                    for c in small {
-                        button(app, ui, c, false);
-                    }
-                });
-            } else if tab == Tab::Design && group == "Themes" {
-                // Design › Themes: the gallery big, as in Desktop; the other theme commands small
-                let (big, small): (Vec<_>, Vec<_>) =
-                    cmds.iter().partition(|c| c.id == crate::themes_ui::COMMAND);
-                for c in big {
-                    crate::themes_ui::button(app, ui, c);
-                }
-                for chunk in small.chunks(3) {
-                    widgets::rows(ui, |ui| {
-                        for c in chunk {
-                            button(app, ui, c, false);
-                        }
-                    });
-                }
-            } else if cmds.len() <= 2 {
-                for c in &cmds {
-                    button(app, ui, c, true);
-                }
-            } else {
-                for chunk in cmds.chunks(3) {
-                    widgets::rows(ui, |ui| {
-                        for c in chunk {
-                            button(app, ui, c, false);
-                        }
-                    });
-                }
-            }
-        });
-    }
-}
-
-/// Home's group of the Power Query commands.
-const QUERIES: &str = "Queries";
-
-/// The commands of Transform data's menu, in Desktop's order: Transform data, Data source
-/// settings, Edit parameters (G127).
-pub const TRANSFORM_MENU: [&str; 3] = [
-    crate::pq_editor::LIST,
-    crate::source_settings::LIST,
-    crate::param_edit::SET,
-];
-
-/// Home › Queries: the group's small buttons, Transform data followed by the arrow of its menu
-/// ([`TRANSFORM_MENU`]); Edit parameters is in that menu only.
-fn queries_group(app: &mut App, ui: &mut Ui, cmds: &[&'static Cmd]) {
-    let shown: Vec<&'static Cmd> = cmds
-        .iter()
-        .copied()
-        .filter(|c| c.id != crate::param_edit::SET)
-        .collect();
-    for chunk in shown.chunks(3) {
-        widgets::rows(ui, |ui| {
-            for c in chunk {
-                if c.id == crate::pq_editor::LIST {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        button(app, ui, c, false);
-                        transform_menu(app, ui);
-                    });
-                } else {
-                    button(app, ui, c, false);
-                }
-            }
-        });
-    }
-}
-
-/// The arrow next to Transform data: its menu runs each command of [`TRANSFORM_MENU`] as its
-/// button does, greyed with the reason when it cannot run.
-fn transform_menu(app: &mut App, ui: &mut Ui) {
+/// Analyze › Check: the Problems pane, with every problem of the model and the report.
+fn check(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
-    let label = l.t("Transform data options", "Options de Transformer les données");
-    let r = widgets::icon_toggle(ui, crate::icons::Icon::ChevronDown, label, true, false);
-    let picked = egui::Popup::menu(&r)
-        .show(|ui| crate::menus::items(app, ui, &TRANSFORM_MENU))
-        .and_then(|r| r.inner)
-        .and_then(registry::find);
-    if let Some(c) = picked {
-        let p = prefill(app, c, None);
-        invoke(app, c.id, p);
+    let on = app.tab == View::Report && crate::panes::shown(app, Pane::Problems);
+    let r = widgets::toggle_button(
+        ui,
+        Icon::Validate,
+        l.t("Check", "Vérifier"),
+        app.has_doc(),
+        on,
+        true,
+    )
+    .on_hover_text(l.t(
+        "Every problem of the model and the report, in the Problems pane",
+        "Tous les problèmes du modèle et du rapport, dans le volet Problèmes",
+    ));
+    if r.clicked() {
+        crate::panes::toggle(app, Pane::Problems);
+    }
+}
+
+/// Data groups: the Groups dialog on the first column of the visual selected.
+fn data_groups(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let st = state(app, crate::group_dialog::GROUP);
+    let column = app
+        .cmd
+        .visual
+        .as_ref()
+        .and_then(|s| crate::rich::snap_visual(app, &s.page, &s.visual))
+        .and_then(|v| {
+            crate::panes::items_of(v)
+                .into_iter()
+                .find(|i| i.kind == "column")
+                .and_then(|i| Some((i.table?, i.name?)))
+        });
+    let on = st.is_ok() && column.is_some();
+    let tip = match st {
+        Err(why) => why,
+        Ok(()) if column.is_none() => l
+            .t(
+                "The visual has no column to group.",
+                "Le visuel n'a pas de colonne à regrouper.",
+            )
+            .into(),
+        Ok(()) => l
+            .t(
+                "Group or bin the values of the visual's first column",
+                "Regrouper les valeurs de la première colonne du visuel",
+            )
+            .into(),
+    };
+    let label = l.t("Data groups", "Groupes de données");
+    let r = widgets::big_button(ui, Icon::Group, label, on).on_hover_text(tip);
+    if r.clicked()
+        && let Some((table, column)) = column
+    {
+        crate::group_dialog::open(app, &table, &column);
     }
 }
 
 /// One command's button: its label and icon, greyed with the reason when it cannot run.
 fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
-    // the Optimize group's toggle and menu (Pause visuals, Optimization presets)
+    // the Optimize tab's toggles and menu (Pause visuals, Optimization presets)
     if crate::optimize_ui::button(app, ui, c, big) {
         return;
     }
-    let st = state(app, c.id);
+    if c.id == crate::themes_ui::COMMAND {
+        crate::themes_ui::button(app, ui, c);
+        return;
+    }
+    let mut st = state(app, c.id);
+    // Cut and Copy take the visual selected on the page shown
+    if matches!(c.id, "visual.cut" | "visual.copy")
+        && st.is_ok()
+        && (app.tab != View::Report || app.cmd.visual.is_none())
+    {
+        let why = app
+            .lang
+            .t("select a visual first", "sélectionnez d'abord un visuel");
+        st = Err(why.to_string());
+    }
     let label = c.text(app.lang);
     // Edit interactions is a toggle, as in Desktop: the mode's icons run the command (the
     // palette still opens its form)
@@ -468,8 +445,14 @@ fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
         let on = crate::interactions::on(app);
         let r = widgets::toggle_button(ui, c.icon(), label, st.is_ok() || on, on, big);
         let tipped = crate::key_tips::button(app, ui, c.id, &r);
-        if r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os()))
-            .clicked()
+        if r.on_hover_text(c.tooltip(
+            app.lang,
+            &st,
+            app.caps().reserved_keys,
+            ui.ctx().os(),
+            app.prefs.developer,
+        ))
+        .clicked()
             || (tipped && (st.is_ok() || on))
         {
             crate::interactions::toggle(app);
@@ -491,7 +474,13 @@ fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
                 )
                 .to_string()
         } else {
-            c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os())
+            c.tooltip(
+                app.lang,
+                &st,
+                app.caps().reserved_keys,
+                ui.ctx().os(),
+                app.prefs.developer,
+            )
         };
         if r.on_hover_text(tip).clicked() || (tipped && ready) {
             crate::canvas::painter_toggle(app);
@@ -513,7 +502,13 @@ fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
     }
     // Insert › Shapes opens the menu of shapes, as Desktop's dropdown
     if c.id == "shape.add" {
-        let r = r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os()));
+        let r = r.on_hover_text(c.tooltip(
+            app.lang,
+            &st,
+            app.caps().reserved_keys,
+            ui.ctx().os(),
+            app.prefs.developer,
+        ));
         if st.is_ok() {
             let mut picked = None;
             crate::key_tips::menu(app, &r, tipped).show(|ui| {
@@ -534,7 +529,13 @@ fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
     }
     // Align and Layer order open a menu of their `to` values (Desktop's Arrange dropdowns)
     if crate::canvas::MENU_BUTTONS.contains(&c.id) {
-        let r = r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os()));
+        let r = r.on_hover_text(c.tooltip(
+            app.lang,
+            &st,
+            app.caps().reserved_keys,
+            ui.ctx().os(),
+            app.prefs.developer,
+        ));
         if st.is_ok() {
             let mut picked = None;
             crate::key_tips::menu(app, &r, tipped).show(|ui| {
@@ -551,8 +552,14 @@ fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
         }
         return;
     }
-    if r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os()))
-        .clicked()
+    if r.on_hover_text(c.tooltip(
+        app.lang,
+        &st,
+        app.caps().reserved_keys,
+        ui.ctx().os(),
+        app.prefs.developer,
+    ))
+    .clicked()
         || tipped
     {
         let p = prefill(app, c, None);
@@ -675,9 +682,10 @@ fn rel_end(app: &App, i: usize, end: &str) -> Option<String> {
 
 /// Whether a click on `c` with `params` opens the parameters form: a required value is missing,
 /// or the selection gave the required ones but the form has more (`column.set {table, name}`
-/// would change nothing). A command with optional parameters only runs at once.
+/// would change nothing). A command with optional parameters only runs at once, but for Change
+/// sources, which has nothing to do without one.
 pub fn opens_form(c: &Cmd, params: &Value) -> bool {
-    if c.needs_values(params) {
+    if c.needs_values(params) || (c.id == "sources.rebase" && no_values(params)) {
         return true;
     }
     let has_required = c.form.iter().any(|p| p.required);
@@ -696,6 +704,94 @@ pub fn opens_form(c: &Cmd, params: &Value) -> bool {
                 | "visual.exclude"
                 | "visual.move"
         )
+}
+
+/// Whether `params` gives a command nothing to do: no value but `force`.
+fn no_values(params: &Value) -> bool {
+    params.as_object().is_none_or(|o| o.keys().all(|k| k == "force"))
+}
+
+/// The settings commands refuse to run, or change nothing, without a value: their buttons open
+/// the window that has the settings. True when `id` is one of them.
+fn opens_settings(app: &mut App, id: &str, params: &Value) -> bool {
+    use crate::options_dialog::Page;
+    use crate::theme_dialog::Section;
+    if !no_values(params) {
+        return false;
+    }
+    let section = match id {
+        "model.set" => {
+            crate::options_dialog::open(app, Page::SemanticModel);
+            return true;
+        }
+        "report.settings" => {
+            crate::options_dialog::open(app, Page::ReportSettings);
+            return true;
+        }
+        "theme.set_colors" => Section::NameColors,
+        "theme.set_text_classes" => Section::Text,
+        "theme.set_visual_style" => Section::Visuals,
+        _ => return false,
+    };
+    crate::theme_dialog::open(app);
+    if let Some(d) = app.cmd.theme.as_mut() {
+        d.section = section;
+    }
+    true
+}
+
+/// The commands a pane does: without a value in `params` (only the objects they act on), their
+/// buttons open the pane instead of a form of parameters. True when `c` is one of them.
+fn opens_pane(app: &mut App, c: &Cmd, params: &Value) -> bool {
+    let objects = ["page", "visual", "visuals", "table", "name"];
+    if params
+        .as_object()
+        .is_some_and(|o| o.keys().any(|k| !objects.contains(&k.as_str())))
+    {
+        return false;
+    }
+    let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::to_string);
+    let visual = params.get("visual").is_some() || params.get("visuals").is_some();
+    let build = |app: &mut App, tab: FormatTab| {
+        open_report_pane(app, Pane::Build);
+        app.panes.format.tab = tab;
+        true
+    };
+    // the Model view's Properties pane, on the object
+    let properties = |app: &mut App, sel: Option<Sel>| {
+        let Some(sel) = sel else { return false };
+        crate::object_menus::run_extra(app, Extra::Properties(sel));
+        true
+    };
+    match (c.id, c.at) {
+        ("visual.set_type", _) if visual => build(app, FormatTab::Build),
+        ("visual.analytics", _) if visual => build(app, FormatTab::Analytics),
+        ("table.set", _) => properties(app, text("name").map(Sel::Table)),
+        ("table.set_storage_mode", _) => properties(app, text("table").map(Sel::Table)),
+        ("column.set", _) => {
+            let sel = text("table").zip(text("name"));
+            properties(app, sel.map(|(table, name)| Sel::Column { table, name }))
+        }
+        ("measure.set", _) => {
+            let sel = text("table").zip(text("name"));
+            properties(app, sel.map(|(table, name)| Sel::Measure { table, name }))
+        }
+        (_, At::Pane("Visualizations pane")) if visual => build(app, FormatTab::Build),
+        (_, At::Pane("Format pane")) if visual => build(app, FormatTab::Format),
+        (_, At::Pane("Filters pane")) => open_report_pane(app, Pane::Filters),
+        (_, At::Pane("Selection pane")) => open_report_pane(app, Pane::Selection),
+        ("bookmark.capture", _) => open_report_pane(app, Pane::Bookmarks),
+        _ => false,
+    }
+}
+
+/// Shows `pane` in the Report view.
+fn open_report_pane(app: &mut App, pane: Pane) -> bool {
+    if app.tab != View::Report {
+        app.show_tab(View::Report);
+    }
+    crate::panes::open_pane(app, pane);
+    true
 }
 
 /// Runs command `id` as its button does: the File view's flows for the file commands, the form
@@ -791,6 +887,29 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
         app.status = format!("{}: {why}", c.text(l));
         return;
     }
+    if opens_settings(app, c.id, &params) {
+        return;
+    }
+    // New visual: the default chart on a free place of the page, selected, as the gallery does
+    if c.id == "visual.add" && params.get("visual_type").is_none() {
+        if app.tab != View::Report {
+            app.show_tab(View::Report);
+        }
+        crate::panes::add_visual(app, NEW_VISUAL);
+        return;
+    }
+    // Remove unused lists what it would remove first
+    if c.id == crate::analyze_ui::REMOVE_UNUSED && no_values(&params) {
+        crate::analyze_ui::list_unused(app);
+        return;
+    }
+    if opens_pane(app, c, &params) {
+        return;
+    }
+    // a text box goes on the page: it is shown
+    if c.id == "textbox.add" && app.tab != View::Report {
+        app.show_tab(View::Report);
+    }
     // Format visual opens the Build pane's Format visual tab, as Desktop's Format button does
     if crate::format_pane::intercept(app, c.id, &params) {
         return;
@@ -848,9 +967,8 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
     if crate::tmdl_view::intercept(app, c.id, &params) {
         return;
     }
-    // the Data view's New column is written in the formula bar, as in Desktop (its type is the
-    // expression's)
-    if c.id == "column.add" && app.tab == View::Data && params.get("expression").is_none() {
+    // a new column is written in the formula bar, as in Desktop (its type is the expression's)
+    if c.id == "column.add" && params.get("expression").is_none() {
         let table = params.get("table").and_then(Value::as_str).map(str::to_string);
         crate::formula::new_column(app, table);
         return;
@@ -891,7 +1009,9 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
         crate::formula::new_measure_in(app, text("table"), text("display_folder"));
         return;
     }
-    if opens_form(c, &params) {
+    // Run tests reads the open file: a model never saved has none, its form takes a path
+    let no_file = c.id == "project.test" && no_values(&params) && app.source_path().is_empty();
+    if no_file || opens_form(c, &params) {
         crate::form::open(app, c.id, params);
         return;
     }
@@ -916,27 +1036,17 @@ pub fn send(app: &mut App, c: &'static Cmd, params: Value) {
     app.run(Call { id: c.id, params }, then);
 }
 
-/// The registry's shortcuts (Ctrl+Z, Ctrl+M, Delete, F5…), none while text is typed or a dialog,
-/// the palette or a form is open. Ctrl+S stays the app's, and Ctrl+O too where the shell has an
-/// Open dialog (the browser's Ctrl+O is `file.open`'s File view). Delete is ignored while a
+/// The registry's shortcuts (Ctrl+Z, Ctrl+M, Delete, F5…), none while text is typed (nor
+/// while a dialog, the palette or a form is open: `App::shortcuts` stops before). Ctrl+S stays
+/// the app's, and Ctrl+O too where the shell has an Open dialog (the browser's Ctrl+O is `file.open`'s File view). Delete is ignored while a
 /// control other than a canvas visual has the focus (a page tab deletes its page) and needs a
 /// selected visual. F5 is
 /// `model.refresh` on a PBIP project or a PBIX file, a reload of the file otherwise.
 pub fn shortcuts(app: &mut App, ui: &Ui) {
-    let dialog = app.confirm.is_some()
-        || app.connect.is_some()
-        || app.form.is_some()
-        || app.palette.is_some()
-        || app.cmd.parameter.is_some()
-        || app.cmd.group.is_some()
-        || app.cmd.quick.is_some()
-        || app.cmd.get_data.is_some()
-        || app.cmd.enter_data.is_some()
-        || app.cmd.pq.is_some();
     // a canvas visual focused from the keyboard is the selection: its keys stay the registry's
     // (Delete removes it, Ctrl+Z undoes; crate::visual_focus)
     let on_visual = crate::visual_focus::focused(app, ui.ctx()).is_some();
-    if (ui.ctx().egui_wants_keyboard_input() && !on_visual) || dialog {
+    if ui.ctx().egui_wants_keyboard_input() && !on_visual {
         return;
     }
     let focused = ui.ctx().memory(|m| m.focused().is_some()) && !on_visual;
@@ -994,10 +1104,18 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
     };
     let t = crate::theme::Tokens::of(app.prefs.theme);
     let title = registry::find(id).map_or(id, |c| c.text(l));
+    let lines = match &answer {
+        Some(Ok(v)) => crate::readable::of(app, id, v),
+        _ => None,
+    };
+    let developer = app.prefs.developer;
+    let mut picked = None;
     let mut open = true;
     let mut close = false;
     let mut act = None;
     let view = &mut app.cmd.view;
+    let keep = &mut app.cmd.keep_unused;
+    let mut ticked = None;
     egui::Window::new(title)
         .id(egui::Id::unique("bicraft-command-result"))
         .collapsible(false)
@@ -1006,68 +1124,106 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0])
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            if developer {
                 ui.label(RichText::new(id).monospace().color(t.text_dim));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(l.t("Close", "Fermer")).clicked() {
-                        close = true;
-                    }
-                });
-            });
-            match &answer {
-                None => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        if id == "model.refresh" {
-                            ui.label(l.t(
+            }
+            // the answer scrolls above the footer
+            let h = (ui.available_height() - 48.0).max(160.0);
+            egui::ScrollArea::vertical()
+                .id_salt("bicraft-command-answer-body")
+                .max_height(h)
+                .min_scrolled_height(h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| match &answer {
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            if id == "model.refresh" {
+                                ui.label(l.t(
                                 "Refreshing: the file is written once every table has loaded",
                                 "Actualisation : le fichier est écrit une fois toutes les tables chargées",
                             ));
-                        }
-                    });
-                }
-                Some(Ok(v)) => {
-                    // a refresh: one line, then its per-table results as a grid
-                    let v = if id == "model.refresh" {
-                        ui.label(RichText::new(refresh_summary(v, l)).color(t.ok));
-                        v.get("tables").unwrap_or(v)
-                    } else {
-                        v
-                    };
-                    // Best practices: the report findings first, with Go to and Fix
-                    if id == "model.analyze" {
-                        act = crate::analyze_ui::show(ui, v, l, &t);
-                    }
-                    // Show lineage: the tree, indented (`lineage_ui.rs`)
-                    if id == crate::lineage_ui::LINEAGE {
-                        crate::lineage_ui::show(ui, v, l, &t);
-                        return;
-                    }
-                    let a = view.get_or_insert_with(|| crate::answer::Answer::new(v));
-                    if a.is_empty() {
-                        ui.label(RichText::new(format!("✓ {}", l.t("Done", "Terminé"))).color(t.ok));
-                    } else {
-                        let h = (ui.available_height() - 40.0).max(160.0);
-                        crate::answer::show(ui, v, a, egui::Id::unique("cmd-answer"), h, l);
-                    }
-                }
-                Some(Err(e)) => {
-                    egui::Frame::new()
-                        .fill(t.err_soft)
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("✕ {}", crate::app::clip(e, 4000))).color(t.err_text),
-                            );
+                            }
                         });
-                    if ui.button(l.t("Copy", "Copier")).clicked() {
-                        ui.ctx().copy_text(e.clone());
                     }
-                }
+                    Some(Ok(v)) => {
+                        // a refresh: one line, then its per-table results as a grid
+                        let v = if id == "model.refresh" {
+                            ui.label(RichText::new(refresh_summary(v, l)).color(t.ok));
+                            v.get("tables").unwrap_or(v)
+                        } else {
+                            v
+                        };
+                        // Best practices: the report findings first, with Go to and Fix
+                        if id == "model.analyze" {
+                            act = crate::analyze_ui::show(ui, v, l, &t);
+                        }
+                        // Remove unused: the objects with boxes; Remove is in the footer
+                        if id == crate::analyze_ui::REMOVE_UNUSED {
+                            ticked = crate::analyze_ui::unused_ui(ui, v, keep, l, &t);
+                            return;
+                        }
+                        // Show lineage: the tree, indented (`lineage_ui.rs`)
+                        if id == crate::lineage_ui::LINEAGE {
+                            crate::lineage_ui::show(ui, v, l, &t);
+                            return;
+                        }
+                        // in words, the answer as it came behind Details
+                        if let Some(lines) = &lines {
+                            picked = crate::readable::show(ui, lines, l, &t);
+                            ui.add_space(6.0);
+                            egui::CollapsingHeader::new(l.t("Details", "Détails"))
+                                .id_salt("bicraft-command-details")
+                                .show(ui, |ui| {
+                                    let a = view.get_or_insert_with(|| crate::answer::Answer::new(v));
+                                    let id = egui::Id::unique("cmd-answer");
+                                    crate::answer::show(ui, v, a, id, 320.0, l);
+                                });
+                            return;
+                        }
+                        let a = view.get_or_insert_with(|| crate::answer::Answer::new(v));
+                        if a.is_empty() {
+                            ui.label(RichText::new(format!("✓ {}", l.t("Done", "Terminé"))).color(t.ok));
+                        } else {
+                            let h = (ui.available_height() - 40.0).max(160.0);
+                            crate::answer::show(ui, v, a, egui::Id::unique("cmd-answer"), h, l);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        egui::Frame::new()
+                            .fill(t.err_soft)
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("✕ {}", crate::app::clip(e, 4000)))
+                                        .color(t.err_text),
+                                );
+                            });
+                        if ui.button(l.t("Copy", "Copier")).clicked() {
+                            ui.ctx().copy_text(e.clone());
+                        }
+                    }
+                });
+            let remove = ticked
+                .as_ref()
+                .map(|o| crate::tr!(l, "Remove ({n})", "Supprimer ({n})", n = o.len()));
+            let primary = remove.as_deref().map(|label| crate::widgets::Primary {
+                label,
+                enabled: ticked.as_ref().is_some_and(|o| !o.is_empty()),
+                why: l.t("Tick an object first", "Cochez d'abord un objet"),
+            });
+            let cancel = match primary {
+                Some(_) => l.t("Cancel", "Annuler"),
+                None => l.t("Close", "Fermer"),
+            };
+            let footer = crate::widgets::dialog_footer(ui, primary, cancel, |_| {});
+            if footer.ok() {
+                act = ticked.take().map(crate::analyze_ui::Act::Remove);
             }
+            close |= footer.cancel.clicked();
         });
-    if !open || close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !open || close || picked.is_some() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.cmd.view = None;
     } else {
         app.cmd.result = Some((id, answer));
@@ -1075,15 +1231,17 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
     if let Some(act) = act {
         crate::analyze_ui::apply(app, act);
     }
+    if let Some(go) = picked {
+        crate::readable::apply(app, go);
+    }
 }
 
-/// Every command id the UI's ribbon tabs show a button for (the coverage test reads it): the
-/// groups each tab of [`TABS`] and the contextual tabs draws.
+/// Every command id the ribbon's tabs show a button or a menu item for (the coverage test reads
+/// it).
 pub fn ribbon_ids() -> Vec<&'static str> {
     TABS.iter()
         .chain([Tab::Format, Tab::Visual, Tab::Table, Tab::Measure].iter())
-        .flat_map(|t| registry::ribbon_groups(*t))
-        .flat_map(|(_, cmds)| cmds.into_iter().map(|c| c.id))
+        .flat_map(|t| ribbon_layout::commands(*t))
         .collect()
 }
 

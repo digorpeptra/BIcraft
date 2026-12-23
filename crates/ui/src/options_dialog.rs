@@ -49,7 +49,7 @@ const MIN_H: f32 = 420.0;
 const NAV_W: f32 = 236.0;
 const ROW_H: f32 = 26.0;
 const HEAD_H: f32 = 46.0;
-const FOOT_H: f32 = 46.0;
+const FOOT_H: f32 = 52.0;
 /// Helper text starts under a check box's label, not under its box.
 const HELP_INDENT: i8 = 24;
 /// How long a setting chosen in the search results stays marked (seconds).
@@ -138,6 +138,16 @@ impl Page {
         Page::QueryReduction,
         Page::ReportSettings,
     ];
+
+    /// The page File › Options and Settings open on: the file's data load, or with no file the
+    /// language.
+    pub fn start(has_doc: bool) -> Page {
+        if has_doc {
+            Page::FileDataLoad
+        } else {
+            Page::GlobalRegional
+        }
+    }
 
     pub fn scope(self) -> Scope {
         if self >= Page::FileDataLoad {
@@ -232,6 +242,8 @@ pub enum Target {
     Firewall,
     /// The window preference Get data sends as `source.navigate {detect_types}`.
     TypeDetection,
+    /// The window preference that shows command ids and revision numbers.
+    Developer,
 }
 
 impl Target {
@@ -243,7 +255,7 @@ impl Target {
             Target::QueryReduction(p) => Some((QUERY_REDUCTION, p)),
             Target::Model(p) => Some((MODEL_SET, p)),
             Target::Firewall => Some((FIREWALL, "ignore_privacy_levels")),
-            Target::TypeDetection => None,
+            Target::TypeDetection | Target::Developer => None,
         }
     }
 }
@@ -324,6 +336,7 @@ const fn text(page: Page, section: EnFr, words: EnFr) -> Item {
 
 use Page as P;
 
+const DEVELOPERS: EnFr = ("Developers", "Développeurs");
 const TYPE_DETECTION: EnFr = ("Type detection", "Détection des types");
 const OTHER_LOAD: EnFr = ("Other data load options", "Autres options de chargement");
 const RELATIONSHIPS: EnFr = ("Relationships", "Relations");
@@ -550,6 +563,19 @@ pub const ITEMS: &[Item] = &[
             "BIcraft's Performance analyzer (Optimize) times the visuals instead.",
             "l'Analyseur de performances de BIcraft (Optimiser) mesure plutôt les visuels.",
         ),
+    ),
+    it(
+        P::Diagnostics,
+        DEVELOPERS,
+        (
+            "Show command ids and revision numbers",
+            "Afficher les identifiants de commande et les numéros de révision",
+        ),
+        Some((
+            "For scripts and agents: the title row, the status bar and the tooltips add them. The command palette always shows the ids.",
+            "Pour les scripts et les agents : la barre de titre, la barre d'état et les info-bulles les ajoutent. La palette de commandes montre toujours les identifiants.",
+        )),
+        check(Target::Developer),
     ),
     note(
         P::PreviewFeatures,
@@ -778,7 +804,7 @@ pub const ITEMS: &[Item] = &[
             "Paramètres régionaux par défaut des chaînes de format",
         ),
         Some((
-            "Saved with the report: the culture of the dates and numbers its format strings write; Automatic follows each reader's language. Its effect on BIcraft's drawing is not compared with Power BI Desktop yet.",
+            "Saved with the report: the culture of the dates and numbers its format strings write; Automatic follows each reader's language.",
             "Enregistré avec le rapport : la culture des dates et des nombres qu'écrivent ses chaînes de format ; Automatique suit la langue de chaque lecteur. Son effet sur le dessin de BIcraft n'est pas encore comparé à Power BI Desktop.",
         )),
         Control::Culture {
@@ -1220,8 +1246,8 @@ impl Dialog {
     }
 }
 
-/// Opens the dialog on `page` (File › Options and settings › Options opens Global › Data load,
-/// as Desktop does; Optimize › Customize opens Query reduction).
+/// Opens the dialog on `page` (File › Options and settings › Options and the Settings button open
+/// [`Page::start`]; Optimize › Customize opens Query reduction).
 pub fn open(app: &mut App, page: Page) {
     app.cmd.options = Some(Dialog {
         page,
@@ -1256,8 +1282,10 @@ fn has_report(s: &Value) -> bool {
 /// The file's (or the window's) value of `target`; `None` when the file has no such thing (no
 /// model, no report).
 fn read(app: &App, target: Target) -> Option<Value> {
-    if target == Target::TypeDetection {
-        return Some(json!(!app.prefs.no_type_detection));
+    match target {
+        Target::TypeDetection => return Some(json!(!app.prefs.no_type_detection)),
+        Target::Developer => return Some(json!(app.prefs.developer)),
+        _ => {}
     }
     let s = snap(app)?;
     match target {
@@ -1287,7 +1315,7 @@ fn read(app: &App, target: Target) -> Option<Value> {
                 == Some(true);
             Some(json!(asked && confirmed))
         }
-        Target::TypeDetection => None,
+        Target::TypeDetection | Target::Developer => None,
     }
 }
 
@@ -1336,6 +1364,10 @@ fn apply(app: &mut App, d: &Dialog) {
     let mut prefs = false;
     if let Some(on) = d.pending.get(&Target::TypeDetection).and_then(Value::as_bool) {
         app.prefs.no_type_detection = !on;
+        prefs = true;
+    }
+    if let Some(on) = d.pending.get(&Target::Developer).and_then(Value::as_bool) {
+        app.prefs.developer = on;
         prefs = true;
     }
     if let Some(a) = d.autosave.filter(|a| *a != app.prefs.autosave) {
@@ -1475,7 +1507,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     let focused = ctx.memory(|m| m.focused());
     let mut out = Out::Stay;
-    let results = search(l, &d.query);
+    // with no file, the pages of the current file are not there
+    let has_doc = app.has_doc();
+    if !has_doc && d.page.scope() == Scope::File {
+        d.page = Page::start(false);
+    }
+    let mut results = search(l, &d.query);
+    results.retain(|&i| has_doc || ITEMS.get(i).is_some_and(|it| it.page.scope() == Scope::Global));
     if esc {
         if d.search_had_focus && !d.query.is_empty() {
             d.query.clear();
@@ -1529,7 +1567,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.vertical(|ui| {
                     ui.set_width(NAV_W);
                     ui.set_height(body_h);
-                    nav(ui, &mut d, l, &t, &results, now, body_h);
+                    nav(ui, &mut d, l, &t, &results, has_doc, now, body_h);
                 });
                 let (rect, _) = ui.allocate_exact_size(vec2(13.0, body_h), Sense::hover());
                 ui.painter().vline(
@@ -1543,9 +1581,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
             });
             // OK and Cancel at the bottom right; the number of changes at the left
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.set_height(FOOT_H - 14.0);
+            let primary = widgets::Primary {
+                label: l.t("OK", "OK"),
+                enabled: true,
+                why: "",
+            };
+            let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |ui| {
                 let n = d.changes();
                 if n > 0 {
                     let words = crate::trn!(
@@ -1559,18 +1600,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     );
                     ui.label(RichText::new(words).font(theme::font(SMALL_PT)).color(t.text_dim));
                 }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_sized([84.0, 26.0], egui::Button::new(l.t("Cancel", "Annuler")))
-                        .clicked()
-                    {
-                        out = Out::Cancel;
-                    }
-                    if widgets::primary(ui, "OK", true, "").clicked() {
-                        out = Out::Ok;
-                    }
-                });
             });
+            if footer.cancel.clicked() {
+                out = Out::Cancel;
+            }
+            if footer.ok() {
+                out = Out::Ok;
+            }
         });
     d.search_had_focus = ctx.memory(|m| m.has_focus(search_id()));
     if d.flash.is_some_and(|(_, until)| until > now) {
@@ -1630,7 +1666,8 @@ fn row(ui: &mut Ui, id: Id, label: &str, name: &str, selected: bool, t: &Tokens)
 
 /// The left column: the search box, then the pages under GLOBAL and CURRENT FILE, or the results
 /// grouped by page while words are typed.
-fn nav(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, results: &[usize], now: f64, h: f32) {
+#[allow(clippy::too_many_arguments)]
+fn nav(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, results: &[usize], has_doc: bool, now: f64, h: f32) {
     ui.spacing_mut().item_spacing.y = 1.0;
     let name = l.t("Search settings", "Rechercher un paramètre");
     let r = ui.add(
@@ -1685,7 +1722,12 @@ fn nav(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, results: &[usize], now:
                 }
                 return;
             }
-            for scope in [Scope::Global, Scope::File] {
+            let scopes = if has_doc {
+                &[Scope::Global, Scope::File][..]
+            } else {
+                &[Scope::Global][..]
+            };
+            for &scope in scopes {
                 ui.add_space(if scope == Scope::Global { 2.0 } else { 12.0 });
                 ui.label(
                     RichText::new(scope.heading(l))
@@ -1783,42 +1825,87 @@ fn page(
                     &crate::tr!(l, "Unavailable: {error}", "Indisponible : {error}", error = e),
                 );
             }
-            let mut section: Option<EnFr> = None;
-            for (i, item) in items {
-                if section != Some(item.section) {
-                    if item_shown(app, item) {
-                        ui.add_space(if section.is_none() { 4.0 } else { 14.0 });
-                        ui.label(
-                            RichText::new(l.t(item.section.0, item.section.1))
-                                .font(theme::bold(SECTION_PT))
-                                .color(t.text),
-                        );
-                        section = Some(item.section);
-                    } else {
-                        continue;
-                    }
-                }
-                // a placeholder under the setting, filled when it is marked
-                let mark = ui.painter().add(egui::Shape::Noop);
-                let inner = ui.vertical(|ui| item_ui(app, ui, d, item, l, t, open_sources));
-                let rect = inner.response.rect.expand2(vec2(6.0, 3.0));
-                if d.flash.is_some_and(|(f, until)| f == i && until > now) {
-                    ui.painter()
-                        .set(mark, egui::Shape::rect_filled(rect, 4.0, t.accent_soft));
-                }
-                if d.reveal == Some(i) {
-                    d.reveal = None;
-                    match inner.inner {
-                        Some(r) => {
-                            r.scroll_to_me(Some(Align::Center));
-                            r.request_focus();
-                        }
-                        None => ui.scroll_to_rect(rect, Some(Align::Center)),
-                    }
-                }
+            let (notes, applied): (Vec<_>, Vec<_>) = items
+                .into_iter()
+                .partition(|(_, i)| i.control == Control::NotApplied);
+            items_ui(app, ui, d, &applied, None, l, t, now, open_sources);
+            if !notes.is_empty() {
+                let n = notes.len();
+                let title = crate::trn!(
+                    l,
+                    n,
+                    [
+                        "{n} option BIcraft does not apply",
+                        "{n} options BIcraft does not apply"
+                    ],
+                    [
+                        "{n} option que BIcraft n'applique pas",
+                        "{n} options que BIcraft n'applique pas"
+                    ]
+                );
+                // the search opens it on the option it found
+                let found = d.reveal.is_some_and(|r| notes.iter().any(|(i, _)| *i == r));
+                ui.add_space(12.0);
+                egui::CollapsingHeader::new(RichText::new(title).color(t.text_dim))
+                    .id_salt(("bicraft-options-not-applied", pg))
+                    .open(found.then_some(true))
+                    .show(ui, |ui| {
+                        items_ui(app, ui, d, &notes, Some(NOT_HERE), l, t, now, open_sources);
+                    });
             }
             ui.add_space(12.0);
         });
+}
+
+/// Items under their sections' headings; `said` is a heading already on screen.
+#[allow(clippy::too_many_arguments)]
+fn items_ui(
+    app: &mut App,
+    ui: &mut Ui,
+    d: &mut Dialog,
+    items: &[(usize, &Item)],
+    said: Option<EnFr>,
+    l: Lang,
+    t: &Tokens,
+    now: f64,
+    open_sources: &mut bool,
+) {
+    let mut section: Option<EnFr> = None;
+    for &(i, item) in items {
+        if section != Some(item.section) {
+            if item_shown(app, item) {
+                if said != Some(item.section) {
+                    ui.add_space(if section.is_none() { 4.0 } else { 14.0 });
+                    ui.label(
+                        RichText::new(l.t(item.section.0, item.section.1))
+                            .font(theme::bold(SECTION_PT))
+                            .color(t.text),
+                    );
+                }
+                section = Some(item.section);
+            } else {
+                continue;
+            }
+        }
+        // a placeholder under the setting, filled when it is marked
+        let mark = ui.painter().add(egui::Shape::Noop);
+        let inner = ui.vertical(|ui| item_ui(app, ui, d, item, l, t, open_sources));
+        let rect = inner.response.rect.expand2(vec2(6.0, 3.0));
+        if d.flash.is_some_and(|(f, until)| f == i && until > now) {
+            ui.painter()
+                .set(mark, egui::Shape::rect_filled(rect, 4.0, t.accent_soft));
+        }
+        if d.reveal == Some(i) {
+            d.reveal = None;
+            match inner.inner {
+                Some(r) => {
+                    r.scroll_to_me(Some(Align::Center));
+                    r.request_focus();
+                }
+                None => ui.scroll_to_rect(rect, Some(Align::Center)),
+            }
+        }
+    }
 }
 
 /// Whether the file has what the item shows (a model, a report).
@@ -1966,7 +2053,7 @@ fn item_ui(
             let system = Lang::from_tag(&app.system_tag);
             let name = ui.label(RichText::new(label).color(t.text));
             let (r, picked) = language::picker(ui, "bicraft-options-language", &name, l, chosen, system);
-            language::notice(ui, Lang::find(chosen).unwrap_or(system));
+            language::improve_link(ui, Lang::find(chosen).unwrap_or(system));
             if let Some(tag) = picked {
                 d.language = (tag != kept).then_some(tag);
             }
@@ -1976,6 +2063,9 @@ fn item_ui(
         Control::RecoveryStatus => {
             let r = ui.label(RichText::new(label).color(t.text));
             dim(ui, t, &crate::recovery::journal_text(app));
+            if let Some(line) = crate::backstage::placement_line(&app.shell.placement, l) {
+                dim(ui, t, &line);
+            }
             Some(r)
         }
         Control::FirewallAsk => {

@@ -32,6 +32,7 @@ pub const VISUAL: &[&str] = &[
     "visual.explain_anomaly",
     "visual.group_points",
     "textbox.set",
+    "visual.set_action",
     "visual.cut",
     "visual.copy",
     "visual.paste",
@@ -265,13 +266,14 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
             })
         };
         let textbox = vtype("textbox");
+        let action = app.cmd.visual.as_ref().is_some_and(|s| action_on(app, &s.visual));
         let matrix = vtype("pivotTable");
         let table = vtype("tableEx");
         let point = app.cmd.point.is_some();
         // Explain the anomaly only on a point the line's anomaly detection flags
         let anomaly = app.cmd.visual.as_ref().is_some_and(|s| {
             crate::rich::snap_visual(app, &s.page, &s.visual)
-                .is_some_and(|v| app.cmd.point.as_ref().is_some_and(|p| is_anomaly(&v, p)))
+                .is_some_and(|v| app.cmd.point.as_ref().is_some_and(|p| is_anomaly(v, p)))
         });
         let paused = crate::optimize_ui::paused(app);
         let ids: Vec<&'static str> = ids
@@ -280,6 +282,7 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
             // Refresh visual only while the report's visual queries are paused
             .filter(|id| *id != crate::optimize_ui::REFRESH_ONE || paused)
             .filter(|id| *id != "textbox.set" || textbox)
+            .filter(|id| *id != "visual.set_action" || action)
             .filter(|id| *id != "visual.expand" || matrix)
             // Analyze only on a data point
             .filter(|id| *id != "visual.analyze" || point)
@@ -397,14 +400,29 @@ fn run_items_at(app: &mut App, ui: &mut Ui, ids: &[&'static str]) {
 
 /// The visual's menu of the header's More options: Show as a table and Sort axis, then its
 /// commands.
+/// Whether visual `visual` of the page shown takes an action: a button, an image or a shape.
+fn action_on(app: &App, visual: &str) -> bool {
+    app.page_names()
+        .get(app.active_page())
+        .and_then(|p| crate::rich::snap_visual(app, &p.0, visual))
+        .and_then(|v| {
+            v.get("type")
+                .and_then(Value::as_str)
+                .map(crate::rich::takes_action)
+        })
+        == Some(true)
+}
+
 fn visual_menu(app: &mut App, ui: &mut Ui, visual: &str) {
     ui.set_min_width(180.0);
     crate::focus::menu(app, ui, visual);
     let paused = crate::optimize_ui::paused(app);
+    let action = action_on(app, visual);
     let ids: Vec<&'static str> = VISUAL
         .iter()
         .copied()
         .filter(|id| *id != crate::optimize_ui::REFRESH_ONE || paused)
+        .filter(|id| *id != "visual.set_action" || action)
         // Include and Exclude act on a data point: its own right click
         .filter(|id| !POINT_FILTERS.contains(id))
         .collect();
@@ -427,11 +445,6 @@ pub fn header_hidden(app: &App) -> bool {
 /// The selected visual's header: a focus mode button and a More options button (⋯) at its top
 /// right, opening the visual's menu, as Power BI's visual header does.
 fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
-    // the conditional-formatting dialog is open over the canvas: the header (a foreground
-    // layer) would be drawn over it
-    if app.panes.format.cf.is_some() {
-        return;
-    }
     // a drag moving or resizing the visual: no header at its old place
     if crate::canvas::moving(app) {
         return;
@@ -489,7 +502,8 @@ fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
     egui::Area::new(egui::Id::unique("bicraft-visual-header"))
         .pivot(pivot)
         .fixed_pos(at)
-        .order(egui::Order::Foreground)
+        // over the canvas, under every window and menu
+        .order(egui::Order::Background)
         .show(ui.ctx(), |ui| {
             // a card under the buttons: inside the visual they sit over its title and marks
             let t = crate::theme::Tokens::get(ui.ctx());

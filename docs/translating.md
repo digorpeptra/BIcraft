@@ -99,13 +99,13 @@ the plural forms the language counts with. The tag is
 country, a region (`pt-BR`) or a script (`zh-Hans`) when it does not. The app offers the language once its
 file holds a translation. The letters of Japanese, Chinese, Korean and Thai come from a font of the system,
 or of the server in the browser; without one the app speaks English ([gaps.md](gaps.md), G258).
-Arabic, Hebrew, Persian and Urdu can be translated now but are not offered yet: the app does not
-reorder text written from right to left (G254).
+Arabic, Hebrew, Persian and Urdu can be translated now but are not offered yet: the app's
+window is not laid out from right to left (G257).
 
 ## From automatic to reviewed
 
-`state` is `automatic` when a machine wrote or completed the file. The app then says so beside the
-language, in that language and in English, with a link to the file.
+`state` is `automatic` when a machine wrote or completed the file. Options
+then shows a link to the file under the language.
 
 A file becomes `reviewed` when someone whose native language it is has read every phrase, in the app or
 in the file: they set `state` to `reviewed`, `reviewed_by` to the name they want to be credited

@@ -29,6 +29,7 @@ bicraft-env.workspace = true
 bicraft-http.workspace = true
 bicraft-render.workspace = true
 bicraft-ui.workspace = true
+bicraft-visuals.workspace = true
 serde_json.workspace = true
 # The window: egui/eframe with the wgpu backend, the versions DeckCraft uses (MIT OR Apache-2.0).
 # `glow`: eframe's OpenGL renderer (egui_glow, glow, glutin; MIT OR Apache-2.0) for the GPUs wgpu

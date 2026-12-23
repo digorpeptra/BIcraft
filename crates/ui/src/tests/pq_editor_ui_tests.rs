@@ -185,6 +185,17 @@ fn transform_data_lists_the_queries_their_steps_and_previews_the_last_step() {
     assert_eq!(preview_columns(&mut h), ["City", "Country"]);
 }
 
+/// The editor holds every preview read: a frame draws the state the app holds, not a copy.
+#[test]
+fn a_frame_does_not_copy_the_editor() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    let queries = |h: &Harness<'_, App>| h.state().cmd.pq.as_ref().unwrap().queries.as_ptr();
+    let before = queries(&h);
+    h.step();
+    assert_eq!(queries(&h), before);
+}
+
 #[test]
 fn a_click_on_a_step_previews_the_query_at_it() {
     let mut h = opened("en-US", "Transform data");
@@ -1061,6 +1072,9 @@ fn the_ribbon_groups_icon_buttons_in_one_band() {
     let top = labels.iter().map(|l| r(l).min.y).fold(f32::MAX, f32::min);
     let bottom = labels.iter().map(|l| r(l).max.y).fold(f32::MIN, f32::max);
     assert!(bottom - top <= crate::widgets::RIBBON_H, "{top} {bottom}");
+    // each group has its name under its buttons, as in the main window
+    let name = r("Rows (group)");
+    assert!(name.min.y >= bottom - 1.0, "{name:?} {bottom}");
 }
 
 #[test]
@@ -1818,4 +1832,155 @@ fn the_queries_menu_moves_pastes_and_shows_properties() {
         p["descriptions"],
         json!([{"name": "Cities", "description": "Where we sell"}])
     );
+}
+
+/// A step as Enter data or a pasted table writes it: `rows` lines of M.
+fn long_step(rows: usize) -> String {
+    let rows: Vec<String> = (0..rows).map(|i| format!("        {{\"P{i}\", {i}}}")).collect();
+    format!(
+        "let\n    Source = #table(type table [Product = text, Qty = Int64.Type], {{\n{}\n    }})\nin\n    Source",
+        rows.join(",\n")
+    )
+}
+
+/// The app in a window of `size` with the editor open on a query whose only step has `rows` lines.
+fn opened_long(size: (f32, f32), rows: usize) -> Harness<'static, App> {
+    let m = long_step(rows);
+    let session = move || {
+        let mut s = Session::new();
+        for (id, p) in [
+            ("model.new", json!({"name": "Shop"})),
+            ("table.import", json!({"name": "Sales", "m": m})),
+            ("report.new", json!({})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, session)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, size);
+    until(&mut h, "the file", |a| a.shown.is_some() && a.loaded.is_some());
+    crate::pq_editor::open_on(h.state_mut(), None);
+    preview_columns(&mut h);
+    steps(&mut h, 3);
+    h
+}
+
+#[test]
+fn a_long_formula_keeps_the_editor_in_its_window() {
+    // the short windows are the ones where the panes had a negative height
+    for size in [(1440.0, 860.0), (1100.0, 700.0), (700.0, 440.0)] {
+        let mut h = opened_long(size, 360);
+        // where the panes start: right under the bar
+        let panes = |h: &Harness<'_, App>| h.get_by_label("Applied steps").rect().min.y;
+        let shown = |h: &Harness<'_, App>| {
+            for l in ["Transform", "Close", "Applied steps", "Format"] {
+                let r = h.get_all_by_label(l).last().expect(l).rect();
+                assert!(r.min.y >= 0.0 && r.max.y <= size.1, "{size:?} {l}: {r:?}");
+            }
+        };
+        shown(&h);
+        let folded = panes(&h);
+        click(&mut h, "Expand the formula bar");
+        shown(&h);
+        let open = panes(&h);
+        assert!(open > folded && open - folded < size.1 / 4.0, "{folded} {open}");
+        click(&mut h, "Collapse the formula bar");
+        assert!((panes(&h) - folded).abs() < 1.0);
+    }
+}
+
+/// The last node named `label` is inside a window `height` high.
+fn inside(h: &Harness<'_, App>, label: &str, height: f32) {
+    let r = h.get_all_by_label(label).last().expect(label).rect();
+    assert!(r.min.y >= 0.0 && r.max.y <= height, "{label}: {r:?}");
+}
+
+#[test]
+fn a_long_query_description_scrolls_in_its_field() {
+    let mut h = opened_long((1100.0, 700.0), 3);
+    crate::pq_editor::open_props(h.state_mut(), 0);
+    if let Some(p) = h.state_mut().cmd.pq.as_mut().and_then(|e| e.props.as_mut()) {
+        p.description = "a line\n".repeat(200);
+    }
+    steps(&mut h, 3);
+    for l in ["OK", "Applied steps", "P0"] {
+        inside(&h, l, 700.0);
+    }
+}
+
+#[test]
+fn a_long_step_description_scrolls_in_its_field() {
+    let mut h = opened_long((1100.0, 700.0), 3);
+    crate::pq_editor::open_step_props(h.state_mut(), "Source");
+    if let Some(p) = h.state_mut().cmd.pq.as_mut().and_then(|e| e.step_props.as_mut()) {
+        p.description = "a line\n".repeat(200);
+    }
+    steps(&mut h, 3);
+    inside(&h, "OK", 700.0);
+}
+
+#[test]
+fn the_m_of_a_failing_step_leaves_room_for_the_preview() {
+    let mut h = opened_long((1100.0, 700.0), 3);
+    if let Some(e) = h.state_mut().cmd.pq.as_mut() {
+        e.error_counts = vec![("Qty".into(), 1)];
+        e.error_context = Some(crate::pq_editor::ErrorContext {
+            step: "Source".into(),
+            expression: "{1},\n".repeat(200),
+            ..Default::default()
+        });
+    }
+    steps(&mut h, 3);
+    inside(&h, "P0", 700.0);
+}
+
+#[test]
+fn every_tab_keeps_the_panes_where_they_are() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    let top = |h: &Harness<'_, App>| h.get_by_label("Applied steps").rect().min.y;
+    let home = top(&h);
+    for tab in ["Transform", "Add column", "View", "Tools"] {
+        h.get_all_by_label(tab).last().expect(tab).click();
+        steps(&mut h, 3);
+        assert!((top(&h) - home).abs() < 1.0, "{tab}: {} {home}", top(&h));
+    }
+}
+
+#[test]
+fn a_ribbon_wider_than_the_editor_has_an_arrow_to_the_rest() {
+    let mut h = opened_long((900.0, 700.0), 3);
+    // the editor's ribbon is drawn after the main window's, which has the same arrows
+    let seen = |h: &Harness<'_, App>| {
+        h.get_all_by_label("Custom column")
+            .last()
+            .expect("the button")
+            .rect()
+            .max
+            .x
+            < 880.0
+    };
+    assert!(!seen(&h));
+    for _ in 0..3 {
+        if let Some(b) = h.query_all_by_label("Scroll the ribbon right").last() {
+            b.click();
+        }
+        steps(&mut h, 3);
+    }
+    assert!(seen(&h));
+}
+
+#[test]
+fn the_previews_numbers_line_up_on_the_right() {
+    let h = opened_long((1440.0, 860.0), 60);
+    let r = |l: &str| h.get_all_by_label(l).last().expect(l).rect();
+    let (one, three) = (r("7"), r("47"));
+    assert!(
+        (one.max.x - three.max.x).abs() < 1.0 && one.min.x > three.min.x,
+        "{one:?} {three:?}"
+    );
+    let (one, three) = (r("P7"), r("P47"));
+    assert!((one.min.x - three.min.x).abs() < 1.0, "{one:?} {three:?}");
 }

@@ -37,8 +37,6 @@ use crate::widgets;
 
 /// Script TMDL (the model, or the objects picked).
 pub const SCRIPT: &str = "tmdl.script";
-/// The Model ribbon's group of the view's commands, shown while the view is.
-pub const GROUP: &str = "TMDL";
 /// Apply.
 pub const APPLY: &str = "tmdl.apply";
 /// Format.

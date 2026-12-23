@@ -120,6 +120,89 @@ Reading the table:
   "Power Query preview and the row-by-row fallback" below). The window keeps drawing meanwhile.
 - The idle window settles: after a few frames it requests no repaint.
 
+## Starting the app
+
+From the double click to the first page with its data, on several threads at once
+(`apps/bicraft-desktop/src/main.rs`, since 2026-12-23):
+
+- **The graphics cards** are listed from the start of `main` (`graphics.rs`): on Windows this starts the
+  driver of each one, the longest step of all. eframe then finds them open, and takes the card wgpu would
+  have chosen from its own list instead of having them listed a second time.
+- **The file** is opened before the window is asked for (`App::start`): a small report is computed before
+  the window is there.
+- **The page shown comes first** (`publish` in `local.rs`; `SnapshotLimits::shown_page_only` and
+  `validate`): the pages without data, then the shown page's visuals, sent every 100 ms with those that are
+  ready, then the other pages and the checks of the model and the report. Nothing waits between two of
+  these steps, and what the person asks for goes before what is left. Until the checks are done the Info
+  page says "Checking…" and the control channel does not say the app is idle.
+- **A table with no kept data** is loaded by its query: the status bar says which one is loading.
+- **The formatting options of the visual types**, read from more than 1 MB of schema, are read on a thread of
+  their own.
+- **The start screen** reads the pictures of the templates in view only.
+
+### Timing the start
+
+`BICRAFT_TIMINGS=FILE` makes the app append one line per step to FILE: microseconds since 1970, the
+thread and the step (`crates/env/src/timings.rs`). It names steps, counts and visual types, never a file,
+a field or a value; without the variable nothing is written.
+
+```text
+process started                             main begins
+graphics cards opened                       the driver of each card is loaded
+window asked for                            the file is already being read
+file.open done                              the model and the report are read
+snapshot N ready                            1: the pages; then the shown page's data; then the rest
+window and graphics device ready
+frame N starts, frame N laid out            the first 12 frames
+page render starts, page rendered           the page's picture
+page shown, 4 of 4 visuals with their data
+```
+
+The window appears once a frame is painted, which no step says: "frame 3 starts" comes just after.
+
+### Measured on 2026-12-23: starting and opening
+
+One Windows laptop shared with other builds, a build close to the release one (no link-time optimization, 16
+units), before and after taken in turns, `BICRAFT_TIMINGS` in both. Best / median in milliseconds of 5 starts (2
+where marked), from the creation of the process; the processor time is what all the threads had used by
+then. The files are BIcraft's own: the Retail template, and the reports of
+[Opening a file from disk](#opening-a-file-from-disk) with 1 and 10 million rows.
+
+| From the double click to | Before | After | Processor before | Processor after |
+|---|---:|---:|---:|---:|
+| the start screen | 559 / 577 | 494 / 504 | 406 / 422 | 438 / 469 |
+| Retail, PBIP: first page with its data | 702 / 732 | 500 / 565 | 797 / 797 | 703 / 813 |
+| Retail, PBIX | 712 / 713 | 454 / 486 | 766 / 813 | 625 / 641 |
+| 1 M rows, PBIX | 1,250 / 1,321 | 498 / 597 | 2,375 / 2,500 | 1,766 / 1,813 |
+| 10 M rows, PBIX | 2,245 / 2,518 | 606 / 632 | 3,641 / 4,078 | 1,672 / 1,859 |
+| 10 M rows, PBIX: its frame without data (2) | 615 | 479 | 844 | 1,188 |
+| 1 M rows, PBIP without kept data: its frame (2) | 552 | 480 | 547 | 953 |
+| the same with its data, loaded by M (2) | 9,583 | 8,421 | 10,859 | 9,125 |
+
+In a window already open, from the opening of the file to its first page with its data (3 openings, 2 for the
+last row):
+
+| File | Before | After |
+|---|---:|---:|
+| Retail, PBIP, the first file of the session | 254 / 381 | 157 / 192 |
+| Retail, PBIX, the next one | 177 / 211 | 150 / 180 |
+| 1 M rows, PBIX | 805 / 870 | 126 / 130 |
+| 10 M rows, PBIX | 1,724 | 572 |
+
+What each change gave, in the same conditions:
+
+- The graphics cards listed ahead and once: the start screen from 544 / 549 to 495 / 526, and from 560 / 655
+  to 462 / 482 in another session.
+- The file opened while the window is made: the opening starts 30 ms after the double click instead of after the
+  window, about 400 ms later. A small report is computed before the window is there, which is then the only wait.
+- The page shown first, the checks and the other pages after: the 1 M row file above, whose third page
+  takes 0.7 s.
+- The formatting options read on their own thread: 60 ms less before the first file's pages.
+
+Left ([G270](gaps-open.md#g270-a-projects-tables-are-loaded-again-in-every-session-2026-12-23),
+[G271](gaps-open.md#g271-the-window-is-there-later-than-200-ms-2026-12-23)): the start screen is not there within
+200 ms, nor a small report's page within 100 ms of its opening.
+
 ## Opening a file from disk
 
 `apps/bicraft-desktop/src/tests/open_speed_tests.rs` opens a `.pbix` and a `.pbip` that BIcraft
@@ -183,7 +266,8 @@ What changed:
   the release). The engine still renders the page once, at the end.
 - **Opening.** The local source publishes the opened file's pages without their data first (a
   snapshot that runs no query), then the snapshot that runs them (`apps/bicraft-desktop/src/local.rs`,
-  `publish_opened`): the report is drawn while the queries run, instead of a blank page.
+  `publish_opened`): the report is drawn while the queries run, instead of a blank page. Since
+  2026-12-23 the shown page's queries run before the others' ([Starting the app](#starting-the-app)).
 - **A cold visual's query.** Its grouping numbered each of a table's rows through a hash map
   (one entry per row, about 30 ms a visual at 1,000,000 rows); a table of slots does it when the
   grouping columns have at most 2^20 key combinations (`crates/engine/src/preview.rs`,
@@ -402,11 +486,27 @@ before and just after the runs). Medians, before and after, 1,000,000 rows:
 | List slicer | 1.75 s; 0.10 s; 0.05 s | 1.67 s; 0.10 s; 0.05 s |
 
 The drag of the table and of the slicer is their first window: their whole result is evaluated then
-([G247](gaps-open.md#g247-the-first-window-of-a-large-visuals-rows-2026-12-22)). At 100,000 rows
+([G247](history/gaps-done.md#g247-the-first-window-of-a-large-visuals-rows-2026-12-22-closed-2026-12-23), closed since). At 100,000 rows
 the chart's drag and End went from 0.19 s to 0.05 s and the matrix's from 0.15 and 0.13 s to 0.09
 and 0.08 s. One measure is marked slower: the matrix's wheel at 100,000 rows, 142 ms (135–152)
 to 170 ms (161–336); its cause was not looked for. The table's wheel at 1,000,000 rows has a higher
 median too, but its ranges overlap (133–215 and 141–218 ms).
+
+### The first window of a large result after G247 (2026-12-23)
+
+**Measured** on `visual.rows` itself, through `bicraft-cli mcp`, not to the rows drawn: the UI speed
+test was not run. The table (`Id`, `Product`, `[Total]`) and the list slicer (`Item`) of the scenarios
+above over 1,000,000 rows, the window at row 500,000 after the one at row 0, the model edited
+before each so that nothing is kept; two rounds of three for each release build, in turns, beside
+other sessions' builds. Same rows in both builds.
+
+| First window | Before | After |
+|---|---:|---:|
+| Table | 2.4–2.9 s | 0.44–0.80 s |
+| List slicer | 2.5–3.5 s | 0.05–0.09 s |
+
+The window at the last row after it: 1–2 ms in both. A slicer whose texts were never put in order,
+which the page does when it opens, takes 0.6–1.2 s.
 
 ## Measured on 2026-12-22: the interface's languages
 
@@ -414,6 +514,35 @@ English and French are in the code: their phrases cost nothing to find. A langua
 file ([translating.md](translating.md)) is a table read once, at its first use: 4,250 texts in 2.4 ms;
 finding a phrase in it then takes about 80 ns, so a frame that shows 500 phrases spends 0.04 ms on
 them (a program of its own around the same table, one Windows machine shared with other builds).
+
+## Measured on 2026-12-23: frames since 0.12.0
+
+**Measured** with the 1,000,000-row test, release profile, five runs of each build in turns: 0.12.0
+(`482c8f83`), main (`bd57d41f`) and main with the change below. The Windows laptop above, other
+sessions building at times (processor 0–96 % in the samples taken before the runs). BIcraft's own
+numbers only; medians in ms, ranges in brackets.
+
+| Measure, Windows | 0.12.0 | main | changed |
+|---|---|---|---|
+| Page of 20 visuals: frames, median | 13.2 (10.1–14.6) | 12.3 (10.9–14.1) | 5.9 (5.0–6.1) |
+| Page of 20 visuals: frames, max | 22.8 (19.8–26.1) | 19.2 (14.0–25.9) | 9.8 (6.9–12.3) |
+| Line over every row: frames, median | 3.1 (2.8–4.5) | 3.5 (2.7–4.7) | 2.2 (1.8–2.4) |
+| Line over every row: frames, max | 13.0 (10.1–13.9) | 9.9 (8.7–13.4) | 5.3 (4.8–7.0) |
+| Power Query editor: frames, median | 6.5 (6.2–6.8) | 7.4 (5.6–8.3) | 6.0 (4.7–8.0) |
+| Page tab: median click to drawn | 84 (79–89) | 79 (77–90) | 80 (77–89) |
+| Matrix: thumb drag to drawn | 77 (72–102) | 76 (74–84) | 70 (67–84) |
+| Export to PDF: frames, median | 3.6 (3.4–4.5) | 3.4 (2.7–4.4) | 3.5 (3.2–4.0) |
+
+Each frame passed over every mark of the page (up to 50,000) for the matrix's +/- buttons and a
+decomposition tree's, copying the mark's action and looking its visual up in the snapshot; it does so
+for the buttons only now. The Power Query editor's state, previews included, and the selected
+visual, rows included, are no longer copied each frame. For the last four lines the ranges overlap:
+no difference shown between the three builds.
+
+**On Linux** (Ubuntu under WSL on the same laptop, 0.12.0 and main, five runs each; the change was not
+measured there), one frame while the column chart waits for rows can take 30–68 ms: in 2 runs of 5 with
+0.12.0, 4 of 5 with main. The window's thread waits for a lock of the C library's allocator then
+([G267](gaps-open.md#g267-a-frame-can-wait-for-the-allocator-on-linux-2026-12-23)).
 
 ## Not covered
 

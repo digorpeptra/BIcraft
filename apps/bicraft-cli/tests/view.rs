@@ -40,7 +40,8 @@ fn viewer_addr(child: &mut Child) -> String {
             eprintln!("[bicraft] {line}");
             if let Some(i) = line.find("http://") {
                 let url = line[i + "http://".len()..].trim();
-                let _ = tx.send(url.trim_end_matches('/').to_string());
+                // the address without the page's path (`/app/`)
+                let _ = tx.send(url.split('/').next().unwrap_or_default().to_string());
             }
         }
     });
@@ -272,7 +273,7 @@ fn post_open(addr: &str, token: Option<&str>) -> u16 {
 
 /// The page carries a token only when the button is on, and the route refuses requests without it.
 fn open_button_is_guarded(addr: &str, enabled: bool) {
-    let page = get(addr, "/");
+    let page = get(addr, "/?ui=html");
     let empty = page.contains(r#"<meta name="bicraft-open-token" content="">"#);
     assert_eq!(empty, !enabled);
     if enabled {

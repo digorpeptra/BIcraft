@@ -287,7 +287,7 @@ pub fn header_button(app: &mut App, ui: &mut Ui, sel: &VisualSel) {
 }
 
 /// The snapshot entry of visual `visual` on the page shown.
-fn visual_of(app: &App, visual: &str) -> Option<Value> {
+fn visual_of<'a>(app: &'a App, visual: &str) -> Option<&'a Value> {
     let l = app.loaded.as_ref()?;
     l.snap
         .pointer(&format!("/report/pages/{}/visuals", app.active_page()))?
@@ -295,7 +295,6 @@ fn visual_of(app: &App, visual: &str) -> Option<Value> {
         .iter()
         .take(2000)
         .find(|v| v.get("name").and_then(Value::as_str) == Some(visual))
-        .cloned()
 }
 
 /// Whether visual type `ty` is sorted along an axis (charts, tables, matrices): not cards,
@@ -366,11 +365,45 @@ fn current_sort(v: &Value) -> Option<(String, bool)> {
     ))
 }
 
+/// The Visual tab's Show as a table: the selected visual with its data under it, or back to the
+/// report.
+pub fn table_button(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let Some(sel) = app.cmd.visual.clone() else { return };
+    let on = current(app).is_some_and(|f| f.table && f.page == sel.page && f.visual == sel.visual);
+    let data = visual_of(app, &sel.visual).is_some_and(has_data);
+    let label = l.t("Show as a table", "Afficher sous forme de tableau");
+    let r = crate::widgets::toggle_button(ui, crate::icons::Icon::Table, label, data || on, on, true)
+        .on_hover_text(l.t(
+            "The visual with its data as a table under it",
+            "Le visuel avec ses données en table au-dessous",
+        ));
+    if r.clicked() {
+        if on {
+            exit(app);
+        } else {
+            enter(app, &sel.page, &sel.visual, true);
+        }
+    }
+}
+
+/// Whether Show as a table has something to show: a visual with fields that is not a slicer.
+fn has_data(v: &Value) -> bool {
+    let slicer = v
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.to_ascii_lowercase().contains("slicer"));
+    let fields = v.get("fields").and_then(Value::as_array);
+    !slicer && fields.is_some_and(|f| !f.is_empty())
+}
+
 /// The header menu's reader entries of visual `visual` (its More options and its right-click
 /// menu): Show as a table, then Sort axis with the visual's fields and the two directions.
 pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
     let l = app.lang;
-    let Some(v) = visual_of(app, visual) else { return };
+    let Some(v) = visual_of(app, visual).cloned() else {
+        return;
+    };
     let Some(ty) = v.get("type").and_then(Value::as_str).map(str::to_string) else {
         return;
     };
@@ -416,11 +449,7 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
         }
     }
     // Show as a table: a visual with data (not a slicer)
-    let has_fields = v
-        .get("fields")
-        .and_then(Value::as_array)
-        .is_some_and(|f| !f.is_empty());
-    if has_fields && !ty.to_ascii_lowercase().contains("slicer") {
+    if has_data(&v) {
         let on = current(app).is_some_and(|f| f.visual == visual && f.table);
         if ui
             .selectable_label(on, l.t("Show as a table", "Afficher sous forme de tableau"))

@@ -1,6 +1,6 @@
 //! The BIcraft app's UI, one for every shell (docs/webui.md, "One UI for the desktop and the
 //! browser"): the window ([`App`]), its report pages drawn by `bicraft-render` at the window's
-//! size and DPI with their hit maps, the Model and Validation views, the ribbon built from the
+//! size and DPI with their hit maps, the Model view, the ribbon built from the
 //! engine's command registry (`registry`, `ribbon`, `menus`), the fonts, the chrome's language.
 //! The native window (`apps/bicraft-desktop`) and the browser page (`apps/bicraft-web`) are thin
 //! shells: each gives a [`shell::Shell`] (its data sources, file dialog, settings, title)
@@ -19,6 +19,7 @@
     clippy::unreachable
 )]
 
+mod action_words;
 pub mod actions;
 pub mod aggs_dialog;
 pub mod analytics_pane;
@@ -27,11 +28,13 @@ pub mod answer;
 pub mod app;
 pub mod autodetect;
 pub mod backstage;
+mod bidi;
 pub mod bookmarks_pane;
 pub mod bulk_dialog;
 pub mod canvas;
 pub mod cell_select;
 pub mod chord_label;
+mod command_tips;
 pub mod conditional_dialog;
 pub mod control;
 pub mod cube_tree;
@@ -51,15 +54,19 @@ pub mod diagram;
 pub mod dialogs;
 pub mod drill;
 pub mod embed_tokens;
+mod empty_state;
 pub mod enter_data;
 pub mod export_dialog;
 pub mod faces;
 pub mod filter_pane_ui;
 pub mod filters_pane;
+mod flash;
 pub mod focus;
 pub mod folder_menu;
+mod follow;
 pub mod fonts;
 pub mod form;
+mod form_labels;
 pub mod format_pane;
 pub mod formula;
 pub mod gantt_ui;
@@ -74,6 +81,7 @@ pub mod keyboard;
 pub mod language;
 pub mod lineage_ui;
 pub mod m_box;
+pub mod measure_tools;
 pub mod menus;
 pub mod mobile;
 pub mod model_explorer;
@@ -92,6 +100,7 @@ pub mod palette;
 pub mod panes;
 pub mod param_dialog;
 pub mod param_edit;
+pub mod parts;
 pub mod perf_pane;
 pub mod perspective_dialog;
 pub mod plural_rules;
@@ -101,10 +110,12 @@ pub mod pq_deps;
 pub mod pq_editor;
 pub mod pq_tabs;
 pub mod prefs;
+mod problem_rows;
 pub mod problems_pane;
 pub mod props_pane;
 pub mod query_detail;
 pub mod quick_dialog;
+mod readable;
 pub mod reading;
 pub mod recovery;
 pub mod refresh_policy_dialog;
@@ -112,6 +123,7 @@ pub mod registry;
 pub mod relationships_dialog;
 pub mod remote;
 pub mod ribbon;
+pub mod ribbon_layout;
 pub mod rich;
 pub mod rich_text;
 pub mod role_filter;
@@ -130,6 +142,7 @@ pub mod template_gallery;
 pub mod theme;
 pub mod theme_dialog;
 pub mod themes_ui;
+pub mod title_row;
 pub mod tmdl_text;
 pub mod tmdl_view;
 pub mod translations_dialog;

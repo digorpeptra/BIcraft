@@ -6,7 +6,7 @@
 //! Role: load table (streaming)
 
 use bicraft_model::Column;
-use bicraft_vertipaq::CodedColumn;
+use bicraft_vertipaq::{CodedColumn, Numbers};
 
 use crate::value::{self, Coercion};
 use crate::{CellValue, ColumnData, DataType, DateKind, Error, TableData};
@@ -100,12 +100,32 @@ impl Values {
                 Ok(())
             }
             Values::Coded(c) => column.append(&c),
-            Values::Int { values, blank } => push_numbers(column, &values, &blank, CellValue::Int),
-            Values::Decimal { values, blank } => push_numbers(column, &values, &blank, CellValue::Decimal),
-            Values::Real { values, blank } => push_numbers(column, &values, &blank, CellValue::Real),
-            Values::DateTime { values, blank } => push_numbers(column, &values, &blank, CellValue::DateTime),
+            Values::Int { values, blank } => column.extend_numbers(Numbers::Int(&values), &blank),
+            Values::Decimal { values, blank } => column.extend_numbers(Numbers::Decimal(&values), &blank),
+            Values::Real { values, blank } => column.extend_numbers(Numbers::Real(&values), &blank),
+            Values::DateTime { values, blank } => column.extend_numbers(Numbers::DateTime(&values), &blank),
         };
         pushed.map_err(|e| Error::LimitExceeded(e.to_string()))
+    }
+
+    /// Keeps the first `rows` rows.
+    pub(crate) fn truncate(&mut self, rows: usize) {
+        match self {
+            Values::Cells(v) => v.truncate(rows),
+            Values::Coded(c) => {
+                if rows < c.len() {
+                    *c = c.range(0, rows).unwrap_or_default();
+                }
+            }
+            Values::Int { values, blank } | Values::Decimal { values, blank } => {
+                values.truncate(rows);
+                blank.truncate(rows);
+            }
+            Values::Real { values, blank } | Values::DateTime { values, blank } => {
+                values.truncate(rows);
+                blank.truncate(rows);
+            }
+        }
     }
 
     /// Whether every value fits column type `t` (as [`TableData::new`] checks a cell).
@@ -126,24 +146,6 @@ impl Values {
                 values.is_empty() || (blank.len() == values.len() && blank.iter().all(|b| *b))
             }
         }
-    }
-}
-
-fn push_numbers<T: Copy>(
-    column: &mut CodedColumn,
-    values: &[T],
-    blank: &[bool],
-    cell: fn(T) -> CellValue,
-) -> Result<(), bicraft_vertipaq::Error> {
-    if blank.is_empty() {
-        column.extend(values.iter().map(|v| cell(*v)))
-    } else {
-        column.extend(
-            values
-                .iter()
-                .zip(blank)
-                .map(|(v, b)| if *b { CellValue::Null } else { cell(*v) }),
-        )
     }
 }
 

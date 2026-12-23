@@ -728,8 +728,9 @@ query over `[Content]`, `Table.ExpandTableColumn`.
 CSV files load without building an M value per cell when the query has the common shape:
 `Csv.Document(File.Contents(path), options)`, optionally followed by
 `Table.PromoteHeaders(…)` and then `Table.TransformColumnTypes(…, {{name, type}, …}, culture)`
-(as `let` steps or as nested calls; `crates/data/src/m/fastcsv.rs`). `read_csv` (`table.import
-{csv}`) uses the same tokenizer (`crates/data/src/csv_fast.rs`).
+(as `let` steps or as nested calls; `crates/data/src/m/fastcsv.rs`, and `csvrows.rs` for the
+records). `read_csv` (`table.import {csv}`) uses the same tokenizer
+(`crates/data/src/csv_fast.rs`).
 
 - **Same result.** Names, types, values, blanks, date kinds and errors are the evaluator's (or
   `read_csv`'s sequential reader's): differential tests compare both paths on generated files
@@ -743,22 +744,32 @@ CSV files load without building an M value per cell when the query has the commo
   date, datetime, time, duration. Anything else (another option or type, a column list, a
   missing column, a step that shadows a library name, a parameter as the path) runs in the
   evaluator as before.
-- **Parallel and streamed.** The file is read in regions of 64 MiB. Each region is cut into
-  chunks at line feeds and the chunks are parsed on all cores, typed straight into the
-  columns. A chunk that started inside a quoted field (a line feed in quotes) is detected
-  when its start does not match where the previous chunk really ended, and parsed again from
-  there. UTF-8 and ASCII-only single-byte code pages stream; UTF-16, other bytes of a code
-  page and invalid UTF-8 are decoded whole first, as the evaluator decodes them.
+- **Parallel and streamed.** One thread reads the file ahead in blocks of at most 4 MiB, each
+  ending at a line break, and the other cores parse them, typed straight into the columns; the
+  blocks are taken in the file's order. With `QuoteStyle.Csv` a line break may sit inside quotes,
+  so a block ends where the number of quotes before it is even. That is a guess (a stray quote
+  makes it wrong): a record a block does not finish is read again with the block after it, so the
+  records are always the sequential reader's. Every encoding streams, bytes that are not valid
+  UTF-8 included, but UTF-16, which is decoded whole first.
+- **Fields read in place** (2026-12-23). A whole number, a fixed decimal, a number of at most 15
+  digits or an ISO date is computed from the block's bytes, eight at a time, as its digits are
+  recognised; a number's digits and its power of ten are then both exact doubles, so their quotient
+  is the double parsing the text gives. Other unquoted fields, and quoted ones without a doubled
+  quote, go to the evaluator's conversion; any other record is read again by the tokenizer.
+- **Packed chunks** (2026-12-23). A refresh (`bicraft_data::m::load_m_chunks`) gets whole numbers,
+  currency, doubles and dates as one machine number per row, and a text column as its distinct
+  values and codes (one text per row in a block where more than half the values are distinct),
+  as from Parquet. `load_m_chunked`, the profile and a table kept whole have one cell per row.
 - **Limits.** `max_rows`, `max_cell_bytes`, `max_steps` (the evaluator's count for these
   steps) and `max_millis` apply as in the evaluator, with the same messages. `max_bytes` does
   not cap these files: `max_file_bytes` (default 64 GiB) does, and the memory budget
-  `max_load_bytes` (default 16 GiB) refuses a load whose table (24 bytes a cell plus texts),
-  estimated from the first region and counted while loading, would not fit. The same bytes are
+  `max_load_bytes` (default 16 GiB) refuses a load whose table (24 bytes a cell plus texts) and
+  blocks, estimated from the first 64 MiB and counted while loading, would not fit. The same bytes are
   reserved against the process-wide limit (`BICRAFT_MEMORY_LIMIT`, class `io`) while loading.
   `read_csv` applies the budget too.
 - **Counted, not held** (2026-12-03, G135). The full column profile (`query.profile {full:
-  true}`) reads a query of this shape region by region through
-  `bicraft_data::m::load_m_streamed_counting`: each region's rows, with the error values each
+  true}`) reads a query of this shape block by block through
+  `bicraft_data::m::load_m_streamed_counting`: each block's rows, with the error values each
   column held (a text that does not convert, loaded as a blank), go to the profile's counters
   and are dropped. Nothing is kept, so `max_rows` does not apply there; every other limit and
   the memory budget do. Other queries are evaluated whole, under every cap.
@@ -968,13 +979,21 @@ Since 2026-12-22 (G248), a refresh hands the encoder the columns of M's result a
   order and the codes are those of a row by row pass. A column holding a value that does not load
   into its type (an error value, a list, a text among numbers) takes that pass. Texts are made
   canonical once, on the distinct ones (G236).
+- **Numbers and dates of a CSV or Parquet file** (`CodedColumn::extend_numbers`,
+  `crates/vertipaq/src/coded.rs`, since 2026-12-23) come as one machine number per row. They are looked up 64
+  rows at a time in a table that holds each number beside its code; the index of the values of every kind
+  is completed when a value is next looked up there. The values, their order and the codes are those
+  of a row by row pass ([benchmarks.md](../benchmarks.md#a-csv-file-into-a-pbix-2026-12-23)).
 - **Encoding** (`crates/pbix/src/structural.rs`). A table of 4,096 rows or more has its columns
   encoded several at once, as many as take about 512 MiB; the files are written in the same order
-  as before.
+  as before. Each is read back and compared with its values in one pass over the rows, which gives
+  its distinct ids too (`read_back`, since 2026-12-23).
 - **Sorting** (`crates/vertipaq/src/system/attribute.rs`, `Collation::sort_bytes`). The members of a
-  hierarchy are sorted on keys made once per text instead of at each comparison.
+  hierarchy are sorted on keys made once per text instead of at each comparison, and numbers of one
+  kind on their bits (`number_order`, since 2026-12-23).
 
-The files are the same byte for byte (checked on four refreshes of 40,000 to 1,000,000 rows).
+The files are the same byte for byte (checked on four refreshes of 40,000 to 1,000,000 rows, and on an
+import of 10,000,000 rows for the changes of 2026-12-23).
 
 ### Step tables kept between previews
 

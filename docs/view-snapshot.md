@@ -12,7 +12,7 @@ mcp    (L6)  calls an observer after every tools/call that may have changed the 
 view   (L5)  ViewServer: localhost HTTP, serves the embedded page, /api/state, /api/events (SSE), /api/asset/<id>,
              POST /api/open-in-desktop (the "Open in Power BI Desktop" button),
              POST /api/interact (reader actions, `bicraft-cli view` only)
-             GET /app/ (the egui app in the browser, `--ui egui`: docs/webui.md)
+             GET /app/ (the viewer: the egui app in the browser, docs/webui.md; `--ui html`: the page)
 cli    (L7)  `bicraft-cli mcp --view [--view-port N]` wires mcp → view;
              `bicraft-cli view PATH` opens a file/project and re-reads it when it changes on disk
 ```
@@ -72,6 +72,10 @@ Producers may add fields; consumers ignore unknown fields. All names are as in t
   }
 }
 ```
+
+`validation.pending` is true, and `model` and `report` null, when the snapshot leaves the checks to a
+later one (`SnapshotLimits::validate`: the desktop app shows a file's first page before it checks
+the file); a measure's `valid` is then null too. It is absent once they are done.
 
 `fields[].ref` is the name visual calculations refer to the field by (its `nativeQueryRef`), absent when the projection has none; `fields[].hidden` is true for a field hidden in the visual ([formats/visual-calculations.md](formats/visual-calculations.md)).
 
@@ -406,7 +410,8 @@ per row. `r` indexes `rows`, `c` `columns`.
   its grouping columns it passes, and the value is evaluated over those) and written into `text.paragraphs[].runs[].text`,
   `button.text` / `button.fill`, `title` and `format.subtitle.text`, formatted with the
   measure's format string in the model culture. When one cannot be evaluated the visual gets
-  `preview_reason` (string) and the renderer reports it as `preview`.
+  `preview_reason` (string) and the renderer reports it as `preview`. `bound_pending: true` when they
+  were left to a later snapshot (the time budget, a page not shown), as `data: null` is.
 - `data.totals` (tables, `tableEx`): the total row, one cell per column (`null` under grouping
   columns), each value evaluated in the grand-total filter context (the visual's filters without
   its grouping columns: `ALLSELECTED` sees the outer filters, so shares are 100 % and ranks 1),

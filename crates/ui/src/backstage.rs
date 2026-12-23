@@ -49,8 +49,12 @@ pub const INFO_COMMANDS: [&str; 4] = ["model.new", "objects.import", "about.lice
 /// About's Copy diagnostics: the engine's lines, then the app's own, to the clipboard.
 pub const DIAGNOSTICS: &str = "about.diagnostics";
 
+/// The commands listed under the Export page's tasks.
+pub const EXPORT_COMMANDS: [&str; 2] = ["report.extract", "report.check"];
+
 /// Every engine command the File view runs (the registry's File tab; the coverage test reads it):
-/// Open and Recent, Save, Save As, New, Info, the Export tasks and [`INFO_COMMANDS`].
+/// Open and Recent, Save, Save As, New, Info, the Export tasks, [`EXPORT_COMMANDS`], [`INFO_COMMANDS`]
+/// and the two windows of Options.
 pub const IDS: &[&str] = &[
     "file.open",
     "file.save",
@@ -64,6 +68,9 @@ pub const IDS: &[&str] = &[
     "report.export_pdf",
     "report.print",
     "report.settings",
+    "model.set",
+    "report.check",
+    "report.extract",
     "file.diff",
     "model.new",
     "template.new",
@@ -106,7 +113,7 @@ impl Page {
 
     /// Pages about the open document (hidden on the start screen).
     pub fn needs_doc(self) -> bool {
-        matches!(self, Page::Info | Page::Export | Page::Options)
+        matches!(self, Page::Info | Page::Export)
     }
 }
 
@@ -117,6 +124,8 @@ pub enum Nav {
     Save,
     SaveAs,
     Close,
+    /// Closes the window (where the shell can: [`crate::shell::Caps::quit`]).
+    Quit,
 }
 
 impl Nav {
@@ -126,6 +135,7 @@ impl Nav {
             Nav::Save => l.t("Save", "Enregistrer"),
             Nav::SaveAs => l.t("Save As", "Enregistrer sous"),
             Nav::Close => l.t("Close", "Fermer"),
+            Nav::Quit => l.t("Quit", "Quitter"),
         }
     }
 
@@ -134,13 +144,14 @@ impl Nav {
             Nav::Page(p) => p.icon(),
             Nav::Save => Icon::Save,
             Nav::SaveAs => Icon::Save,
-            Nav::Close => Icon::Close,
+            Nav::Close | Nav::Quit => Icon::Close,
         }
     }
 }
 
-/// The side menu in keyboard order; with nothing open only Home and Open.
-pub fn entries(has_doc: bool) -> Vec<Nav> {
+/// The side menu in keyboard order; with nothing open only Home, Open and Options, then Quit where
+/// the window can close itself.
+pub fn entries(has_doc: bool, quit: bool) -> Vec<Nav> {
     let mut v = vec![Nav::Page(Page::Home), Nav::Page(Page::Open)];
     if has_doc {
         v.extend([
@@ -151,6 +162,11 @@ pub fn entries(has_doc: bool) -> Vec<Nav> {
             Nav::Page(Page::Options),
             Nav::Close,
         ]);
+    } else {
+        v.push(Nav::Page(Page::Options));
+    }
+    if quit {
+        v.push(Nav::Quit);
     }
     v
 }
@@ -318,7 +334,7 @@ struct Outcome {
 }
 
 /// Runs a side-menu action. Returns the page to show, or `None` to close the view.
-fn act(app: &mut App, bs: &mut Backstage, nav: Nav) -> Option<Page> {
+fn act(app: &mut App, ctx: &egui::Context, bs: &mut Backstage, nav: Nav) -> Option<Page> {
     match nav {
         Nav::Page(p) => Some(p),
         Nav::Save => {
@@ -333,15 +349,19 @@ fn act(app: &mut App, bs: &mut Backstage, nav: Nav) -> Option<Page> {
             app.ask_close(app.active_doc());
             Some(bs.page)
         }
+        Nav::Quit => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            Some(bs.page)
+        }
     }
 }
 
 /// The File view's own keys: Escape goes back to the document; Up and Down walk the side menu (a
 /// page shows as soon as it has the focus); Enter or Space runs the focused action. True when the
 /// key was used.
-pub fn key(app: &mut App, key: Key) -> bool {
+pub fn key(app: &mut App, ctx: &egui::Context, key: Key) -> bool {
     let has_doc = app.has_doc();
-    let all = entries(has_doc);
+    let all = entries(has_doc, app.caps().quit);
     let Some(mut bs) = app.backstage.take() else {
         return false;
     };
@@ -368,7 +388,7 @@ pub fn key(app: &mut App, key: Key) -> bool {
         }
         Key::Enter | Key::Space => match bs.focus.and_then(|i| all.get(i)).copied() {
             Some(nav) => {
-                match act(app, &mut bs, nav) {
+                match act(app, ctx, &mut bs, nav) {
                     None if has_doc => {
                         app.backstage = None;
                         return true;
@@ -401,7 +421,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         bs.page = Page::Home;
     }
     let mut out = Outcome::default();
-    let all = entries(has_doc);
+    let all = entries(has_doc, app.caps().quit);
     let nav_w = nav_width(ui.ctx(), &all, l);
     egui::Panel::left("bicraft-backstage-nav")
         .exact_size(nav_w)
@@ -436,7 +456,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 }
                 if nav_item(ui, *nav, &bs, i, &t, l, nav_w).clicked() {
                     bs.focus = None;
-                    match act(app, &mut bs, *nav) {
+                    match act(app, ui.ctx(), &mut bs, *nav) {
                         None => out.close = true,
                         Some(p) => out.page = Some(p),
                     }
@@ -1000,8 +1020,8 @@ fn new_tile(ui: &mut Ui, label: &str, template: bool) -> egui::Response {
 
 // ---------------------------------------------------------------- pages
 
-/// The start screen's line on where settings live, when it is not the user's own folders: the
-/// portable mode, or why it is off.
+/// Where settings live when it is not the user's own folders: the portable mode (in Options), or
+/// why it is off (on the start screen too).
 pub(crate) fn placement_line(p: &bicraft_env::Placement, l: Lang) -> Option<String> {
     match p {
         bicraft_env::Placement::PerUser => None,
@@ -1046,16 +1066,12 @@ fn home(app: &mut App, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
             }
         });
     });
-    language::notice(ui, app.lang);
-    ui.add_space(4.0);
-    dim(
-        ui,
-        l.t(
-            "Power BI files, read and checked in pure Rust.",
-            "Les fichiers Power BI, lus et vérifiés en Rust pur.",
-        ),
-    );
-    if let Some(line) = placement_line(&app.shell.placement, l) {
+    // only what goes wrong: where a portable copy keeps its settings is in Options
+    if matches!(
+        app.shell.placement,
+        bicraft_env::Placement::PortableUnwritable { .. }
+    ) && let Some(line) = placement_line(&app.shell.placement, l)
+    {
         dim(ui, &line);
     }
     ui.add_space(18.0);
@@ -1462,12 +1478,11 @@ fn info(app: &mut App, ui: &mut Ui) {
             } else {
                 ("✓", t.ok, l.t("No problem found", "Aucun problème trouvé"))
             };
-            if task_row(
-                ui,
-                Icon::Validate,
-                l.t("Check the file", "Vérifier le fichier"),
-                &format!("{mark} {text}"),
-                &[
+            // a file just opened is checked after its first page is drawn
+            let (title, detail) = if crate::control::unchecked(snap) {
+                (l.t("Checking…", "Vérification…").to_string(), String::new())
+            } else {
+                let found = [
                     crate::trn!(
                         l,
                         bad,
@@ -1490,7 +1505,15 @@ fn info(app: &mut App, ui: &mut Ui) {
                         ["{n} avertissement", "{n} avertissements"]
                     ),
                 ]
-                .join(" · "),
+                .join(" · ");
+                (format!("{mark} {text}"), found)
+            };
+            if task_row(
+                ui,
+                Icon::Validate,
+                l.t("Check the file", "Vérifier le fichier"),
+                &title,
+                &detail,
                 true,
             ) {
                 app.show_tab(crate::app::Tab::Validation);
@@ -1522,6 +1545,22 @@ fn info(app: &mut App, ui: &mut Ui) {
                 unsaved,
             ) {
                 app.save();
+            }
+            let reload = l.t("Reload the file", "Recharger le fichier");
+            let detail = if unsaved {
+                l.t(
+                    "Read it again; the unsaved changes are lost",
+                    "Le relire ; les modifications non enregistrées sont perdues",
+                )
+            } else {
+                l.t(
+                    "Read it again, as it is now",
+                    "Le relire, tel qu'il est maintenant",
+                )
+            };
+            if task_row(ui, Icon::Reload, reload, reload, detail, true) {
+                app.reload();
+                app.close_backstage_now = true;
             }
             // the File tab's other commands (the registry's File > File, Import, About)
             for id in INFO_COMMANDS {
@@ -1704,6 +1743,16 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                 if place_row(ui, task.icon(), task.label(l), bs.task == task, 260.0).clicked() && bs.task != task {
                     bs.task = task;
                     bs.target.clear();
+                }
+            }
+            for id in EXPORT_COMMANDS {
+                if crate::ribbon::state(app, id).is_ok()
+                    && let Some(c) = crate::registry::find(id)
+                    && place_row(ui, c.icon(), c.text(l), false, 260.0).clicked()
+                {
+                    let p = crate::ribbon::prefill(app, c, None);
+                    crate::ribbon::invoke(app, id, p);
+                    app.close_backstage_now = true;
                 }
             }
         });
@@ -2487,36 +2536,18 @@ fn new_dialog(app: &mut App, ctx: &egui::Context, bs: &mut Backstage) {
                 })
                 .small(),
             );
-            ui.add_space(8.0);
-            let w = ui.available_width();
-            ui.allocate_ui_with_layout(
-                vec2(w, 28.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    let ok = valid_project_name(name);
-                    let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                    if widgets::primary(
-                        ui,
-                        l.t("Create", "Créer"),
-                        ok,
-                        l.t(
-                            "A name without / \\ : * ? \" < > |",
-                            "Un nom sans / \\ : * ? \" < > |",
-                        ),
-                    )
-                    .clicked()
-                        || (ok && enter)
-                    {
-                        go = true;
-                    }
-                    if ui
-                        .add(egui::Button::new(l.t("Cancel", "Annuler")).min_size(vec2(72.0, 24.0)))
-                        .clicked()
-                    {
-                        cancel = true;
-                    }
-                },
-            );
+            let ok = valid_project_name(name);
+            let primary = widgets::Primary {
+                label: l.t("Create", "Créer"),
+                enabled: ok,
+                why: l.t(
+                    "A name without / \\ : * ? \" < > |",
+                    "Un nom sans / \\ : * ? \" < > |",
+                ),
+            };
+            let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+            go = footer.ok() || (ok && ui.input(|i| i.key_pressed(Key::Enter)));
+            cancel |= footer.cancel.clicked();
         });
     if go {
         let name = name.trim().to_string();
@@ -2590,7 +2621,8 @@ mod tests {
         assert_eq!(matching(&recent, "shop").len(), 1);
         assert_eq!(matching(&recent, " ").len(), 2);
         assert_eq!(matching(&recent, "nope").len(), 0);
-        assert_eq!(entries(false).len(), 2);
-        assert!(entries(true).contains(&Nav::Close));
+        assert_eq!(entries(false, false).last(), Some(&Nav::Page(Page::Options)));
+        assert_eq!(entries(false, true).last(), Some(&Nav::Quit));
+        assert!(entries(true, true).contains(&Nav::Close));
     }
 }

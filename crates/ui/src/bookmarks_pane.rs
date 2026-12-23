@@ -173,8 +173,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         l.t("Bookmarks", "Signets"),
         l.t("Collapse the Bookmarks pane", "Réduire le volet Signets"),
     ) {
-        app.prefs.panes.bookmarks = false;
-        app.save_prefs();
+        crate::panes::close_pane(app, crate::panes::Pane::Bookmarks);
         return;
     }
     let Some(rows) = rows(app) else {

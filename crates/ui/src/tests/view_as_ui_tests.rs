@@ -282,10 +282,10 @@ fn a_reader_may_view_as_a_role() {
     steps(&mut h, 6);
     assert_eq!(total(&h), 105.0);
     // the role buttons that edit the model stay greyed for a reader
-    let n = h.get_by_label("New role");
+    let n = h.get_by_label("Manage roles");
     assert!(
         n.accesskit_node().is_disabled(),
-        "New role is enabled for a reader"
+        "Manage roles is enabled for a reader"
     );
 }
 

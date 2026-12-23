@@ -311,7 +311,14 @@ fn meta(html: &str, name: &str) -> Option<String> {
 }
 
 fn open_view(ep: &Endpoint) -> Result<View, String> {
-    let r = client::request(ep, "GET", &format!("/w/{WORKSPACE}/view/"), &[], b"", true)?;
+    let r = client::request(
+        ep,
+        "GET",
+        &format!("/w/{WORKSPACE}/view/?ui=html"),
+        &[],
+        b"",
+        true,
+    )?;
     if r.status != 200 {
         return Err(format!("viewer page: HTTP {} {}", r.status, r.text()));
     }

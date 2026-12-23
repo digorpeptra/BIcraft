@@ -8,8 +8,9 @@
 //! bytes the report pages use, so nothing more to download), so a measure named `CA Δ N-1`
 //! looks the same in an answer grid and on the page; other glyphs come from the faces egui
 //! embeds (Ubuntu Light, Hack, Noto Emoji, the emoji icon font; listed in
-//! `THIRD_PARTY_CRATES.md`): no font is read from the system for the characters these have, so the
-//! desktop and the browser draw the same pixels. The others come from [`crate::faces`].
+//! `THIRD_PARTY_CRATES.md`): no font is read from the system for the characters these have. The
+//! browser app holds Hack only, to keep its download small, and has its server send the glyphs of
+//! the others (docs/webui.md, "Size"). Any other character comes from [`crate::faces`].
 //!
 //! [`install`] runs on the first frame of [`crate::App`], whichever shell drives it.
 
@@ -28,7 +29,12 @@ const SYMBOLS: &str = "NotoSansSymbols2-subset";
 /// The subset's bytes.
 pub const SYMBOLS_TTF: &[u8] = include_bytes!("../fonts/NotoSansSymbols2-subset.ttf");
 /// egui's embedded faces (`epaint_default_fonts`), used as fallbacks.
-const FALLBACKS: [&str; 4] = ["Ubuntu-Light", "Hack", "NotoEmoji-Regular", "emoji-icon-font"];
+#[cfg(not(target_arch = "wasm32"))]
+const FALLBACKS: &[&str] = &["Ubuntu-Light", HACK, "NotoEmoji-Regular", "emoji-icon-font"];
+#[cfg(target_arch = "wasm32")]
+const FALLBACKS: &[&str] = &[HACK];
+/// The monospace face.
+const HACK: &str = "Hack";
 /// The renderer's bundled Noto subsets the UI uses: Noto Sans regular (bold in the semibold and
 /// bold families), then Mono (box drawing), Symbols 2, Math and Symbols. egui's complete Noto
 /// Emoji covers emoji.
@@ -67,6 +73,11 @@ pub fn semibold_px(size: f32) -> FontId {
 /// The font definitions of the app.
 pub fn definitions() -> FontDefinitions {
     let mut fd = FontDefinitions::default();
+    #[cfg(target_arch = "wasm32")]
+    fd.font_data.insert(
+        HACK.to_string(),
+        Arc::new(FontData::from_static(epaint_default_fonts::HACK_REGULAR)),
+    );
     for (key, bytes) in [
         (REGULAR, bicraft_render::SELAWIK_REGULAR),
         (SEMIBOLD, bicraft_render::SELAWIK_SEMIBOLD),
@@ -91,7 +102,7 @@ pub fn definitions() -> FontDefinitions {
         [first, SYMBOLS, noto]
             .into_iter()
             .chain(NOTO_REST.map(|(k, _)| k))
-            .chain(FALLBACKS)
+            .chain(FALLBACKS.iter().copied())
             .map(str::to_string)
             .collect()
     };
@@ -101,21 +112,12 @@ pub fn definitions() -> FontDefinitions {
     fd.families.insert(light(), chain(LIGHT));
     fd.families.insert(
         FontFamily::Monospace,
-        [
-            "Hack",
-            REGULAR,
-            SYMBOLS,
-            NOTO_SANS,
-            NOTO_REST[0].0,
-            NOTO_REST[1].0,
-            NOTO_REST[2].0,
-            NOTO_REST[3].0,
-            "Ubuntu-Light",
-            "NotoEmoji-Regular",
-            "emoji-icon-font",
-        ]
-        .map(str::to_string)
-        .to_vec(),
+        [HACK, REGULAR, SYMBOLS, NOTO_SANS]
+            .into_iter()
+            .chain(NOTO_REST.map(|(k, _)| k))
+            .chain(FALLBACKS.iter().copied().filter(|k| *k != HACK))
+            .map(str::to_string)
+            .collect(),
     );
     fd
 }
@@ -128,8 +130,10 @@ pub fn installed(ctx: &egui::Context) -> bool {
     })
 }
 
-/// Installs the fonts and the text styles (headings in semibold) on `ctx`.
+/// Installs the fonts, the text styles (headings in semibold) and the order of right-to-left text
+/// on `ctx`.
 pub fn install(ctx: &egui::Context) {
+    ctx.add_plugin(crate::bidi::Bidi);
     ctx.set_fonts(definitions());
     ctx.all_styles_mut(|style| {
         let size = style

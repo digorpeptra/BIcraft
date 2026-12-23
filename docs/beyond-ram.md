@@ -14,7 +14,7 @@ Per session, for data read from a VertiPaq backup (PBIX `DataModel`, PBIP `cache
 | # | What | Size | Lifetime |
 |---|---|---|---|
 | 1 | The package: every PBIX part in memory, the compressed `DataModel` included (parts over 4 GiB stay in the file, read by range; under a budget the `DataModel` stays in the file, lot 2) | the file (10 M: 91 MB) | the open file (saves write it back) |
-| 2 | The decompressed backup (`VertipaqStore`), held whole | 10 M: 109 MB; 100 M: about 1.1 GB | from the first query to the next data change |
+| 2 | The backup (`VertipaqStore`). Since 2026-12-23, without a budget: the compressed `DataModel` again and at most the last 32 MiB decompressed ([storage-engine.md](storage-engine.md#only-the-blocks-a-query-reads-2026-12-23)). Before, and still for a part under 2 MiB or a PBIP's `cache.abf`: the decompressed backup, held whole | compressed, 10 M: 91 MB; whole, 10 M: 109 MB, 100 M: about 1.1 GB | from `file.open` (whole: the first query) to the next data change |
 | 3 | Decoded columns (`State.columns`): the segments' words copied out of the backup (`Packed`, about the compressed size), the data id → code table (4 bytes per id), the dictionary (`Vec<CellValue>`: 32 bytes per distinct value plus text) | 10 M: 6 fact columns about 100 MB; `ClientKey` (1 M distinct) alone about 60 MB | until the next data change |
 | 3a | `Codes::plain`: one code per row, unpacked once when an evaluator path needs it | 4 bytes per row (10 M: 40 MB per column) | with the column |
 | 3b | Per-column derived tables: dictionary tables (value index, numbers, ranks, Currency and whole-number values) and row tables (rows per code, first rows) | 40–90 bytes per distinct value | with the column; `dax.clear_cache` drops the row tables |

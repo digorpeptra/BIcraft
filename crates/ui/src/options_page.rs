@@ -1,7 +1,7 @@
 //! File › Options and settings (the File view's page), as Power BI Desktop 2.160 shows it: two
 //! entries, Options, which opens the Options dialog ([`crate::options_dialog`]), and Data source
 //! settings, which opens that dialog ([`crate::source_settings`]). Either closes the File view, so
-//! the dialog shows over the document.
+//! the dialog shows over the document; with no file, Options shows over the File view.
 
 use egui::{Rect, RichText, Sense, Ui, vec2};
 
@@ -44,15 +44,17 @@ fn entry(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, t: &Tokens) -> egu
 
 /// The page: Options, then Data source settings.
 pub fn show(app: &mut App, ui: &mut Ui) {
-    let Some(_) = app.loaded.as_ref() else {
+    let has_doc = app.has_doc();
+    if has_doc && app.loaded.is_none() {
         ui.spinner();
         return;
-    };
+    }
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     if entry(ui, Icon::Settings, l.t("Options", "Options"), true, &t).clicked() {
-        app.close_backstage_now = true;
-        crate::options_dialog::open(app, crate::options_dialog::Page::default());
+        // with no file the dialog shows over the File view, the only view there is
+        app.close_backstage_now = has_doc;
+        crate::options_dialog::open(app, crate::options_dialog::Page::start(has_doc));
     }
     let can = crate::ribbon::state(app, crate::source_settings::LIST);
     let label = l.t("Data source settings", "Paramètres de source de données");

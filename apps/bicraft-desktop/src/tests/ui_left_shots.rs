@@ -102,7 +102,7 @@ fn transform_menu_parameters_and_landing_page_screenshots() {
         h.step();
         h.step();
         // Home › Transform data's arrow: its menu
-        h.get_by_label(t("Transform data options", "Options de Transformer les données"))
+        h.get_by_label(t("Transform data options", "Options : Transformer les données"))
             .click();
         h.step();
         h.step();

@@ -2910,7 +2910,7 @@ reading a level whole for each (`outline`, `crates/render/src/tables.rs`). Rows 
 pale lines at their place, and after half a second the visual says it is reading them.
 Measures: [ui-perf.md](../ui-perf.md#large-visuals-after-g246-2026-12-22); rules:
 [render.md](../render.md#scrolling-while-a-page-is-drawn-2026-12-22-g246-35). The first window's
-own wait is [G247](../gaps-open.md#g247-the-first-window-of-a-large-visuals-rows-2026-12-22).
+own wait was [G247](#g247-the-first-window-of-a-large-visuals-rows-2026-12-22-closed-2026-12-23).
 
 ### G252. Names resolved by address in the DAX evaluator (2026-12-22, closed 2026-12-22)
 
@@ -2986,3 +2986,27 @@ Linux.
   smoke test checks that each loads from the image and, with `Xvfb`, opens the AppImage's window
   twice; the release workflow installs it.
 - **Effort.** S.
+
+### G247. The first window of a large visual's rows (2026-12-22, closed 2026-12-23)
+
+Left by G246 (#35). A table or a list slicer of 1,000,000 rows waited about 1.7 s for the first rows
+read past the snapshot's ([ui-perf.md](../ui-perf.md#large-visuals-after-g246-2026-12-22); about 4 s on
+a busy machine): the visual's whole result is evaluated then, once, and every later window is cut
+from it. A matrix and a chart evaluate theirs when their page opens.
+
+- **Want.** The first window in under a second.
+- **Profile** (release build, the table of `speed_scroll.rs`, 1,000,000 rows, one busy Windows
+  machine): of 2.2–2.6 s, the groups and their values and a row of values for each about 1 s,
+  sorting those rows 0.6–0.7 s, writing them as JSON 0.45–0.55 s, packing them 0.34 s, freeing them
+  0.2 s.
+- **Done.** The whole result is kept as columns, codes and numbers, with the order of the rows
+  (`crates/engine/src/preview_columns.rs`;
+  [storage-engine.md](../storage-engine.md#windows-of-a-large-result-preview_columnsrs-2026-12-23-g247)),
+  and the row-by-row evaluator finds a row's group with the quick hash the engine already had. Same rows,
+  order, totals and later windows. Table: 2.4–2.9 s → 0.44–0.80 s; list slicer: 2.5–3.5 s →
+  0.05–0.09 s, measured on `visual.rows`
+  ([ui-perf.md](../ui-perf.md#the-first-window-of-a-large-result-after-g247-2026-12-23)).
+- **Kept as before** where the rows were still written: a value that is a text or a date, an order by
+  two values, and what reads every row (measure filters, conditional formatting of cells, "Show
+  value as", visual calculations, sparklines, items with no data), DirectQuery groups.
+- **Effort.** M.

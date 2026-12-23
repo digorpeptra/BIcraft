@@ -83,6 +83,38 @@ impl Ids {
         }
     }
 
+    /// Ids `from + r` for each `r` of `rows` into `out`: only the words those rows are in are
+    /// read.
+    pub fn gather(&self, from: usize, rows: &[u32], out: &mut Vec<u32>) {
+        out.clear();
+        match self {
+            Ids::Seq { first } => {
+                let first = first.wrapping_add(u32::try_from(from).unwrap_or(u32::MAX));
+                out.extend(rows.iter().map(|r| first.wrapping_add(*r)));
+            }
+            Ids::Bits { width, base, words } => {
+                let (base, words) = (*base, words.as_slice());
+                match width {
+                    1 => pick::<1>(words, base, from, rows, out),
+                    2 => pick::<2>(words, base, from, rows, out),
+                    3 => pick::<3>(words, base, from, rows, out),
+                    4 => pick::<4>(words, base, from, rows, out),
+                    5 => pick::<5>(words, base, from, rows, out),
+                    6 => pick::<6>(words, base, from, rows, out),
+                    7 => pick::<7>(words, base, from, rows, out),
+                    8 => pick::<8>(words, base, from, rows, out),
+                    9 => pick::<9>(words, base, from, rows, out),
+                    10 => pick::<10>(words, base, from, rows, out),
+                    12 => pick::<12>(words, base, from, rows, out),
+                    16 => pick::<16>(words, base, from, rows, out),
+                    21 => pick::<21>(words, base, from, rows, out),
+                    32 => pick::<32>(words, base, from, rows, out),
+                    _ => out.extend(rows.iter().map(|r| self.get(from.saturating_add(*r as usize)))),
+                }
+            }
+        }
+    }
+
     /// [`Ids::fill`] of bit-packed ids at any width.
     fn fill_any(width: u8, base: u32, words: &[u64], from: usize, out: &mut [u32]) {
         {
@@ -160,6 +192,23 @@ fn unpack<const W: usize>(words: &[u64], base: u32, from: usize, out: &mut [u32]
         let bad = rest.get_mut(have * per..whole * per).unwrap_or(&mut []);
         bad.fill(base);
     }
+}
+
+/// The `W`-bit ids `from + r` for each `r` of `rows` ([`Ids::gather`]), its divisions by the
+/// constant ids per word.
+#[inline]
+fn pick<const W: usize>(words: &[u64], base: u32, from: usize, rows: &[u32], out: &mut Vec<u32>) {
+    let per = 64 / W;
+    let mask: u64 = if W >= 32 {
+        u64::from(u32::MAX)
+    } else {
+        (1u64 << W) - 1
+    };
+    out.extend(rows.iter().map(|r| {
+        let pos = from.saturating_add(*r as usize);
+        let w = words.get(pos / per).copied().unwrap_or(0);
+        base.wrapping_add(((w >> ((pos % per) * W)) & mask) as u32)
+    }));
 }
 
 /// One run of a hybrid RLE segment: `len` rows from `start`, all with data id `id`, or (when
@@ -715,6 +764,31 @@ impl Packed {
             at += n;
             si += 1;
         }
+    }
+
+    /// The data ids of the rows `from + r` for each `r` of `rows` (ascending, below `len`) into
+    /// `out`. Rows of one bit-packed segment are read alone; otherwise the `len` rows are read
+    /// and the ones asked for kept.
+    pub fn gather_ids(&self, from: usize, len: usize, rows: &[u32], out: &mut Vec<u32>) {
+        let si = self.seg_of(from);
+        if let (Some(s), Some(start)) = (self.segs.get(si), self.starts.get(si))
+            && start.saturating_add(s.rows) >= from.saturating_add(len)
+            && let Some(d) = self.data(si)
+            && let SegData::Plain(ids) = &*d
+        {
+            ids.gather(from.saturating_sub(*start), rows, out);
+            return;
+        }
+        out.resize(len, 0);
+        self.fill_ids(from, out);
+        // (in place: the rows ascend, so the k-th one is never before k)
+        for (k, r) in rows.iter().enumerate() {
+            let id = out.get(*r as usize).copied().unwrap_or(0);
+            if let Some(o) = out.get_mut(k) {
+                *o = id;
+            }
+        }
+        out.truncate(rows.len());
     }
 
     /// The codes of rows `from..from + out.len()` (0 past the end).

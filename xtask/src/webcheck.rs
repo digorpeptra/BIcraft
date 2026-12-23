@@ -543,7 +543,8 @@ impl Viewer {
         let mut child = Command::new(bicraft)
             .arg("view")
             .arg(fixture)
-            .args(["--port", "0", "--no-open-button", "--lang", "en"])
+            // the HTML page is what these checks drive
+            .args(["--ui", "html", "--port", "0", "--no-open-button", "--lang", "en"])
             .args(["--as-of", "2026-01-01"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

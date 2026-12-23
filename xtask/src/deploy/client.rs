@@ -402,7 +402,7 @@ struct Page {
 }
 
 fn view_page(ep: &Endpoint, extra: &[(&str, &str)], auth: bool) -> Result<Page, String> {
-    let path = format!("/w/{}/view/", ep.workspace);
+    let path = format!("/w/{}/view/?ui=html", ep.workspace);
     let r = request(ep, "GET", &path, extra, b"", auth)?;
     expect(r.status == 200, "viewer page", || {
         format!("HTTP {} {}", r.status, r.text())
@@ -514,7 +514,7 @@ pub fn viewer_checks(ep: &Endpoint, reader_token: &str, login: bool) -> Result<L
     run_ok(ep, "file.save", json!({}))?;
     step("the editor added a page with a slicer and a card, and saved".into());
 
-    let page_path = format!("/w/{}/view/", ep.workspace);
+    let page_path = format!("/w/{}/view/?ui=html", ep.workspace);
     let r = request(ep, "GET", &page_path, &[], b"", false)?;
     expect(r.status == 401, "viewer without credentials", || {
         format!("HTTP {}", r.status)
@@ -651,7 +651,7 @@ pub fn concurrency_checks(ep: &Endpoint) -> Result<Log, String> {
     // the long read, over SSE: its connection stays open until it is dropped (which cancels it)
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": "evaluate_dax_query",
-        "arguments": {"query": LONG_QUERY, "timeout_ms": 600_000},
+        "arguments": {"query": LONG_QUERY, "timeout_ms": 120_000},
         "_meta": {"io.modelcontextprotocol/protocolVersion": PROTOCOL,
                   "io.modelcontextprotocol/clientCapabilities": {}}}})
     .to_string();

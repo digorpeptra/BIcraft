@@ -22,8 +22,10 @@ use egui::{Rect, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::app::Tab;
 use crate::icons::Icon;
 use crate::keyboard::Section;
+use crate::panes::Pane;
 use crate::theme::{self, Tokens};
 use crate::widgets;
 
@@ -101,9 +103,10 @@ pub fn on_access(app: &mut App) {
 }
 
 /// Whether the window's caller may leave the viewer for the editor (an editor or an owner, or a
-/// local file): a server's reader may not.
+/// local file): a server's reader may not, nor may a page whose server runs no command
+/// (`bicraft-cli view`), unless an agent drives the window through the control channel.
 pub fn may_edit(app: &App) -> bool {
-    app.access.as_deref() != Some("reader")
+    app.access.as_deref() != Some("reader") && (!app.shell.no_commands || app.control.attached())
 }
 
 /// Goes to `chrome`; a reader never goes back to the full app.
@@ -115,9 +118,10 @@ pub fn set(app: &mut App, chrome: Chrome) {
         return;
     }
     app.chrome = chrome;
+    app.panes.filters_asked = false;
     if chrome.reading() {
         // the reading views show the report: no other view, no editing selection or dialog
-        app.show_tab(crate::app::Tab::Report);
+        app.show_tab(Tab::Report);
         app.backstage = None;
         app.palette = None;
         app.form = None;
@@ -173,31 +177,39 @@ pub fn apply_start_page(app: &mut App) {
 pub fn view_group(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     let mut go = None;
-    widgets::group(ui, |ui| {
-        widgets::rows(ui, |ui| {
-            let r = widgets::small_button(ui, Icon::Eye, l.t("Reading view", "Mode lecture"), true, false)
-                .on_hover_text(l.t(
-                    "See the report as its readers do: no editing tools",
-                    "Voir le rapport comme ses lecteurs : sans outils d'édition",
-                ));
-            if r.clicked() {
-                go = Some(Chrome::Viewer);
-            }
-            let r = widgets::small_button(ui, Icon::Focus, l.t("Report only", "Rapport seul"), true, false)
-                .on_hover_text(l.t(
-                    "The report page alone in the window (Esc goes back)",
-                    "La page du rapport seule dans la fenêtre (Échap pour revenir)",
-                ));
-            if r.clicked() {
-                go = Some(Chrome::Report {
-                    tabs: true,
-                    fixed: false,
-                });
-            }
-        });
+    widgets::rows(ui, |ui| {
+        let r = widgets::small_button(ui, Icon::Eye, l.t("Reading view", "Mode lecture"), true, false)
+            .on_hover_text(l.t(
+                "See the report as its readers do: no editing tools",
+                "Voir le rapport comme ses lecteurs : sans outils d'édition",
+            ));
+        if r.clicked() {
+            go = Some(Chrome::Viewer);
+        }
+        let r = widgets::small_button(ui, Icon::Focus, l.t("Report only", "Rapport seul"), true, false)
+            .on_hover_text(l.t(
+                "The report page alone in the window (Esc goes back)",
+                "La page du rapport seule dans la fenêtre (Échap pour revenir)",
+            ));
+        if r.clicked() {
+            go = Some(Chrome::Report {
+                tabs: true,
+                fixed: false,
+            });
+        }
     });
     if let Some(c) = go {
         set(app, c);
+    }
+}
+
+/// A button of the viewer's toolbar: its icon and words, the icon alone in a small window (its
+/// words are then its tooltip; its name either way).
+fn tool(ui: &mut Ui, small: bool, icon: Icon, label: &str, enabled: bool, on: bool) -> egui::Response {
+    if small {
+        widgets::icon_toggle(ui, icon, label, enabled, on)
+    } else {
+        widgets::small_button(ui, icon, label, enabled, on)
     }
 }
 
@@ -205,6 +217,7 @@ pub fn view_group(app: &mut App, ui: &mut Ui) {
 pub fn toolbar(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
+    let small = crate::panes::over_page(app);
     let mut act: Option<Act> = None;
     let r = egui::Panel::top("bicraft-viewer-toolbar")
         .exact_size(34.0)
@@ -217,30 +230,43 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if may_edit(app) {
-                    let r = widgets::small_button(ui, Icon::Edit, l.t("Edit report", "Modifier le rapport"), true, false)
+                    let r = tool(ui, small, Icon::Edit, l.t("Edit report", "Modifier le rapport"), true, false)
                         .on_hover_text(l.t("Back to the editing tools", "Revenir aux outils d'édition"));
                     if r.clicked() {
                         act = Some(Act::Chrome(Chrome::Full));
                     }
                     ui.separator();
+                } else if app.shell.no_commands {
+                    for (tab, icon, label) in [
+                        (Tab::Report, Icon::Page, l.t("Report", "Rapport")),
+                        (Tab::Model, Icon::Model, l.t("Model", "Modèle")),
+                    ] {
+                        if tool(ui, small, icon, label, true, app.tab == tab).clicked() {
+                            act = Some(Act::Tab(tab));
+                        }
+                    }
+                    ui.separator();
+                }
+                if app.tab != Tab::Report {
+                    return;
                 }
                 if crate::panes::filters_offered(app) {
-                    let on = app.prefs.panes.filters;
-                    let r = widgets::small_button(ui, Icon::Filter, l.t("Filters", "Filtres"), true, on)
+                    let on = crate::panes::shown(app, Pane::Filters);
+                    let r = tool(ui, small, Icon::Filter, l.t("Filters", "Filtres"), true, on)
                         .on_hover_text(l.t("Show or hide the Filters pane", "Afficher ou masquer le volet Filtres"));
                     if r.clicked() {
                         act = Some(Act::Filters);
                     }
                 }
-                let on = app.prefs.panes.bookmarks;
-                let r = widgets::small_button(ui, Icon::Pin, l.t("Bookmarks", "Signets"), true, on)
+                let on = crate::panes::shown(app, Pane::Bookmarks);
+                let r = tool(ui, small, Icon::Pin, l.t("Bookmarks", "Signets"), true, on)
                     .on_hover_text(l.t("Show or hide the Bookmarks pane", "Afficher ou masquer le volet Signets"));
                 if r.clicked() {
                     act = Some(Act::Bookmarks);
                 }
                 let st = crate::view_as::state(app);
                 let on = crate::view_as::current(app).is_some();
-                let r = widgets::small_button(ui, Icon::Lock, l.t("View as", "Afficher en tant que"), st.is_ok(), on);
+                let r = tool(ui, small, Icon::Lock, l.t("View as", "Afficher en tant que"), st.is_ok(), on);
                 let tip = match &st {
                     Ok(()) => l
                         .t(
@@ -254,18 +280,21 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
                     act = Some(Act::ViewAs);
                 }
                 ui.separator();
-                let r = widgets::small_button(ui, Icon::Export, l.t("Export to PDF", "Exporter en PDF"), true, false)
-                    .on_hover_text(l.t("Export the report's pages to a PDF file", "Exporter les pages du rapport dans un fichier PDF"));
+                // (a viewer that takes no click asks its server nothing)
+                let ask = !app.shell.view_only;
+                let or_why = |tip: &'static str| if ask { tip } else { crate::follow::reason(l) };
+                let r = tool(ui, small, Icon::Export, l.t("Export to PDF", "Exporter en PDF"), ask, false)
+                    .on_hover_text(or_why(l.t("Export the report's pages to a PDF file", "Exporter les pages du rapport dans un fichier PDF")));
                 if r.clicked() {
                     act = Some(Act::Task(crate::backstage::Task::Pdf));
                 }
-                let r = widgets::small_button(ui, Icon::Print, l.t("Print", "Imprimer"), true, false)
-                    .on_hover_text(l.t("Print the report's pages", "Imprimer les pages du rapport"));
+                let r = tool(ui, small, Icon::Print, l.t("Print", "Imprimer"), ask, false)
+                    .on_hover_text(or_why(l.t("Print the report's pages", "Imprimer les pages du rapport")));
                 if r.clicked() {
                     act = Some(Act::Task(crate::backstage::Task::Print));
                 }
                 ui.separator();
-                let r = widgets::small_button(ui, Icon::Focus, l.t("Report only", "Rapport seul"), true, false)
+                let r = tool(ui, small, Icon::Focus, l.t("Report only", "Rapport seul"), true, false)
                     .on_hover_text(l.t(
                         "The report page alone in the window (Esc goes back)",
                         "La page du rapport seule dans la fenêtre (Échap pour revenir)",
@@ -281,13 +310,20 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
     crate::keyboard::section(app, ui, Section::Ribbon, r.response.rect);
     match act {
         Some(Act::Chrome(c)) => set(app, c),
+        Some(Act::Tab(tab)) => app.show_tab(tab),
         Some(Act::Filters) => {
-            app.prefs.panes.filters = !app.prefs.panes.filters;
-            app.save_prefs();
+            if crate::panes::shown(app, Pane::Filters) {
+                crate::panes::close_pane(app, Pane::Filters);
+            } else {
+                crate::panes::open_pane(app, Pane::Filters);
+            }
         }
         Some(Act::Bookmarks) => {
-            app.prefs.panes.bookmarks = !app.prefs.panes.bookmarks;
-            app.save_prefs();
+            if crate::panes::shown(app, Pane::Bookmarks) {
+                crate::panes::close_pane(app, Pane::Bookmarks);
+            } else {
+                crate::panes::open_pane(app, Pane::Bookmarks);
+            }
         }
         Some(Act::ViewAs) => crate::view_as::open(app),
         Some(Act::Task(task)) => {
@@ -301,6 +337,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
 
 enum Act {
     Chrome(Chrome),
+    Tab(Tab),
     Filters,
     Bookmarks,
     ViewAs,
@@ -408,6 +445,8 @@ pub fn page_tabs(app: &mut App, ui: &mut Ui) {
     let Some(loaded) = &app.loaded else { return };
     let pages = crate::page_tabs::tab_pages(&loaded.snap);
     let active = app.active_page();
+    // the report alone has no status bar, which holds it otherwise
+    let alone = app.chrome != Chrome::Viewer;
     let mut show = None;
     let r = egui::Panel::bottom("bicraft-reading-page-tabs")
         .exact_size(crate::page_tabs::TABS_H)
@@ -423,6 +462,9 @@ pub fn page_tabs(app: &mut App, ui: &mut Ui) {
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
+                        if alone {
+                            crate::follow::button(app, ui);
+                        }
                         for (i, p) in pages.iter().enumerate() {
                             let on = i == active;
                             if p.hidden && !on {

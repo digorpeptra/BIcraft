@@ -61,7 +61,7 @@ fn pending_cap(job: &Job) -> usize {
 /// first reserved fallibly (and released); the buffer then comes from the allocator's zeroed
 /// allocation, which takes fresh pages from the system without writing them: the workers fault
 /// the pages in as they decode, in parallel, instead of the calling thread zeroing them first.
-fn zeroed(n: usize) -> Option<Vec<u8>> {
+pub(crate) fn zeroed(n: usize) -> Option<Vec<u8>> {
     let mut probe: Vec<u8> = Vec::new();
     probe.try_reserve_exact(n).ok()?;
     drop(probe);
@@ -417,8 +417,17 @@ impl OwnedPiece {
         }
     }
 
+    /// The piece's bytes.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub(crate) fn jobs(&self) -> &[Job] {
+        &self.jobs
+    }
+
     /// Job `j`'s blocks as the decoder takes them, and the job renumbered over them.
-    fn job(&self, j: usize) -> Option<(Vec<BlockRef<'_>>, Job)> {
+    pub(crate) fn job(&self, j: usize) -> Option<(Vec<BlockRef<'_>>, Job)> {
         let job = self.jobs.get(j)?;
         let refs = self
             .blocks

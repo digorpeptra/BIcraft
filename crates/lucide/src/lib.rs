@@ -25,8 +25,14 @@ use std::sync::OnceLock;
 /// The Lucide release the icons come from (`vendor/SOURCE.txt`).
 pub const RELEASE: &str = "1.87.0";
 
-/// The deflated catalogue `build.rs` writes.
-static PACKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lucide.bin"));
+/// The deflated catalogue `build.rs` writes; in the browser, once its server has given it
+/// (`bicraft_parts::ICONS`).
+pub fn packed() -> Option<&'static [u8]> {
+    bicraft_parts::embedded!(
+        bicraft_parts::ICONS,
+        include_bytes!(concat!(env!("OUT_DIR"), "/lucide.bin"))
+    )
+}
 /// BIcraft's French search words.
 static FR: &str = include_str!("fr.txt");
 /// Largest inflated catalogue read (the release's is under 1 MB).
@@ -59,15 +65,16 @@ struct Catalogue {
 
 fn catalogue() -> Option<&'static Catalogue> {
     static C: OnceLock<Option<Catalogue>> = OnceLock::new();
-    C.get_or_init(load).as_ref()
+    let packed = packed()?;
+    C.get_or_init(|| load(packed)).as_ref()
 }
 
 /// Inflates and reads the catalogue: an index of one line per icon,
 /// `name \t categories \t tags \t aliases \t deprecated(0|1) \t svg length` (lists comma
 /// separated), an empty line, then the SVGs one after the other in index order.
-fn load() -> Option<Catalogue> {
+fn load(packed: &[u8]) -> Option<Catalogue> {
     let mut raw = Vec::new();
-    flate2::read::DeflateDecoder::new(PACKED)
+    flate2::read::DeflateDecoder::new(packed)
         .take(MAX_INFLATED)
         .read_to_end(&mut raw)
         .ok()?;

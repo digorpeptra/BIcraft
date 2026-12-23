@@ -16,7 +16,7 @@ fn start(control: bool) -> Arc<ViewHandle> {
         opener: None,
         interactions: true,
         control,
-        faces: None,
+        ..Default::default()
     };
     Arc::new(bicraft_view::start_with("127.0.0.1:0".parse().unwrap(), options).unwrap())
 }

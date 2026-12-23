@@ -4,15 +4,21 @@
 //! Ported from DeckCraft `crates/ui-egui/src/widgets.rs` and `status.rs` @ 0ec0cc5 (MIT OR
 //! Apache-2.0, © 2026 ArtCraft Team and the DeckCraft contributors): `bg`, `big_button`,
 //! `wrap_label`, `chevron`, `small_button`, `icon_toggle`, `group`, `separator`, `section`,
-//! `small_icon`. New for BIcraft: `primary`, `pill`, `tab`, `error_bar`, `card`, `switch`.
+//! `small_icon`. New for BIcraft: `primary`, `pill`, `tab`, `error_bar`, `card`, `switch`,
+//! `ribbon_card`, the groups' names.
 
 use egui::{Align2, Color32, CornerRadius, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 
+use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
 
-/// Height of the ribbon's content area.
+/// Height of a ribbon group's buttons.
 pub const RIBBON_H: f32 = 66.0;
+/// Height of a ribbon group's name, under its buttons.
+const CAPTION_H: f32 = 14.0;
+/// Height of [`ribbon_card`].
+pub const RIBBON_CARD_H: f32 = RIBBON_H + CAPTION_H + 8.0;
 
 fn bg(ui: &Ui, r: &Response, selected: bool, t: &Tokens) -> Option<Color32> {
     if !r.sense.senses_click() {
@@ -101,6 +107,33 @@ fn big(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, toggle: Option<bool>
         None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, &text),
     });
     resp
+}
+
+/// A large ribbon button that opens a menu: a chevron beside its icon.
+pub fn menu_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Response {
+    let r = big(ui, icon, label, enabled, None);
+    let t = Tokens::get(ui.ctx());
+    let col = if enabled { t.text_dim } else { t.text_faint };
+    chevron(
+        ui.painter(),
+        pos2(r.rect.center().x + 20.0, r.rect.min.y + 20.0),
+        3.0,
+        col,
+    );
+    r
+}
+
+/// The arrow at the right of a button `height` tall, for its menu.
+pub fn split_arrow(ui: &mut Ui, label: &str, height: f32) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(vec2(15.0, height), Sense::click());
+    if let Some(c) = bg(ui, &resp, false, &t) {
+        ui.painter().rect_filled(rect, CornerRadius::same(4), c);
+    }
+    let y = rect.min.y + (height / 2.0).min(20.0);
+    chevron(ui.painter(), pos2(rect.center().x, y), 3.5, t.text);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_text(label)
 }
 
 /// Splits a label on its explicit `\n`, else near the middle when it has several words.
@@ -259,19 +292,142 @@ pub fn status_icon(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> Response {
     resp.on_hover_text(tip)
 }
 
-/// A ribbon group: its contents, then a thin vertical separator.
-pub fn group<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let r = ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing = vec2(1.0, 1.0);
-        add(ui)
-    });
+/// A ribbon group: its contents over its name (`name`, in the UI's language), then a thin
+/// vertical separator. Assistive technologies read the name as "Queries (group)".
+pub fn group<R>(ui: &mut Ui, l: Lang, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = Tokens::get(ui.ctx());
+    let font = theme::font(10.5);
+    let name_w = text_w(ui, name, font.clone());
+    // the contents stand in the middle of a name wider than them (their width: the last frame's)
+    let id = ui.scope_id().with(("bicraft-ribbon-group", name));
+    let last = ui.data(|d| d.get_temp::<f32>(id));
+    let pad = last.map_or(0.0, |w| ((name_w - w) / 2.0).max(0.0));
+    let inner = ui
+        .vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let r = ui.horizontal_top(|ui| {
+                ui.set_min_height(RIBBON_H);
+                ui.add_space(pad);
+                ui.spacing_mut().item_spacing = vec2(1.0, 1.0);
+                ui.horizontal_top(add)
+            });
+            let w = r.inner.response.rect.width();
+            if last.is_none_or(|x| (x - w).abs() > 0.5) {
+                ui.data_mut(|d| d.insert_temp(id, w));
+                ui.ctx().request_repaint();
+            }
+            let size = vec2(r.response.rect.width().max(name_w), CAPTION_H);
+            let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter()
+                .text(rect.center(), Align2::CENTER_CENTER, name, font, t.text_dim);
+            resp.widget_info(|| {
+                let text = crate::tr!(l, "{name} (group)", "{name} (groupe)", name);
+                egui::WidgetInfo::labeled(egui::Role::Group, true, text)
+            });
+            r.inner.inner
+        })
+        .inner;
     separator(ui);
-    r.inner
+    inner
+}
+
+/// The ribbon's card, the main window's and the Power Query editor's: one height whatever the
+/// tab. Groups wider than it scroll: a thin bar under them shows where the view is, and an arrow
+/// at each edge with more beyond scrolls by most of a view.
+pub fn ribbon_card(ui: &mut Ui, salt: &str, l: Lang, add: impl FnOnce(&mut Ui)) {
+    let t = Tokens::get(ui.ctx());
+    let (card, _) = ui.allocate_exact_size(vec2(ui.available_width(), RIBBON_CARD_H), Sense::hover());
+    let radius = CornerRadius::same(10);
+    ui.painter()
+        .rect_filled(card.translate(vec2(0.0, 1.0)), radius, t.card_border);
+    ui.painter().rect_filled(card, radius, t.card);
+    let inner = Rect::from_min_size(
+        pos2(card.min.x + 10.0, card.min.y + 4.0),
+        vec2((card.width() - 20.0).max(0.0), RIBBON_H + CAPTION_H),
+    );
+    let mut cui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Min)),
+    );
+    cui.set_clip_rect(inner.expand2(vec2(0.0, 3.0)).intersect(ui.clip_rect()));
+    let to_id = egui::Id::unique((salt, "scroll-to"));
+    let mut area = egui::ScrollArea::horizontal()
+        .id_salt(salt)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    if let Some(x) = ui.data_mut(|d| d.remove_temp::<f32>(to_id)) {
+        area = area.horizontal_scroll_offset(x);
+    }
+    let out = area.show(&mut cui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            add(ui);
+        });
+    });
+    let (off, content, view) = (
+        out.state.clamped_offset().x,
+        out.content_size.x,
+        out.inner_rect.width(),
+    );
+    if content <= view + 1.0 {
+        return;
+    }
+    let track = Rect::from_min_max(
+        pos2(inner.min.x, card.max.y - 4.0),
+        pos2(inner.max.x, card.max.y - 2.0),
+    );
+    ui.painter()
+        .rect_filled(track, CornerRadius::same(1), t.separator);
+    let w = (track.width() * view / content).max(16.0);
+    let x = track.min.x + (track.width() - w) * (off / (content - view)).clamp(0.0, 1.0);
+    ui.painter().rect_filled(
+        Rect::from_min_size(pos2(x, track.min.y), vec2(w, track.height())),
+        CornerRadius::same(1),
+        t.text_dim,
+    );
+    let edge = |x: f32, icon: Icon, label: &str, to: f32| {
+        let y = inner.min.y + RIBBON_H / 2.0;
+        let r = Rect::from_center_size(pos2(x, y), vec2(22.0, 30.0));
+        let resp = ui.interact(r, to_id.with(label), Sense::click());
+        let fill = if resp.is_pointer_button_down_on() {
+            t.pressed
+        } else if resp.hovered() || resp.has_focus() {
+            t.hover
+        } else {
+            t.card
+        };
+        let radius = CornerRadius::same(4);
+        ui.painter().rect_filled(r, radius, fill);
+        ui.painter()
+            .rect_stroke(r, radius, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+        icons::paint(&ui.painter_at(r), r.shrink(3.0), icon, t.text, false);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        if resp.on_hover_text(label).clicked() {
+            ui.data_mut(|d| d.insert_temp(to_id, to));
+        }
+    };
+    let step = view * 0.8;
+    if off > 0.5 {
+        edge(
+            card.min.x + 14.0,
+            Icon::ChevronLeft,
+            l.t("Scroll the ribbon left", "Faire défiler le ruban vers la gauche"),
+            (off - step).max(0.0),
+        );
+    }
+    if off + view < content - 0.5 {
+        edge(
+            card.max.x - 14.0,
+            Icon::ChevronRight,
+            l.t("Scroll the ribbon right", "Faire défiler le ruban vers la droite"),
+            (off + step).min(content - view),
+        );
+    }
 }
 
 pub fn separator(ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    let (rect, _) = ui.allocate_exact_size(vec2(13.0, RIBBON_H - 6.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(13.0, RIBBON_H + CAPTION_H - 4.0), Sense::hover());
     ui.painter().line_segment(
         [
             pos2(rect.center().x, rect.min.y + 6.0),
@@ -324,7 +480,7 @@ pub fn section(ui: &mut Ui, title: &str, open: bool) -> bool {
 pub fn primary(ui: &mut Ui, label: &str, enabled: bool, reason: &str) -> Response {
     let t = Tokens::get(ui.ctx());
     let font = theme::bold(13.0);
-    let w = (text_w(ui, label, font.clone()) + 28.0).max(84.0);
+    let w = primary_width(ui, label);
     let (rect, resp) = ui.allocate_exact_size(
         vec2(w, 26.0),
         if enabled { Sense::click() } else { Sense::hover() },
@@ -352,6 +508,81 @@ pub fn primary(ui: &mut Ui, label: &str, enabled: bool, reason: &str) -> Respons
     } else {
         resp.on_hover_text(reason)
     }
+}
+
+/// The most a dialog's body takes of the window: the rest holds the title, the footer and the
+/// margins (also for the dialogs anchored 40 px above the centre).
+const DIALOG_CHROME: f32 = 160.0;
+
+/// A dialog's body above its [`dialog_footer`]: it scrolls when the window is lower than the
+/// dialog, so the title and the buttons stay in sight.
+pub fn dialog_body<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let h = (ui.ctx().content_rect().height() - DIALOG_CHROME).max(120.0);
+    egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .max_height(h)
+        // not egui's default window height: the body takes what it needs, up to `h`
+        .min_scrolled_height(h)
+        .show(ui, add)
+        .inner
+}
+
+/// A dialog's primary button: its label, whether it can run, and why not (its tooltip while
+/// disabled).
+pub struct Primary<'a> {
+    pub label: &'a str,
+    pub enabled: bool,
+    pub why: &'a str,
+}
+
+/// The buttons [`dialog_footer`] drew.
+pub struct Footer {
+    pub primary: Option<Response>,
+    pub cancel: Response,
+}
+
+impl Footer {
+    /// Whether the primary button was clicked (never while disabled).
+    pub fn ok(&self) -> bool {
+        self.primary.as_ref().is_some_and(Response::clicked)
+    }
+}
+
+/// The footer of every dialog (docs/design.md §7), under its [`dialog_body`]: `left`'s other
+/// actions at the left; at the right the primary button then Cancel (a manager's plain Close,
+/// with no primary). Drawn in reading order, so Tab walks it so.
+pub fn dialog_footer(
+    ui: &mut Ui,
+    primary: Option<Primary<'_>>,
+    cancel: &str,
+    left: impl FnOnce(&mut Ui),
+) -> Footer {
+    // a wrapped row (the Power Query editor's panels) starts a new line first
+    ui.end_row();
+    ui.add_space(4.0);
+    ui.vertical(|ui| {
+        ui.separator();
+        let size = vec2(ui.available_width(), 28.0);
+        ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            left(ui);
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let cancel_w = (text_w(ui, cancel, font) + 2.0 * ui.spacing().button_padding.x).max(72.0);
+            let primary_w = primary
+                .as_ref()
+                .map_or(0.0, |p| primary_width(ui, p.label) + ui.spacing().item_spacing.x);
+            ui.add_space((ui.available_width() - primary_w - cancel_w).max(0.0));
+            let primary = primary.map(|p| self::primary(ui, p.label, p.enabled, p.why));
+            let cancel = ui.add(egui::Button::new(cancel).min_size(vec2(cancel_w, 26.0)));
+            Footer { primary, cancel }
+        })
+        .inner
+    })
+    .inner
+}
+
+/// How wide [`primary`] draws `label`.
+fn primary_width(ui: &Ui, label: &str) -> f32 {
+    (text_w(ui, label, theme::bold(13.0)) + 28.0).max(84.0)
 }
 
 /// A pill: 20 high, 11 pt, an optional leading dot. With `strong`, the text is `text`, else

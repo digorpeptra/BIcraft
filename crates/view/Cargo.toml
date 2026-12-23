@@ -23,5 +23,8 @@ flate2.workspace = true
 bicraft-env.workspace = true
 flate2.workspace = true
 
+[dev-dependencies]
+bicraft-parts.workspace = true
+
 [lints]
 workspace = true

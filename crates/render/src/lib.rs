@@ -19,6 +19,7 @@
 
 pub mod anomaly;
 mod axes;
+pub mod bidi;
 mod bodies;
 pub mod bvis;
 mod canvas;

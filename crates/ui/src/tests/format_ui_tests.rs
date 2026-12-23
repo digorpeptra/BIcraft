@@ -256,7 +256,7 @@ fn the_title_form_is_a_free_text_field_with_the_title() {
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.event(egui::Event::Text("Ventes".into()));
     steps(&mut h, 2);
-    h.get_by_label("Run").click();
+    h.get_by_label(super::form_verb(&h)).click();
     settle(&mut h);
     let f = h.state().form.as_ref().unwrap();
     assert!(matches!(f.result, Some(Ok(_))), "{:?}", f.result);

@@ -996,7 +996,9 @@ fn the_lock_and_the_eye_of_a_card() {
     steps(&mut h, 3);
     assert!(h.query_by_label("Locked filter: Day").is_none());
     assert!(h.query_by_label("Day is in the last 1 day").is_none());
-    h.get_by_label("Filters on this page");
+    // nor a heading over an empty section
+    assert!(h.query_by_label("Filters on this page").is_none());
+    h.get_by_label("No filter on this page. Select a visual to see its filters.");
 }
 
 #[test]

@@ -282,6 +282,151 @@ fn kept_validations_and_the_stamp_follow_every_change() {
     assert!(s.snapshot_stamp().is_some());
 }
 
+/// A front end that shows a file before checking it: the snapshot says the checks are still to
+/// do, not that nothing was found; once done, a snapshot that would leave them carries them.
+#[test]
+fn a_snapshot_may_leave_the_checks_to_a_later_one() {
+    let mut s = model_session();
+    let unchecked = SnapshotLimits {
+        validate: false,
+        ..SnapshotLimits::default()
+    };
+    let valid = |snap: &Value| snap["model"]["tables"][0]["measures"][0]["valid"].clone();
+    let first = s.snapshot_with(&unchecked);
+    check_top(&first);
+    assert_eq!(first["validation"]["pending"], true);
+    assert_eq!(first["validation"]["model"], Value::Null);
+    assert_eq!(valid(&first), Value::Null, "neither valid nor invalid yet");
+    assert!(bicraft_engine::watch::data_pending(&first));
+    let checked = s.snapshot();
+    assert_eq!(checked["validation"].get("pending"), None);
+    assert_eq!(valid(&checked), true);
+    assert!(!bicraft_engine::watch::data_pending(&checked));
+    assert_eq!(s.snapshot_with(&unchecked)["validation"], checked["validation"]);
+    // an edit makes them unknown again
+    run(
+        &mut s,
+        "measure.set",
+        json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Nope])", "force": true}),
+    );
+    assert_eq!(s.snapshot_with(&unchecked)["validation"]["pending"], true);
+    assert_eq!(valid(&s.snapshot()), false);
+}
+
+/// Two pages of a card and a table each, the second one shown.
+fn two_pages() -> Session {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Pages"}));
+    let rows = r#"#table({"Product", "Amount"}, {{"A", 1}, {"B", 2}, {"C", 4}})"#;
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Sales", "partition": {"source_type": "m", "expression": rows}}),
+    );
+    for (name, ty) in [("Product", "string"), ("Amount", "double")] {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Sales", "name": name, "data_type": ty}),
+        );
+    }
+    for (name, expression) in [
+        ("Total", "SUM(Sales[Amount])"),
+        ("Mean", "AVERAGE(Sales[Amount])"),
+    ] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": expression}),
+        );
+    }
+    run(&mut s, "report.new", json!({}));
+    run(&mut s, "page.add", json!({"display_name": "Second"}));
+    let pages: Vec<String> = s
+        .report
+        .as_ref()
+        .unwrap()
+        .pages
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    // the same visual on two pages is computed once: each page has its measure
+    for (page, measure) in pages.iter().zip(["[Total]", "[Mean]"]) {
+        for (ty, fields) in [
+            ("card", json!([{"role": "Values", "field": measure}])),
+            (
+                "tableEx",
+                json!([{"role": "Values", "field": "Sales[Product]"}, {"role": "Values", "field": measure}]),
+            ),
+        ] {
+            run(
+                &mut s,
+                "visual.add",
+                json!({"page": page, "visual_type": ty, "x": 0, "y": 0, "width": 200, "height": 100, "fields": fields}),
+            );
+        }
+    }
+    let shown = &pages[1];
+    run(&mut s, "view.interact", json!({"action": "page", "page": shown}));
+    s
+}
+
+/// The visuals' data, page by page.
+fn data(snap: &Value) -> Vec<Vec<Value>> {
+    let list = |v: &Value| v.as_array().unwrap().clone();
+    let of = |p: &Value| list(&p["visuals"]).iter().map(|v| v["data"].clone()).collect();
+    list(&snap["report"]["pages"]).iter().map(of).collect()
+}
+
+/// Which of them are there.
+fn computed(snap: &Value) -> Vec<Vec<bool>> {
+    let there = |p: Vec<Value>| p.iter().map(|d| !d.is_null()).collect();
+    data(snap).into_iter().map(there).collect()
+}
+
+/// The page the reader sees is computed without waiting for the others, whatever its place in
+/// the report; a full snapshot then gives what it would have given alone.
+#[test]
+fn the_shown_page_is_computed_without_the_others() {
+    let s = two_pages();
+    let shown_first = SnapshotLimits {
+        shown_page_only: true,
+        ..SnapshotLimits::default()
+    };
+    let first = s.snapshot_with(&shown_first);
+    assert_eq!(
+        first["report"]["active_page"],
+        first["report"]["pages"][1]["name"]
+    );
+    assert_eq!(computed(&first), [[false, false], [true, true]]);
+    assert_eq!(bicraft_engine::watch::visuals_waiting(&first), (0, 2));
+    let all = s.snapshot();
+    assert_eq!(computed(&all), [[true, true], [true, true]]);
+    assert_eq!(bicraft_engine::watch::visuals_waiting(&all), (0, 0));
+    assert_eq!(data(&all), data(&two_pages().snapshot()));
+    // computed once: a later snapshot of the shown page keeps the other pages' data
+    assert_eq!(computed(&s.snapshot_with(&shown_first)), computed(&all));
+}
+
+/// Refresh visuals of a paused report computes every page once, even when the front end asks for
+/// the shown page first: the others are not left paused.
+#[test]
+fn a_paused_reports_refresh_computes_every_page() {
+    let mut s = two_pages();
+    run(&mut s, "report.pause_visuals", json!({"paused": true}));
+    run(&mut s, "report.refresh_visuals", json!({}));
+    s.snapshot_with(&SnapshotLimits {
+        shown_page_only: true,
+        ..SnapshotLimits::default()
+    });
+    let all = s.snapshot();
+    for p in all["report"]["pages"].as_array().unwrap() {
+        for v in p["visuals"].as_array().unwrap() {
+            assert_eq!(v["data"]["status"], "ok", "{}", v["data"]);
+        }
+    }
+}
+
 fn literal_title(text: &str) -> Value {
     json!({"title": [{"properties": {"text": {"expr": {"Literal": {"Value": text}}}}}]})
 }

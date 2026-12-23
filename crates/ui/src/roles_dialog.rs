@@ -422,7 +422,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 calls: &mut calls,
                 complete: complete.as_ref(),
             };
-            body(ui, &mut cx, &mut close);
+            widgets::dialog_body(ui, "bicraft-manage-roles-body", |ui| body(ui, &mut cx));
+            let footer = widgets::dialog_footer(ui, None, l.t("Close", "Fermer"), |_| {});
+            close |= footer.cancel.clicked();
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -452,8 +454,7 @@ fn heading(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(theme::bold(13.0)));
 }
 
-fn body(ui: &mut Ui, cx: &mut Cx<'_>, close: &mut bool) {
-    let l = cx.l;
+fn body(ui: &mut Ui, cx: &mut Cx<'_>) {
     ui.horizontal_top(|ui| {
         // a fixed height: the separators between the columns span it (not the whole screen)
         ui.set_height(BODY_HEIGHT);
@@ -472,10 +473,6 @@ fn body(ui: &mut Ui, cx: &mut Cx<'_>, close: &mut bool) {
             editor_ui(ui, cx);
         });
     });
-    ui.add_space(8.0);
-    if widgets::primary(ui, l.t("Close", "Fermer"), true, "").clicked() {
-        *close = true;
-    }
 }
 
 fn roles_ui(ui: &mut Ui, cx: &mut Cx<'_>) {

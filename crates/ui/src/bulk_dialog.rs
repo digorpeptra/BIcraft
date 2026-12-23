@@ -424,7 +424,10 @@ fn show_replace(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(860.0);
-            replace_body(ui, &mut d, l, &mut calls, &mut close);
+            widgets::dialog_body(ui, "bicraft-replace-dax-body", |ui| {
+                replace_body(ui, &mut d, l, &mut calls);
+            });
+            replace_footer(ui, &d, l, &mut calls, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -448,7 +451,34 @@ fn text_row(ui: &mut Ui, label: &str, value: &mut String, width: f32) -> egui::R
     .inner
 }
 
-fn replace_body(ui: &mut Ui, d: &mut Replace, l: Lang, calls: &mut Vec<(Call, Then)>, close: &mut bool) {
+/// Whether the preview shown is that of the search as typed.
+fn fresh(d: &Replace) -> bool {
+    d.asked == replace_key(d) && matches!(d.preview, Some(Ok(_)))
+}
+
+/// Apply (the objects kept ticked in the preview) and Close.
+fn replace_footer(ui: &mut Ui, d: &Replace, l: Lang, calls: &mut Vec<(Call, Then)>, close: &mut bool) {
+    let included = d
+        .preview
+        .as_ref()
+        .and_then(|p| p.as_ref().ok())
+        .map_or(0, |v| objects(v).len().saturating_sub(d.excluded.len()));
+    let apply = widgets::Primary {
+        label: l.t("Apply", "Appliquer"),
+        enabled: fresh(d) && included > 0,
+        why: l.t(
+            "Preview the search first, and keep a change ticked.",
+            "Lancez d'abord l'aperçu de la recherche et gardez un changement coché.",
+        ),
+    };
+    let footer = widgets::dialog_footer(ui, Some(apply), l.t("Close", "Fermer"), |_| {});
+    if footer.ok() {
+        calls.push((replace_call(d, false), Then::Bulk(Step::ReplaceApply)));
+    }
+    *close |= footer.cancel.clicked();
+}
+
+fn replace_body(ui: &mut Ui, d: &mut Replace, l: Lang, calls: &mut Vec<(Call, Then)>) {
     let t = Tokens::get(ui.ctx());
     egui::Grid::new("bicraft-replace-dax-fields")
         .num_columns(2)
@@ -511,34 +541,18 @@ fn replace_body(ui: &mut Ui, d: &mut Replace, l: Lang, calls: &mut Vec<(Call, Th
     ui.add_space(6.0);
     let key = replace_key(d);
     let ready = !d.find.is_empty() && !d.kinds.is_empty();
-    let fresh = d.asked == key && matches!(d.preview, Some(Ok(_)));
-    ui.horizontal(|ui| {
-        let r = widgets::primary(ui, l.t("Preview", "Aperçu"), ready, "");
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, l.t("Preview", "Aperçu")));
-        if r.clicked() && ready {
-            d.asked.clone_from(&key);
-            d.said = None;
-            calls.push((
-                replace_call(d, true),
-                Then::Bulk(Step::ReplacePreview(key.clone())),
-            ));
-        }
-        let included = d
-            .preview
-            .as_ref()
-            .and_then(|p| p.as_ref().ok())
-            .map_or(0, |v| objects(v).len().saturating_sub(d.excluded.len()));
-        let can = fresh && included > 0;
-        let b = ui.add_enabled(can, egui::Button::new(l.t("Apply", "Appliquer")));
-        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, l.t("Apply", "Appliquer")));
-        if b.clicked() && can {
-            calls.push((replace_call(d, false), Then::Bulk(Step::ReplaceApply)));
-        }
-        if ui.button(l.t("Close", "Fermer")).clicked() {
-            *close = true;
-        }
-    });
-    if !fresh && d.preview.is_some() && d.asked != key {
+    if ui
+        .add_enabled(ready, egui::Button::new(l.t("Preview", "Aperçu")))
+        .clicked()
+    {
+        d.asked.clone_from(&key);
+        d.said = None;
+        calls.push((
+            replace_call(d, true),
+            Then::Bulk(Step::ReplacePreview(key.clone())),
+        ));
+    }
+    if !fresh(d) && d.preview.is_some() && d.asked != key {
         ui.label(
             RichText::new(l.t(
                 "The search changed: preview it again before applying.",
@@ -705,7 +719,10 @@ fn show_template(app: &mut App, ctx: &egui::Context) {
     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
     .show(ctx, |ui| {
         ui.set_width(860.0);
-        template_body(ui, &mut d, &all, l, &mut calls, &mut close);
+        widgets::dialog_body(ui, "bicraft-measure-template-body", |ui| {
+            template_body(ui, &mut d, &all, l, &mut calls);
+        });
+        template_footer(ui, &d, l, &mut calls, &mut close);
     });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -741,22 +758,37 @@ fn inherit_row(ui: &mut Ui, l: Lang, label: &str, v: &mut Option<String>) {
     });
 }
 
-fn template_body(
-    ui: &mut Ui,
-    d: &mut Template,
-    all: &[String],
-    l: Lang,
-    calls: &mut Vec<(Call, Then)>,
-    close: &mut bool,
-) {
+fn template_body(ui: &mut Ui, d: &mut Template, all: &[String], l: Lang, calls: &mut Vec<(Call, Then)>) {
     let t = Tokens::get(ui.ctx());
-    // the fields scroll, so the buttons stay on a small screen
+    // the fields scroll, so the preview stays near on a small screen
     egui::ScrollArea::vertical()
         .id_salt("bicraft-measure-template-fields")
         .max_height(FIELDS_HEIGHT)
         .show(ui, |ui| template_fields(ui, d, all, l, &t));
     ui.add_space(6.0);
-    template_actions(ui, d, l, &t, calls, close);
+    template_actions(ui, d, l, &t, calls);
+}
+
+/// Whether a base measure is ticked and there is a template to apply to it.
+fn template_ready(d: &Template) -> bool {
+    !d.measures.is_empty() && (d.template.is_some() || !d.expression.trim().is_empty())
+}
+
+/// Create and Close.
+fn template_footer(ui: &mut Ui, d: &Template, l: Lang, calls: &mut Vec<(Call, Then)>, close: &mut bool) {
+    let create = widgets::Primary {
+        label: l.t("Create", "Créer"),
+        enabled: template_ready(d),
+        why: l.t(
+            "Tick a base measure, and write the template if it is your own.",
+            "Cochez une mesure de base, et écrivez le gabarit s'il s'agit du vôtre.",
+        ),
+    };
+    let footer = widgets::dialog_footer(ui, Some(create), l.t("Close", "Fermer"), |_| {});
+    if footer.ok() {
+        calls.push((template_call(d, false), Then::Bulk(Step::TemplateApply)));
+    }
+    *close |= footer.cancel.clicked();
 }
 
 fn template_fields(ui: &mut Ui, d: &mut Template, all: &[String], l: Lang, t: &Tokens) {
@@ -842,35 +874,18 @@ fn template_fields(ui: &mut Ui, d: &mut Template, all: &[String], l: Lang, t: &T
     });
 }
 
-fn template_actions(
-    ui: &mut Ui,
-    d: &mut Template,
-    l: Lang,
-    t: &Tokens,
-    calls: &mut Vec<(Call, Then)>,
-    close: &mut bool,
-) {
+fn template_actions(ui: &mut Ui, d: &mut Template, l: Lang, t: &Tokens, calls: &mut Vec<(Call, Then)>) {
     let key = template_key(d);
-    let ready = !d.measures.is_empty() && (d.template.is_some() || !d.expression.trim().is_empty());
-    ui.horizontal(|ui| {
-        let r = widgets::primary(ui, l.t("Preview", "Aperçu"), ready, "");
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, l.t("Preview", "Aperçu")));
-        if r.clicked() && ready {
-            d.asked.clone_from(&key);
-            calls.push((
-                template_call(d, true),
-                Then::Bulk(Step::TemplatePreview(key.clone())),
-            ));
-        }
-        let b = ui.add_enabled(ready, egui::Button::new(l.t("Create", "Créer")));
-        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, l.t("Create", "Créer")));
-        if b.clicked() && ready {
-            calls.push((template_call(d, false), Then::Bulk(Step::TemplateApply)));
-        }
-        if ui.button(l.t("Close", "Fermer")).clicked() {
-            *close = true;
-        }
-    });
+    if ui
+        .add_enabled(template_ready(d), egui::Button::new(l.t("Preview", "Aperçu")))
+        .clicked()
+    {
+        d.asked.clone_from(&key);
+        calls.push((
+            template_call(d, true),
+            Then::Bulk(Step::TemplatePreview(key.clone())),
+        ));
+    }
     match &d.preview {
         None => {}
         Some(Err(e)) => {

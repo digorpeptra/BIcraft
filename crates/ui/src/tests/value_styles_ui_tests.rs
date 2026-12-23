@@ -76,8 +76,7 @@ fn the_ribbon_opens_the_dialog_on_the_selected_column() {
     h.state_mut().ribbon_tab = RTab::Model;
     steps(&mut h, 2);
     // no column selected: said, nothing sent
-    h.get_by_label("Value styles").click();
-    steps(&mut h, 4);
+    super::ribbon_tests::pick(&mut h, "Value styles");
     assert!(h.state().cmd.value_styles.is_none());
     assert!(
         h.state()

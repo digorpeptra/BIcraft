@@ -177,10 +177,10 @@ fn window_screenshots() {
             h.step();
             h.step();
             save(&mut h, &shots, "model");
-            h.state_mut().tab = Tab::Validation;
+            h.state_mut().show_tab(Tab::Validation);
             h.step();
             h.step();
-            save(&mut h, &shots, "validation");
+            save(&mut h, &shots, "problems");
         }
     }
 }
@@ -371,7 +371,8 @@ fn backstage_screenshots() {
 }
 
 /// Every ribbon tab built from the command registry (ROADMAP M11), the contextual Visual, Table
-/// and Measure tabs with their selection, in light, dark and French.
+/// and Measure tabs with their selection, then the Power Query editor's, in light, dark and French
+/// and in a small window.
 #[test]
 fn ribbon_screenshots() {
     use bicraft_ui::model_view::Sel;
@@ -381,16 +382,19 @@ fn ribbon_screenshots() {
     let shots = bicraft_env::var_os("BICRAFT_DESKTOP_SHOTS").map(PathBuf::from);
     let dir = Temp::new("ribbon-shots");
     let (path, _) = shop(dir.path());
-    for (lang, theme, b) in [
-        ("en-US", "light", Brightness::Light),
-        ("en-US", "dark", Brightness::Dark),
-        ("fr-FR", "fr", Brightness::Light),
+    let (wide, small) = ((1440.0, 860.0), (1100.0, 700.0));
+    for (lang, theme, b, (w, height)) in [
+        ("en-US", "light", Brightness::Light, wide),
+        ("en-US", "dark", Brightness::Dark, wide),
+        ("fr-FR", "fr", Brightness::Light, wide),
+        ("en-US", "small", Brightness::Light, small),
+        ("fr-FR", "small-dark-fr", Brightness::Dark, small),
     ] {
         let mut app = crate::app(lang, None).with_sync_render();
         app.set_theme(b);
         app.open_path(&path);
         let mut h = Harness::builder()
-            .with_size(egui::vec2(1280.0, 800.0))
+            .with_size(egui::vec2(w, height))
             .wgpu()
             .build_ui_state(
                 |ui, app: &mut App| {
@@ -445,6 +449,12 @@ fn ribbon_screenshots() {
             assert_eq!(h.state().ribbon_tab, tab);
             save(&mut h, &shots, &format!("ribbon-{theme}-{tab:?}").to_lowercase());
         }
+        // the Power Query editor's ribbon, drawn the same way
+        ribbon::invoke(h.state_mut(), "query.list", serde_json::json!({}));
+        for _ in 0..20 {
+            h.step();
+        }
+        save(&mut h, &shots, &format!("ribbon-{theme}-power-query"));
     }
 }
 
@@ -1400,8 +1410,11 @@ fn rich_content_screenshots() {
             .is_some_and(|l| l.snap.to_string().contains("\"actionButton\""))
     });
     wait(&mut h, "the page", ready);
-    tab(&mut h, "Format");
-    h.get_by_label("Action").click();
+    bicraft_ui::ribbon::invoke(h.state_mut(), "visual.format", serde_json::json!({}));
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label("Action…").click();
     for _ in 0..4 {
         h.step();
     }

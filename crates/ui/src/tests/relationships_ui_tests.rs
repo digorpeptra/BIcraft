@@ -269,10 +269,7 @@ fn edit_moves_an_end_and_sets_the_flags() {
     click(&mut h, "Edit…");
     let e = h.state().cmd.rel_edit.clone().unwrap();
     assert_eq!(e.sides[1].table, "Product");
-    assert!(
-        h.get_all_by_label("Edit relationship").count() >= 2,
-        "the window's title"
-    );
+    h.get_by_label("Edit relationship");
     pick(&mut h, "Cross-filter direction", "Both");
     click(&mut h, "Apply security filter in both directions");
     steps(&mut h, 6);
@@ -311,10 +308,7 @@ fn manage_relationships_speaks_french() {
     h.get_by_label("De : Table (Colonne)");
     h.get_by_label("Vers : Table (Colonne)");
     click(&mut h, "Nouvelle…");
-    assert!(
-        h.get_all_by_label("Nouvelle relation").count() >= 2,
-        "the window's title"
-    );
+    h.get_by_label("Nouvelle relation");
     pick(&mut h, "Première table", "Sales");
     pick(&mut h, "Deuxième table", "Region");
     click(&mut h, "Sales[Region]");

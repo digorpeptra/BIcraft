@@ -230,6 +230,9 @@ pub struct ViewOptions {
     pub control: bool,
     /// Answers `GET /api/font/…` from these fonts (else 404).
     pub faces: Option<Arc<FaceServer>>,
+    /// The HTML page is the viewer (`--ui html`), not the browser app: `/` serves it, and
+    /// [`ViewHandle::page_url`] names it.
+    pub html: bool,
 }
 
 /// A reader action posted by the page, waiting for the front end's answer.
@@ -338,6 +341,8 @@ struct Shared {
     page: Arc<str>,
     /// The browser app's page (`/app/`, docs/webui.md), with the same tokens.
     app_page: Arc<str>,
+    /// `/` serves the HTML page, not a redirect to the app ([`ViewOptions::html`]).
+    html: bool,
     open: Option<OpenAction>,
     /// The per-run token of the POST routes (`None`: neither is enabled).
     token: Option<String>,
@@ -383,9 +388,16 @@ impl ViewHandle {
         self.addr
     }
 
-    /// URL to open in a browser.
+    /// The viewer's origin, the root of its routes.
     pub fn url(&self) -> String {
         format!("http://{}/", self.addr)
+    }
+
+    /// The URL to open in a browser: the app's (`/app/`), or the HTML page's with
+    /// [`ViewOptions::html`] and in a build without the app.
+    pub fn page_url(&self) -> String {
+        let app = webui::opens_app(self.shared.html, None);
+        format!("{}{}", self.url(), if app { "app/" } else { "" })
     }
 
     /// Publishes a new snapshot; connected pages update immediately.
@@ -727,6 +739,7 @@ pub fn start_with(addr: SocketAddr, options: ViewOptions) -> io::Result<ViewHand
     let shared = Arc::new(Shared {
         page,
         app_page,
+        html: options.html,
         open,
         token,
         interact,
@@ -825,6 +838,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
         return;
     }
     match request.path.as_str() {
+        "/" | "/index.html" if webui::opens_app(shared.html, request.ui.as_deref()) => {
+            webui::write_to_app(&mut stream, "/app/");
+        }
         "/" | "/index.html" => {
             let _ = write_response(
                 &mut stream,
@@ -1277,6 +1293,8 @@ struct Request {
     path: String,
     /// The query's `s`: the reader's scroll positions a drawing route draws from.
     scroll: Option<String>,
+    /// The query's `ui`: `html` asks for the HTML page ([`webui::opens_app`]).
+    ui: Option<String>,
     host: Option<String>,
     if_none_match: Option<String>,
     accept_encoding: Option<String>,
@@ -1297,6 +1315,7 @@ impl Request {
         let get = |name: &str| head.header(name).map(str::to_string);
         Request {
             scroll: head.query_param("s").map(str::to_string),
+            ui: head.query_param("ui").map(str::to_string),
             host: get("host"),
             if_none_match: get("if-none-match"),
             accept_encoding: get("accept-encoding"),
@@ -1465,6 +1484,7 @@ mod tests {
             method: "POST".into(),
             path: OPEN_ROUTE.into(),
             scroll: None,
+            ui: None,
             host: Some("127.0.0.1:8080".into()),
             if_none_match: None,
             accept_encoding: None,

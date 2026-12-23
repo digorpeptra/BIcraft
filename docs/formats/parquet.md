@@ -140,8 +140,12 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   decoded straight into typed buffers (`bicraft_parquet::Reader::read_group_typed`): integers,
   doubles, dates, decimals, bytes and the like, with a validity mask; text is a dictionary
   decoded once and one code per row when the chunk has a dictionary page, or the rows' bytes in
-  one buffer with the start of each. The columns are decoded, and then converted, each on a
-  thread of its own, a text column loaded straight (declared text, no type step) row range by
+  one buffer with the start of each. A dictionary of numbers or dates is converted once, and a
+  page's indices are unpacked eight at a time, each entry put straight into the column; plain
+  numbers are copied as they are. A page is decompressed into memory a former page used, and a
+  row group's columns are taken by the threads one after the other, the largest first, since
+  touching new memory costs about as much as decoding into it. The columns are decoded, and
+  then converted, each on a thread of its own, a text column loaded straight (declared text, no type step) row range by
   row range on several threads; when a group's columns leave cores free, two row groups (up to
   five for a refresh's packed chunks, below) are decoded, converted and built into the chunk the
   sink takes at once, each from its own handle on the file, and at most one row group per worker
@@ -157,7 +161,10 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   a text column read as a dictionary as its distinct values and one code per row
   (`bicraft_vertipaq::CodedColumn`, built from the dictionary with each entry looked up once),
   and whole numbers, doubles, dates and a currency's exact ten-thousandths as one machine number
-  per row with a blank flag; any other column is one cell per row as before. The refresh maps a
+  per row with a blank flag, or, since 2026-12-23, as their distinct values and codes too while
+  every page of the chunk gives indices into a dictionary of at most one entry for 32 rows
+  (`Reader::read_group_coded`; a chunk whose writer goes on with plain pages has one number per
+  row); any other column is one cell per row as before. The refresh maps a
   chunk onto the model's columns with `bicraft_data::conform_chunk` (`conform`'s rules, a coded
   column converted by its distinct values and an error named at the first row holding the value)
   and appends each column to its coded column on a thread of its own. `load_m_chunked` and the
@@ -172,6 +179,8 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
 
 ## Not yet
 
+- Pages of `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT` and `BOOLEAN` values go through a vector of
+  physical values, then the column's.
 - The fast path decodes every column: no column pruning (`Table.SelectColumns` is a step after
   the source, so such a query is evaluated with an M row per record, under the caps).
 - Plain-encoded text reaches a refresh one cell per row (only a dictionary-encoded column is

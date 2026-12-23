@@ -19,7 +19,13 @@ use crate::App;
 use crate::app::Tab;
 use crate::diagram;
 use crate::shell::{Caps, Shell};
-use crate::source::{Driver, Loaded, Request, Running, Update};
+use crate::source::{Driver, Link, Loaded, Origin, Request, Running, Update};
+
+thread_local! {
+    /// Hits of the page drawn whose action was copied or whose visual was looked up by the
+    /// overlays' scans (`crate::drill`, `crate::decomp_ui`).
+    pub(crate) static HIT_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A driven source that ignores requests.
 struct Idle;
@@ -220,7 +226,7 @@ fn the_desktop_and_the_browser_draw_the_same_frames() {
     for (lang, dark) in [("en-US", false), ("fr-FR", false), ("en-US", true)] {
         let mut desktop = shell_app(Caps::DESKTOP, &snap, lang);
         let mut browser = shell_app(Caps::BROWSER, &snap, lang);
-        for tab in [Tab::Report, Tab::Model, Tab::Validation] {
+        for tab in [Tab::Report, Tab::Model, Tab::Data] {
             for h in [&mut desktop, &mut browser] {
                 if dark {
                     h.state_mut().set_theme(crate::theme::Brightness::Dark);
@@ -327,10 +333,10 @@ fn every_character_the_ui_uses_has_a_glyph() {
     }
 }
 
-/// The browser's Home ribbon has Reload only: no Open, recent files, Connect or Quit, and Ctrl+O
-/// does nothing; the desktop's has them all.
+/// Home has no file command: they are in the File view, where Quit shows on the desktop only and
+/// Reload in both shells; Ctrl+O does nothing in the browser.
 #[test]
-fn the_home_ribbon_follows_the_shells_capabilities() {
+fn the_file_commands_are_in_the_file_view_and_follow_the_shell() {
     let snap = loaded(json!({"model": {"name": "M", "tables": []}}));
     for caps in [Caps::DESKTOP, Caps::BROWSER] {
         let picked = Rc::new(RefCell::new(0usize));
@@ -349,23 +355,17 @@ fn the_home_ribbon_follows_the_shells_capabilities() {
         h.step();
         h.step();
         assert_eq!(h.state().ribbon_tab, crate::app::RibbonTab::Home);
-        h.get_by_label("Reload");
-        for item in [
-            "Open…",
-            "Connect to server…",
-            "Recent files",
-            "Recent servers",
-            "Quit",
-        ] {
-            assert_eq!(
-                h.query_by_label(item).is_some(),
-                caps == Caps::DESKTOP,
-                "{item} with {caps:?}"
-            );
+        for item in ["Open…", "Recent files", "Reload the file", "Quit", "Dark"] {
+            assert!(h.query_by_label(item).is_none(), "{item} with {caps:?}");
         }
         h.key_press_modifiers(Modifiers::COMMAND, egui::Key::O);
         h.step();
         assert_eq!(*picked.borrow(), usize::from(caps == Caps::DESKTOP), "{caps:?}");
+        h.state_mut().backstage = Some(crate::backstage::Backstage::new(crate::backstage::Page::Info));
+        h.step();
+        h.step();
+        assert_eq!(h.query_by_label("Quit").is_some(), caps == Caps::DESKTOP);
+        assert!(h.query_all_by_label("Reload the file").count() >= 1);
     }
 }
 
@@ -450,29 +450,113 @@ fn light_by_default_and_the_dark_toggle_is_kept() {
 }
 
 /// The chrome: the title row's file and pills, the tabs, the status bar's page, role-free local
-/// file, the last command.
+/// file, the last command in words for a few seconds; ids and the revision only for a developer.
 #[test]
 fn the_chrome_shows_the_file_and_its_state() {
     let snap = loaded(
         json!({"revision": 7, "source": {"path": "C:/data/Sales.pbix", "format": "pbix"},
         "dirty": {"model": true, "report": false}, "model": {"tables": []},
-        "last_command": {"id": "measure.add", "ok": false, "error": "x", "at_ms": 1}}),
+        "last_command": {"id": "file.save", "ok": true, "error": null, "at_ms": 1}}),
     );
     let mut app = App::new("en-US", fixed(Caps::BROWSER, Some(snap)));
     app.open_path(Path::new("Sales.pbix"));
     let mut h = harness(app, (1200.0, 700.0));
     h.step();
     h.step();
+    // what was there when the file arrived is not news; a command after it is
+    assert!(h.query_by_label_contains("✓").is_none());
+    let loaded = h.state_mut().loaded.as_mut().unwrap();
+    Arc::make_mut(&mut loaded.snap)["last_command"] =
+        json!({"id": "measure.add", "ok": false, "error": "x", "at_ms": 2});
+    h.step();
+    h.step();
     // the title row and the document tab
     assert_eq!(h.query_all_by_label("Sales.pbix").count(), 2);
     h.get_by_label("PBIX");
+    h.get_by_label("Unsaved changes");
+    h.get_by_label("✕ Failed: New measure: x");
+    assert!(h.query_by_label("rev 7").is_none());
+    assert!(h.query_by_label_contains("measure.add").is_none());
+    // the words go after their time (6 s), the state stays
+    for _ in 0..40 {
+        h.step();
+    }
+    assert!(h.query_by_label("✕ Failed: New measure: x").is_none());
+    h.get_by_label("Unsaved changes");
+    h.state_mut().prefs.developer = true;
+    h.step();
+    h.step();
     h.get_by_label("rev 7");
-    h.get_by_label("model");
-    h.get_by_label("✕ measure.add");
-    h.get_by_label("live");
-    for tab in ["Home", "Report", "Modeling", "Design", "Analyze", "View"] {
+    h.get_by_label("✕ measure.add: x");
+    // a local file has no connection to show
+    assert!(h.query_by_label("live").is_none());
+    for tab in ["Home", "Insert", "Modeling", "Design", "Analyze", "View"] {
         h.get_by_label(tab);
     }
+}
+
+/// The connection pill is a server document's, and follows its source: a refused command leaves
+/// it live, a failure of the source turns it offline until the next snapshot. A local file never
+/// shows one, whatever the error.
+#[test]
+fn the_connection_pill_follows_the_source_not_the_errors() {
+    let snap = || loaded(json!({"revision": 1, "model": {"tables": []}}));
+    let shown = |h: &Harness<'_, App>| {
+        ["live", "offline", "connecting"]
+            .into_iter()
+            .filter(|s| h.query_by_label(s).is_some())
+            .collect::<Vec<_>>()
+    };
+    let open = |remote: bool| {
+        let link: std::rc::Rc<std::cell::RefCell<Option<Link>>> = Default::default();
+        let keep = link.clone();
+        let shell = Shell::new(Caps::BROWSER, move |_origin, l| {
+            l.send(Update::Snapshot(snap()));
+            *keep.borrow_mut() = Some(l);
+            Running::Driven(Box::new(Idle))
+        });
+        let mut app = App::new("en-US", shell);
+        if remote {
+            app.open_origin(Origin::Workspace {
+                ws: "w".into(),
+                file: "a.pbip".into(),
+            });
+        } else {
+            app.open_path(Path::new("a.pbip"));
+        }
+        let mut h = harness(app, (1200.0, 700.0));
+        h.step();
+        h.step();
+        (h, link)
+    };
+    let (mut h, link) = open(true);
+    let send = |u| link.borrow().as_ref().unwrap().send(u);
+    assert_eq!(shown(&h), ["live"]);
+    send(Update::Interacted(Err("refused".into())));
+    h.step();
+    h.step();
+    assert!(h.state().error.is_some());
+    assert_eq!(shown(&h), ["live"], "a refusal is not a lost connection");
+    send(Update::Error("cannot reach the server".into()));
+    h.step();
+    h.step();
+    h.state_mut().error = None;
+    h.step();
+    assert_eq!(shown(&h), ["offline"], "the message closed, still offline");
+    send(Update::Snapshot(snap()));
+    h.step();
+    h.step();
+    assert_eq!(shown(&h), ["live"]);
+
+    let (mut h, link) = open(false);
+    link.borrow()
+        .as_ref()
+        .unwrap()
+        .send(Update::Error("no such file".into()));
+    h.step();
+    h.step();
+    assert!(h.state().error.is_some());
+    assert!(shown(&h).is_empty());
 }
 
 /// `✓` and `✕` (the viewer's marks) come from the bundled symbol face, in every family.
@@ -629,15 +713,6 @@ fn text_the_bundled_faces_lack_draws_with_the_face_the_shell_finds() {
             settle(&mut h);
             assert_eq!(told(&h), says, "{}", h.state().status);
         }
-
-        // text written from right to left is not reordered: said once, though its face is found
-        let told = |h: &Harness<'static, App>| h.state().status.contains("droite à gauche");
-        for (c, says) in [("\u{5d0}", true), ("\u{627}", false)] {
-            h.state_mut().status = c.into();
-            settle(&mut h);
-            assert_eq!(told(&h), says, "{}", h.state().status);
-            asked.borrow_mut().pop().expect("the letter is asked for").1(Vec::new());
-        }
     }
 }
 
@@ -701,7 +776,7 @@ fn pages_draw_subpixel_text_below_high_dpi_only() {
 }
 
 /// The browser shell sets the title through its own setter (`document.title`), like the viewer's
-/// page: `● file · rev N`.
+/// page: `● file`, with `· rev N` for a developer.
 #[test]
 fn the_title_is_the_viewers() {
     let titles = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -716,11 +791,11 @@ fn the_title_is_the_viewers() {
     let mut h = harness(app, (800.0, 600.0));
     h.step();
     h.step();
+    assert_eq!(h.state().title(), "● Sales.pbix");
+    assert_eq!(titles.borrow().last().map(String::as_str), Some("● Sales.pbix"));
+    h.state_mut().prefs.developer = true;
+    h.step();
     assert_eq!(h.state().title(), "● Sales.pbix · rev 7");
-    assert_eq!(
-        titles.borrow().last().map(String::as_str),
-        Some("● Sales.pbix · rev 7")
-    );
 }
 
 /// A snapshot without a report (a `.bim`): no error, no page list, the viewer's empty state in
@@ -789,7 +864,7 @@ fn huge_and_damaged_models_never_panic() {
         h.hover_at(c + Vec2::new(i as f32 * 25.0 - 250.0, i as f32 * 15.0 - 150.0));
         h.step();
     }
-    h.get_by_label("Fit").click();
+    h.get_by_label("Fit to window").click();
     h.step();
     click(&mut h, c);
     h.step();
@@ -848,6 +923,13 @@ fn open_errors_name_the_file_once() {
     );
 }
 
+/// The label of the open form's button, its verb (`form_labels`).
+fn form_verb(h: &Harness<'_, App>) -> &'static str {
+    let id = h.state().form.as_ref().map_or("", |f| f.id);
+    let c = crate::registry::find(id).unwrap();
+    crate::form_labels::verb(c, crate::i18n::Lang::En)
+}
+
 mod aggs_ui_tests;
 mod analytics_ui_tests;
 mod analyze_ui_tests;
@@ -865,9 +947,11 @@ mod data_view_tests;
 mod date_table_ui_tests;
 mod dax_query_ui_tests;
 mod decomp_ui_tests;
+mod dialog_footer_ui_tests;
 mod dialog_tests;
 mod drill_ui_tests;
 mod embed_tokens_ui_tests;
+mod empty_state_ui_tests;
 mod export_tests;
 mod filter_order_ui_tests;
 mod filter_pane_format_ui_tests;
@@ -901,6 +985,7 @@ mod options_dialog_ui_tests;
 mod overflow_ui_tests;
 mod own_visuals_ui_tests;
 mod palette_ui_tests;
+mod pane_room_ui_tests;
 mod panes_ui_tests;
 mod param_edit_ui_tests;
 mod param_ui_tests;
@@ -913,6 +998,7 @@ mod pq_tabs_ui_tests;
 mod privacy_options_ui_tests;
 mod problems_ui_tests;
 mod quick_ui_tests;
+mod readable_ui_tests;
 mod reader_filters_ui_tests;
 mod reading_ui_tests;
 mod recovery_tests;
@@ -942,6 +1028,7 @@ mod translations_ui_tests;
 mod value_styles_ui_tests;
 mod view_as_ui_tests;
 mod view_rail_ui_tests;
+mod viewer_ui_tests;
 mod viscalc_ui_tests;
 mod visual_rows_ui_tests;
 mod visual_scroll_ui_tests;

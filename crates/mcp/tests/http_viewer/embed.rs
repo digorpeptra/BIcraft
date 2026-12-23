@@ -66,7 +66,7 @@ fn only_the_embed_page_may_be_framed_and_only_by_the_allowed_origins() {
     let server = start(&dir, embed_config(&t, &ow, false));
     let a = server.addr();
     assert_eq!(request(a, "GET", "/w/a/view/embed/", "", b"").status, 404);
-    let r = request(a, "GET", "/w/a/view/", &rd, b"");
+    let r = request(a, "GET", "/w/a/view/?ui=html", &rd, b"");
     assert_eq!(ancestors(&csp(&r)), "frame-ancestors 'none'");
     drop(server);
 
@@ -86,7 +86,7 @@ fn only_the_embed_page_may_be_framed_and_only_by_the_allowed_origins() {
     assert_eq!(r.status, 308);
     assert_eq!(r.header("location").as_deref(), Some("/w/a/view/embed/"));
     assert_eq!(request(a, "POST", "/w/a/view/embed/", "", b"").status, 405);
-    for path in ["/w/a/view/", "/w/a/view/app/"] {
+    for path in ["/w/a/view/?ui=html", "/w/a/view/app/"] {
         let r = request(a, "GET", path, &rd, b"");
         assert_eq!(ancestors(&csp(&r)), "frame-ancestors 'none'", "{path}");
         assert!(!csp(&r).contains(FRAMER), "{path}");

@@ -84,7 +84,8 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
     }
     match id {
         "perf.results" => {
-            app.cmd.perf.open = !app.cmd.perf.open;
+            // open but waiting for room: shown, not closed
+            app.cmd.perf.open = !crate::panes::shown(app, crate::panes::Pane::Perf);
             if app.cmd.perf.open {
                 fetch(app);
             }
@@ -102,6 +103,9 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
             send(app, id, params.clone());
         }
     }
+    if app.cmd.perf.open {
+        crate::panes::raise(app, crate::panes::Pane::Perf);
+    }
     true
 }
 
@@ -117,7 +121,7 @@ fn send(app: &mut App, id: &str, params: Value) {
 }
 
 /// Reads the recording again.
-fn fetch(app: &mut App) {
+pub(crate) fn fetch(app: &mut App) {
     app.run(
         Call {
             id: "perf.results",
@@ -329,18 +333,23 @@ fn row_name(app: &App, e: &Value) -> String {
     }
 }
 
-/// Draws the pane (Report view), left of the other panes, when it is open.
-pub fn show(app: &mut App, ui: &mut Ui, frame: egui::Frame) {
+/// The pane's width when it first opens.
+pub(crate) const WIDTH: f32 = 300.0;
+
+/// Draws the pane (Report view), left of the other panes, when it is open and has room
+/// (`crate::panes`), `max` wide at most; returns its width.
+pub fn show(app: &mut App, ui: &mut Ui, frame: egui::Frame, max: f32) -> Option<f32> {
     collect_render(app);
-    if !app.cmd.perf.open {
-        return;
+    if !crate::panes::shown(app, crate::panes::Pane::Perf) {
+        return None;
     }
-    egui::Panel::right("bicraft-perf-pane")
+    let r = egui::Panel::right("bicraft-perf-pane")
         .resizable(true)
-        .default_size(300.0)
-        .size_range(*crate::prefs::PANE_WIDTHS.start()..=*crate::prefs::PANE_WIDTHS.end())
+        .default_size(WIDTH)
+        .size_range(*crate::prefs::PANE_WIDTHS.start()..=max)
         .frame(frame)
         .show(ui, |ui| pane(app, ui));
+    Some(r.response.rect.width())
 }
 
 fn pane(app: &mut App, ui: &mut Ui) {

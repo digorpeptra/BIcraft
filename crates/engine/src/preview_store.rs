@@ -779,11 +779,13 @@ pub(crate) struct VertipaqStore {
     tables: HashMap<String, u64>,
 }
 
-/// Where a store's decompressed backup lives: in memory, or in a temporary file read by
-/// positional reads (under a memory budget, `docs/beyond-ram.md`).
+/// Where a store's backup lives: decompressed in memory, compressed in memory and decompressed
+/// where a column is read (`docs/storage-engine.md`, "Opening a large PBIX"), or decompressed in a
+/// temporary file read by positional reads (under a memory budget, `docs/beyond-ram.md`).
 #[derive(Debug, Clone)]
 enum Backing {
     Memory(Vec<u8>),
+    Compressed(Arc<bicraft_xpress9::RangedDataModel>),
     File(Arc<SpillFile>),
 }
 
@@ -919,8 +921,14 @@ impl VertipaqStore {
     pub fn spill(&self, dir: &Path) -> Result<(), String> {
         let file = {
             let guard = self.abf.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Backing::Memory(bytes) = &*guard else {
-                return Ok(());
+            let whole;
+            let bytes = match &*guard {
+                Backing::Memory(bytes) => bytes,
+                Backing::Compressed(r) => {
+                    whole = decompress_whole(r).map_err(|e| e.to_string())?;
+                    &whole
+                }
+                Backing::File(_) => return Ok(()),
             };
             let written = (|| -> std::io::Result<SpillFile> {
                 let mut f = SpillFile::create(dir)?;
@@ -936,7 +944,7 @@ impl VertipaqStore {
             .abf
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(&*guard, Backing::Memory(_)) {
+        if !matches!(&*guard, Backing::File(_)) {
             *guard = Backing::File(Arc::new(file));
         }
         Ok(())
@@ -996,20 +1004,41 @@ impl VertipaqStore {
     /// Indexes the columns of a backup already in a temporary file; also returns its
     /// `metadata.sqlitedb`.
     pub fn from_spill(file: SpillFile) -> Result<(Self, Vec<u8>), String> {
-        let (index_of, sqlitedb) = bicraft_pbix::backup_index_at(&mut |at, len| {
-            let n = usize::try_from(len).map_err(|_| bicraft_pbix::Error::Verify("backup range"))?;
-            let mut buf: Vec<u8> = Vec::new();
-            buf.try_reserve_exact(n)
-                .map_err(|_| bicraft_pbix::Error::Verify("backup range"))?;
-            buf.resize(n, 0);
-            file.read_at(at, &mut buf)
-                .map_err(|e| bicraft_pbix::Error::Package(bicraft_opc::Error::Io(e)))?;
-            Ok(buf)
+        let len = file.len;
+        Self::from_ranges(Backing::File(Arc::new(file)), len)
+    }
+
+    /// Indexes the columns of the compressed `DataModel` (or `cache.abf`) `part`, decompressing
+    /// only what the index and then each column read take; also returns the backup's
+    /// `metadata.sqlitedb`. An error: the part is to be decompressed whole, which gives the store or
+    /// says what is wrong with it.
+    pub fn open_ranged(part: Vec<u8>, max_bytes: usize) -> Result<(Self, Vec<u8>), String> {
+        let ranged = bicraft_xpress9::RangedDataModel::new(part)
+            .map_err(|_| "the data is not compressed in blocks".to_string())?;
+        let len = ranged.len();
+        if len > max_bytes {
+            return Err(format!(
+                "the {len}-byte backup is over the {max_bytes}-byte limit"
+            ));
+        }
+        // the header is first, the directory of the files last
+        ranged.decode_ahead(&[0..1, len.saturating_sub(1)..len]);
+        Self::from_ranges(Backing::Compressed(Arc::new(ranged)), len)
+    }
+
+    /// Indexes the columns of the backup of `len` bytes in `backing`.
+    fn from_ranges(backing: Backing, len: usize) -> Result<(Self, Vec<u8>), String> {
+        let abf = std::sync::RwLock::new(backing);
+        let (index_of, sqlitedb) = bicraft_pbix::backup_index_at(&mut |at, n| {
+            let outside = || bicraft_pbix::Error::Verify("backup range");
+            let start = usize::try_from(at).map_err(|_| outside())?;
+            let n = usize::try_from(n).map_err(|_| outside())?;
+            let end = start.checked_add(n).ok_or_else(outside)?;
+            read_backing(&abf, &(start..end), |b| Ok(b.to_vec())).map_err(|_| outside())
         })
         .map_err(|e| e.to_string())?;
         let (columns, tables) = {
             let db = bicraft_sqlite::Database::from_bytes(&sqlitedb).map_err(|e| e.to_string())?;
-            let len = file.len;
             index(
                 &|path| {
                     let e = index_of.entry(path)?;
@@ -1021,7 +1050,7 @@ impl VertipaqStore {
         };
         Ok((
             Self {
-                abf: Arc::new(std::sync::RwLock::new(Backing::File(Arc::new(file)))),
+                abf: Arc::new(abf),
                 columns,
                 tables,
             },
@@ -1029,10 +1058,12 @@ impl VertipaqStore {
         ))
     }
 
-    /// Whether the backup is in a temporary file, and its size.
+    /// Whether the backup is in memory, there compressed, or in a temporary file, and the bytes it
+    /// takes.
     pub fn backing(&self) -> (&'static str, usize) {
         match &*self.abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
             Backing::Memory(b) => ("memory", b.len()),
+            Backing::Compressed(r) => ("compressed", r.compressed().len()),
             Backing::File(f) => ("file", f.len),
         }
     }
@@ -1040,6 +1071,17 @@ impl VertipaqStore {
     /// Runs `f` on the backup's bytes at `r`: in memory, or read from the temporary file.
     fn read<R>(&self, r: &Range<usize>, f: impl FnOnce(&[u8]) -> Result<R, Miss>) -> Result<R, Miss> {
         read_backing(&self.abf, r, f)
+    }
+
+    /// Decompresses together what the files of a column take in a compressed backup.
+    fn decode_ahead(&self, loc: &ColumnLoc) {
+        let ranged = match &*self.abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            Backing::Compressed(r) => Arc::clone(r),
+            Backing::Memory(_) | Backing::File(_) => return,
+        };
+        let files = loc.parts.iter().flat_map(|(idf, meta)| [idf, meta]);
+        let files: Vec<Range<usize>> = files.chain(&loc.dictionary).cloned().collect();
+        ranged.decode_ahead(&files);
     }
 
     /// Bytes of a column's files in the backup (segments and dictionary): a lower bound of what
@@ -1175,6 +1217,7 @@ impl VertipaqStore {
             max_rows: u64::try_from(max_rows).unwrap_or(u64::MAX),
             ..bicraft_vertipaq::Limits::default()
         };
+        self.decode_ahead(loc);
         // the segments of every partition, kept compressed
         let mut segs: Vec<bicraft_scan::Segment> = Vec::new();
         let mut rows_total = 0u64;
@@ -1361,6 +1404,45 @@ type ChunkIds = (Vec<u32>, Vec<u64>, Vec<(u32, u32)>);
 /// Largest data id a packed column numbers with a table (beyond: a malformed column).
 const MAX_DATA_ID: u32 = 1 << 30;
 
+/// The lowest and the highest of `ids`.
+fn id_range(ids: &[u32]) -> (u32, u32) {
+    let (mut lo, mut hi) = (u32::MAX, 0u32);
+    for id in ids {
+        lo = lo.min(*id);
+        hi = hi.max(*id);
+    }
+    (lo, hi)
+}
+
+/// Appends to `out` the ids of `ids` not in the bitmap `seen` yet, and adds them to it; `fresh`: room
+/// for as many. No branch depends on the data: each id is written, and kept when it is new.
+fn note_new(ids: &[u32], seen: &mut [u64], fresh: &mut [u32], out: &mut Vec<u32>) {
+    let mut n = 0usize;
+    for id in ids {
+        if let (Some(x), Some(slot)) = (seen.get_mut(*id as usize / 64), fresh.get_mut(n)) {
+            *slot = *id;
+            n = n.saturating_add(usize::from((*x >> (id % 64)) & 1 == 0));
+            *x |= 1u64 << (id % 64);
+        }
+    }
+    out.extend_from_slice(fresh.get(..n).unwrap_or_default());
+}
+
+/// Whether the bitmap `seen` has every id of `lo..=hi`; `false` for a range too wide to look at
+/// after each block.
+fn all_seen(seen: &[u64], lo: u32, hi: u32) -> bool {
+    let (first, last) = (lo as usize / 64, hi as usize / 64);
+    let (from, to) = (!0u64 << (lo % 64), !0u64 >> (63 - hi % 64));
+    last.saturating_sub(first) < 64
+        && seen.get(first..=last).is_some_and(|words| {
+            words.iter().enumerate().all(|(i, w)| {
+                let a = if i == 0 { from } else { !0 };
+                let b = if first + i == last { to } else { !0 };
+                !w & a & b == 0
+            })
+        })
+}
+
 /// The distinct data ids of the segments, in the order the rows first meet them.
 ///
 /// The segments are cut into chunks of consecutive segments, one per thread; each chunk yields
@@ -1382,6 +1464,9 @@ fn first_seen_ids(segs: &mut [bicraft_scan::Segment]) -> Result<Option<Vec<u32>>
         let mut out = Vec::new();
         let mut ranges = Vec::with_capacity(chunk.len());
         let mut buf = vec![0u32; 4096];
+        let mut fresh = vec![0u32; buf.len()];
+        // two ids with every one between them seen: a block within them holds no new one
+        let mut all: Option<(u32, u32)> = None;
         for seg in chunk {
             let (mut lo, mut hi) = (u32::MAX, 0u32);
             let mut take = |ids: &bicraft_scan::Ids, from: usize, len: usize| {
@@ -1390,17 +1475,15 @@ fn first_seen_ids(segs: &mut [bicraft_scan::Segment]) -> Result<Option<Vec<u32>>
                     let n = (len - at).min(buf.len());
                     if let Some(b) = buf.get_mut(..n) {
                         ids.fill(from + at, b);
-                        for id in b.iter() {
-                            lo = lo.min(*id);
-                            hi = hi.max(*id);
-                            let (w, bit) = (*id as usize / 64, id % 64);
-                            match seen.get_mut(w) {
-                                Some(x) if *x & (1u64 << bit) == 0 => {
-                                    *x |= 1u64 << bit;
-                                    out.push(*id);
-                                }
-                                Some(_) => {}
-                                None => overflow.store(true, std::sync::atomic::Ordering::Relaxed),
+                        let (l, h) = id_range(b);
+                        lo = lo.min(l);
+                        hi = hi.max(h);
+                        if h as usize / 64 >= words {
+                            overflow.store(true, std::sync::atomic::Ordering::Relaxed);
+                        } else if all.is_none_or(|(from, to)| l < from || h > to) {
+                            note_new(b, &mut seen, &mut fresh, &mut out);
+                            if all_seen(&seen, l, h) {
+                                all = Some((l, h));
                             }
                         }
                     }
@@ -1897,7 +1980,13 @@ pub(crate) fn model_table<'m>(model: &'m SemanticModel, name: &str) -> Option<&'
         .or_else(|| model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name)))
 }
 
-/// Runs `f` on the backup's bytes at `r`: in memory, or read from the temporary file.
+/// The whole backup, by the decoder that says what is wrong with the data.
+fn decompress_whole(r: &bicraft_xpress9::RangedDataModel) -> Result<Vec<u8>, bicraft_xpress9::Error> {
+    bicraft_xpress9::decompress_datamodel(r.compressed(), r.len())
+}
+
+/// Runs `f` on the backup's bytes at `r`: in memory, decompressed from there, or read from the
+/// temporary file.
 fn read_backing<R>(
     abf: &std::sync::RwLock<Backing>,
     r: &Range<usize>,
@@ -1906,7 +1995,24 @@ fn read_backing<R>(
     let outside = || Miss::Error("column file outside the backup".into());
     let file = match &*abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
         Backing::Memory(b) => return f(b.get(r.clone()).ok_or_else(outside)?),
-        Backing::File(file) => Arc::clone(file),
+        Backing::Compressed(ranged) => Err(Arc::clone(ranged)),
+        Backing::File(file) => Ok(Arc::clone(file)),
+    };
+    let file = match file {
+        Ok(file) => file,
+        Err(ranged) => {
+            if r.start > r.end || r.end > ranged.len() {
+                return Err(outside());
+            }
+            if let Ok(bytes) = ranged.read(r.clone()) {
+                return f(&bytes);
+            }
+            // blocks the fast decoder does not vouch for: the whole backup, by the reference one
+            let whole = decompress_whole(&ranged).map_err(|e| Miss::Error(e.to_string()))?;
+            let answer = f(whole.get(r.clone()).ok_or_else(outside)?);
+            *abf.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Backing::Memory(whole);
+            return answer;
+        }
     };
     if r.start > r.end || r.end > file.len {
         return Err(outside());
@@ -1980,6 +2086,90 @@ fn stream_plan(pool: &bicraft_mem::Pool) -> (Option<(usize, usize)>, usize) {
 mod coded_tests {
     use super::*;
     use bicraft_vertipaq::system::TextStorage;
+
+    /// The distinct ids of random segments (few values and many, sorted, scattered, in runs, at
+    /// the ends of the bitmaps' words) are those met row by row, in that order, and each segment
+    /// gets its exact range; an id past the statistics is found.
+    #[test]
+    fn distinct_ids_are_those_the_rows_meet() {
+        use bicraft_scan::{Ids, Run, SegData, Segment};
+        let mut r = 0x1D5u64;
+        let mut next = |n: u32| {
+            r = r
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x14057B7EF767814F);
+            u32::try_from((r >> 33) % u64::from(n.max(1))).unwrap()
+        };
+        for case in 0..60 {
+            let mut segs = Vec::new();
+            let mut rows: Vec<u32> = Vec::new();
+            let mut ranges = Vec::new();
+            for _ in 0..1 + next(7) {
+                let n = 1 + next([90, 5_000, 30_000][case % 3]);
+                let first = next(200);
+                let most = [3, 64, 1_900, 200_000][next(4) as usize];
+                let spread = 1 + next(most);
+                let ids: Vec<u32> = match next(3) {
+                    0 => (0..n).map(|_| first + next(spread)).collect(),
+                    1 => (0..n).map(|i| first + i * (spread - 1) / n).collect(),
+                    _ => (0..n).map(|i| first + (i / 700 * 13) % spread).collect(),
+                };
+                let (lo, hi) = (*ids.iter().min().unwrap(), *ids.iter().max().unwrap());
+                let data = if next(4) == 0 {
+                    let runs = ids.chunk_by(|a, b| a == b).scan(0, |at, run| {
+                        let len = u32::try_from(run.len()).unwrap();
+                        let start = std::mem::replace(at, *at + len);
+                        let (id, packed) = (run[0], false);
+                        Some(Run {
+                            start,
+                            len,
+                            id,
+                            packed,
+                        })
+                    });
+                    let sub = Ids::Seq { first: 0 };
+                    SegData::Rle {
+                        runs: runs.collect(),
+                        sub,
+                    }
+                } else {
+                    let width = 20u8;
+                    let pack = |c: &[u32]| {
+                        let ids = c.iter().rev();
+                        ids.fold(0u64, |w, id| (w << width) | u64::from(id - lo))
+                    };
+                    let words = ids.chunks(64 / usize::from(width)).map(pack).collect();
+                    SegData::Plain(Ids::Bits {
+                        width,
+                        base: lo,
+                        words,
+                    })
+                };
+                ranges.push((lo, hi));
+                rows.extend(&ids);
+                // (statistics may be wider than the ids)
+                let (min_id, max_id) = (lo.saturating_sub(next(3)), hi + next(100));
+                segs.push(Segment {
+                    rows: ids.len(),
+                    data,
+                    min_id,
+                    max_id,
+                });
+            }
+            let mut met = std::collections::HashSet::new();
+            let want: Vec<u32> = rows.iter().copied().filter(|id| met.insert(*id)).collect();
+            assert!(first_seen_ids(&mut segs).unwrap() == Some(want), "case {case}");
+            let exact: Vec<_> = segs.iter().map(|s| (s.min_id, s.max_id)).collect();
+            assert_eq!(exact, ranges, "case {case}");
+            let highest = ranges.iter().map(|r| r.1).max().unwrap();
+            if highest >= 64 {
+                for s in &mut segs {
+                    s.max_id = highest / 64 * 64 - 1;
+                }
+                assert!(first_seen_ids(&mut segs).unwrap().is_none(), "case {case}");
+            }
+        }
+    }
 
     /// G141: a column built from its distinct values and codes is the column built row by row,
     /// where the stored values merge values the coded column keeps apart (an `Int` and a `Real`

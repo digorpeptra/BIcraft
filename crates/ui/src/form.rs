@@ -108,9 +108,9 @@ pub const FREE_KEYS: [&str; 2] = ["view.interact", "visual.format"];
 /// Forms opened so far (their egui ids).
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
-/// A parameter's label: its name with spaces (`display_name` → `display name`).
-pub fn field_label(name: &str) -> String {
-    name.replace('_', " ")
+/// A parameter's label (`form_labels.rs`).
+pub fn field_label(name: &str, l: Lang) -> String {
+    crate::form_labels::label(name, l)
 }
 
 /// Opens the form of command `cmd_id`, its fields filled from `prefill` (an object of parameter
@@ -715,71 +715,67 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, -20.0))
         .show(ctx, |ui| {
             ui.set_min_width(460.0);
-            ui.label(
-                RichText::new(format!("{} · {}", spec.place_path(l), spec.id))
-                    .small()
-                    .color(t.text_dim),
-            );
-            if spec.label != spec.button {
-                ui.label(RichText::new(spec.label).color(t.text));
-            }
-            ui.add_space(6.0);
-            if let Err(why) = &state {
-                unavailable(ui, why, &t, l);
-            } else {
-                egui::ScrollArea::vertical()
-                    .max_height(380.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| fields(app, ui, &mut form, &errs, &t, &mut acts));
-                if !spec.params.is_empty() {
-                    form.help =
-                        widgets::section(ui, l.t("Parameters help", "Aide des paramètres"), form.help);
-                    if form.help {
-                        egui::ScrollArea::vertical()
-                            .id_salt("help")
-                            .max_height(140.0)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(spec.params).small().color(t.text_dim));
-                            });
-                    }
+            widgets::dialog_body(ui, "bicraft-form-body", |ui| {
+                // where the button is (the command's id too, for a developer), and what it does
+                let mut place = spec.place_path(l);
+                if app.prefs.developer {
+                    place = format!("{place} · {}", spec.id);
                 }
-            }
-            result(ui, &mut form, &t, l);
-            ui.add_space(8.0);
-            let w = ui.available_width();
-            ui.allocate_ui_with_layout(
-                Vec2::new(w, 28.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    if state.is_ok() {
-                        let can = form.running.is_none();
-                        let reason = l.t("Running…", "Exécution…");
-                        if widgets::primary(ui, l.t("Run", "Exécuter"), can, reason).clicked() {
-                            acts.push(Act::Run);
+                ui.label(RichText::new(place).small().color(t.text_dim));
+                let tip = crate::command_tips::of(spec.id, l);
+                if let Some(what) = tip.or((spec.label != spec.button).then_some(spec.label)) {
+                    ui.label(RichText::new(what).color(t.text));
+                }
+                ui.add_space(6.0);
+                if let Err(why) = &state {
+                    unavailable(ui, why, &t, l);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(380.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| fields(app, ui, &mut form, &errs, &t, &mut acts));
+                    if !spec.params.is_empty() {
+                        form.help =
+                            widgets::section(ui, l.t("Parameters help", "Aide des paramètres"), form.help);
+                        if form.help {
+                            egui::ScrollArea::vertical()
+                                .id_salt("help")
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(spec.params).small().color(t.text_dim));
+                                });
                         }
                     }
-                    let close = if form.result.is_some() || state.is_err() {
-                        l.t("Close", "Fermer")
-                    } else {
-                        l.t("Cancel", "Annuler")
-                    };
-                    if ui
-                        .add(egui::Button::new(close).min_size(Vec2::new(72.0, 24.0)))
-                        .clicked()
-                    {
-                        acts.push(Act::Close);
-                    }
-                    if form.tried && !errs.is_empty() {
-                        ui.label(
-                            RichText::new(format!(
-                                "✕ {}",
-                                l.t("Some values need fixing", "Des valeurs sont à corriger")
-                            ))
-                            .color(t.err_text),
-                        );
-                    }
-                },
-            );
+                }
+                result(ui, &mut form, &t, l);
+            });
+            let close = if form.result.is_some() || state.is_err() {
+                l.t("Close", "Fermer")
+            } else {
+                l.t("Cancel", "Annuler")
+            };
+            let run = state.is_ok().then(|| widgets::Primary {
+                label: crate::form_labels::verb(spec, l),
+                enabled: form.running.is_none(),
+                why: l.t("Running…", "Exécution…"),
+            });
+            let footer = widgets::dialog_footer(ui, run, close, |ui| {
+                if form.tried && !errs.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "✕ {}",
+                            l.t("Some values need fixing", "Des valeurs sont à corriger")
+                        ))
+                        .color(t.err_text),
+                    );
+                }
+            });
+            if footer.ok() {
+                acts.push(Act::Run);
+            }
+            if footer.cancel.clicked() {
+                acts.push(Act::Close);
+            }
         });
     app.form = Some(form);
     for a in acts {
@@ -899,7 +895,7 @@ fn fields(
                 String::new()
             }
         } else {
-            format!("{}{}", field_label(f.name), if f.required { " *" } else { "" })
+            format!("{}{}", field_label(f.name, l), if f.required { " *" } else { "" })
         };
         let salt = (serial, k);
         ui.horizontal_top(|ui| {
@@ -994,7 +990,7 @@ fn widget(
             let mut b = input.flag.or(default).unwrap_or(false);
             ui.horizontal(|ui| {
                 let r = ui.add(
-                    egui::Checkbox::new(&mut b, field_label(f.name))
+                    egui::Checkbox::new(&mut b, field_label(f.name, l))
                         .indeterminate(unset && default.is_none()),
                 );
                 if r.changed() {

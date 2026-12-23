@@ -120,7 +120,7 @@ pub(crate) fn stem(s: &str) -> String {
     }
 }
 
-/// The visual's title (else its type) for the dialog's heading and the file name.
+/// The visual's title (else its type's name) for the dialog's heading and the file name.
 fn title(app: &App, page: &str, visual: &str) -> String {
     let Some(snap) = app.loaded.as_ref().map(|l| &l.snap) else {
         return visual.to_string();
@@ -132,14 +132,7 @@ fn title(app: &App, page: &str, visual: &str) -> String {
         .filter(|p| p.get("name").and_then(Value::as_str) == Some(page))
         .flat_map(|p| p.get("visuals").and_then(Value::as_array).into_iter().flatten())
         .find(|v| v.get("name").and_then(Value::as_str) == Some(visual))
-        .and_then(|v| {
-            v.get("title")
-                .and_then(Value::as_str)
-                .filter(|t| !t.trim().is_empty())
-                .or_else(|| v.get("type").and_then(Value::as_str))
-        })
-        .unwrap_or(visual)
-        .to_string()
+        .map_or_else(|| visual.to_string(), |v| crate::panes::visual_label(app, v))
 }
 
 /// Draws the dialog when it is open.
@@ -158,12 +151,78 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(420.0);
-            body(app, ui, &mut st, l, &mut close);
+            widgets::dialog_body(ui, "bicraft-export-data-body", |ui| body(app, ui, &mut st, l));
+            footer(app, ui, &mut st, l, &mut close);
         });
     app.cmd.export_data = (open && !close).then_some(st);
 }
 
-fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang, close: &mut bool) {
+/// Download or Export (with the system's Save dialog when the shell has one) and Cancel.
+fn footer(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang, close: &mut bool) {
+    let can = mode(app) != "None";
+    let refused = l.t(
+        "This report does not allow exporting data.",
+        "Ce rapport n'autorise pas l'export des données.",
+    );
+    let view = app.shell.view_exports;
+    let dialog = !view && app.shell.pick_save.is_some();
+    let name = st.target.trim().to_string();
+    let primary = widgets::Primary {
+        label: if view {
+            l.t("Download", "Télécharger")
+        } else if dialog {
+            l.t("Export…", "Exporter…")
+        } else {
+            l.t("Export", "Exporter")
+        },
+        enabled: can && (view || dialog || crate::remote::safe_relative(&name)),
+        why: if can {
+            l.t(
+                "A workspace-relative name",
+                "Un nom relatif à l'espace de travail",
+            )
+        } else {
+            refused
+        },
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+    *close |= footer.cancel.clicked();
+    // the browser on a server: the server exports this view's data, the browser downloads it
+    if view {
+        if footer.ok() {
+            let action = actions::view_export_data(&st.page, &st.visual, st.kind, st.format);
+            app.export_view("visual.export_data", action, OUTPUT);
+            st.ran = true;
+        }
+        return;
+    }
+    let go = if dialog {
+        // the Save dialog answers on this frame or a later one (the window is drawn every frame)
+        let default = format!("{}.{}", stem(&title(app, &st.page, &st.visual)), st.format);
+        app.pick_save_at(
+            egui::Id::unique("export_dialog.data"),
+            footer.ok(),
+            l.t("Export data", "Exporter les données"),
+            &default,
+            &[st.format],
+        )
+        .map(|p| p.display().to_string())
+    } else {
+        footer.ok().then_some(name)
+    };
+    if let Some(to) = go {
+        let c = actions::visual_export_data(&st.page, &st.visual, st.kind, &to);
+        let then = if app.shell.download.is_some() {
+            Then::Download(OUTPUT, to)
+        } else {
+            Then::Output(OUTPUT)
+        };
+        app.run(c, then);
+        st.ran = true;
+    }
+}
+
+fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang) {
     let t = Tokens::of(app.prefs.theme);
     let name = title(app, &st.page, &st.visual);
     ui.label(RichText::new(clip(&name, 80)).font(theme::bold(14.0)));
@@ -243,54 +302,10 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang, close: &mut bo
     if r.clicked() {
         st.format = "csv";
     }
-    ui.add_space(10.0);
-    let can = mode != "None";
-    let default = format!("{}.{}", stem(&name), st.format);
-    let mut go: Option<String> = None;
-    if app.shell.view_exports {
-        // the browser on a server: the server exports this view's data, the browser downloads it
-        let mut download = false;
-        ui.horizontal(|ui| {
-            download = widgets::primary(
-                ui,
-                l.t("Download", "Télécharger"),
-                can,
-                l.t(
-                    "Exports the data as the visual shows it to you and downloads the file",
-                    "Exporte les données telles que le visuel vous les montre et télécharge le fichier",
-                ),
-            )
-            .clicked();
-            if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                *close = true;
-            }
-        });
-        if download {
-            let action = actions::view_export_data(&st.page, &st.visual, st.kind, st.format);
-            app.export_view("visual.export_data", action, OUTPUT);
-            st.ran = true;
-        }
-    } else if app.shell.pick_save.is_some() {
-        let mut ask = false;
-        ui.horizontal(|ui| {
-            ask = widgets::primary(ui, l.t("Export…", "Exporter…"), can, "").clicked();
-            if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                *close = true;
-            }
-        });
-        // the Save dialog answers on this frame or a later one (the window is drawn every frame)
-        go = app
-            .pick_save_at(
-                egui::Id::unique("export_dialog.data"),
-                ask,
-                l.t("Export data", "Exporter les données"),
-                &default,
-                &[st.format],
-            )
-            .map(|p| p.display().to_string());
-    } else {
+    if !app.shell.view_exports && app.shell.pick_save.is_none() {
+        ui.add_space(10.0);
         if st.target.is_empty() || !st.target.ends_with(&format!(".{}", st.format)) {
-            st.target = default;
+            st.target = format!("{}.{}", stem(&name), st.format);
         }
         ui.horizontal(|ui| {
             ui.label(l.t("File name", "Nom du fichier"));
@@ -300,36 +315,6 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang, close: &mut bo
                     .desired_width(220.0),
             );
         });
-        let name = st.target.trim().to_string();
-        let ok = can && crate::remote::safe_relative(&name);
-        ui.horizontal(|ui| {
-            if widgets::primary(
-                ui,
-                l.t("Export", "Exporter"),
-                ok,
-                l.t(
-                    "A workspace-relative name",
-                    "Un nom relatif à l'espace de travail",
-                ),
-            )
-            .clicked()
-            {
-                go = Some(name.clone());
-            }
-            if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                *close = true;
-            }
-        });
-    }
-    if let Some(to) = go {
-        let c = actions::visual_export_data(&st.page, &st.visual, st.kind, &to);
-        let then = if app.shell.download.is_some() {
-            Then::Download(OUTPUT, to)
-        } else {
-            Then::Output(OUTPUT)
-        };
-        app.run(c, then);
-        st.ran = true;
     }
     if st.ran
         && let Some((id, r)) = &app.output

@@ -419,13 +419,13 @@ fn optional_booleans_show_their_default() {
     h.state_mut().form = None;
     form::open(h.state_mut(), "table.add", json!({}));
     steps(&mut h, 3);
-    assert_eq!(toggled(&h, "hidden"), Some(egui::accesskit::Toggled::False));
+    assert_eq!(toggled(&h, "Hidden"), Some(egui::accesskit::Toggled::False));
     assert_eq!(h.query_all_by_label("(default)").count(), 2);
     // no fixed default: drawn mixed, "(not set)"
     h.state_mut().form = None;
     form::open(h.state_mut(), "table.set", json!({"name": "Sales"}));
     steps(&mut h, 3);
-    assert_eq!(toggled(&h, "hidden"), Some(egui::accesskit::Toggled::Mixed));
+    assert_eq!(toggled(&h, "Hidden"), Some(egui::accesskit::Toggled::Mixed));
     h.get_by_label("(not set)");
     // every optional boolean of the registry declares its default or none on purpose
     let declared = registry::COMMANDS
@@ -510,7 +510,8 @@ fn the_browser_shows_its_own_chord_for_new() {
             crate::i18n::Lang::En,
             &Ok(()),
             true,
-            egui::os::OperatingSystem::Windows
+            egui::os::OperatingSystem::Windows,
+            false
         )
         .contains("(Alt+N)")
     );
@@ -519,7 +520,8 @@ fn the_browser_shows_its_own_chord_for_new() {
             crate::i18n::Lang::En,
             &Ok(()),
             false,
-            egui::os::OperatingSystem::Windows
+            egui::os::OperatingSystem::Windows,
+            false
         )
         .contains("(Ctrl+N)")
     );

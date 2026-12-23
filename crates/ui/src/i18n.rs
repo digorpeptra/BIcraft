@@ -19,8 +19,8 @@ use crate::plural_rules;
 /// labels a long language clips and which texts are in no catalogue (BCP 47's private `qps`).
 pub const PSEUDO: &str = "qps-ploc";
 
-/// Languages written from right to left, whose words the window does not reorder yet (gap G254):
-/// their files can be filled, and are offered once it does.
+/// Languages written from right to left: their files can be filled, and are offered once the window
+/// is laid out from right to left too (docs/gaps.md G257).
 const RIGHT_TO_LEFT: [&str; 4] = ["ar", "fa", "he", "ur"];
 
 /// Languages whose letters come from a font of the system or of the server ([`crate::faces`]).
@@ -43,16 +43,32 @@ struct File {
     name: &'static str,
     /// A native speaker has read it.
     reviewed: bool,
-    /// English, context, plural form and text, between U+001F; U+001E after each.
-    phrases: &'static str,
+    /// It has phrases.
+    translated: bool,
+    /// The name of its phrases as a part the browser app loads ([`crate::parts`]).
+    part: &'static str,
+    /// English, context, plural form and text, between U+001F; U+001E after each. `None`: not
+    /// loaded yet (the browser).
+    phrases: fn() -> Option<&'static [u8]>,
 }
 
 include!(concat!(env!("OUT_DIR"), "/languages.rs"));
 
 type Phrases = HashMap<(&'static str, &'static str, &'static str), &'static str>;
 
-/// The phrases of each file, read when the language is first used.
-static READ: [OnceLock<Phrases>; FILES.len()] = [const { OnceLock::new() }; FILES.len()];
+/// The text of each file and its phrases, read when the language is first used.
+static READ: [OnceLock<(&'static str, Phrases)>; FILES.len()] = [const { OnceLock::new() }; FILES.len()];
+
+/// [`READ`] of file `i`; `None` until its phrases are here.
+fn words(i: u8) -> Option<&'static (&'static str, Phrases)> {
+    let i = usize::from(i);
+    let kept = READ.get(i)?;
+    if let Some(w) = kept.get() {
+        return Some(w);
+    }
+    let text = std::str::from_utf8((FILES.get(i)?.phrases)()?).unwrap_or_default();
+    Some(kept.get_or_init(|| (text, read(text))))
+}
 
 fn read(text: &'static str) -> Phrases {
     text.split('\u{1e}')
@@ -70,7 +86,7 @@ impl Lang {
         let files = FILES
             .iter()
             .enumerate()
-            .filter(|(_, f)| !f.phrases.is_empty() && !RIGHT_TO_LEFT.contains(&primary(f.tag)))
+            .filter(|(_, f)| f.translated && !RIGHT_TO_LEFT.contains(&primary(f.tag)))
             .filter_map(|(i, _)| u8::try_from(i).ok().map(Lang::File));
         [Lang::En, Lang::Fr].into_iter().chain(files).collect()
     }
@@ -113,9 +129,17 @@ impl Lang {
         Lang::File(u8::try_from(i).unwrap())
     }
 
-    /// Every text of its file.
+    /// Every text of its file (none before it is loaded).
     pub(crate) fn letters(self) -> &'static str {
-        self.file().map_or("", |f| f.phrases)
+        match self {
+            Lang::File(i) => words(i).map_or("", |w| w.0),
+            _ => "",
+        }
+    }
+
+    /// The part that holds its phrases ([`crate::parts`]).
+    pub(crate) fn part(self) -> Option<&'static str> {
+        self.file().map(|f| f.part)
     }
 
     /// Its BCP 47 tag.
@@ -145,10 +169,7 @@ impl Lang {
 
     fn lookup(self, en: &str, fr: &str, form: &str) -> Option<&'static str> {
         let Lang::File(i) = self else { return None };
-        let i = usize::from(i);
-        let map = READ
-            .get(i)?
-            .get_or_init(|| FILES.get(i).map(|f| read(f.phrases)).unwrap_or_default());
+        let map = &words(i)?.1;
         // an English phrase with two meanings is told apart by its context
         map.get(&(en, "", form))
             .or_else(|| map.get(&(en, meaning(fr).1, form)))

@@ -449,8 +449,7 @@ fn the_arrange_menus_align_order_and_group() {
             .count()
     };
     assert_eq!(groups(), 1);
-    h.get_by_label("Ungroup").click();
-    steps(&mut h, 4);
+    super::ribbon_tests::pick(&mut h, "Ungroup");
     assert_eq!(
         h.state().loaded.as_ref().unwrap().snap["report"]["pages"][0]["visuals"]
             .as_array()
@@ -531,19 +530,19 @@ fn the_visual_menu_copies_pastes_and_duplicates() {
     let (_, rc) = find(h.state(), "card");
     right_rep(&mut h, rc.center());
     for label in ["Copy", "Paste", "Duplicate", "Delete visual"] {
-        assert!(h.query_by_label(label).is_some(), "{label}");
+        assert!(h.query_all_by_label(label).count() > 0, "{label}");
     }
     h.get_by_label("Duplicate").click();
     steps(&mut h, 4);
     assert_eq!(visuals(h.state(), 0).len(), 4);
     right_rep(&mut h, rc.center());
-    h.get_by_label("Copy").click();
+    h.get_all_by_label("Copy").last().unwrap().click();
     steps(&mut h, 4);
     assert!(h.state().canvas.clip.is_some());
     // the empty page's menu: Paste (the shell reads no clipboard here: the in-app one)
     right_rep(&mut h, pos2(1200.0, 700.0));
-    assert!(h.query_by_label("Copy").is_none());
-    h.get_by_label("Paste").click();
+    assert!(h.query_by_label("Duplicate").is_none());
+    h.get_all_by_label("Paste").last().unwrap().click();
     steps(&mut h, 4);
     assert_eq!(visuals(h.state(), 0).len(), 5);
 }
@@ -781,7 +780,8 @@ fn ctrl_x_cuts_the_selection() {
     assert_eq!(count(&h, "visual.cut"), 2);
     undo(&mut h);
     right_rep(&mut h, rc.center());
-    h.get_by_label("Cut").click();
+    // (the ribbon has it too)
+    h.get_all_by_label("Cut").last().unwrap().click();
     steps(&mut h, 4);
     assert_eq!(count(&h, "visual.cut"), 3);
     assert_eq!(visuals(h.state(), 0).len(), 2);
@@ -797,7 +797,7 @@ fn the_menu_paste_goes_to_the_pointer() {
     h.event(Event::Copy);
     steps(&mut h, 4);
     right_rep(&mut h, pos2(900.0, 500.0));
-    h.get_by_label("Paste").click();
+    h.get_all_by_label("Paste").last().unwrap().click();
     steps(&mut h, 4);
     let last = h.state().sent.last().unwrap().clone();
     assert_eq!(last.id, "visual.paste");

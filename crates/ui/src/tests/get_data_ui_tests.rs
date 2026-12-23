@@ -80,7 +80,24 @@ pub(super) fn click(h: &mut Harness<'_, App>, label: &str) {
         h.get_by_label(label).scroll_to_me();
         steps(h, 3);
     }
-    h.get_by_label(label).click();
+    // Data source settings is in Transform data's menu
+    if ["Data source settings", "Paramètres de source de données"].contains(&label) {
+        super::ribbon_tests::pick(h, label);
+        return;
+    }
+    // the ribbon's Get data and Enter data come first: an empty page offers them too
+    if [
+        "Get data",
+        "Obtenir des données",
+        "Enter data",
+        "Entrer des données",
+    ]
+    .contains(&label)
+    {
+        h.get_all_by_label(label).next().unwrap().click();
+    } else {
+        h.get_by_label(label).click();
+    }
     steps(h, 3);
 }
 

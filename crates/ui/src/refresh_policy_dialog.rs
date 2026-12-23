@@ -357,15 +357,20 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
     .show(ctx, |ui| {
         ui.set_width(600.0);
-        body(
-            ui,
-            &mut d,
-            blocked.as_deref(),
-            &date_columns,
-            l,
-            &mut apply,
-            &mut close,
-        );
+        widgets::dialog_body(ui, "bicraft-incremental-refresh-body", |ui| {
+            body(ui, &mut d, blocked.as_deref(), &date_columns, l)
+        });
+        let primary = widgets::Primary {
+            label: l.t("Apply", "Appliquer"),
+            enabled: apply_call(&d).is_some(),
+            why: l.t(
+                "Nothing to apply, or a period is not a whole number of at least 1",
+                "Rien à appliquer, ou une période n'est pas un nombre entier d'au moins 1",
+            ),
+        };
+        let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+        apply = footer.ok();
+        close |= footer.cancel.clicked();
     });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -410,15 +415,7 @@ fn number(ui: &mut Ui, text: &mut String, label: &str, enabled: bool) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn body(
-    ui: &mut Ui,
-    d: &mut Dialog,
-    blocked: Option<&str>,
-    date_columns: &[String],
-    l: Lang,
-    apply: &mut bool,
-    close: &mut bool,
-) {
+fn body(ui: &mut Ui, d: &mut Dialog, blocked: Option<&str>, date_columns: &[String], l: Lang) {
     let t = Tokens::get(ui.ctx());
     ui.label(
         RichText::new(l.t(
@@ -606,26 +603,4 @@ fn body(
             .color(t.text_dim),
         );
     }
-    ui.add_space(10.0);
-    let ready = apply_call(d).is_some();
-    let w = ui.available_width();
-    ui.allocate_ui_with_layout(
-        egui::vec2(w, 28.0),
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            let reason = l.t(
-                "Nothing to apply, or a period is not a whole number of at least 1",
-                "Rien à appliquer, ou une période n'est pas un nombre entier d'au moins 1",
-            );
-            if widgets::primary(ui, l.t("Apply", "Appliquer"), ready, reason).clicked() {
-                *apply = true;
-            }
-            if ui
-                .add(egui::Button::new(l.t("Cancel", "Annuler")).min_size(egui::vec2(72.0, 24.0)))
-                .clicked()
-            {
-                *close = true;
-            }
-        },
-    );
 }

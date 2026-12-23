@@ -25,16 +25,24 @@ bicraft-daxlang.workspace = true
 bicraft-locale.workspace = true
 # Insert › Icons (icon_gallery.rs): the vendored Lucide icon set the engine's icon.add inserts.
 bicraft-lucide.workspace = true
+bicraft-parts.workspace = true
 # File › New's report templates (template_gallery.rs): their names, descriptions and first-page
 # thumbnails, shown before any file is open; the engine's template.new replays the same batches.
 bicraft-templates.workspace = true
 serde_json.workspace = true
-# The UI toolkit, the version DeckCraft uses (MIT OR Apache-2.0); `default_fonts` brings the
-# fallback faces (Hack, Ubuntu Light; crates/ui/src/fonts.rs), `monochrome_emoji_fonts` Noto Emoji and
-# the emoji icon font, which egui 0.37 no longer embeds by default.
-egui = { version = "0.38", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
+# The UI toolkit, the version DeckCraft uses (MIT OR Apache-2.0).
+egui = { version = "0.38", default-features = false }
 # Screenshots of the control channel encoded as PNG (the encoder bicraft-render already uses; BSD-3-Clause).
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
+
+# The fallback faces (crates/ui/src/fonts.rs): `default_fonts` brings Hack and Ubuntu Light,
+# `monochrome_emoji_fonts` Noto Emoji and the emoji icon font.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+egui = { version = "0.38", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
+
+# The browser app holds Hack alone and gets the glyphs of the others from its server.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+epaint_default_fonts = "0.38"
 
 [build-dependencies]
 # The interface's catalogue files (`lang/*.json`), compiled in by build.rs.

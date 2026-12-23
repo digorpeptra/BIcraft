@@ -404,7 +404,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(760.0);
-            body(ui, &mut g, l, &t, &mut acts, &mut close);
+            widgets::dialog_body(ui, "bicraft-enter-data-body", |ui| {
+                body(ui, &mut g, l, &t, &mut acts)
+            });
+            footer(ui, &g, l, &t, &mut acts, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -440,7 +443,41 @@ fn labelled(r: egui::Response, ty: egui::Role, label: &str) -> egui::Response {
     r
 }
 
-fn body(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, acts: &mut Vec<Act>, close: &mut bool) {
+/// Why the last load failed, the size of the table typed, then Load (OK) and Cancel.
+fn footer(ui: &mut Ui, g: &Grid, l: Lang, t: &Tokens, acts: &mut Vec<Act>, close: &mut bool) {
+    if let Some(p) = &g.problem {
+        ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
+    }
+    let primary = widgets::Primary {
+        label: if g.edit.is_some() {
+            l.t("OK", "OK")
+        } else {
+            l.t("Load", "Charger")
+        },
+        enabled: !g.busy,
+        why: l.t("Loading…", "Chargement…"),
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |ui| {
+        if g.busy {
+            ui.spinner();
+        }
+        let n = g.rows.iter().filter(|r| r.iter().any(|c| !c.is_empty())).count();
+        ui.label(
+            RichText::new(format!(
+                "{} · {}",
+                crate::answer::rows_text(n, l),
+                crate::answer::columns_text(g.columns.len(), l)
+            ))
+            .color(t.text_dim),
+        );
+    });
+    if footer.ok() {
+        acts.push(Act::Load);
+    }
+    *close |= footer.cancel.clicked();
+}
+
+fn body(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     let editing = !g.busy;
     ui.horizontal(|ui| {
         let r = ui.add_sized([90.0, 20.0], egui::Label::new(l.t("Name", "Nom")));
@@ -511,35 +548,6 @@ fn body(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, acts: &mut Vec<Act>, clo
                 .max_height(340.0)
                 .show(ui, |ui| grid(ui, g, l, t, editing, acts));
         });
-    if let Some(p) = &g.problem {
-        ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
-    }
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if g.busy {
-            ui.spinner();
-        }
-        let label = if g.edit.is_some() {
-            l.t("OK", "OK")
-        } else {
-            l.t("Load", "Charger")
-        };
-        if widgets::primary(ui, label, editing, "").clicked() && editing {
-            acts.push(Act::Load);
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
-        let n = g.rows.iter().filter(|r| r.iter().any(|c| !c.is_empty())).count();
-        ui.label(
-            RichText::new(format!(
-                "{} · {}",
-                crate::answer::rows_text(n, l),
-                crate::answer::columns_text(g.columns.len(), l)
-            ))
-            .color(t.text_dim),
-        );
-    });
 }
 
 fn grid(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, editing: bool, acts: &mut Vec<Act>) {

@@ -14,7 +14,7 @@ use super::backstage_tests::{engine_shell, steps};
 use super::report_settings_ui_tests::{ok, open_page};
 use super::{MemStore, fixed, harness};
 use crate::App;
-use crate::i18n::{Lang, PSEUDO};
+use crate::i18n::Lang;
 use crate::shell::{Caps, Shell};
 
 fn kept(shell: Shell, v: Value) -> (Shell, MemStore) {
@@ -29,7 +29,7 @@ fn kept(shell: Shell, v: Value) -> (Shell, MemStore) {
 
 /// [`super::harness`] where a character without a font is a box, as in the app: the list of
 /// languages names each in its own letters.
-fn boxes_allowed(app: App, (w, h): (f32, f32)) -> Harness<'static, App> {
+pub(super) fn boxes_allowed(app: App, (w, h): (f32, f32)) -> Harness<'static, App> {
     Harness::builder()
         .with_size(egui::vec2(w, h))
         .allow_missing_glyphs()
@@ -102,21 +102,32 @@ fn options_change_the_language_at_ok_and_the_open_session_follows() {
     assert_eq!(h.state().doc_tabs().0.len(), 1);
 }
 
+/// A language not reviewed has a link to its file beside the choice in Options, and the start
+/// screen carries no note about it.
 #[test]
-fn a_language_not_reviewed_says_so_with_a_link_to_its_file() {
-    let shell = || fixed(Caps::DESKTOP, None);
-    let mut h = harness(App::new(PSEUDO, shell()), (1280.0, 900.0));
-    steps(&mut h, 4);
-    let said = "Automatic translation, to be reviewed by a native speaker.";
-    h.get_by_label(said);
-    h.get_by_label(Lang::Pseudo.t(said, ""));
-    h.get_by_label(Lang::Pseudo.t("Improve this translation", ""));
-    let mut h = harness(App::new("fr", shell()), (1280.0, 900.0));
-    steps(&mut h, 4);
-    h.get_by_label_contains("Traduction automatique");
-    let mut h = harness(App::new("en", shell()), (1280.0, 900.0));
-    steps(&mut h, 4);
-    assert!(h.query_by_label(said).is_none());
+fn a_language_not_reviewed_links_to_its_file_in_options_only() {
+    for (lang, link) in [("fr", Some("Améliorer cette traduction")), ("en", None)] {
+        let mut h = harness(App::new(lang, fixed(Caps::DESKTOP, None)), (1280.0, 900.0));
+        steps(&mut h, 4);
+        for note in [
+            "Traduction automatique",
+            "Automatic translation",
+            "Améliorer cette",
+            "Improve this",
+        ] {
+            assert!(
+                h.query_by_label_contains(note).is_none(),
+                "{lang}: {note} on the start screen"
+            );
+        }
+        let page = crate::options_dialog::Page::GlobalRegional;
+        crate::options_dialog::open(h.state_mut(), page);
+        steps(&mut h, 4);
+        match link {
+            Some(link) => assert!(h.query_by_label(link).is_some(), "{lang}"),
+            None => assert!(h.query_by_label_contains("Improve this").is_none(), "{lang}"),
+        }
+    }
 }
 
 /// A language whose letters no font has: English, which can be read, and the setting stays.

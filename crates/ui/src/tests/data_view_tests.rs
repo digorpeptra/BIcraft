@@ -1041,7 +1041,7 @@ fn a_headers_right_click_menu_sorts_copies_and_runs_the_column_commands() {
     h.get_by_label(remove).click();
     steps(&mut h, 4);
     // its form, filled with the column right-clicked, confirms it (as the Model view's menu)
-    h.get_by_label("Run").click();
+    h.get_by_label(super::form_verb(&h)).click();
     steps(&mut h, 4);
     let p = last_params(&h, "column.remove");
     assert_eq!(

@@ -150,6 +150,21 @@ impl Read<'_> {
         }
     }
 
+    /// [`Read::block`] of the rows `start + r` for each `r` of `rows` (ascending, below `len`).
+    #[inline]
+    fn gather(&self, start: usize, len: usize, rows: &[u32], out: &mut Vec<u32>) {
+        match self {
+            Read::Codes(c) => {
+                out.clear();
+                out.extend(
+                    rows.iter()
+                        .map(|r| c.get(start.saturating_add(*r as usize)).copied().unwrap_or(0)),
+                );
+            }
+            Read::Ids(p) => p.gather_ids(start, len, rows, out),
+        }
+    }
+
     #[inline]
     fn get(&self, row: usize) -> u32 {
         match self {
@@ -169,11 +184,52 @@ struct PlanPred<'a> {
     col: Read<'a>,
     /// Allowed codes, or ids of a compressed column.
     table: std::borrow::Cow<'a, [bool]>,
+    /// The first and the last allowed code or id when every one between them is allowed: a
+    /// comparison per row, no lookup.
+    range: Option<(u32, u32)>,
     /// Segments of a compressed column where no row can be allowed: their statistics' id range
     /// holds no allowed id.
     dead: Vec<bool>,
     /// Per segment that is not dead, its zones ([`Packed::zones`]) where no row can be allowed.
     dead_zones: Vec<Vec<bool>>,
+    /// The grouping drops its rows itself ([`Plan::fold_pred`]): only what needs no unpacking is
+    /// judged here (dead segments and zones, runs).
+    folded: bool,
+}
+
+/// The first and the last allowed index when every index between them is allowed (`None`: gaps, or
+/// nothing allowed).
+fn allowed_range(t: &[bool]) -> Option<(u32, u32)> {
+    let lo = t.iter().position(|x| *x)?;
+    let hi = t.iter().rposition(|x| *x)?;
+    t.get(lo..=hi)?.iter().all(|x| *x).then_some(())?;
+    Some((u32::try_from(lo).ok()?, u32::try_from(hi).ok()?))
+}
+
+/// A block where a filter leaves at most one row in this many is read at those rows alone from
+/// then on, instead of being unpacked whole.
+const FEW: usize = 4;
+
+/// The rows `ok` keeps, listed in `rows`, when they are few ([`FEW`]).
+fn few_rows(ok: &[bool], rows: &mut Vec<u32>) -> bool {
+    let kept: usize = ok.iter().map(|x| usize::from(*x)).sum();
+    if kept.saturating_mul(FEW) > ok.len() {
+        return false;
+    }
+    rows.clear();
+    // eight rows at a time: most hold none
+    let (eights, rest) = ok.as_chunks::<8>();
+    let mut at = 0u32;
+    for e in eights {
+        let mut bits = u64::from_le_bytes(e.map(u8::from));
+        while bits != 0 {
+            rows.push(at + bits.trailing_zeros() / 8);
+            bits &= bits - 1;
+        }
+        at += 8;
+    }
+    rows.extend((at..).zip(rest).filter(|(_, x)| **x).map(|(i, _)| i));
+    true
 }
 
 /// Whether a table of allowed ids holds one in a range of ids, in constant time whatever the
@@ -239,8 +295,10 @@ impl<'a> Plan<'a> {
                 Col::Plain(c) => PlanPred {
                     col: Read::Codes(c),
                     table: Cow::Borrowed(p.allowed),
+                    range: allowed_range(p.allowed),
                     dead: Vec::new(),
                     dead_zones: Vec::new(),
+                    folded: false,
                 },
                 Col::Packed(pk) => {
                     let t: Vec<bool> = pk
@@ -266,9 +324,11 @@ impl<'a> Plan<'a> {
                         .collect();
                     PlanPred {
                         col: Read::Ids(pk),
+                        range: allowed_range(&t),
                         table: Cow::Owned(t),
                         dead,
                         dead_zones,
+                        folded: false,
                     }
                 }
             })
@@ -285,7 +345,7 @@ impl<'a> Plan<'a> {
             .collect();
         preds.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let preds: Vec<PlanPred<'a>> = preds.into_iter().map(|(_, _, p)| p).collect();
-        let keys = key
+        let parts = key
             .parts
             .iter()
             .map(|(p, stride)| {
@@ -314,7 +374,24 @@ impl<'a> Plan<'a> {
                     }
                 }
             })
-            .collect();
+            .collect::<Vec<PlanKey<'a>>>();
+        // parts read from one compressed column (a year and a date from a fact's date) are one
+        // lookup: their numbers added in one table
+        let mut keys: Vec<PlanKey<'a>> = Vec::with_capacity(parts.len());
+        for (col, table, last) in parts {
+            let same = keys
+                .iter_mut()
+                .find(|(c, _, _)| matches!((c, &col), (Read::Ids(a), Read::Ids(b)) if std::ptr::eq(*a, *b)));
+            match same {
+                Some((_, sum, l)) => {
+                    for (x, y) in sum.iter_mut().zip(&table) {
+                        *x = x.wrapping_add(*y);
+                    }
+                    *l = l.wrapping_add(last);
+                }
+                None => keys.push((col, table, last)),
+            }
+        }
         Plan {
             none: sel.none,
             preds,
@@ -327,8 +404,35 @@ impl<'a> Plan<'a> {
         !self.preds.is_empty() || !self.masks.is_empty()
     }
 
+    /// A predicate on the only grouping column (a year on an axis of months, both read from the
+    /// fact's date): its dropped ids are sent to group `dropped` in the grouping's own table, so
+    /// that the column is unpacked and looked up once a row, not twice. The caller must have a
+    /// slot `dropped` that it never reads.
+    fn fold_pred(&mut self, dropped: u32) {
+        let [(Read::Ids(key), table, last)] = self.keys.as_mut_slice() else {
+            return;
+        };
+        for p in &mut self.preds {
+            if let Read::Ids(c) = p.col
+                && std::ptr::eq(c, *key)
+                // (few rows left: better listed by the predicate, then read alone)
+                && p.table.iter().filter(|x| **x).count().saturating_mul(2 * FEW) >= p.table.len()
+            {
+                for (g, keep) in table.iter_mut().zip(p.table.iter()) {
+                    if !*keep {
+                        *g = dropped;
+                    }
+                }
+                // (an id past the table is not allowed)
+                *last = dropped;
+                p.folded = true;
+            }
+        }
+    }
+
     /// Marks in `ok` the selected rows of `start..start + ok.len()`; `true`: every row is (no
-    /// predicate or mask removed one: the block lies in runs of allowed ids).
+    /// predicate or mask removed one: the block lies in runs of allowed ids, or the grouping drops
+    /// the others, [`Plan::fold_pred`]).
     fn block(&self, start: usize, ok: &mut [bool], bufs: &mut Vec<Vec<u32>>) -> bool {
         ok.fill(!self.none);
         if self.none {
@@ -337,9 +441,14 @@ impl<'a> Plan<'a> {
         let mut all = true;
         let len = ok.len();
         let end = start.saturating_add(len);
-        if bufs.len() < self.preds.len() {
-            bufs.resize_with(self.preds.len(), Vec::new);
+        // (one buffer more than the predicates: the rows left, when they are few)
+        if bufs.len() <= self.preds.len() {
+            bufs.resize_with(self.preds.len().saturating_add(1), Vec::new);
         }
+        let Some((left, bufs)) = bufs.split_last_mut() else {
+            return false;
+        };
+        let mut few = false;
         // first what costs no unpacking, for every predicate: a dead segment or zone, a run of
         // one id (`runs`: the predicates whose block is one run of an allowed id)
         let mut runs = 0u64;
@@ -377,6 +486,10 @@ impl<'a> Plan<'a> {
         let last = self.preds.len().saturating_sub(1);
         for (i, (p, buf)) in self.preds.iter().zip(bufs.iter_mut()).enumerate() {
             let (col, table) = (&p.col, &p.table);
+            // its rows are dropped by the grouping
+            if p.folded {
+                continue;
+            }
             // the whole block in one run of an allowed id (seen above)
             if i < 64 {
                 if runs & (1 << i) != 0 {
@@ -388,14 +501,36 @@ impl<'a> Plan<'a> {
                 continue;
             }
             all = false;
+            if few {
+                col.gather(start, len, left, buf);
+                for (r, c) in left.iter().zip(buf.iter()) {
+                    if !table.get(*c as usize).copied().unwrap_or(false)
+                        && let Some(o) = ok.get_mut(*r as usize)
+                    {
+                        *o = false;
+                    }
+                }
+                continue;
+            }
             let cs = col.block(start, len, buf);
-            for (o, c) in ok.iter_mut().zip(cs) {
-                *o &= table.get(*c as usize).copied().unwrap_or(false);
+            match p.range {
+                Some((lo, hi)) => {
+                    let span = hi.wrapping_sub(lo);
+                    for (o, c) in ok.iter_mut().zip(cs) {
+                        *o &= c.wrapping_sub(lo) <= span;
+                    }
+                }
+                None => {
+                    for (o, c) in ok.iter_mut().zip(cs) {
+                        *o &= table.get(*c as usize).copied().unwrap_or(false);
+                    }
+                }
             }
             // no row left: the other predicates and masks are not read
             if (i < last || !self.masks.is_empty()) && !ok.iter().any(|x| *x) {
                 return false;
             }
+            few = i < last && few_rows(ok, left);
         }
         for m in &self.masks {
             all = false;
@@ -457,6 +592,19 @@ impl<'a> Plan<'a> {
         !varying
     }
 
+    /// The groups of the rows `start + r` for each `r` of `rows` (ascending, below `len`) into
+    /// `out`.
+    fn groups_at(&self, start: usize, len: usize, rows: &[u32], buf: &mut Vec<u32>, out: &mut Vec<u32>) {
+        out.clear();
+        out.resize(rows.len(), 0);
+        for (col, table, last) in &self.keys {
+            col.gather(start, len, rows, buf);
+            for (g, c) in out.iter_mut().zip(buf.iter()) {
+                *g = g.wrapping_add(table.get(*c as usize).copied().unwrap_or(*last));
+            }
+        }
+    }
+
     /// For a grouping by one compressed column whose block lies in runs of one id: the runs and
     /// their groups in `out` ((offset, rows, group)); `false` otherwise.
     fn group_runs(&self, start: usize, len: usize, out: &mut Vec<(u32, u32, u32)>) -> bool {
@@ -493,6 +641,8 @@ struct Scratch {
     groups: Vec<u32>,
     /// Runs of one group: (offset in the block, rows, group).
     runs: Vec<(u32, u32, u32)>,
+    /// The rows of the block a filter leaves, when they are few.
+    rows: Vec<u32>,
     /// Per column of [`sum_by_id_multi`]: its id when the block lies in one run of it, and
     /// whether its ids there hold no blank.
     cols: Vec<(Option<u32>, bool)>,
@@ -1311,7 +1461,7 @@ fn bump<T: Num>(s: &mut [T], at: usize, v: T) {
 /// The interleaved kernel: `sums[group of row i] += value(ids[i])`, row `i` on lane `i % 4`; with
 /// `ROWS`, also `rows[group] += 1` in the same loop (a block's rows are counted once, shared by
 /// every column).
-#[inline]
+#[inline(never)]
 fn lanes_sum<T: Num, const ROWS: bool>(
     gs: &[u32],
     ids: &[u32],
@@ -1368,7 +1518,7 @@ fn lanes_sum<T: Num, const ROWS: bool>(
 
 /// The interleaved kernel for ids that may be blanks: `value` gives the value (0 for a blank)
 /// and whether there is one; a blank row adds one to `blanks`.
-#[inline]
+#[inline(never)]
 fn lanes_sum_blanks<T: Num>(
     gs: &[u32],
     ids: &[u32],
@@ -1403,7 +1553,7 @@ fn lanes_sum_blanks<T: Num>(
 }
 
 /// The interleaved kernel adding the same value on every row.
-#[inline]
+#[inline(never)]
 fn lanes_const<T: Num>(gs: &[u32], l: &Lanes, out: &mut [T], v: T, grp: impl Fn(u32) -> usize + Copy) {
     let (gc, gr) = gs.as_chunks::<4>();
     let [o0, o1, o2, o3] = l.off;
@@ -1421,7 +1571,7 @@ fn lanes_const<T: Num>(gs: &[u32], l: &Lanes, out: &mut [T], v: T, grp: impl Fn(
 
 /// [`lanes_const`] that also counts the rows per slot in the same loop (a column in one run that
 /// counts the block's rows for every column: one pass instead of two).
-#[inline]
+#[inline(never)]
 fn lanes_const_rows<T: Num>(
     gs: &[u32],
     l: &Lanes,
@@ -1464,6 +1614,9 @@ fn lanes_const_rows<T: Num>(
 /// interleaved kernel.
 struct KernelBlock<'b> {
     at: usize,
+    len: usize,
+    /// The rows of `gs`, when they are not the whole block.
+    rows: Option<&'b [u32]>,
     /// Per row, its group, or (with `map`) the data id of the only grouping column.
     gs: &'b [u32],
     /// The only grouping column's id → group table and the group of ids past it: the groups
@@ -1528,8 +1681,13 @@ fn kernel_block<T: Num>(
         }
         return false;
     }
-    ids.resize(len, 0);
-    col.fill_ids(b.at, ids);
+    match b.rows {
+        Some(rows) => col.gather_ids(b.at, b.len, rows, ids),
+        None => {
+            ids.resize(len, 0);
+            col.fill_ids(b.at, ids);
+        }
+    }
     if !b.free {
         with_groups!(
             b.map,
@@ -1632,7 +1790,7 @@ fn table_i128<'a>(values: &'a [i64], valid: &'a [bool]) -> impl Fn(u32) -> (i128
     }
 }
 
-/// A block of one group without a filter, or in runs of groups: (first row, rows, grouping,
+/// A block of one group, or in runs of groups: (first row, rows, grouping,
 /// selected rows when not all, slots of a copy).
 struct OtherBlock<'b> {
     at: usize,
@@ -1674,8 +1832,8 @@ fn other_block<T: Num>(
 }
 
 /// Adds `val` of each selected row's id to group `g0`.
-#[inline]
-fn add_ids<T: Copy + std::ops::AddAssign>(
+#[inline(never)]
+fn add_ids<T: Copy + std::ops::AddAssign + Default>(
     ids: &[u32],
     g0: usize,
     ok: Option<&[bool]>,
@@ -1694,16 +1852,36 @@ fn add_ids<T: Copy + std::ops::AddAssign>(
                 *n0 += k;
             }
         }
+        // no branch on the filter: a dropped row adds zero, in registers
         Some(ok) => {
+            let (mut s, mut n) = (T::default(), 0u64);
             for (id, o) in ids.iter().zip(ok) {
-                if *o {
-                    let (v, k) = val(*id);
-                    *s0 += v;
-                    *n0 += k;
-                }
+                let (v, k) = val(*id);
+                s += if *o { v } else { T::default() };
+                n += if *o { k } else { 0 };
             }
+            *s0 += s;
+            *n0 += n;
         }
     }
+}
+
+/// [`other_block`] for the ids of a value-encoded column in one group under a filter: the ids as
+/// 32-bit lanes, a dropped row or a blank masked to zero (no branch, no 64-bit product).
+#[inline(never)]
+fn add_masked(ids: &[u32], ok: &[bool], first: u32) -> (u64, u64) {
+    let (mut sum, mut n) = (0u64, 0u64);
+    // (a count per block in 32 bits: as wide as the ids)
+    for (ids, ok) in ids.chunks(BLOCK).zip(ok.chunks(BLOCK)) {
+        let mut rows = 0u32;
+        for (id, o) in ids.iter().zip(ok) {
+            let keep = u32::from(*o & (*id >= first));
+            sum += u64::from(*id & keep.wrapping_neg());
+            rows += keep;
+        }
+        n += u64::from(rows);
+    }
+    (sum, n)
 }
 
 /// Adds `val` of each selected row's id to the group of its run (`runs`: (offset, rows, group)),
@@ -1794,7 +1972,8 @@ fn add_run<T: Copy + std::ops::AddAssign>(
 /// pass (the selection and the groups computed once per block; a block of a column that lies in
 /// one run of one id is added without reading its rows). `None`: a worker failed.
 ///
-/// A block whose rows have their own groups (or one group with a filter) goes through the
+/// A block of one group is summed in registers, a row a filter dropped adding zero. A block whose
+/// rows have their own groups goes through the
 /// **interleaved kernel**: the rows a filter dropped are sent to a dummy group slot instead of
 /// being branched around (no mispredictions at ~50 % selectivity); each row adds to one of 4
 /// copies of the accumulators (row `i` to copy `i % 4`, with up to 4,096 groups), so rows of one
@@ -1802,14 +1981,21 @@ fn add_run<T: Copy + std::ops::AddAssign>(
 /// in the loop of the first column whose ids there hold no blank (exact segment statistics),
 /// and shared by every column, which then only counts its blanks. Integer sums: the result does
 /// not depend on the order of the adds.
+///
+/// The loops over a block's rows are functions of their own, never inlined: one call per block, and
+/// their code does not depend on the size of this one (inlined here, each path added made the
+/// others up to a tenth slower).
 pub fn sum_by_id_multi(
     sel: &Selection<'_>,
     key: &Key<'_>,
     cols: &[(&Packed, IdValues<'_>)],
     threads: usize,
 ) -> Option<Vec<GroupSums>> {
-    let plan = Plan::new(sel, key);
+    let mut plan = Plan::new(sel, key);
     let groups = key.groups();
+    // the slot of the rows a filter drops, after the groups
+    let dummy = u32::try_from(groups).ok()?;
+    plan.fold_pred(dummy);
     let grouped = !plan.keys.is_empty();
     let filtered = plan.filtered();
     let empty = || -> Vec<GroupSums> {
@@ -1852,7 +2038,6 @@ pub fn sum_by_id_multi(
         })
         .collect();
     let lanes = Lanes::new(groups)?;
-    let dummy = u32::try_from(groups).ok()?;
     // per column, how a block is known to hold no blank: its ids from `first` on and below a
     // limit (a table whose only ids without a value are the blank ids 0, 1 and 2)
     let clean: Vec<Option<(u32, usize)>> = cols
@@ -1911,7 +2096,12 @@ pub fn sum_by_id_multi(
                 let mut in_runs = false;
                 let mut map = None;
                 let block_end = block_at.saturating_add(len);
-                if grouped && plan.group_runs(block_at, len, &mut scr.runs) {
+                // few rows left: their groups and values are read alone
+                let few = part && few_rows(&scr.ok, &mut scr.rows);
+                if few {
+                    many = true;
+                    plan.groups_at(block_at, len, &scr.rows, ids, &mut scr.groups);
+                } else if grouped && plan.group_runs(block_at, len, &mut scr.runs) {
                     many = false;
                     in_runs = true;
                     if let [(_, _, g)] = scr.runs.as_slice() {
@@ -1930,13 +2120,9 @@ pub fn sum_by_id_multi(
                     many = false;
                     g0 = scr.groups.first().copied().unwrap_or(0) as usize;
                 }
-                let ok = part.then_some(scr.ok.as_slice());
-                if many || (ok.is_some() && !in_runs) {
+                let ok = (part && !few).then_some(scr.ok.as_slice());
+                if many {
                     // the interleaved kernel: a group per row, the dropped rows to the dummy slot
-                    if !many {
-                        scr.groups.clear();
-                        scr.groups.resize(len, u32::try_from(g0).unwrap_or(dummy));
-                    }
                     if let Some(ok) = ok {
                         for (g, o) in scr.groups.iter_mut().zip(ok) {
                             *g = if *o { *g } else { dummy };
@@ -1960,7 +2146,7 @@ pub fn sum_by_id_multi(
                     // rows per group, from the counts, when that costs fewer steps
                     let runs = scr.cols.iter().filter(|(r, f)| r.is_some() && *f).count();
                     let counter = scr.cols.iter().any(|(r, f)| r.is_none() && *f);
-                    let defer = defer_runs(lanes.len(), len, runs, counter);
+                    let defer = defer_runs(lanes.len(), gs.len(), runs, counter);
                     if defer {
                         snap.clear();
                         snap.extend_from_slice(rows);
@@ -1971,6 +2157,8 @@ pub fn sum_by_id_multi(
                     {
                         let b = KernelBlock {
                             at: block_at,
+                            len,
+                            rows: few.then_some(scr.rows.as_slice()),
                             gs,
                             map,
                             lanes: &lanes,
@@ -2046,6 +2234,16 @@ pub fn sum_by_id_multi(
                 for ((col, vals), state) in cols.iter().zip(acc.iter_mut()) {
                     match (vals, state) {
                         (IdValues::Affine { first }, Part::Ids(a)) => {
+                            if let (Grouping::One(g), Some(ok)) = (b.grouping, b.ok)
+                                && col.run_through(block_at, block_end).is_none()
+                            {
+                                ids.resize(len, 0);
+                                col.fill_ids(block_at, ids);
+                                let (s, n) = add_masked(ids, ok, *first);
+                                bump(&mut a.sums, PAD.saturating_add(g), s);
+                                bump(&mut a.direct, PAD.saturating_add(g), n);
+                                continue;
+                            }
                             other_block(a, col, &b, ids, affine_u64(*first))
                         }
                         (IdValues::Affine { first }, Part::Wide(a)) => {

@@ -117,18 +117,17 @@ fn names(h: &Harness<'_, App>) -> Vec<String> {
 }
 
 #[test]
-fn the_status_bar_and_the_ribbon_open_the_view_with_a_first_tab() {
+fn the_view_opens_with_a_first_tab_and_keeps_it() {
     let mut h = view("en-US");
     assert_eq!(names(&h), ["Query 1"]);
     h.get_by_label("Query 1");
     h.get_by_label("DAX query");
     h.get_by_label("Run");
-    // back to the Model view, then Analyze › Run DAX query opens it again
+    // back to the Model view, then the palette's Run DAX query opens it again
     h.state_mut().show_tab(View::Model);
     steps(&mut h, 2);
-    h.state_mut().ribbon_tab = crate::registry::Tab::Analyze;
-    steps(&mut h, 3);
-    click(&mut h, "Run DAX query");
+    crate::ribbon::invoke(h.state_mut(), "dax.evaluate", serde_json::json!({}));
+    steps(&mut h, 4);
     assert_eq!(h.state().tab, View::Query);
     assert_eq!(names(&h), ["Query 1"], "the same tab, kept");
 }

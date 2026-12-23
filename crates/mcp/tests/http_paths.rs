@@ -136,7 +136,7 @@ fn no_command_answer_carries_a_server_path() {
     }
     // the viewer's snapshot, a file listing and a refused file route
     let _ = call(a, "open_file", json!({"path": "model.bim"}));
-    let (status, page) = get(a, "/w/a/view/");
+    let (status, page) = get(a, "/w/a/view/?ui=html");
     assert_eq!(status, 200);
     let needle = r#"name="bicraft-view-id" content=""#;
     let at = page.find(needle).unwrap() + needle.len();

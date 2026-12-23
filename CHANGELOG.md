@@ -10,6 +10,82 @@ files.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
+### Added
+
+- Hebrew and Arabic are drawn in the order they are read: on the pages, in images and PDFs, and in
+  the app's labels, buttons, lists and menus. Text boxes still misplace the caret in such text
+  (G254).
+- Remove unused lists what it would remove, with a box for each object, before removing anything.
+- In the browser, the title row downloads the saved file from a server, or opens it in Power BI Desktop
+  from `bicraft-cli view`; both say when it lacks unsaved changes.
+- What an agent or another editor changes is outlined for a moment on the page and in the Model view,
+  and the status bar gives the time of the last command.
+- `bicraft-cli view --read-only` can follow the active page or turn the pages on its own.
+
+### Changed
+
+- The start screen shows only what starts work: the notes on translations and the portable folder
+  moved to Options.
+- `bicraft-cli view`, `mcp --view` and `serve` open the app in the browser. `--ui html` keeps the older
+  HTML page for this version; it goes in the next. A browser without WebAssembly, WebGL 2 or WebGPU
+  gets a link to that page.
+- In a window under 860 points wide, the panes open over the page, one at a time.
+- A window that lost its server counts down to the next try, and a server with a newer format is said.
+- The Problems pane replaces the Validation view: every check, in every view.
+- Forms have named fields, say what they do, and end with their verb (Add, Save) instead of Run;
+  answers read as lists and text, with the raw JSON under Details.
+- An empty model offers Get data and Enter data, an empty page says how to add a visual, and Options
+  opens without a file.
+- The Filters pane starts closed in a window narrower than 1280.
+- A file opens sooner. From the double click to the first page with its data on a Windows laptop
+  (medians of 5 starts), a report of 10 million rows takes 0.63 s instead of 2.52, one of a million rows
+  0.60 instead of 1.32, a small one 0.49 instead of 0.71. The file is read while the window is made,
+  and the page shown is computed before the others and the checks. The status bar says which table is
+  loading (G270, G271).
+- Files load faster. On four threads, 10 million rows of 6 columns load from CSV in 0.5 s instead of
+  3.6 to 4 s, with a third of the memory, and from Parquet in 0.23 s instead of 0.7 to 0.9 s;
+  importing that CSV into a `.pbix` takes 6.0 to 6.5 s instead of 15 to 16 s (G261, G262).
+- Queries answer faster. On four threads over 10 million rows, a running total by month takes 19 ms
+  instead of 55, a rank of 1,000 products 15 instead of 25, a filtered sum 12 instead of 17, and most
+  other sums a tenth to a third less; the first answer after opening the file comes in 0.26 to 0.30 s
+  instead of 0.34 to 0.38 s for those three. Opening a large file no longer decompresses all of its
+  data, only the columns a query reads (G238, G263).
+- A page is drawn again with less work: with 20 visuals over a million rows, 5.9 ms a frame (median)
+  instead of 12.3.
+- The ribbon is laid out by task: Home for everyday work, Modeling for tables, measures, security
+  and calendars, with a name under each group. The Report tab is gone; its buttons are in the other
+  tabs, the panes and the status bar.
+- Save, Undo (with the history), Redo, the theme and Settings are in the title row, always in sight.
+  Reload is in File > Info and on F5.
+- View has a button to show or hide each pane; the pages' and the diagram's zoom are in the status bar.
+- Every dialog ends the same way: its buttons at the right, always in sight, the primary button
+  then Cancel. A primary button that is disabled says why.
+- The page keeps about 40 % of the window's width whatever panes are open; the panes that do not
+  fit wait on the right rail and come back when there is room.
+- New visual adds a stacked column chart on a free place and selects it.
+- The Data view opens a table with a computed column of a million rows about a quarter faster
+  than in 0.12.0, which had made it slower than 0.11.1.
+- The browser app is a quarter smaller to download: 7.30 MB in gzip instead of 9.60 MB. The icon
+  gallery, the templates' pictures and the interface's languages come from the BIcraft server when
+  they are used, and the glyphs of emoji and extended Greek when a text has them (G259).
+- `CALCULATE` with `FILTER` over a whole fact table is as fast as a filter written on the column: by
+  month over 10 million rows, 0.05 s instead of 9 s. A measure in the condition is as before (G239).
+- Scrolling a table or a list slicer of a million rows past its first rows shows them sooner: their
+  data is read in under 1 s instead of 2.4 to 3.5 s (G247).
+
+### Fixed
+
+- The arrow of the Reload button points along its arc, and the Dark theme, Contrast, Duplicate, Paste
+  and stacked chart icons are drawn cleanly.
+- The Power Query editor keeps its panes in the window under a long formula, a long description or
+  a long error: each scrolls. Its tabs, ribbon and preview look like the main window's.
+- Model properties, Interaction settings, Theme colors and Text classes open the window that holds
+  their settings.
+- No key acts on the report behind an open dialog.
+- Every built-in visual type has a name in the panes, and a slicer without a title shows its field.
+
 ## [0.12.1] - 2026-12-23
 
 ### Fixed
@@ -1453,7 +1529,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.13.0
 [0.12.1]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.12.1
 [0.12.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.12.0
 [0.11.1]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.11.1

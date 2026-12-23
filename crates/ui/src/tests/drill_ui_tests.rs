@@ -341,6 +341,29 @@ fn settle(h: &mut Harness<'_, App>) {
     h.step();
 }
 
+/// Each frame passes over every hit of the page for the matrix's buttons and a decomposition
+/// tree's: it does work for the buttons only, not for the data points beside them.
+#[test]
+fn a_frame_does_no_work_for_the_hits_without_a_button() {
+    let mut h = app(Caps::DESKTOP);
+    let img = h.state().shown.as_ref().and_then(|s| s.1.clone().ok());
+    let actions: Vec<Value> = img
+        .iter()
+        .flat_map(|img| &img.hits)
+        .filter_map(|x| x.action_for(false))
+        .collect();
+    let buttons = |a: &&Value| {
+        a["action"]
+            .as_str()
+            .is_some_and(|a| ["matrix_expand", "matrix_collapse"].contains(&a))
+    };
+    let buttons = actions.iter().filter(buttons).count();
+    assert!(buttons > 0 && actions.len() > buttons);
+    let before = crate::tests::HIT_WORK.get();
+    h.step();
+    assert_eq!(crate::tests::HIT_WORK.get() - before, buttons);
+}
+
 #[test]
 fn plus_minus_while_editing_writes_the_report_and_undoes() {
     // Desktop saves a matrix's expansion with the file: while editing, + is `visual.expand`

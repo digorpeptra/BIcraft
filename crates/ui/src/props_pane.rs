@@ -51,6 +51,8 @@ const MAX_SORT_COLUMNS: usize = 500;
 pub struct Props<'a> {
     pub l: Lang,
     pub editable: bool,
+    /// Why the fields are off, when they are.
+    pub why: Option<&'a str>,
     /// The text field being typed in: (field key, text).
     pub edit: &'a mut Option<(String, String)>,
     /// The command a field sends (id, params), for the app.
@@ -88,6 +90,14 @@ fn with(params: &Value, extra: Value) -> Value {
 }
 
 impl Props<'_> {
+    /// `r` with why it is off as tooltip.
+    fn reason(&self, r: egui::Response) -> egui::Response {
+        match self.why {
+            Some(why) if !self.editable => crate::panes::reason(r, self.l, &Err(why.to_string())),
+            _ => r,
+        }
+    }
+
     fn label(&self, ui: &mut Ui, text: &str) -> egui::Response {
         ui.label(RichText::new(text).color(self.muted))
     }
@@ -129,6 +139,7 @@ impl Props<'_> {
                     .desired_width(f32::INFINITY),
             )
             .labelled_by(l.id);
+        let r = self.reason(r);
         if r.changed() {
             *self.edit = Some((key.to_string(), buf.clone()));
         }
@@ -165,14 +176,11 @@ impl Props<'_> {
     ) {
         ui.label("");
         let mut v = current.unwrap_or(false);
-        if ui
-            .add_enabled(
-                self.editable,
-                egui::Checkbox::new(&mut v, label).indeterminate(current.is_none()),
-            )
-            .changed()
-            && Some(v) != current
-        {
+        let r = ui.add_enabled(
+            self.editable,
+            egui::Checkbox::new(&mut v, label).indeterminate(current.is_none()),
+        );
+        if self.reason(r).changed() && Some(v) != current {
             *self.run = Some(make(v));
         }
         ui.end_row();
@@ -216,7 +224,7 @@ impl Props<'_> {
                 .unwrap_or_else(|| "–".into())
         };
         let mut picked: Option<Option<String>> = None;
-        ui.add_enabled_ui(self.editable, |ui| {
+        let list = ui.add_enabled_ui(self.editable, |ui| {
             let r = egui::ComboBox::from_id_salt(("bicraft-props", id))
                 .selected_text(crate::app::clip(&shown, 60))
                 .width(ui.available_width().max(80.0))
@@ -238,6 +246,7 @@ impl Props<'_> {
                 info
             });
         });
+        self.reason(list.response);
         if let Some(v) = picked
             && (mixed || v.as_deref() != current)
         {
@@ -575,6 +584,15 @@ impl Props<'_> {
                     .desired_width(f32::INFINITY),
             )
             .labelled_by(l.id);
+        let r = if cut && self.editable {
+            let why = self.l.t(
+                "the text is too long to edit here",
+                "le texte est trop long pour être modifié ici",
+            );
+            crate::panes::reason(r, self.l, &Err(why.to_string()))
+        } else {
+            self.reason(r)
+        };
         if r.changed() {
             *self.edit = Some((key.to_string(), buf.clone()));
         }

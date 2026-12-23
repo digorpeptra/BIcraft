@@ -12,6 +12,7 @@ use crate::chord_label;
 use crate::i18n::Lang;
 use crate::registry;
 use crate::theme::Tokens;
+use crate::widgets;
 
 /// The window's own keys (crate::keyboard, crate::key_tips, the palette): keys, English, French.
 /// `Ctrl` is egui's `command` (Cmd on macOS), `Control` the Control key (crate::chord_label).
@@ -187,7 +188,7 @@ pub fn show(app: &mut App, ctx: &Context) {
             );
             edit.widget_info(|| egui::WidgetInfo::text_edit(true, &before, &list.query, name));
             ui.add_space(4.0);
-            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            widgets::dialog_body(ui, "bicraft-shortcuts-body", |ui| {
                 for (head, rows, grid) in [
                     (
                         l.t("Commands", "Commandes"),
@@ -207,10 +208,14 @@ pub fn show(app: &mut App, ctx: &Context) {
                     egui::Grid::new(grid)
                         .num_columns(2)
                         .spacing([16.0, 4.0])
+                        // both lists put their second column at the same place; long
+                        // descriptions wrap instead of widening the window past the screen
+                        .min_col_width(180.0)
+                        .max_col_width(320.0)
                         .show(ui, |ui| {
                             for (k, what) in rows {
-                                ui.label(RichText::new(k).monospace().color(t.text));
-                                ui.label(RichText::new(what).color(t.text));
+                                ui.add(egui::Label::new(RichText::new(k).monospace().color(t.text)).wrap());
+                                ui.add(egui::Label::new(RichText::new(what).color(t.text)).wrap());
                                 ui.end_row();
                             }
                         });
@@ -223,12 +228,8 @@ pub fn show(app: &mut App, ctx: &Context) {
                     );
                 }
             });
-            ui.add_space(4.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(l.t("Close", "Fermer")).clicked() {
-                    close = true;
-                }
-            });
+            let footer = widgets::dialog_footer(ui, None, l.t("Close", "Fermer"), |_| {});
+            close |= footer.cancel.clicked();
         });
     if !open || close || ctx.input(|i| i.key_pressed(Key::Escape)) {
         return;

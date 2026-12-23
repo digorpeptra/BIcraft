@@ -586,7 +586,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::model_props::model_set,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Model, "Properties", "Model properties", "settings"),
+        place: Place::ribbon(Tab::File, "Options", "Model properties", "settings"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -2020,7 +2020,7 @@ pub static COMMANDS: &[Command] = &[
         run: |s, p| model_validate(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Analyze, "Validate", "Validate model", "validate"),
+        place: Place::pane("Problems pane", "Validate model", "validate"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[],
@@ -2261,7 +2261,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::date_table_gen::add_date_table,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Model, "Calculations", "New date table", "calendar"),
+        place: Place::ribbon(Tab::Model, "Calendars", "New date table", "calendar"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -3705,7 +3705,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::storage_mode::table_set_storage_mode,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Table, "Properties", "Storage mode", "server"),
+        place: Place::pane("Properties pane", "Storage mode", "server"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -4050,7 +4050,7 @@ pub static COMMANDS: &[Command] = &[
         run: |s, p| crate::tmdl_script::tmdl_format(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Model, "TMDL", "Format TMDL script", "format"),
+        place: Place::pane("TMDL view", "Format TMDL script", "format"),
         shortcut: None,
         enabled: &[],
         form: &[P::req("script", K::Code)],
@@ -4068,7 +4068,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::tmdl_script::tmdl_apply,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Model, "TMDL", "Apply TMDL script", "play"),
+        place: Place::pane("TMDL view", "Apply TMDL script", "play"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[P::req("script", K::Code), P::flag("force", false)],
@@ -4086,7 +4086,7 @@ pub static COMMANDS: &[Command] = &[
         run: |s, p| crate::tmdl_script::tmdl_check(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Model, "TMDL", "Preview TMDL script", "compare"),
+        place: Place::pane("TMDL view", "Preview TMDL script", "compare"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[P::req("script", K::Code)],
@@ -4288,7 +4288,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::model_props::column_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Table, "Columns", "New column", "column"),
+        place: Place::ribbon(Tab::Table, "Calculations", "New column", "column"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -4653,7 +4653,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::hierarchy::hierarchy_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Table, "Hierarchies", "New hierarchy", "hierarchy"),
+        place: Place::menu(Menu::ModelObject, "New hierarchy", "hierarchy"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -4687,7 +4687,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::hierarchy_set::hierarchy_set,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Table, "Hierarchies", "Edit hierarchy", "edit"),
+        place: Place::menu(Menu::ModelObject, "Edit hierarchy", "edit"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -4708,7 +4708,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::calc_group::calculation_group_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Model, "Calculation groups", "New calculation group", "plus"),
+        place: Place::ribbon(Tab::Model, "Calculations", "New calculation group", "plus"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -4726,12 +4726,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::calc_group::calculation_group_set,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(
-            Tab::Model,
-            "Calculation groups",
-            "Calculation group properties",
-            "settings",
-        ),
+        place: Place::menu(Menu::ModelObject, "Calculation group properties", "settings"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -4765,7 +4760,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::calc_group::calculation_item_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Model, "Calculation groups", "New calculation item", "plus"),
+        place: Place::menu(Menu::ModelObject, "New calculation item", "plus"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -4785,7 +4780,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::calc_group::calculation_item_set,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Model, "Calculation groups", "Edit calculation item", "edit"),
+        place: Place::menu(Menu::ModelObject, "Edit calculation item", "edit"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -4839,7 +4834,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::relationship_review::relationship_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Model, "Relationships", "New relationship", "relationship"),
+        place: Place::menu(Menu::ModelObject, "New relationship", "relationship"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -4891,7 +4886,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::relationship_set::relationship_set,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Model, "Relationships", "Edit relationship", "edit"),
+        place: Place::menu(Menu::ModelObject, "Edit relationship", "edit"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -4964,7 +4959,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::diagram_layout::diagram_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Model, "Layouts", "New layout", "plus"),
+        place: Place::menu(Menu::ModelObject, "New layout", "plus"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[P::req("name", K::Text), P::opt("tables", K::List)],
@@ -5017,7 +5012,7 @@ pub static COMMANDS: &[Command] = &[
         run: edit::role_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Model, "Security", "New role", "lock"),
+        place: Place::menu(Menu::ModelObject, "New role", "lock"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -5035,7 +5030,7 @@ pub static COMMANDS: &[Command] = &[
         run: edit::role_set_filter,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Model, "Security", "Role filter", "filter"),
+        place: Place::menu(Menu::ModelObject, "Role filter", "filter"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -5125,7 +5120,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::role_permission::role_set_permission,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::menu(Menu::ModelObject, "Manage roles", "lock"),
+        place: Place::ribbon(Tab::Model, "Security", "Manage roles", "lock"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -5192,7 +5187,7 @@ pub static COMMANDS: &[Command] = &[
         run: report::report_new,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Report", "New report", "page"),
+        place: Place::ribbon(Tab::Insert, "Pages", "New report", "page"),
         shortcut: None,
         enabled: &[Need::NoReport],
         form: &[],
@@ -5626,7 +5621,7 @@ pub static COMMANDS: &[Command] = &[
         run: |s, p| crate::custom_visuals::report_custom_visuals(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Report, "Visuals", "Custom visuals", "chart"),
+        place: Place::ribbon(Tab::Insert, "Visuals", "Custom visuals", "chart"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[],
@@ -5683,7 +5678,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_project::visual_scaffold,
         server: ServerPolicy::paths(&[PathParam::one("folder")]),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Insert, "Visuals", "New visual project", "plus"),
+        place: Place::ribbon(Tab::Insert, "Custom visuals", "New visual project", "plus"),
         shortcut: None,
         enabled: &[],
         form: &[
@@ -5711,7 +5706,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_project::visual_build,
         server: ServerPolicy::paths(&[PathParam::one("folder"), PathParam::clearable("out")]),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Insert, "Visuals", "Compile a visual", "play"),
+        place: Place::ribbon(Tab::Insert, "Custom visuals", "Compile a visual", "play"),
         shortcut: None,
         enabled: &[],
         form: &[P::req("folder", K::Path), P::opt("out", K::Path)],
@@ -5728,7 +5723,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_project::visual_pack,
         server: ServerPolicy::paths(&[PathParam::one("folder"), PathParam::clearable("out")]),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Insert, "Visuals", "Package a visual", "export"),
+        place: Place::ribbon(Tab::Insert, "Custom visuals", "Package a visual", "export"),
         shortcut: None,
         enabled: &[],
         form: &[P::req("folder", K::Path), P::opt("out", K::Path)],
@@ -5748,7 +5743,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::builtin_visuals::visual_export_bicraft_visual,
         server: ServerPolicy::paths(&[PathParam::one("out")]),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Insert, "Visuals", "Export a BIcraft visual", "export"),
+        place: Place::ribbon(Tab::Insert, "Custom visuals", "Export a BIcraft visual", "export"),
         shortcut: None,
         enabled: &[],
         form: &[
@@ -5848,7 +5843,7 @@ pub static COMMANDS: &[Command] = &[
         run: |s, p| report::report_validate(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Analyze, "Validate", "Validate report", "validate"),
+        place: Place::pane("Problems pane", "Validate report", "validate"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[],
@@ -5956,7 +5951,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::report_measures::report_measure_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Report measures", "New report measure", "measure"),
+        place: Place::ribbon(Tab::Model, "Report measures", "New report measure", "measure"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -5980,7 +5975,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::report_measures::report_measure_set,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Report measures", "Edit report measure", "edit"),
+        place: Place::ribbon(Tab::Model, "Report measures", "Edit report measure", "edit"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6002,7 +5997,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::report_measures::report_measure_remove,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Report measures", "Delete report measure", "delete"),
+        place: Place::ribbon(Tab::Model, "Report measures", "Delete report measure", "delete"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6029,7 +6024,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::report_apply::report_apply,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Spec", "Apply spec", "check"),
+        place: Place::palette("Apply spec", "check"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6048,7 +6043,7 @@ pub static COMMANDS: &[Command] = &[
         run: |s, p| crate::report_apply::report_check(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Report, "Spec", "Compare with spec", "compare"),
+        place: Place::ribbon(Tab::File, "Export", "Compare with spec", "compare"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6065,7 +6060,7 @@ pub static COMMANDS: &[Command] = &[
         run: |s, p| crate::report_apply::report_extract(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Report, "Spec", "Extract spec", "export"),
+        place: Place::ribbon(Tab::File, "Export", "Extract spec", "export"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[P::opt("page", K::Name(Obj::Page))],
@@ -6080,7 +6075,7 @@ pub static COMMANDS: &[Command] = &[
         run: report::page_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Pages", "New page", "page"),
+        place: Place::ribbon(Tab::Insert, "Pages", "New page", "page"),
         shortcut: Some("Ctrl+M"),
         enabled: &[Need::Report],
         form: &[
@@ -6195,7 +6190,7 @@ pub static COMMANDS: &[Command] = &[
         run: report::visual_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Visuals", "New visual", "chart"),
+        place: Place::ribbon(Tab::Insert, "Visuals", "New visual", "chart"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6218,7 +6213,7 @@ pub static COMMANDS: &[Command] = &[
         run: report::visual_set_position,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Format, "Arrange", "Position and size", "fit-small"),
+        place: Place::pane("Format pane", "Position and size", "fit-small"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6241,7 +6236,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::layout::visual_place,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Format, "Arrange", "Snap to grid", "grid"),
+        place: Place::ribbon(Tab::Format, "Arrange", "Align to grid", "grid"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6268,7 +6263,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::layout::page_arrange,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Pages", "Arrange visuals", "grid"),
+        place: Place::ribbon(Tab::Format, "Arrange", "Arrange visuals", "grid"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6286,7 +6281,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::slicer_sync::visual_bind,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Data", "Add field", "plus"),
+        place: Place::pane("Visualizations pane", "Add field", "plus"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6306,7 +6301,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::slicer_sync::visual_unbind,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Data", "Remove field", "minus"),
+        place: Place::pane("Visualizations pane", "Remove field", "minus"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6326,7 +6321,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::slicer_sync::visual_move_field,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Data", "Move field", "sort"),
+        place: Place::pane("Visualizations pane", "Move field", "sort"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6349,7 +6344,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_fields::visual_set_aggregation,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Data", "Summarize", "measure"),
+        place: Place::pane("Visualizations pane", "Summarize", "measure"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6461,7 +6456,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::sparklines::visual_set_data_format,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Data", "Data format", "format"),
+        place: Place::pane("Format pane", "Data format", "format"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6874,7 +6869,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::rich::visual_set_action,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Format, "Interactions", "Action", "link"),
+        place: Place::menu(Menu::Visual, "Action", "link"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7256,7 +7251,7 @@ pub static COMMANDS: &[Command] = &[
         run: visual_props::visual_filter,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Filters", "Filter", "filter"),
+        place: Place::pane("Filters pane", "Filter", "filter"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7288,7 +7283,7 @@ pub static COMMANDS: &[Command] = &[
         run: visual_props::visual_clear_filters,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Filters", "Clear filters", "close"),
+        place: Place::pane("Filters pane", "Clear filters", "close"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7313,7 +7308,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::filter_edit::page_filter,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Filters", "Page filter", "filter"),
+        place: Place::pane("Filters pane", "Page filter", "filter"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7339,7 +7334,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::filter_edit::page_clear_filters,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Filters", "Clear page filters", "close"),
+        place: Place::pane("Filters pane", "Clear page filters", "close"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7362,7 +7357,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::filter_edit::report_filter,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Filters", "Report filter", "filter"),
+        place: Place::pane("Filters pane", "Report filter", "filter"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7413,7 +7408,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::filter_edit::report_clear_filters,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Report, "Filters", "Clear report filters", "close"),
+        place: Place::pane("Filters pane", "Clear report filters", "close"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[P::opt("field", K::Field), P::flag("keep_cards", false)],
@@ -7546,7 +7541,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_extras::visual_analytics,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Analytics", "Analytics lines", "chart"),
+        place: Place::ribbon(Tab::Visual, "Format", "Analytics lines", "chart"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7564,7 +7559,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_extras::visual_small_multiples,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Data", "Small multiples", "grid"),
+        place: Place::pane("Format pane", "Small multiples", "grid"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7700,7 +7695,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::bookmarks::bookmark_capture,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::View, "Bookmarks", "Add bookmark", "pin"),
+        place: Place::pane("Bookmarks pane", "Add bookmark", "pin"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7812,7 +7807,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::bookmarks::bookmark_apply,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::View, "Bookmarks", "View bookmark", "play"),
+        place: Place::pane("Bookmarks pane", "View bookmark", "play"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[P::req("bookmark", K::Text)],
@@ -7858,7 +7853,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::report_settings::report_settings,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Format, "Interactions", "Interaction settings", "settings"),
+        place: Place::ribbon(Tab::File, "Options", "Interaction settings", "settings"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -8050,7 +8045,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_extras::visual_set_hidden,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Format, "Arrange", "Show or hide", "eye"),
+        place: Place::pane("Selection pane", "Show or hide", "eye"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -8087,7 +8082,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_extras::visual_tab_order,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Format, "Arrange", "Tab order", "sort"),
+        place: Place::pane("Selection pane", "Tab order", "sort"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[P::req("page", K::Name(Obj::Page)), P::req("visuals", K::List)],
@@ -8105,7 +8100,7 @@ pub static COMMANDS: &[Command] = &[
         run: |s, p| crate::canvas_edit::visual_copy(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
-        place: Place::menu(Menu::Visual, "Copy", "copy"),
+        place: Place::ribbon(Tab::Home, "Clipboard", "Copy", "copy"),
         shortcut: Some("Ctrl+C"),
         enabled: &[Need::Report],
         form: &[
@@ -8123,7 +8118,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::canvas_edit::visual_cut,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::menu(Menu::Visual, "Cut", "cut"),
+        place: Place::ribbon(Tab::Home, "Clipboard", "Cut", "cut"),
         shortcut: Some("Ctrl+X"),
         enabled: &[Need::Report],
         form: &[
@@ -8293,7 +8288,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_extras::visual_mobile,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Format, "Arrange", "Mobile layout", "mobile"),
+        place: Place::pane("Mobile layout pane", "Place on the phone layout", "mobile"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -8532,7 +8527,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::theme_edit::theme_set_colors,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Design, "Themes", "Theme colors", "palette"),
+        place: Place::pane("Customize theme window", "Theme colors", "palette"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -8559,7 +8554,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::theme_edit::theme_set_text_classes,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Design, "Themes", "Text classes", "format"),
+        place: Place::pane("Customize theme window", "Text classes", "format"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -8591,7 +8586,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::theme_edit::theme_set_visual_style,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Design, "Themes", "Visual styles", "format"),
+        place: Place::pane("Customize theme window", "Visual styles", "format"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -8676,7 +8671,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::cache_abf::dax_evaluate,
         server: ServerPolicy::paths(&[PathParam::clearable("cache_abf")]).read_only(),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Analyze, "DAX", "Run DAX query", "play"),
+        place: Place::pane("DAX query view", "Run DAX query", "play"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -8708,7 +8703,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::dax_define::dax_apply_define,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Analyze, "DAX", "Update model", "measure"),
+        place: Place::pane("DAX query view", "Update model", "measure"),
         shortcut: None,
         enabled: &[Need::Model],
         form: &[
@@ -8842,7 +8837,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::preview::clear_cache,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Analyze, "Performance", "Clear cache", "reload"),
+        place: Place::ribbon(Tab::Optimize, "DAX engine", "Clear cache", "reload"),
         shortcut: None,
         enabled: &[],
         form: &[],
@@ -8863,7 +8858,7 @@ pub static COMMANDS: &[Command] = &[
         run: |s, p| crate::preview::dax_aggregations(s, p),
         server: ServerPolicy::ALLOWED.read_only_unless(&["enabled", "build"]),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Analyze, "Performance", "Aggregations", "chart"),
+        place: Place::ribbon(Tab::Optimize, "DAX engine", "Aggregations", "chart"),
         shortcut: None,
         enabled: &[],
         form: &[P::opt("enabled", K::Bool), P::flag("build", false)],
@@ -8884,6 +8879,8 @@ pub static COMMANDS: &[Command] = &[
                  dropped (read again when needed, with the same results); a column over half the budget is read \
                  segment by segment from the temporary file through a segment cache of at most half the budget; \
                  a column whose values, or one of whose segments, cannot fit is refused with an error naming it. \
+                 Without a budget the DataModel of a large file stays compressed in memory and only what queries \
+                 read is decompressed (backup.where: memory, compressed or file). \
                  A budget set before file.open leaves the DataModel in the package file and decompresses it as a \
                  stream to the temporary file. Returns {budget, budget_source, counted_bytes, \
                  peak_counted_bytes, columns, column_bytes, largest_column_bytes, columns_held_elsewhere, storage_cache_bytes, \
@@ -8899,7 +8896,7 @@ pub static COMMANDS: &[Command] = &[
         run: |s, p| crate::preview::dax_memory(s, p),
         server: ServerPolicy::ALLOWED.read_only_unless(&["budget", "query_budget"]),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Analyze, "Performance", "Memory budget", "settings"),
+        place: Place::ribbon(Tab::Optimize, "DAX engine", "Memory budget", "settings"),
         shortcut: None,
         enabled: &[],
         form: &[P::opt("budget", K::Text), P::opt("query_budget", K::Text)],
@@ -8916,7 +8913,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::perf::perf_results,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Analyze, "Performance", "Performance analyzer", "chart"),
+        place: Place::ribbon(Tab::Optimize, "Performance", "Performance analyzer", "chart"),
         shortcut: None,
         enabled: &[],
         form: &[],
@@ -9147,7 +9144,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::history::edit_undo,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Home, "Undo", "Undo", "undo"),
+        place: Place::title_row("Undo", "undo"),
         shortcut: Some("Ctrl+Z"),
         enabled: &[Need::Undo],
         form: &[P::opt("steps", K::Integer)],
@@ -9160,7 +9157,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::history::edit_redo,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Home, "Undo", "Redo", "redo"),
+        place: Place::title_row("Redo", "redo"),
         shortcut: Some("Ctrl+Y"),
         enabled: &[Need::Redo],
         form: &[P::opt("steps", K::Integer)],
@@ -9174,7 +9171,7 @@ pub static COMMANDS: &[Command] = &[
         run: |s, p| crate::history::edit_history(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
-        place: Place::ribbon(Tab::Home, "Undo", "History", "list"),
+        place: Place::title_row("History", "list"),
         shortcut: None,
         enabled: &[],
         form: &[],
@@ -9367,6 +9364,14 @@ fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
                     };
                     crate::preview::open_streamed(&mut open).ok()
                 }
+                // a large DataModel stays compressed, and what is read from it is decompressed
+                Some(part)
+                    if budget.is_none()
+                        && !part.is_deferred()
+                        && package.get(bicraft_pbix::DATA_MODEL_SCHEMA).is_none() =>
+                {
+                    crate::preview::open_ranged(&part.data)
+                }
                 _ => None,
             };
             let model = match spilled {
@@ -9377,7 +9382,7 @@ fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
                     }
                     m
                 }
-                // without a budget, or the stream failed: the usual reader (and its errors)
+                // a small part, or one not read this way: the usual reader (and its errors)
                 None => bicraft_pbix::read_model_keeping(&package, &bicraft_pbix::DataModelLimits::default())
                     .map(|(model, abf)| {
                         backup = abf;
@@ -9412,6 +9417,7 @@ fn file_open(s: &mut Session, params: &Value) -> Result<Value, String> {
             ));
         }
     };
+    bicraft_env::timings::mark("file.open: model and report read");
     if cache_abf.is_some() {
         crate::cache_abf::require_project(Some(&source))?;
     }

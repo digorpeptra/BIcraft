@@ -23,8 +23,14 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
-/// Each template's `meta.json` and `thumb.png`.
-static INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.bin"));
+/// Each template's `meta.json` and `thumb.png`; in the browser, once its server has given them
+/// (`bicraft_parts::TEMPLATES`).
+pub fn packed() -> Option<&'static [u8]> {
+    bicraft_parts::embedded!(
+        bicraft_parts::TEMPLATES,
+        include_bytes!(concat!(env!("OUT_DIR"), "/index.bin"))
+    )
+}
 /// Each template's command batches and images.
 static DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/data.bin"));
 /// Largest file inflated (the largest batch is under 2 MB).
@@ -144,7 +150,10 @@ fn entries(pack: &'static [u8]) -> Vec<Entry> {
 
 fn index() -> &'static [Entry] {
     static E: OnceLock<Vec<Entry>> = OnceLock::new();
-    E.get_or_init(|| entries(INDEX))
+    match packed() {
+        Some(pack) => E.get_or_init(|| entries(pack)),
+        None => &[],
+    }
 }
 
 fn data() -> &'static [Entry] {
@@ -190,7 +199,7 @@ pub fn list(lang: Lang) -> Vec<Template> {
 
 /// Template `id` in `lang`.
 pub fn get(id: &str, lang: Lang) -> Option<Template> {
-    let raw = read(INDEX, index(), &format!("{id}/meta.json"))?;
+    let raw = read(packed()?, index(), &format!("{id}/meta.json"))?;
     let v: Value = serde_json::from_slice(&raw).ok()?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let l = |k: &str| {
@@ -218,7 +227,7 @@ pub fn get(id: &str, lang: Lang) -> Option<Template> {
 
 /// Template `id`'s thumbnail: its first page as a PNG.
 pub fn thumbnail(id: &str) -> Option<Vec<u8>> {
-    read(INDEX, index(), &format!("{id}/thumb.png"))
+    read(packed()?, index(), &format!("{id}/thumb.png"))
 }
 
 /// Template `id`'s command batch in `lang` (a JSON array of `{command, params}`), or the batch of

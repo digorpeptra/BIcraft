@@ -678,18 +678,31 @@ pub(crate) fn decode(bytes: &[u8], code_page: Option<f64>) -> Res<String> {
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         return Ok(utf16(rest, false));
     }
-    match code_page.map(|c| c as i64) {
-        None | Some(65001) => Ok(String::from_utf8_lossy(bytes).into_owned()),
+    let page = code_page.map(|c| c as i64);
+    if let Some(text) = decode_part(bytes, page) {
+        return Ok(text);
+    }
+    match page {
         Some(1200) => Ok(utf16(bytes, true)),
         Some(1201) => Ok(utf16(bytes, false)),
-        Some(1252) => Ok(bytes.iter().map(|&b| cp1252(b)).collect()),
-        Some(28591) => Ok(bytes.iter().map(|&b| char::from(b)).collect()),
-        Some(20127) => Ok(bytes
+        other => unsupported(format!("text encoding (code page) {}", other.unwrap_or_default())),
+    }
+}
+
+/// The text of part of a file in a code page where a line break is one byte and every byte (or
+/// UTF-8 sequence) means the same wherever it is: the parts between line breaks, end to end, are
+/// [`decode`]'s text after the byte order mark. `None` for another code page.
+pub(crate) fn decode_part(bytes: &[u8], page: Option<i64>) -> Option<String> {
+    Some(match page {
+        None | Some(65001) => String::from_utf8_lossy(bytes).into_owned(),
+        Some(1252) => bytes.iter().map(|&b| cp1252(b)).collect(),
+        Some(28591) => bytes.iter().map(|&b| char::from(b)).collect(),
+        Some(20127) => bytes
             .iter()
             .map(|&b| if b < 128 { char::from(b) } else { '?' })
-            .collect()),
-        Some(other) => unsupported(format!("text encoding (code page) {other}")),
-    }
+            .collect(),
+        _ => return None,
+    })
 }
 
 fn cp1252(b: u8) -> char {

@@ -249,6 +249,20 @@ of recorded matches is 6–7 ms of it, the rest is the workers').
 - The output is allocated once, after the header pass: the declared size, which is already
   checked against the caller's limit. It does not depend on the thread count or the scheduling.
 
+**Ranges** (`dec_ranges.rs`, `RangedDataModel`, 2026-12-23): bytes `a..b` of the decompressed data,
+the rest left compressed.
+
+- Every block header is parsed and checked first, as above, and the blocks grouped into jobs of
+  256 KiB or one block.
+- The jobs the range is in are decoded in parallel with their history unknown: literals and the
+  matches whose source is known are written, the others recorded.
+- From the last byte asked for to the first, each recorded match that wrote one of them tells the
+  bytes it was copied from, in its own job or in earlier ones, which are decoded in their turn and
+  followed in the same way (in steps of 64 bytes). A match reads earlier bytes than it writes, so
+  one walk back is enough. The matches found are then copied, first to last.
+- Decoded jobs are kept, up to 32 MiB, with the matches not copied yet.
+- Anything the fast decoder does not read is an error here: the caller decompresses the whole part.
+
 **Checking a written part** (`verify_datamodel(part, expected)`). It answers
 `decompress_datamodel(part, expected.len())? == expected` without building the output:
 

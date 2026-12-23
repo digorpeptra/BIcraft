@@ -502,7 +502,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(480.0);
-            body(app, ui, &mut d, l, &mut close);
+            widgets::dialog_body(ui, "bicraft-quick-measures-body", |ui| body(app, ui, &mut d, l));
+            footer(app, ui, &mut d, l, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -528,7 +529,31 @@ const PERIODS: [(&str, &str, &str); 4] = [
     ("year", "Years", "Années"),
 ];
 
-fn body(app: &mut App, ui: &mut Ui, d: &mut QuickDialog, l: Lang, close: &mut bool) {
+/// Why the last OK was refused, then OK and Cancel.
+fn footer(app: &mut App, ui: &mut Ui, d: &mut QuickDialog, l: Lang, close: &mut bool) {
+    if let Some(p) = &d.problem {
+        let t = Tokens::of(app.prefs.theme);
+        ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
+    }
+    let primary = widgets::Primary {
+        label: l.t("OK", "OK"),
+        enabled: true,
+        why: "",
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+    if footer.ok() {
+        match call(d, l) {
+            Ok(c) => {
+                app.run(c, Then::Nothing);
+                *close = true;
+            }
+            Err(e) => d.problem = Some(e),
+        }
+    }
+    *close |= footer.cancel.clicked();
+}
+
+fn body(app: &mut App, ui: &mut Ui, d: &mut QuickDialog, l: Lang) {
     let t = Tokens::of(app.prefs.theme);
     ui.label(
         RichText::new(l.t(
@@ -575,24 +600,6 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut QuickDialog, l: Lang, close: &mut bo
                 .desired_width(300.0),
         )
         .labelled_by(id);
-    });
-    if let Some(p) = &d.problem {
-        ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
-    }
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, l.t("OK", "OK"), true, "").clicked() {
-            match call(d, l) {
-                Ok(c) => {
-                    app.run(c, Then::Nothing);
-                    *close = true;
-                }
-                Err(e) => d.problem = Some(e),
-            }
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
     });
 }
 

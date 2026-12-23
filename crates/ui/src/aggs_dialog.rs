@@ -242,135 +242,128 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_width(720.0);
             let t = Tokens::get(ui.ctx());
-            ui.horizontal(|ui| {
-                ui.label(l.t("Aggregation table", "Table d'agrégation"));
-                ui.label(RichText::new(&d.table).strong());
-                ui.add_space(24.0);
-                let text = l.t("Precedence", "Priorité");
-                let lr = ui.label(text);
-                ui.add(
-                    egui::TextEdit::singleline(&mut d.precedence)
-                        .char_limit(10)
-                        .desired_width(60.0),
-                )
-                .labelled_by(lr.id);
-            });
-            ui.add_space(6.0);
-            let heads @ [_, h_summ, h_table, h_column] = [
-                l.t("Aggregation column", "Colonne d'agrégation"),
-                l.t("Summarization", "Synthèse"),
-                l.t("Detail table", "Table de détails"),
-                l.t("Detail column", "Colonne de détails"),
-            ];
-            let summ_options: Vec<(String, String)> = SUMMARIZATIONS
-                .iter()
-                .map(|x| ((*x).to_string(), summarization_text(x, l).to_string()))
-                .collect();
-            let table_options: Vec<(String, String)> = all
-                .iter()
-                .map(|x| s(x, "name").to_string())
-                .filter(|n| *n != d.table)
-                .map(|n| (n.clone(), n))
-                .collect();
-            egui::ScrollArea::vertical()
-                .id_salt("bicraft-aggs-rows")
-                .max_height(360.0)
-                .show(ui, |ui| {
-                    egui::Grid::new("bicraft-aggs-grid")
-                        .num_columns(4)
-                        .spacing(egui::vec2(10.0, 6.0))
-                        .show(ui, |ui| {
-                            for h in heads {
-                                ui.label(RichText::new(h).font(theme::bold(13.0)));
-                            }
-                            ui.end_row();
-                            for (i, r) in d.rows.iter_mut().enumerate() {
-                                ui.label(&r.column);
-                                let mut summ = r.summarization.to_string();
-                                pick(
-                                    ui,
-                                    ("bicraft-aggs-summ", i),
-                                    &format!("{h_summ} ({})", r.column),
-                                    &mut summ,
-                                    &summ_options,
-                                    true,
-                                );
-                                r.summarization =
-                                    SUMMARIZATIONS.iter().copied().find(|x| *x == summ).unwrap_or("");
-                                let on = !r.summarization.is_empty();
-                                pick(
-                                    ui,
-                                    ("bicraft-aggs-table", i),
-                                    &format!("{h_table} ({})", r.column),
-                                    &mut r.base_table,
-                                    &table_options,
-                                    on,
-                                );
-                                let column_options: Vec<(String, String)> = all
-                                    .iter()
-                                    .find(|x| s(x, "name") == r.base_table)
-                                    .map(|x| {
-                                        columns(x)
-                                            .map(|c| {
-                                                let n = s(c, "name").to_string();
-                                                (n.clone(), n)
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                pick(
-                                    ui,
-                                    ("bicraft-aggs-column", i),
-                                    &format!("{h_column} ({})", r.column),
-                                    &mut r.base_column,
-                                    &column_options,
-                                    on && r.summarization != "countTableRows",
-                                );
-                                ui.end_row();
-                            }
-                        });
+            widgets::dialog_body(ui, "bicraft-aggs-body", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(l.t("Aggregation table", "Table d'agrégation"));
+                    ui.label(RichText::new(&d.table).strong());
+                    ui.add_space(24.0);
+                    let text = l.t("Precedence", "Priorité");
+                    let lr = ui.label(text);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.precedence)
+                            .char_limit(10)
+                            .desired_width(60.0),
+                    )
+                    .labelled_by(lr.id);
                 });
-            if let Some(why) = &d.problem {
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    crate::icons::paint(ui.painter(), rect, crate::icons::Icon::Warning, t.text, false);
-                    ui.label(RichText::new(why).color(t.text));
-                });
-            }
-            ui.add_space(10.0);
-            let w = ui.available_width();
-            ui.allocate_ui_with_layout(
-                egui::vec2(w, 28.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    let ready = state.is_ok() && !d.busy;
-                    let reason = state
-                        .clone()
-                        .err()
-                        .unwrap_or_else(|| l.t("Applying…", "Application…").to_string());
-                    if widgets::primary(ui, l.t("Apply all", "Tout appliquer"), ready, &reason).clicked() {
-                        apply = true;
+                let heads @ [_, h_summ, h_table, h_column] = [
+                    l.t("Aggregation column", "Colonne d'agrégation"),
+                    l.t("Summarization", "Synthèse"),
+                    l.t("Detail table", "Table de détails"),
+                    l.t("Detail column", "Colonne de détails"),
+                ];
+                let summ_options: Vec<(String, String)> = SUMMARIZATIONS
+                    .iter()
+                    .map(|x| ((*x).to_string(), summarization_text(x, l).to_string()))
+                    .collect();
+                let table_options: Vec<(String, String)> = all
+                    .iter()
+                    .map(|x| s(x, "name").to_string())
+                    .filter(|n| *n != d.table)
+                    .map(|n| (n.clone(), n))
+                    .collect();
+                egui::ScrollArea::vertical()
+                    .id_salt("bicraft-aggs-rows")
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("bicraft-aggs-grid")
+                            .num_columns(4)
+                            .spacing(egui::vec2(10.0, 6.0))
+                            .show(ui, |ui| {
+                                for h in heads {
+                                    ui.label(RichText::new(h).font(theme::bold(13.0)));
+                                }
+                                ui.end_row();
+                                for (i, r) in d.rows.iter_mut().enumerate() {
+                                    ui.label(&r.column);
+                                    let mut summ = r.summarization.to_string();
+                                    pick(
+                                        ui,
+                                        ("bicraft-aggs-summ", i),
+                                        &format!("{h_summ} ({})", r.column),
+                                        &mut summ,
+                                        &summ_options,
+                                        true,
+                                    );
+                                    r.summarization =
+                                        SUMMARIZATIONS.iter().copied().find(|x| *x == summ).unwrap_or("");
+                                    let on = !r.summarization.is_empty();
+                                    pick(
+                                        ui,
+                                        ("bicraft-aggs-table", i),
+                                        &format!("{h_table} ({})", r.column),
+                                        &mut r.base_table,
+                                        &table_options,
+                                        on,
+                                    );
+                                    let column_options: Vec<(String, String)> = all
+                                        .iter()
+                                        .find(|x| s(x, "name") == r.base_table)
+                                        .map(|x| {
+                                            columns(x)
+                                                .map(|c| {
+                                                    let n = s(c, "name").to_string();
+                                                    (n.clone(), n)
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    pick(
+                                        ui,
+                                        ("bicraft-aggs-column", i),
+                                        &format!("{h_column} ({})", r.column),
+                                        &mut r.base_column,
+                                        &column_options,
+                                        on && r.summarization != "countTableRows",
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                if let Some(why) = &d.problem {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                        crate::icons::paint(ui.painter(), rect, crate::icons::Icon::Warning, t.text, false);
+                        ui.label(RichText::new(why).color(t.text));
+                    });
+                }
+            });
+            let reason = state
+                .clone()
+                .err()
+                .unwrap_or_else(|| l.t("Applying…", "Application…").to_string());
+            let primary = widgets::Primary {
+                label: l.t("Apply all", "Tout appliquer"),
+                enabled: state.is_ok() && !d.busy,
+                why: &reason,
+            };
+            let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |ui| {
+                // Clear empties every row (Apply all then removes the mappings)
+                if ui
+                    .add(egui::Button::new(l.t("Clear", "Effacer")).min_size(egui::vec2(72.0, 24.0)))
+                    .clicked()
+                {
+                    for r in &mut d.rows {
+                        r.summarization = "";
+                        r.base_table.clear();
+                        r.base_column.clear();
                     }
-                    if ui
-                        .add(egui::Button::new(l.t("Cancel", "Annuler")).min_size(egui::vec2(72.0, 24.0)))
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                    // Clear empties every row (Apply all then removes the mappings)
-                    if ui
-                        .add(egui::Button::new(l.t("Clear", "Effacer")).min_size(egui::vec2(72.0, 24.0)))
-                        .clicked()
-                    {
-                        for r in &mut d.rows {
-                            r.summarization = "";
-                            r.base_table.clear();
-                            r.base_column.clear();
-                        }
-                    }
-                },
-            );
+                }
+            });
+            apply |= footer.ok();
+            close |= footer.cancel.clicked();
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;

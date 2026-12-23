@@ -219,7 +219,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let l = app.lang;
     let mut open = true;
     let mut close = false;
-    let max_h = (ctx.content_rect().height() - 140.0).max(240.0);
     egui::Window::new(l.t("Icons", "Icônes"))
         .id(egui::Id::unique("bicraft-icon-gallery"))
         .collapsible(false)
@@ -228,10 +227,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(460.0);
-            egui::ScrollArea::vertical()
-                .id_salt("bicraft-icon-gallery-body")
-                .max_height(max_h)
-                .show(ui, |ui| body(app, ui, &mut g, l, &mut close));
+            widgets::dialog_body(ui, "bicraft-icon-gallery-body", |ui| body(app, ui, &mut g, l));
+            footer(app, ui, &mut g, l, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -320,7 +317,25 @@ fn swatch(ui: &mut Ui, color: Color32, label: &str, on: bool) -> egui::Response 
     resp.on_hover_text(label)
 }
 
-fn body(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang, close: &mut bool) {
+/// Why the last Insert was refused, then Insert and Cancel.
+fn footer(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang, close: &mut bool) {
+    if let Some(p) = &g.problem {
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("⚠ {p}")).color(Tokens::of(app.prefs.theme).err_text));
+    }
+    let primary = widgets::Primary {
+        label: l.t("Insert", "Insérer"),
+        enabled: g.picked.is_some(),
+        why: l.t("Pick an icon first.", "Choisissez d'abord une icône."),
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+    if footer.ok() {
+        insert(app, g);
+    }
+    *close |= footer.cancel.clicked();
+}
+
+fn body(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang) {
     let t = Tokens::of(app.prefs.theme);
     // search
     let label = ui.label(l.t("Search icons", "Rechercher des icônes"));
@@ -338,6 +353,9 @@ fn body(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang, close: &mut bool) 
     if g.focus {
         r.request_focus();
         g.focus = false;
+    }
+    if !crate::parts::ready(ui, l, bicraft_parts::ICONS) {
+        return;
     }
     let hits = bicraft_lucide::search(&g.query);
     // the match count through the status bar, the live region, once per query
@@ -467,19 +485,6 @@ fn body(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang, close: &mut bool) 
         ))
         .color(t.text_dim),
     );
-    if let Some(p) = &g.problem {
-        ui.add_space(4.0);
-        ui.label(RichText::new(format!("⚠ {p}")).color(t.err_text));
-    }
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, l.t("Insert", "Insérer"), g.picked.is_some(), "").clicked() {
-            insert(app, g);
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
-    });
 }
 
 /// Runs `icon.add` with the gallery's values.

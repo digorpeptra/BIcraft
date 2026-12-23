@@ -343,11 +343,19 @@ fn load(client: &mut Client, old: &Assets, seq: &mut u64) -> Result<Loaded, Fail
 }
 
 /// The change feed: reads the view's SSE stream and asks the worker to refetch on every
-/// `snapshot` event; reconnects (with a short back-off) when the stream ends.
-fn feed(url: Arc<Mutex<Option<String>>>, auth: Option<String>, tx: Sender<Request>, stop: Arc<AtomicBool>) {
+/// `snapshot` event; reconnects (with a short back-off) when the stream ends, and tells the
+/// window how long it waits while the server is out of reach.
+fn feed(
+    url: Arc<Mutex<Option<String>>>,
+    auth: Option<String>,
+    tx: Sender<Request>,
+    updates: impl Fn(Update),
+    stop: Arc<AtomicBool>,
+) {
     // no overall deadline: the stream lives as long as the view; keepalives come every few seconds
     let agent = agent(None);
     let mut backoff = Duration::from_millis(500);
+    let mut lost = false;
     while !stop.load(Ordering::SeqCst) {
         let current = url.lock().map(|u| u.clone()).unwrap_or(None);
         let Some(u) = current else {
@@ -361,6 +369,10 @@ fn feed(url: Arc<Mutex<Option<String>>>, auth: Option<String>, tx: Sender<Reques
         match req.call() {
             Ok(resp) if resp.status().as_u16() == 200 => {
                 backoff = Duration::from_millis(500);
+                // back in touch: what was missed meanwhile
+                if std::mem::take(&mut lost) && tx.send(Request::Changed).is_err() {
+                    return;
+                }
                 let reader = std::io::BufReader::new(resp.into_body().into_reader());
                 for line in reader.lines() {
                     if stop.load(Ordering::SeqCst) {
@@ -379,7 +391,14 @@ fn feed(url: Arc<Mutex<Option<String>>>, auth: Option<String>, tx: Sender<Reques
                 // the view is gone: the worker's next fetch replaces it
                 let _ = tx.send(Request::Changed);
             }
-            _ => {}
+            // the server answers and refuses: the worker's next fetch says why
+            Ok(resp) if resp.status().as_u16() < 500 => {}
+            _ => {
+                lost = true;
+                updates(Update::Offline {
+                    wait_ms: u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                });
+            }
         }
         std::thread::sleep(backoff);
         backoff = (backoff * 2).min(Duration::from_secs(5));
@@ -432,9 +451,10 @@ pub fn run(server: &Server, link: &Link) {
     {
         let (events, stop, tx) = (Arc::clone(&events), Arc::clone(&stop), link.requests_tx.clone());
         let auth = client.auth.clone();
+        let updates = link.updates();
         let _ = std::thread::Builder::new()
             .name("bicraft-feed".into())
-            .spawn(move || feed(events, auth, tx, stop));
+            .spawn(move || feed(events, auth, tx, updates, stop));
     }
     loop {
         match link.requests.recv_timeout(Duration::from_secs(30)) {

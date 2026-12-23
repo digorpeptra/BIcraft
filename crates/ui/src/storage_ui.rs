@@ -194,6 +194,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let t = Tokens::get(ui.ctx());
             ui.set_width(440.0);
+            widgets::dialog_body(ui, "bicraft-storage-mode-body", |ui| {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 crate::icons::paint(ui.painter(), r, Icon::Warning, t.text, false);
@@ -232,23 +233,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                 });
             }
-            ui.add_space(10.0);
-            let w = ui.available_width();
-            ui.allocate_ui_with_layout(
-                egui::vec2(w, 28.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    if widgets::primary(ui, l.t("OK", "OK"), true, "").clicked() {
-                        go = true;
-                    }
-                    if ui
-                        .add(egui::Button::new(l.t("Cancel", "Annuler")).min_size(egui::vec2(72.0, 24.0)))
-                        .clicked()
-                    {
-                        cancel = true;
-                    }
-                },
-            );
+            });
+            let primary = widgets::Primary {
+                label: l.t("OK", "OK"),
+                enabled: true,
+                why: "",
+            };
+            let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+            go = footer.ok();
+            cancel |= footer.cancel.clicked();
         });
     if go {
         app.cmd.storage = None;

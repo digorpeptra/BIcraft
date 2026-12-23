@@ -3797,9 +3797,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(760.0);
-            match d.nav.is_some() {
-                false => gallery(ui, &mut d, l, &t, browse, &files, &mut acts, &mut close),
-                true => navigator(ui, &mut d, l, &t, &mut acts, &mut close),
+            if d.nav.is_none() {
+                widgets::dialog_body(ui, "bicraft-get-data-body", |ui| {
+                    gallery(ui, &mut d, l, &t, browse, &files, &mut acts)
+                });
+                gallery_footer(ui, &d, l, &mut acts, &mut close);
+            } else {
+                widgets::dialog_body(ui, "bicraft-navigator-body", |ui| {
+                    navigator(ui, &mut d, l, &t, &mut acts)
+                });
+                navigator_footer(ui, &d, l, &t, &mut acts, &mut close);
             }
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -3896,8 +3903,9 @@ fn gallery(
     browse: bool,
     files: &[String],
     acts: &mut Vec<Act>,
-    close: &mut bool,
 ) {
+    // the list leaves room for its title and Other below it
+    let list_h = (ui.available_height() - 130.0).clamp(120.0, 560.0);
     ui.horizontal_top(|ui| {
         // the sources
         ui.vertical(|ui| {
@@ -3908,7 +3916,7 @@ fn gallery(
                 .id_salt("get-data-sources")
                 .animated(false)
                 .auto_shrink([false, false])
-                .max_height(560.0)
+                .max_height(list_h)
                 .show(ui, |ui| {
                     for src in Source::ALL {
                         let on = d.source == src;
@@ -3976,68 +3984,85 @@ fn gallery(
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
             }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if d.busy {
-                    ui.spinner();
-                }
-                let ready = match d.source {
-                    s if s.is_database() => {
-                        !d.sql.server.trim().is_empty()
-                            && (!s.takes_database()
-                                || s.database_optional()
-                                || !d.sql.database.trim().is_empty())
-                    }
-                    Source::Snowflake | Source::Databricks => {
-                        !d.cloud.server.trim().is_empty() && !d.cloud.warehouse.trim().is_empty()
-                    }
-                    Source::BigQuery
-                    | Source::SalesforceObjects
-                    | Source::SalesforceReports
-                    | Source::GoogleAnalytics => true,
-                    Source::GoogleSheets => !d.cloud.server.trim().is_empty(),
-                    Source::Kusto
-                    | Source::Dataverse
-                    | Source::DataverseLegacy
-                    | Source::BusinessCentral
-                    | Source::CosmosDb
-                    | Source::CosmosDbV2
-                    | Source::ResourceGraph => !d.cloud.server.trim().is_empty(),
-                    s if s.is_storage() => !d.storage.account.trim().is_empty(),
-                    Source::Web
-                    | Source::OData
-                    | Source::SharePointFolder
-                    | Source::SharePointList
-                    | Source::Hdfs => !d.url.trim().is_empty(),
-                    Source::Odbc | Source::OleDb => !d.other.connection_string.trim().is_empty(),
-                    s if s.is_nav() => !d.other.url.trim().is_empty() && !d.other.company.trim().is_empty(),
-                    Source::ActiveDirectory => !d.other.url.trim().is_empty(),
-                    // without a URL: the access key's buckets
-                    Source::AmazonS3 => true,
-                    Source::FabricSql | Source::FabricSqlAnalytics => {
-                        !d.service.workspace.trim().is_empty() && !d.service.item.trim().is_empty()
-                    }
-                    Source::CostManagement => {
-                        !d.service.location.trim().is_empty() && !d.service.months.trim().is_empty()
-                    }
-                    // the signed-in user's calendars, the token's sheets, the account's Synapse
-                    // workspaces: nothing to type
-                    Source::OutlookCalendar | Source::Smartsheet | Source::SynapseWorkspace => true,
-                    s if s.is_service() => !d.service.location.trim().is_empty(),
-                    // a script runs only once the user allows it
-                    s if s.is_script() => !d.other.script.trim().is_empty() && d.other.allow_script,
-                    _ => !d.path.trim().is_empty(),
-                };
-                let ok = !d.busy && ready;
-                if widgets::primary(ui, l.t("Connect", "Se connecter"), ok, "").clicked() && ok {
-                    acts.push(Act::Connect);
-                }
-                if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                    *close = true;
-                }
-            });
         });
     });
+}
+
+/// Whether the fields of the source picked are filled enough to connect.
+fn ready(d: &GetData) -> bool {
+    match d.source {
+        s if s.is_database() => {
+            !d.sql.server.trim().is_empty()
+                && (!s.takes_database() || s.database_optional() || !d.sql.database.trim().is_empty())
+        }
+        Source::Snowflake | Source::Databricks => {
+            !d.cloud.server.trim().is_empty() && !d.cloud.warehouse.trim().is_empty()
+        }
+        Source::BigQuery
+        | Source::SalesforceObjects
+        | Source::SalesforceReports
+        | Source::GoogleAnalytics => true,
+        Source::GoogleSheets => !d.cloud.server.trim().is_empty(),
+        Source::Kusto
+        | Source::Dataverse
+        | Source::DataverseLegacy
+        | Source::BusinessCentral
+        | Source::CosmosDb
+        | Source::CosmosDbV2
+        | Source::ResourceGraph => !d.cloud.server.trim().is_empty(),
+        s if s.is_storage() => !d.storage.account.trim().is_empty(),
+        Source::Web | Source::OData | Source::SharePointFolder | Source::SharePointList | Source::Hdfs => {
+            !d.url.trim().is_empty()
+        }
+        Source::Odbc | Source::OleDb => !d.other.connection_string.trim().is_empty(),
+        s if s.is_nav() => !d.other.url.trim().is_empty() && !d.other.company.trim().is_empty(),
+        Source::ActiveDirectory => !d.other.url.trim().is_empty(),
+        // without a URL: the access key's buckets
+        Source::AmazonS3 => true,
+        Source::FabricSql | Source::FabricSqlAnalytics => {
+            !d.service.workspace.trim().is_empty() && !d.service.item.trim().is_empty()
+        }
+        Source::CostManagement => {
+            !d.service.location.trim().is_empty() && !d.service.months.trim().is_empty()
+        }
+        // the signed-in user's calendars, the token's sheets, the account's Synapse
+        // workspaces: nothing to type
+        Source::OutlookCalendar | Source::Smartsheet | Source::SynapseWorkspace => true,
+        s if s.is_service() => !d.service.location.trim().is_empty(),
+        // a script runs only once the user allows it
+        s if s.is_script() => !d.other.script.trim().is_empty() && d.other.allow_script,
+        _ => !d.path.trim().is_empty(),
+    }
+}
+
+/// Connect (greyed, with the reason, until the fields are filled) and Cancel.
+fn gallery_footer(ui: &mut Ui, d: &GetData, l: Lang, acts: &mut Vec<Act>, close: &mut bool) {
+    let primary = widgets::Primary {
+        label: l.t("Connect", "Se connecter"),
+        enabled: !d.busy && ready(d),
+        why: if d.busy {
+            l.t("Loading…", "Chargement…")
+        } else if d.source.is_script() && !d.other.allow_script {
+            l.t(
+                "Allow the script to run first.",
+                "Autorisez d'abord l'exécution du script.",
+            )
+        } else {
+            l.t(
+                "Fill in the source's fields first.",
+                "Remplissez d'abord les champs de la source.",
+            )
+        },
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |ui| {
+        if d.busy {
+            ui.spinner();
+        }
+    });
+    if footer.ok() {
+        acts.push(Act::Connect);
+    }
+    *close |= footer.cancel.clicked();
 }
 
 /// A SQL Server, PostgreSQL, MySQL, Db2, Informix, SAP HANA or Hive LLAP database, a Spark or Impala server, one of
@@ -6332,7 +6357,7 @@ fn file_fields(ui: &mut Ui, d: &mut GetData, l: Lang, browse: bool, files: &[Str
     }
 }
 
-fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<Act>, close: &mut bool) {
+fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     let busy = d.busy;
     let nested = d.levels.len() > 1;
     let Some(n) = d.nav.as_mut() else { return };
@@ -6473,19 +6498,28 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
             }
         });
     });
+}
+
+/// Why the last call failed; Transform data, Back and the count at the left, then Load and Cancel.
+fn navigator_footer(ui: &mut Ui, d: &GetData, l: Lang, t: &Tokens, acts: &mut Vec<Act>, close: &mut bool) {
     if let Some(p) = &d.problem {
         ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
     }
-    ui.add_space(8.0);
+    let busy = d.busy;
     let checked = d.nav.as_ref().map_or(0, |n| n.checked.len());
-    ui.horizontal(|ui| {
+    let ok = !busy && checked > 0;
+    let primary = widgets::Primary {
+        label: l.t("Load", "Charger"),
+        enabled: ok,
+        why: if busy {
+            l.t("Loading…", "Chargement…")
+        } else {
+            l.t("Tick the items to load.", "Cochez les éléments à charger.")
+        },
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |ui| {
         if busy {
             ui.spinner();
-        }
-        let ok = !busy && checked > 0;
-        let why = l.t("Tick the items to load.", "Cochez les éléments à charger.");
-        if widgets::primary(ui, l.t("Load", "Charger"), ok, if ok { "" } else { why }).clicked() && ok {
-            acts.push(Act::Load);
         }
         let why = l.t(
             "Tick the items to transform.",
@@ -6509,9 +6543,6 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
         if ui.button(l.t("Back", "Retour")).clicked() {
             acts.push(Act::Back);
         }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
         if checked > 0 {
             ui.label(
                 RichText::new(crate::trn!(
@@ -6524,6 +6555,10 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
             );
         }
     });
+    if footer.ok() {
+        acts.push(Act::Load);
+    }
+    *close |= footer.cancel.clicked();
 }
 
 pub(crate) fn kind_text(kind: &str, l: Lang) -> &'static str {

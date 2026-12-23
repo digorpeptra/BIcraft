@@ -20,6 +20,9 @@
 //! and selections apply; `Session::export_view`), which return the file instead of writing it,
 //! and the viewer offers it to the page at `/api/download/<id>` ([`export`]).
 //!
+//! The page is the browser app (`/app/`, docs/webui.md); `--ui html` gives the HTML page it
+//! replaced ([`Ui`]).
+//!
 //! The page has an "Open in Power BI Desktop" button (`--no-open-button` removes it): it asks the
 //! viewer to open the session's saved file with the OS default application
 //! (`bicraft_engine::open_with_default_app`, `docs/view-snapshot.md`). It runs on an explicit
@@ -55,18 +58,71 @@ fn next<'a>(it: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<&'a
 }
 
 /// The fonts the browser app gets the characters it lacks from: the folders of `--font-dir`, then
-/// of `BICRAFT_FONT_DIRS`, then the system's.
+/// of `BICRAFT_FONT_DIRS`, then the system's, then egui's fallback faces, which the desktop app
+/// holds and the browser app leaves out of its download (emoji, extended Greek and Latin).
 pub(crate) fn faces(mut dirs: Vec<PathBuf>) -> Arc<bicraft_render::face_server::FaceServer> {
     if let Some(env) = bicraft_env::var_os("BICRAFT_FONT_DIRS") {
         dirs.extend(std::env::split_paths(&env));
     }
-    Arc::new(bicraft_render::face_server::FaceServer::new(dirs, true))
+    Arc::new(
+        bicraft_render::face_server::FaceServer::new(dirs, true).with_last(&[
+            epaint_default_fonts::UBUNTU_LIGHT,
+            epaint_default_fonts::NOTO_EMOJI_REGULAR,
+            epaint_default_fonts::EMOJI_ICON,
+        ]),
+    )
+}
+
+/// The page a viewer opens (`--ui`, docs/webui.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Ui {
+    /// Not asked: the browser app, or the HTML page in a build without it.
+    #[default]
+    Default,
+    /// `egui`: the browser app, refused by a build without it.
+    App,
+    /// `html`: the HTML page the app replaced, kept for one version.
+    Html,
+}
+
+impl Ui {
+    /// The value of `--ui`.
+    pub(crate) fn parse(text: &str) -> Result<Ui, Failure> {
+        match text {
+            "egui" => Ok(Ui::App),
+            "html" => Ok(Ui::Html),
+            other => Err(usage(format!("--ui: `html` or `egui`, not `{other}`"))),
+        }
+    }
+
+    /// Whether the HTML page is the viewer, and what to say about it on stderr, in a build
+    /// with or without the app (`bundled`).
+    pub(crate) fn html(self, bundled: bool) -> Result<(bool, Option<&'static str>), Failure> {
+        match (self, bundled) {
+            (Ui::Html, _) => Ok((
+                true,
+                Some(
+                    "--ui html: this page goes in the next version; the browser app replaces it (docs/webui.md)",
+                ),
+            )),
+            (Ui::Default | Ui::App, true) => Ok((false, None)),
+            (Ui::App, false) => Err((
+                USAGE_ERROR,
+                "--ui egui: this bicraft was built without the browser app (docs/webui.md)".into(),
+            )),
+            (Ui::Default, false) => Ok((
+                true,
+                Some(
+                    "this bicraft was built without the browser app: the HTML page is served (docs/webui.md)",
+                ),
+            )),
+        }
+    }
 }
 
 /// Starts the viewer and announces it on stderr; `open` also launches the browser.
 /// `open_button`: the page's "Open in Power BI Desktop" button (`--no-open-button` turns it off).
-/// `app`: announce (and open) the browser app at `/app/` (`--ui egui`, docs/webui.md) instead of
-/// the HTML page.
+/// `ui`: the page announced and opened.
 /// `control`: the UI control channel's relay to the app page (`--control`), its token written to
 /// that file. `font_dirs`: `--font-dir`.
 fn start_viewer(
@@ -74,7 +130,7 @@ fn start_viewer(
     open: bool,
     open_button: bool,
     interactions: bool,
-    app: bool,
+    ui: Ui,
     control: Option<&Path>,
     font_dirs: Vec<PathBuf>,
 ) -> Result<ViewHandle, Failure> {
@@ -82,11 +138,13 @@ fn start_viewer(
     let opener = open_button.then(|| -> bicraft_view::Opener {
         Arc::new(|path: &Path| bicraft_engine::open_with_default_app(path))
     });
+    let (html, note) = ui.html(bicraft_view::webui::available())?;
     let options = bicraft_view::ViewOptions {
         opener,
         interactions,
         control: control.is_some(),
         faces: Some(faces(font_dirs)),
+        html,
     };
     let handle = bicraft_view::start_with(addr, options).map_err(|e| {
         (
@@ -94,16 +152,10 @@ fn start_viewer(
             format!("cannot start the live viewer on {addr}: {e}"),
         )
     })?;
-    let mut url = handle.url();
-    if app {
-        if !bicraft_view::webui::available() {
-            return Err((
-                USAGE_ERROR,
-                "--ui egui: this bicraft was built without the browser app (docs/webui.md)".into(),
-            ));
-        }
-        url = format!("{}/app/", url.trim_end_matches('/'));
+    if let Some(note) = note {
+        eprintln!("bicraft: {note}");
     }
+    let url = handle.page_url();
     eprintln!("bicraft: live viewer at {url}");
     if let (Some(file), Some(token)) = (control, handle.control_token()) {
         let text = json!({
@@ -193,8 +245,8 @@ fn parse_lang(text: &str) -> Result<UiLanguage, Failure> {
     UiLanguage::parse(text).map_err(|e| usage(format!("--lang: {e}")))
 }
 
-/// `bicraft-cli mcp --view [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only]`
-/// (`--view-port`, `--open`, `--lang`, `--no-open-button` and `--read-only` imply `--view`). The
+/// `bicraft-cli mcp --view [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only]
+/// [--ui html|egui]` (each of these implies `--view`). The
 /// viewer is a report reader, as `view`'s: its clicks run `view.interact` on the agent's session
 /// between tool calls; `--read-only` turns them off.
 pub(crate) fn mcp(args: &[String]) -> Result<u8, Failure> {
@@ -202,6 +254,7 @@ pub(crate) fn mcp(args: &[String]) -> Result<u8, Failure> {
     let mut open = false;
     let mut open_button = true;
     let mut interactions = true;
+    let mut ui = Ui::default();
     let mut lang = UiLanguage::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -211,6 +264,7 @@ pub(crate) fn mcp(args: &[String]) -> Result<u8, Failure> {
             "--open" => open = true,
             "--no-open-button" => open_button = false,
             "--read-only" => interactions = false,
+            "--ui" => ui = Ui::parse(next(&mut it, "--ui")?)?,
             "--lang" => lang = parse_lang(next(&mut it, "--lang")?)?,
             other => return Err(usage(format!("mcp: unexpected argument `{other}`"))),
         }
@@ -221,7 +275,7 @@ pub(crate) fn mcp(args: &[String]) -> Result<u8, Failure> {
         open,
         open_button,
         interactions,
-        false,
+        ui,
         None,
         Vec::new(),
     )?);
@@ -274,7 +328,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     let mut open = false;
     let mut open_button = true;
     let mut interactions = true;
-    let mut app = false;
+    let mut ui = Ui::default();
     let mut data_root = None;
     let mut cache_abf = None;
     let mut lang = UiLanguage::default();
@@ -293,13 +347,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
             "--font-dir" => font_dirs.push(PathBuf::from(next(&mut it, "--font-dir")?)),
             "--control" => control = true,
             "--control-file" => control_file = Some(PathBuf::from(next(&mut it, "--control-file")?)),
-            "--ui" => {
-                app = match next(&mut it, "--ui")? {
-                    "html" => false,
-                    "egui" => true,
-                    other => return Err(usage(format!("--ui: `html` or `egui`, not `{other}`"))),
-                }
-            }
+            "--ui" => ui = Ui::parse(next(&mut it, "--ui")?)?,
             "--lang" => lang = parse_lang(next(&mut it, "--lang")?)?,
             "--culture" => culture = Some(next(&mut it, "--culture")?.to_string()),
             "--as-of" => as_of = Some(next(&mut it, "--as-of")?.to_string()),
@@ -368,7 +416,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         open,
         open_button,
         interactions,
-        app,
+        ui,
         control_file.as_deref(),
         font_dirs,
     )?;
@@ -538,6 +586,13 @@ fn serve_interactions(
             next = handle.next_interaction(Duration::ZERO);
             continue;
         }
+        if reads(&i.action) {
+            // a table's next rows, See records: the snapshot stays what it is
+            let result = session.execute("view.interact", &i.action);
+            i.respond(result);
+            next = handle.next_interaction(Duration::ZERO);
+            continue;
+        }
         let result = match (session.execute("view.interact", &i.action), follow.as_deref_mut()) {
             (Ok(v), Some(f)) => Ok(f.follow(session, v)),
             (r, _) => r,
@@ -549,6 +604,15 @@ fn serve_interactions(
         next = handle.next_interaction(Duration::ZERO);
     }
     left
+}
+
+/// Whether a reader action only reads: the app asks for the rows under a table's scroll and for a
+/// value's records through the view (`bicraft_ui::remote::view_read`).
+fn reads(action: &Value) -> bool {
+    matches!(
+        action.get("action").and_then(Value::as_str),
+        Some("rows" | "records")
+    )
 }
 
 /// An export the page asked for (`bicraft_engine::view_export_request`: `export_data` runs
@@ -579,6 +643,23 @@ mod tests {
         assert_eq!(parse_port("8080", "--port").unwrap(), 8080);
         assert!(parse_port("70000", "--port").is_err());
         assert!(parse_port("x", "--port").is_err());
+    }
+
+    #[test]
+    fn the_app_is_the_viewer_and_the_html_page_an_option() {
+        assert_eq!(Ui::Default.html(true).unwrap(), (false, None));
+        assert_eq!(Ui::App.html(true).unwrap(), (false, None));
+        let (html, note) = Ui::Html.html(true).unwrap();
+        assert!(html && note.unwrap().contains("next version"), "{note:?}");
+        // without the app: the page, and why; asked for the app, an error
+        let (html, note) = Ui::Default.html(false).unwrap();
+        assert!(
+            html && note.unwrap().contains("without the browser app"),
+            "{note:?}"
+        );
+        assert!(Ui::App.html(false).is_err());
+        assert_eq!(Ui::parse("html").unwrap(), Ui::Html);
+        assert!(Ui::parse("tauri").is_err());
     }
 
     #[test]
@@ -804,7 +885,7 @@ mod tests {
         let (mut s, page, slicer, card) = slicer_and_card();
         let stored = s.report.clone();
 
-        let handle = start_viewer(0, false, false, true, false, None, Vec::new()).unwrap();
+        let handle = start_viewer(0, false, false, true, Ui::default(), None, Vec::new()).unwrap();
         let addr = handle.addr();
         publish(&handle, &s);
         assert_eq!(card_value(addr, &card), json!(155));
@@ -874,6 +955,15 @@ mod tests {
         let (status, pdf) = fetch(r["download"].as_str().unwrap());
         assert_eq!(status, 200);
         assert!(pdf.starts_with("%PDF-"));
+        // a table's next rows are read without a new snapshot
+        let request = post(json!({"action": "rows", "page": page, "visual": card}));
+        let client = std::thread::spawn(move || http(addr, request));
+        while !client.is_finished() {
+            let left = serve_interactions(&handle, &mut s, POLL, None);
+            assert!(left.is_none(), "a read publishes nothing");
+        }
+        let (status, answer) = client.join().unwrap();
+        assert_eq!(status, 200, "{answer}");
         // the report's export setting holds
         s.execute("report.settings", &json!({"export_data": "None"}))
             .unwrap();
@@ -893,7 +983,7 @@ mod tests {
         // page's clicks on the agent's session, which the agent's next call sees
         let (s, page, slicer, card) = slicer_and_card();
         let stored = s.report.clone();
-        let handle = Arc::new(start_viewer(0, false, false, true, false, None, Vec::new()).unwrap());
+        let handle = Arc::new(start_viewer(0, false, false, true, Ui::default(), None, Vec::new()).unwrap());
         let addr = handle.addr();
         let mut server = republishing_server(Arc::clone(&handle));
         *server.session() = s;
@@ -918,7 +1008,7 @@ mod tests {
         let reply = server.handle_line(&call.to_string()).unwrap();
         assert!(reply.contains("Toys"), "{reply}");
         // read-only: the hook stops once the data are in
-        let quiet = start_viewer(0, false, false, false, false, None, Vec::new()).unwrap();
+        let quiet = start_viewer(0, false, false, false, Ui::default(), None, Vec::new()).unwrap();
         let mut ro = republishing_server(Arc::new(quiet));
         ro.run_idle();
         assert!(!ro.idle_pending());

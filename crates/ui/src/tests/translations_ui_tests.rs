@@ -93,7 +93,7 @@ fn export_writes_the_file_the_save_dialog_names() {
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("fr.csv");
     let mut h = app("en-US", Some(&out), None);
-    click(&mut h, "Export translations");
+    super::ribbon_tests::pick(&mut h, "Export translations");
     assert!(h.state().cmd.translations_export.is_some());
     h.get_by_label(".csv (UTF-8, comma-separated)").click();
     steps(&mut h, 2);
@@ -118,7 +118,7 @@ fn export_writes_the_file_the_save_dialog_names() {
 fn import_previews_then_applies_one_change() {
     let csv = "Kind,Object,Property,Default,fr-FR\r\ncolumn,'Sales'[City],caption,City,Cité\r\ncolumn,'Sales'[Gone],caption,Gone,X\r\n";
     let mut h = app("en-US", None, Some(csv.as_bytes().to_vec()));
-    click(&mut h, "Import translations");
+    super::ribbon_tests::pick(&mut h, "Import translations");
     assert!(h.state().cmd.translations_import.is_some(), "the dialog is open");
     // Apply waits for a preview
     assert!(last_sent(&h, "translations.import").is_none());
@@ -149,11 +149,11 @@ fn import_previews_then_applies_one_change() {
 #[test]
 fn the_dialogs_speak_french() {
     let mut h = app("fr-FR", None, None);
-    click(&mut h, "Exporter les traductions");
+    super::ribbon_tests::pick(&mut h, "Exporter les traductions");
     h.get_by_label("Seulement les lignes sans traduction");
     h.state_mut().cmd.translations_export = None;
     steps(&mut h, 2);
-    click(&mut h, "Importer les traductions");
+    super::ribbon_tests::pick(&mut h, "Importer les traductions");
     h.get_by_label_contains("Les cellules vides ne changent rien");
     h.get_by_label("Aperçu");
 }

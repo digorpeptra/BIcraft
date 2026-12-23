@@ -155,7 +155,7 @@ fn the_palette_searches_and_runs_with_the_keyboard() {
     assert_eq!(palette::rows(h.state(), "").len(), registry::COMMANDS.len());
     type_text(&mut h, "new page");
     assert_eq!(first_row(&h).id, "page.add");
-    h.get_by_label_contains("Report › Pages · page.add");
+    h.get_by_label_contains("Insert › Pages · page.add");
     assert_eq!(first_row(&h).shortcut, Some("Ctrl+M"));
     // the arrows move the selection
     h.key_press(Key::ArrowDown);
@@ -312,11 +312,13 @@ fn every_commands_form_opens_and_draws() {
             assert_eq!(f.id, c.id);
             for field in c.form {
                 if field.kind == registry::Kind::Bool {
-                    h.get_by_label(&form::field_label(field.name));
+                    let label = form::field_label(field.name, crate::i18n::Lang::En);
+                    assert!(h.query_all_by_label(&label).next().is_some(), "{label}");
                     continue;
                 }
                 let star = if field.required { " *" } else { "" };
-                h.get_by_label(&format!("{}{star}", form::field_label(field.name)));
+                let label = format!("{}{star}", form::field_label(field.name, crate::i18n::Lang::En));
+                assert!(h.query_all_by_label(&label).next().is_some(), "{label}");
             }
             if form::FREE_KEYS.contains(&c.id) {
                 h.get_by_label("more (JSON)");
@@ -331,18 +333,32 @@ fn every_commands_form_opens_and_draws() {
 /// Runs through the engine: a new measure from its name, table and DAX; a page renamed with its
 /// picker; a DAX check whose answer shows inline; the engine's error inline too.
 #[test]
+fn a_form_is_in_words_and_names_its_command_only_to_a_developer() {
+    let mut h = app_with("en-US", Caller::Editor, session);
+    form::open(h.state_mut(), "measure.add", json!({"table": "Sales"}));
+    steps(&mut h, 3);
+    let what = crate::command_tips::of("measure.add", crate::i18n::Lang::En).unwrap();
+    h.get_by_label(what);
+    h.get_by_label("Add");
+    assert!(h.query_by_label_contains("measure.add").is_none());
+    h.state_mut().prefs.developer = true;
+    steps(&mut h, 2);
+    h.get_by_label_contains("measure.add");
+}
+
+#[test]
 fn forms_run_commands_through_the_engine() {
     let mut h = app_with("en-US", Caller::Editor, session);
     form::open(h.state_mut(), "measure.add", json!({"table": "Sales"}));
     steps(&mut h, 3);
-    h.get_by_label("name *").focus();
+    h.get_by_label("Name *").focus();
     steps(&mut h, 1);
     type_text(&mut h, "Double");
     {
         let f = h.state_mut().form.as_mut().unwrap();
         f.input_mut("expression").unwrap().text = "[Total] * 2".into();
     }
-    h.get_by_label("Run").click();
+    h.get_by_label(super::form_verb(&h)).click();
     steps(&mut h, 5);
     let f = h.state().form.as_ref().unwrap();
     assert!(matches!(f.result, Some(Ok(_))), "{:?}", f.result);
@@ -363,7 +379,7 @@ fn forms_run_commands_through_the_engine() {
         f.input_mut("name").unwrap().text = "Broken".into();
         f.input_mut("expression").unwrap().text = "SUM(Sales[Nope])".into();
     }
-    h.get_by_label("Run").click();
+    h.get_by_label(super::form_verb(&h)).click();
     steps(&mut h, 5);
     let f = h.state().form.as_ref().unwrap();
     assert!(
@@ -381,7 +397,7 @@ fn forms_run_commands_through_the_engine() {
         "",
         "an explicit form opens empty (the palette fills the active page)"
     );
-    h.get_by_label("page *");
+    h.get_by_label("Page *");
     {
         let app = h.state();
         let f = app.form.as_ref().unwrap();
@@ -406,7 +422,7 @@ fn forms_run_commands_through_the_engine() {
         json!({"expression": "SUM(Sales[Amount])"}),
     );
     steps(&mut h, 2);
-    h.get_by_label("Run").click();
+    h.get_by_label(super::form_verb(&h)).click();
     steps(&mut h, 5);
     let f = h.state().form.as_ref().unwrap();
     assert!(matches!(f.result, Some(Ok(Value::Object(_)))), "{:?}", f.result);
@@ -422,7 +438,7 @@ fn forms_check_their_values_before_run() {
     steps(&mut h, 3);
     assert!(h.query_by_label("✕ required").is_none(), "not before Run");
     let before = h.state().sent.len();
-    h.get_by_label("Run").click();
+    h.get_by_label(super::form_verb(&h)).click();
     steps(&mut h, 3);
     assert_eq!(h.state().sent.len(), before, "nothing sent");
     assert!(h.state().form.as_ref().unwrap().tried);
@@ -435,7 +451,7 @@ fn forms_check_their_values_before_run() {
     form::open(h.state_mut(), "edit.undo", json!({"steps": "two"}));
     steps(&mut h, 3);
     h.get_by_label("✕ a whole number");
-    h.get_by_label("Run").click();
+    h.get_by_label(super::form_verb(&h)).click();
     steps(&mut h, 3);
     assert_eq!(h.state().sent.len(), before);
     // a JSON field that is not an object
@@ -544,7 +560,7 @@ fn the_refresh_info_table_becomes_fields_to_bind() {
     let mut h = app_with("en-US", Caller::Editor, session);
     form::open(h.state_mut(), "table.add_refresh_info", json!({}));
     steps(&mut h, 3);
-    h.get_by_label("Run").click();
+    h.get_by_label(super::form_verb(&h)).click();
     steps(&mut h, 5);
     let f = h.state().form.as_ref().unwrap();
     assert!(matches!(f.result, Some(Ok(_))), "{:?}", f.result);
@@ -576,7 +592,7 @@ fn the_refresh_info_table_becomes_fields_to_bind() {
         f.input_mut("expression").unwrap().text =
             "FORMAT([Last refresh], \"yyyy-mm-dd hh:nn\") & \" UTC\"".into();
     }
-    h.get_by_label("Run").click();
+    h.get_by_label(super::form_verb(&h)).click();
     steps(&mut h, 5);
     let f = h.state().form.as_ref().unwrap();
     assert!(matches!(f.result, Some(Ok(_))), "{:?}", f.result);

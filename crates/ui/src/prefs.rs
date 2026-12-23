@@ -22,7 +22,7 @@ pub const MAX_SERVERS: usize = 10;
 
 /// The keys of the UI preferences: the only ones a browser keeps (`recent` there holds
 /// workspace-relative names only, see [`ui_only`]).
-pub const UI_KEYS: [&str; 14] = [
+pub const UI_KEYS: [&str; 15] = [
     "theme",
     "ribbon",
     "tab",
@@ -37,6 +37,7 @@ pub const UI_KEYS: [&str; 14] = [
     "phone",
     "detect_types",
     "language",
+    "developer",
 ];
 
 /// Privacy levels kept (as many as a session keeps).
@@ -266,6 +267,9 @@ pub struct Prefs {
     /// (`source.navigate {detect_types: false}`; off by default, File › Options and settings ›
     /// Data load).
     pub no_type_detection: bool,
+    /// Command ids and the revision number show in the title row, the status bar and the
+    /// tooltips (File › Options and settings › Options, Diagnostics; off by default).
+    pub developer: bool,
     /// The user's privacy levels of data sources, in the order set (desktop only).
     pub privacy: Vec<PrivacyLevel>,
 }
@@ -278,8 +282,11 @@ pub struct PanePrefs {
     pub data_width: f32,
     pub build: bool,
     pub build_width: f32,
-    /// The Filters pane (left of Build).
+    /// The Filters pane (left of Build). Until the person opens or closes it, it starts closed
+    /// in a window narrower than [`FILTERS_FROM_WIDTH`] (`crate::panes`).
     pub filters: bool,
+    /// The person opened or closed the Filters pane: [`PanePrefs::filters`] is theirs.
+    pub filters_chosen: bool,
     pub filters_width: f32,
     /// The Selection pane (right of every other pane; closed until asked for).
     pub selection: bool,
@@ -292,6 +299,9 @@ pub struct PanePrefs {
     pub sync_width: f32,
 }
 
+/// The narrowest window that shows the Filters pane before the person chose.
+pub const FILTERS_FROM_WIDTH: f32 = 1280.0;
+
 /// The widths a pane may have.
 pub const PANE_WIDTHS: std::ops::RangeInclusive<f32> = 180.0..=520.0;
 
@@ -303,6 +313,7 @@ impl Default for PanePrefs {
             build: true,
             build_width: 250.0,
             filters: true,
+            filters_chosen: false,
             filters_width: 230.0,
             selection: false,
             selection_width: 230.0,
@@ -315,6 +326,12 @@ impl Default for PanePrefs {
 }
 
 impl PanePrefs {
+    /// The person opens or closes the Filters pane: kept as their choice.
+    pub(crate) fn choose_filters(&mut self, open: bool) {
+        self.filters = open;
+        self.filters_chosen = true;
+    }
+
     fn from_json(v: Option<&Value>) -> PanePrefs {
         let d = PanePrefs::default();
         let Some(v) = v.filter(|v| v.is_object()) else {
@@ -338,6 +355,9 @@ impl PanePrefs {
             build: open("build", d.build),
             build_width: width("build_width", d.build_width),
             filters: open("filters", d.filters),
+            // "open" alone was always written, chosen or not: only "collapsed" says a choice
+            filters_chosen: v.get("filters_chosen").and_then(Value::as_bool) == Some(true)
+                || v.get("filters").and_then(Value::as_str) == Some("collapsed"),
             filters_width: width("filters_width", d.filters_width),
             selection: open("selection", d.selection),
             selection_width: width("selection_width", d.selection_width),
@@ -356,6 +376,7 @@ impl PanePrefs {
             "build": open(self.build),
             "build_width": self.build_width.round(),
             "filters": open(self.filters),
+            "filters_chosen": self.filters_chosen,
             "filters_width": self.filters_width.round(),
             "selection": open(self.selection),
             "selection_width": self.selection_width.round(),
@@ -393,6 +414,7 @@ pub fn ui_only(v: &Value) -> Value {
         "phone": if p.mobile_narrow { "narrow" } else { "off" },
         "detect_types": !p.no_type_detection,
         "language": p.language,
+        "developer": p.developer,
     })
 }
 
@@ -455,6 +477,7 @@ impl Prefs {
                 .unwrap_or("")
                 .to_string(),
             no_type_detection: v.get("detect_types").and_then(Value::as_bool) == Some(false),
+            developer: v.get("developer").and_then(Value::as_bool) == Some(true),
             privacy: v
                 .get("privacy")
                 .and_then(Value::as_array)
@@ -484,6 +507,7 @@ impl Prefs {
             "phone": if self.mobile_narrow { "narrow" } else { "off" },
             "detect_types": !self.no_type_detection,
             "language": self.language,
+            "developer": self.developer,
             "privacy": self.privacy.iter().map(PrivacyLevel::to_json).collect::<Vec<_>>(),
         })
     }
@@ -626,6 +650,7 @@ mod tests {
         p.lock_objects = true;
         p.hide_guides = true;
         p.mobile_narrow = true;
+        p.developer = true;
         assert_eq!(Prefs::from_json(&p.to_json()), p);
         assert!(!p.to_json().to_string().contains("token"));
         assert_eq!(
@@ -785,6 +810,7 @@ mod pane_tests {
             build: true,
             build_width: 222.0,
             filters: false,
+            filters_chosen: true,
             filters_width: 300.0,
             selection: true,
             selection_width: 300.0,

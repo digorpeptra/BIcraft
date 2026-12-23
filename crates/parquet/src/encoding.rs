@@ -149,18 +149,83 @@ fn bits(buf: &[u8], bit: usize, w: u32) -> u64 {
     ((v >> shift) as u64) & mask
 }
 
+/// The eight `w`-bit values (w ≤ 32) at the start of `group`, the least significant bit first. Up
+/// to eight bits all of them are in one word, up to sixteen each half is in one.
+#[inline(always)]
+fn unpack8(group: &[u8; 40], w: usize) -> [u32; 8] {
+    let word = |at: usize| {
+        let word = group.get(at..).and_then(<[u8]>::first_chunk::<8>);
+        word.map_or(0, |b| u64::from_le_bytes(*b))
+    };
+    let mask = (1u64 << w) - 1;
+    if w <= 8 {
+        let all = word(0);
+        std::array::from_fn(|k| ((all >> (k * w)) & mask) as u32)
+    } else if w <= 16 {
+        // the second half starts in the middle of a byte when `w` is odd
+        let halves = [word(0), word(w / 2) >> (4 * (w % 2))];
+        std::array::from_fn(|k| ((halves[k / 4] >> (k % 4 * w)) & mask) as u32)
+    } else {
+        std::array::from_fn(|k| ((word(k * w / 8) >> (k * w % 8)) & mask) as u32)
+    }
+}
+
+/// The bytes of `data` from `at`, those past its end zero.
+#[inline(always)]
+fn group_at(data: &[u8], at: usize) -> [u8; 40] {
+    let left = data.get(at..).unwrap_or_default();
+    if let Some(group) = left.first_chunk::<40>() {
+        return *group;
+    }
+    let mut group = [0u8; 40];
+    for (to, from) in group.iter_mut().zip(left) {
+        *to = *from;
+    }
+    group
+}
+
 /// The RLE / bit-packing hybrid: `n` values of `w` bits (w ≤ 32).
 pub fn hybrid(cur: &mut Cur, w: u32, n: usize) -> Result<Vec<u32>> {
+    let mut out = Vec::with_capacity(n.min(cur.left().saturating_mul(8).saturating_add(64)));
+    hybrid_into(cur, w, n, &mut out, Some)?;
+    Ok(out)
+}
+
+/// What `value` makes of eight codes.
+#[inline(always)]
+fn all_of<T: Copy>(codes: [u32; 8], value: &mut impl FnMut(u32) -> Result<T>) -> Result<[T; 8]> {
+    let [a, b, c, d, e, f, g, h] = codes;
+    Ok([
+        value(a)?,
+        value(b)?,
+        value(c)?,
+        value(d)?,
+        value(e)?,
+        value(f)?,
+        value(g)?,
+        value(h)?,
+    ])
+}
+
+/// [`hybrid`]'s values, each appended to `out` as what `value` makes of it: a dictionary's entry,
+/// `None` for an index the dictionary does not have.
+pub fn hybrid_into<T: Copy>(
+    cur: &mut Cur,
+    w: u32,
+    n: usize,
+    out: &mut Vec<T>,
+    mut value: impl FnMut(u32) -> Option<T>,
+) -> Result<()> {
     if w > 32 {
         return Err(bad("an RLE bit width is over 32"));
     }
-    let mut out = Vec::with_capacity(n.min(cur.left().saturating_mul(8).saturating_add(64)));
-    while out.len() < n {
+    let mut value = |code: u32| value(code).ok_or_else(|| bad("a dictionary index out of range"));
+    let mut want = n;
+    while want > 0 {
         if cur.left() == 0 {
             return Err(bad("an RLE run is truncated"));
         }
         let header = cur.uleb()?;
-        let want = n - out.len();
         if header & 1 == 0 {
             let count = usize::try_from(header >> 1).unwrap_or(usize::MAX);
             let bytes = cur.take((w as usize).div_ceil(8))?;
@@ -171,7 +236,11 @@ pub fn hybrid(cur: &mut Cur, w: u32, n: usize) -> Result<Vec<u32>> {
             if w < 32 && v >> w != 0 {
                 return Err(bad("an RLE value is wider than its bit width"));
             }
-            out.extend(std::iter::repeat_n(v, count.min(want)));
+            let run = count.min(want);
+            if run > 0 {
+                out.extend(std::iter::repeat_n(value(v)?, run));
+                want -= run;
+            }
         } else {
             let groups = usize::try_from(header >> 1).unwrap_or(usize::MAX);
             let count = groups.saturating_mul(8);
@@ -188,40 +257,38 @@ pub fn hybrid(cur: &mut Cur, w: u32, n: usize) -> Result<Vec<u32>> {
             if take == 0 {
                 return Err(bad("an RLE run is truncated"));
             }
+            want -= take;
             if w == 0 {
-                out.extend(std::iter::repeat_n(0u32, take));
-            } else if w <= 16 {
-                // A bit-packed group holds 8 values in its `w` little-endian bytes (the
-                // specification's layout, LSB first): read the group once and shift each value
-                // out, rather than a `bits` call per value.
-                let width = w as usize;
-                let mask = (1u128 << w) - 1;
-                let mut i = 0;
-                while i + 8 <= take {
-                    let at = i / 8 * width;
-                    let Some(group) = data.get(at..at.saturating_add(width)) else {
-                        break;
-                    };
-                    let mut v: u128 = 0;
-                    for (k, b) in group.iter().enumerate() {
-                        v |= u128::from(*b) << (8 * k);
-                    }
-                    for j in 0..8 {
-                        out.push(((v >> (j * width)) & mask) as u32);
-                    }
-                    i += 8;
-                }
-                for k in i..take {
-                    out.push(bits(data, k * width, w) as u32);
-                }
-            } else {
-                for i in 0..take {
-                    out.push(bits(data, i * w as usize, w) as u32);
-                }
+                out.extend(std::iter::repeat_n(value(0)?, take));
+                continue;
+            }
+            // a bit-packed group holds 8 values in its `w` bytes
+            let w = w as usize;
+            for group in 0..take / 8 {
+                let codes = unpack8(&group_at(data, group * w), w);
+                out.extend_from_slice(&all_of(codes, &mut value)?);
+            }
+            let codes = unpack8(&group_at(data, take / 8 * w), w);
+            for code in codes.into_iter().take(take % 8) {
+                out.push(value(code)?);
             }
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// `n` little-endian values of `N` bytes each (`PLAIN`), each appended to `out` as what `value`
+/// makes of it.
+pub fn fixed_into<const N: usize, T>(
+    cur: &mut Cur,
+    n: usize,
+    out: &mut Vec<T>,
+    value: impl Fn([u8; N]) -> T,
+) -> Result<()> {
+    let size = n.checked_mul(N).filter(|size| *size <= cur.left());
+    let size = size.ok_or_else(|| bad("a page holds fewer values than it says"))?;
+    out.extend(cur.take(size)?.as_chunks::<N>().0.iter().map(|b| value(*b)));
+    Ok(())
 }
 
 /// `n` values of `PLAIN` byte arrays or fixed-length byte arrays appended to `bytes`, the end
@@ -490,6 +557,36 @@ mod tests {
         uleb(&mut huge, u64::MAX >> 1 << 1);
         huge.push(1);
         assert_eq!(hybrid(&mut Cur::new(&huge), 1, 4).unwrap(), [1, 1, 1, 1]);
+    }
+
+    /// Every bit width and lengths around whole groups, against the writer's packing; an index the
+    /// dictionary does not have is refused wherever it is, not read as another entry.
+    #[test]
+    fn packed_values_of_every_width() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |w: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32 >> (32 - w)
+        };
+        for w in 1..=32 {
+            for n in [1, 7, 8, 9, 15, 64, 201] {
+                let values: Vec<u32> = (0..n).map(|_| next(w)).collect();
+                let packed = crate::write::hybrid_packed(&values, w);
+                assert_eq!(hybrid(&mut Cur::new(&packed), w, n).unwrap(), values, "{w} bits");
+                let most = values.iter().copied().max().unwrap_or(0);
+                let below = |most: u32| {
+                    let entry = |code: u32| (code < most).then_some(code);
+                    hybrid_into(&mut Cur::new(&packed), w, n, &mut Vec::new(), entry)
+                };
+                assert!(below(most).is_err(), "{w} bits, {n} values");
+                assert!(
+                    most == u32::MAX || below(most + 1).is_ok(),
+                    "{w} bits, {n} values"
+                );
+            }
+        }
     }
 
     #[test]

@@ -62,7 +62,10 @@ size, one segment per task on the worker pool) and makes one pass over the ids t
 distinct values in first-seen order: the segments are cut into one chunk of consecutive segments
 per thread, each chunk lists its ids in first-seen order with their bitmap, then each chunk's
 bitmap is replaced by the union of the chunks before it (one pass, in order) and the chunks drop,
-on several threads, the ids an earlier chunk has; RLE runs count one step per run. It
+on several threads, the ids an earlier chunk has; RLE runs count one step per run. Ids are taken
+4,096 at a time: a block inside a range of ids all seen (a small dictionary, soon) only gives its
+lowest and highest, the others go through the bitmap without a branch that depends on the data
+(`note_new`, 2026-12-23). It
 also records each segment's exact id range, for segment skipping, and its sum of data ids with
 its rows of blank ids (small materialized aggregates, Moerkotte, VLDB 1998): a sum without filter
 or grouping of a value-encoded column is read from them, one step per segment. These statistics
@@ -113,10 +116,28 @@ Windows), before → after (2026-10-25, `feat/open`):
 - **Memory.** Unchanged at the first query (the store holds the backup either way). Between
   `file.open` and the first query the backup is held once, where before it was freed and
   decompressed again.
-- **Not done.** Decoding only the columns a query needs: a single-threaded `DataModel` is one
-  XPress9 session whose matches reach up to 4 MiB back, so a byte range cannot be decoded without
-  what precedes it in general. Overlapping the ZIP read with decompression (≤ 11 ms at 10 M).
-  The single-thread decoder runs at ~310 MB/s; it is now most of `file.open`.
+- **Not done.** Overlapping the ZIP read with decompression (≤ 11 ms at 10 M).
+
+### Only the blocks a query reads (2026-12-23)
+
+Decompressing the whole `DataModel` was most of the first answer on four threads, for a query that
+reads two or three columns. `file.open` now keeps a part of 2 MiB or more compressed (the backing
+`compressed` of `dax.memory`'s `backup`) and decompresses the blocks that hold what is read: the
+backup's header and directory, `metadata.sqlitedb`, then each column when a query first reads it.
+
+- **How a range is decoded** (`RangedDataModel`, `crates/xpress9/src/dec_ranges.rs`): a block
+  decodes on its own but for the matches that reach back before it. Those are recorded, then
+  followed from the bytes asked for back to where they were copied from, in earlier blocks if need
+  be, and only they are copied ([xpress9.md](formats/xpress9.md) §7). The last 32 MiB decoded are
+  kept: a column's files lie side by side.
+- **What stays whole.** Smaller parts, a PBIT, a deferred part, and a session under a memory
+  budget, which writes the backup to a temporary file ([beyond-ram.md](beyond-ram.md)); a budget
+  set later does the same from the compressed part.
+- **Damaged files.** Each block is checked when it is decoded, so damage in a column nobody reads
+  no longer stops the file from opening: the query that reads the column says it. Whatever the
+  range decoder does not read is decompressed whole by the reference decoder, whose error is shown.
+- **Memory.** The compressed part is held twice (the package's and the store's) instead of once
+  beside the backup: 333 MB at the peak of a first answer over 10 M rows, 296 MB before.
 
 ## Kernels: `bicraft-scan` (L0)
 
@@ -252,6 +273,26 @@ A block of 2,048 rows whose rows have their own groups goes through an **interle
 - **Padding.** Each worker's accumulators have 16 unused elements on each side. Without them,
   small vectors allocated by different workers shared cache lines, and their adds bounced the
   lines between cores (false sharing). This is about half of the gain at 20 threads.
+
+**What a filter leaves** (2026-12-23). Four cases read less than a block of every column:
+
+- **One group, a filter** (a total under a slicer): no group number is written. The value of a
+  dropped row is masked to zero and the kept ones add in registers.
+- **A range of ids.** A predicate whose allowed ids follow one another (`>=`, a year of sorted
+  dates) is one comparison per row instead of a lookup.
+- **A filter on the grouping's own column** (one year, by month, both from the fact's date) is
+  part of the group's lookup: the ids it drops go to the dummy group (`Plan::fold_pred`), so the
+  column is read once. Grouping columns that read one column of the table (year and month) share
+  one lookup in the same way. Segments and zones without an allowed id are skipped as before.
+- **Few rows left.** Where a filter leaves a quarter of a block or less, the next filters, the
+  groups and the summed columns are read on those rows alone (`few_rows`,
+  `Packed::gather_ids`: one id out of its words) instead of unpacking each column.
+
+The kernel's loops over a block's rows are functions of their own, never inlined
+(`#[inline(never)]`, one call per block): inlined in the scan's one large function, each path added
+to it changed how the compiler kept the others in registers. Measured in processor cycles, all the
+versions in one process in random order: the four cases above cost every other shape 4 to 10 %,
+and out of line those shapes take 6 to 14 % fewer cycles than before them.
 
 Blocks of one group, and blocks in runs of the key, keep their previous loops. Only integer
 sums go through this kernel: u64 sums of ids, below 2^32 rows; i64 when the largest value times
@@ -538,6 +579,33 @@ evaluated `MAX('Date'[Date])` for every date of every cell, although it has one 
 
 Measures: [benchmarks.md](benchmarks.md#margins-and-running-totals-2026-12-22).
 
+### Filters over the fact table (`preview_eval_factrows.rs`, 2026-12-23, G239)
+
+`CALCULATE([Sales], FILTER(Sales, Sales[Amount] > 1000))` filters every column of the expanded
+table of `Sales`: the fact to the rows kept, each dimension to the rows those reach. The evaluator
+made it so, for each cell: a list of the rows, a mask per table of the expanded table, their
+hash, then a scan of the cell's own.
+
+- **The filter keeps what selects the rows** (`FactRows`): the filters the table is seen under
+  (none with `ALL`) and one filter per condition `&&` joins, on the columns it reads. An
+  aggregation of the fact reads those as if they had been written on the columns (`unfold`): the
+  cells differ by a code again and share one grouped scan. What the filter says of the dimensions
+  is left out there, since every row kept passes the filter its own row makes.
+- **Anything else reads the masks**, made when first asked for and equal to those of the list of
+  rows: the values of a dimension, another fact, a filter put or removed over it (`ALL(Product)`
+  keeps the rows of the fact), other relationships than those it was made in.
+- **The condition** is evaluated by the evaluator itself: once per distinct value when it reads one
+  column (`RELATED` reads the key), over the combinations it meets when it reads several
+  (`||`, arithmetic), whose rows become one mask kept for the query. A condition of many values is
+  evaluated row by row in the cells until the rows asked for would have paid for all of them.
+- **Where the general path stays**: a measure or `CALCULATE` in the condition; several columns
+  compared with a value of the filter context; a table variable already evaluated; a table at the
+  one side of a relationship (it can have a blank row), or one that reaches a dimension by two ways;
+  a table under 64 rows; an evaluation error, which that path reports or not as before.
+
+Results are those of the general path, sums of doubles in their last digits as the column form's.
+Measures: [benchmarks.md](benchmarks.md#filters-over-the-fact-table-2026-12-23).
+
 ### Composite measures (`preview_eval_cells.rs`, 2026-12-22, G238)
 
 A plain aggregation over the cells of a grouping has long been one grouped scan read cell by
@@ -556,7 +624,14 @@ aggregation found its cached scan again.
   as last year's dates of each month, read one scan grouped by those columns as well.
 - **Anything else** (`MAX('Date'[Date])` in a variable, `SELECTEDVALUE`) is evaluated by the
   evaluator once per context it can see, when each is seen by at least two cells on average.
-- **The whole measure or nothing.** What the tree does not cover (`RANKX`, table functions read by
+- **`RANKX`** over `ALL(T)` or `ALL(columns)` (2026-12-23): the values ranked among are computed
+  once per context the filters on the ranked columns leave, by the evaluator's own `rank_values`,
+  and each cell finds its place in them by bisection. Cell by cell, every one of 1,000 products
+  looked the same sorted list up under a key as long as the expression.
+- **`HASONEVALUE(c)` and `SELECTEDVALUE(c, …)`** of a grouping column (2026-12-23), which guard
+  most rankings: each cell has one value of `c`, the answer where the grouped count of the table's
+  rows says that a row is visible. The other cells (the blank row, no row) ask the evaluator.
+- **The whole measure or nothing.** What the tree does not cover (table functions read by
   every cell, calculation groups, calendars), an evaluation error in any cell, scans past what
   the scan cache holds: the cells are evaluated one by one, which gives the value or the error it
   gave before. Only the time allowed and a cancellation stop the evaluation. Under 64 cells
@@ -598,6 +673,25 @@ visual's order, and only the first groups are kept while the rows stream by.
 
 Measures: [benchmarks.md](benchmarks.md#composite-measures-and-detail-tables-2026-12-22).
 
+### Windows of a large result (`preview_columns.rs`, 2026-12-23, G247)
+
+`visual.rows` evaluates a table's, a multi-row card's or a one-field slicer's whole result once and
+cuts every window from it. That result was written in full before the first window: a row of values
+per group, sorted, turned into JSON, then packed.
+
+- **The result is kept as columns**: each grouping column's codes (the values stay in the model's
+  dictionary), each value as a number, and the order of the rows. The order is made from one number
+  per row, the ranks of its codes and the bits of its value, instead of from texts. A window writes its own
+  rows, a search each row's first value.
+- **Both evaluators give it**, and the column-only reader (`Eval::all_rows`), which a one-field
+  slicer takes: the ranks of the visible codes, sorted, each once.
+- **What the rows were still written for keeps them**: a value that is a text or a date, an order by
+  two values or with a value that is not a number (NaN), a measure filter, conditional formatting of
+  cells, "Show value as", visual calculations, sparklines, items with no data, the groups a
+  DirectQuery source sends.
+
+Measures: [ui-perf.md](ui-perf.md#the-first-window-of-a-large-result-after-g247-2026-12-23).
+
 ## Caches between queries
 
 The grouped scans (aggregation, column, base filters by content, relationship overrides,
@@ -617,6 +711,31 @@ item function. An impure expression is recomputed at each query.
 `dax.clear_cache` empties every one of these caches (not the relationship indexes below) and the per-column tables of the rows (see
 "Data"), keeping the data open, its columns read and their dictionary tables: the next query runs
 as Analysis Services does after `ClearCache` (what the bench calls *cold*).
+
+### Sums by date hold the sums by month (`preview_eval_refold.rs`, 2026-12-23)
+
+A running total or last year's value reads its sum grouped by date; the same sum shown beside it by
+month, in one year, was a second scan of the facts. A kept scan now answers another grouping or
+filter that reads the fact table through the same columns: by month in 2024 from by date, by
+category from by product.
+
+- **When.** Each group of the kept scan must fall whole into one group asked for and on one side
+  of each filter it does not have. That is checked over every code of the fact's column (the
+  foreign key), so nothing is assumed about the dimension: two dates of one kept group in two
+  months, or a kept month half in the filter, and the table is scanned. The kept scan must have
+  at most one group per two rows of the table, and the foreign keys it groups through at most one
+  value per two rows; up to four are tried, the smallest first.
+- **What.** Exact states only: rows, blanks, Currency and whole-number sums, first and last
+  values. A sum of doubles depends on the order of its additions, and distinct counts keep their
+  own scans.
+- **The order.** The scan by date has to come first. Where a table or a visual reads an aggregation
+  both as it is and shifted in time (`TOTALYTD`, `CALCULATE` with a time intelligence function, in
+  one measure or in two), the shifted one is evaluated in the first cell before the rest
+  (`Engine::read_dates_first`).
+
+Tests (`preview_eval_refold_tests.rs`): random star models with blank and unknown keys, a kept
+grouping then coarser ones under filters, against the evaluator without the storage engine, the
+folds counted.
 
 ### Relationship indexes and per-model setup (`preview_eval_rels.rs`)
 

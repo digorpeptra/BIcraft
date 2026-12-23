@@ -128,9 +128,16 @@ fn customs(app: &App) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// The gallery's More visuals (the ribbon's is above it).
+fn gallery_more<'a>(h: &'a Harness<'_, App>) -> egui_kittest::Node<'a> {
+    h.get_all_by_label("More visuals")
+        .max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .unwrap()
+}
+
 /// The gallery's "â€¦" cell, then menu item `item`.
 fn more(h: &mut Harness<'_, App>, item: &str) {
-    h.get_by_label("More visuals").click();
+    gallery_more(h).click();
     steps(h, 3);
     h.get_by_label(item).click();
     steps(h, 3);
@@ -171,7 +178,7 @@ fn import_a_visual_from_a_file_adds_its_gallery_cell() {
         .unwrap()
         .click();
     steps(&mut h, 3);
-    h.get_by_label("Import a visual").click();
+    super::ribbon_tests::pick(&mut h, "Import a visual");
     until(&mut h, "the new version", |a| {
         customs(a)
             .first()
@@ -184,7 +191,7 @@ fn import_a_visual_from_a_file_adds_its_gallery_cell() {
 fn remove_a_custom_visual_asks_when_visuals_use_it() {
     let mut h = open_with(Caps::DESKTOP, |app| giving(app, pbiviz("Tiny visual")));
     // nothing to remove yet: the item is disabled
-    h.get_by_label("More visuals").click();
+    gallery_more(&h).click();
     steps(&mut h, 3);
     assert!(
         h.get_by_label("Remove a custom visual")
@@ -266,22 +273,14 @@ fn the_browser_upload_answers_later_and_bad_files_send_nothing() {
     });
 }
 
-/// Clicks the Insert tab, then its button `label`, and checks that command's form opened.
+/// Clicks the Insert tab, then `label` in its menu, and checks that command's form opened.
 fn insert_form(h: &mut Harness<'_, App>, label: &str, id: &str) {
-    if h.query_by_label(label).is_some() {
-        // the Insert tab is open already (a second click would fold the ribbon)
-        h.get_by_label(label).click();
+    // (a second click on the tab shown would fold the ribbon)
+    if h.state().ribbon_tab != crate::registry::Tab::Insert {
+        super::ribbon_tests::tab_node(h, "Insert").click();
         steps(h, 3);
-        assert_eq!(h.state().form.as_ref().map(|f| f.id), Some(id), "{label}");
-        return;
     }
-    h.get_all_by_label("Insert")
-        .min_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
-        .unwrap()
-        .click();
-    steps(h, 3);
-    h.get_by_label(label).click();
-    steps(h, 3);
+    super::ribbon_tests::pick(h, label);
     assert_eq!(h.state().form.as_ref().map(|f| f.id), Some(id), "{label}");
 }
 
@@ -293,7 +292,7 @@ fn run_form(h: &mut Harness<'_, App>, fields: &[(&str, &str)]) -> Value {
             f.input_mut(name).unwrap().text = (*text).to_string();
         }
     }
-    h.get_by_label("Run").click();
+    h.get_by_label(super::form_verb(h)).click();
     for _ in 0..400 {
         if h.state().form.as_ref().is_some_and(|f| f.result.is_some()) {
             break;

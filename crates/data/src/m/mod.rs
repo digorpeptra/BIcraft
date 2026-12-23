@@ -22,6 +22,7 @@ mod coded;
 mod cols;
 mod coltypes;
 mod convert;
+mod csvrows;
 mod decimal;
 pub mod entered;
 mod eval;
@@ -195,7 +196,7 @@ pub fn cube_fields(expression: &str, opts: &SourceOptions) -> Result<crate::conn
 /// What [`load_m_chunked`] did with a query's rows.
 #[derive(Debug)]
 pub enum Chunked {
-    /// The rows went to the sink in chunks (the CSV fast path region by region, the Parquet one
+    /// The rows went to the sink in chunks (the CSV fast path block by block, the Parquet one
     /// row group by row group): the table's columns without rows, and how many rows the chunks
     /// held.
     Streamed { columns: TableData, rows: usize },
@@ -224,9 +225,9 @@ pub fn load_m_chunked(
 /// ([`crate::Values`]).
 pub type ChunkSink<'s> = &'s mut (dyn FnMut(crate::Chunk) -> Result<(), Error> + Send);
 
-/// [`load_m_chunked`] whose chunks may hold packed columns: the Parquet fast path hands a text
-/// column read as a dictionary as its distinct values and codes, and whole numbers, currency,
-/// doubles and dates as one machine number per row, built on its worker threads. A query evaluated
+/// [`load_m_chunked`] whose chunks may hold packed columns: the CSV and Parquet fast paths hand a
+/// text column whose values repeat as its distinct values and codes, and whole numbers, currency,
+/// doubles and dates as one machine number per row, built on their worker threads. A query evaluated
 /// whole gives the columns its steps hold as distinct values and codes. Everything else is
 /// [`load_m_chunked`]'s.
 pub fn load_m_chunks(expression: &str, opts: &SourceOptions, sink: ChunkSink<'_>) -> Result<Chunked, Error> {
@@ -439,6 +440,7 @@ fn try_fast(
         interp,
         opts,
         sink.as_mut().map(|s| &mut **s as fastcsv::CountSink<'_>),
+        packed,
     );
     if csv.is_some() {
         return csv;

@@ -235,6 +235,15 @@ fn arc_pts(c: P2, rx: f32, ry: f32, a0: f32, a1: f32) -> Vec<P2> {
         .collect()
 }
 
+/// The head (tip, direction in degrees, length) that ends a clockwise arc at `a1` degrees: its base
+/// is centred on the arc's end, and it points the way the arc goes.
+fn arc_head(c: P2, r: f32, a1: f32, size: f32) -> (P2, f32, f32) {
+    let (s, co) = rad(a1).sin_cos();
+    let (ts, tc) = rad(a1 + 90.0).sin_cos();
+    let end = (c.0 + r * co, c.1 + r * s);
+    ((end.0 + tc * size, end.1 + ts * size), a1 + 90.0, size)
+}
+
 fn quad_pts(p0: P2, p1: P2, p2: P2, n: usize) -> Vec<P2> {
     let n = n.clamp(1, 64);
     (0..=n)
@@ -307,7 +316,14 @@ fn triangulate(pts: &[Pos2]) -> Vec<[u32; 3]> {
         .zip(pts.iter().cycle().skip(1))
         .map(|(a, b)| a.x * b.y - b.x * a.y)
         .sum();
-    let mut idx: Vec<usize> = (0..n).collect();
+    // a point repeated in place (an arc's end given twice) would stop its neighbours' ears
+    let mut idx: Vec<usize> = pts
+        .iter()
+        .zip(pts.iter().cycle().skip(1))
+        .enumerate()
+        .filter(|(_, (a, b))| a.distance(**b) > 1e-3)
+        .map(|(i, _)| i)
+        .collect();
     if area < 0.0 {
         idx.reverse();
     }
@@ -528,6 +544,13 @@ impl Pen<'_> {
         let end = (b.0 - dir.cos() * hs * 0.7, b.1 - dir.sin() * hs * 0.7);
         self.seg(a, end, c);
         self.head(b, dir.to_degrees(), hs, c);
+    }
+
+    /// Clockwise circular arrow from `a0` to `a1` degrees; the head goes on along the circle.
+    fn arc_arrow(&self, c: P2, r: f32, a0: f32, a1: f32) {
+        self.line(&arc_pts(c, r, r, a0, a1), K);
+        let (tip, dir, size) = arc_head(c, r, a1, self.head_size());
+        self.head(tip, dir, size, O);
     }
 
     fn magnifier(&self, c: P2, r: f32, col: C) {
@@ -757,9 +780,8 @@ fn draw(p: &Pen<'_>, icon: Icon) {
         }
         // ----- BIcraft -----
         I::Reload => {
-            let pts = arc_pts((12.0, 12.0), 8.0, 8.0, -60.0, 250.0);
-            p.line(&pts, K);
-            p.head((16.0, 5.1), -30.0, p.head_size(), O);
+            // clockwise, open at the top right, where the head ends it
+            p.arc_arrow((12.0, 12.0), 8.0, 0.0, 285.0);
         }
         I::TextBox => {
             p.rect(2.5, 4.5, 21.5, 19.5, 1.5, N, K.a(0.6));
@@ -886,15 +908,20 @@ fn draw(p: &Pen<'_>, icon: Icon) {
         I::Moon => {
             // a crescent: the outer circle from one intersection to the other, back along the
             // inside of the cutting circle
-            let mut pts = arc_pts((12.0, 12.0), 9.0, 9.0, -0.6, 258.0);
-            pts.extend(arc_pts((16.0, 7.0), 7.0, 7.0, 213.0, 44.4));
-            p.shape(&pts, tint(B), K);
+            let outer = arc_pts((12.0, 12.0), 9.0, 9.0, -0.6, 258.0);
+            let inner = arc_pts((16.0, 7.0), 7.0, 7.0, 213.0, 44.4);
+            p.shape(&[outer.as_slice(), &inner].concat(), tint(B), N);
+            // two lines and round tips: a closed outline's joins would shoot past the horns
+            for arc in [&outer, &inner] {
+                p.line(arc, K);
+                for tip in [arc.first(), arc.last()].into_iter().flatten() {
+                    p.dot(*tip, p.sw * 0.5 / p.k, K);
+                }
+            }
         }
         I::Contrast => {
             // a disc, its left half filled with ink: high contrast
-            let mut half = arc_pts((12.0, 12.0), 9.0, 9.0, 90.0, 270.0);
-            half.push((12.0, 3.0));
-            p.shape(&half, K, N);
+            p.shape(&arc_pts((12.0, 12.0), 9.0, 9.0, 90.0, 270.0), K, N);
             p.circle((12.0, 12.0), 9.0, N, K);
         }
         I::OpenInDesktop => {
@@ -1025,14 +1052,29 @@ fn draw(p: &Pen<'_>, icon: Icon) {
             p.rect(10.5, 14.0, 13.5, 21.5, 0.8, K, K);
         }
         I::Paste => {
-            p.rect(4.5, 4.0, 19.5, 22.0, 1.5, N, K);
+            p.rline(
+                &[
+                    (8.5, 4.0),
+                    (4.5, 4.0),
+                    (4.5, 22.0),
+                    (19.5, 22.0),
+                    (19.5, 4.0),
+                    (15.5, 4.0),
+                ],
+                1.5,
+                K,
+            );
             p.rect(8.5, 2.0, 15.5, 6.0, 1.0, tint(O), K);
             p.seg((8.0, 11.0), (16.0, 11.0), B);
             p.seg((8.0, 15.0), (14.0, 15.0), B);
             p.seg((8.0, 18.5), (12.0, 18.5), B);
         }
         I::Duplicate => {
-            p.rect(2.5, 2.5, 14.0, 14.0, 1.2, N, K);
+            p.rline(
+                &[(14.0, 9.5), (14.0, 2.5), (2.5, 2.5), (2.5, 14.0), (9.5, 14.0)],
+                1.2,
+                K,
+            );
             p.rect(9.5, 9.5, 21.5, 21.5, 1.2, tint(O), K);
             p.seg((15.5, 12.5), (15.5, 18.5), K);
             p.seg((12.5, 15.5), (18.5, 15.5), K);
@@ -1319,9 +1361,9 @@ fn draw_visual_type(p: &Pen, ty: &str) {
         }
         "columnChart" => {
             axis(p);
-            for x in [6.5, 13.5] {
-                p.rect(x, 8.0, x + 4.0, 20.0, 0.4, B, N);
-                p.rect(x, 4.5, x + 4.0, 8.0, 0.4, B.a(0.55), N);
+            for (x, split, top) in [(6.5, 13.5, 9.0), (13.5, 11.0, 4.5)] {
+                p.rect(x, split, x + 4.0, 20.0, 0.4, B, N);
+                p.rect(x, top, x + 4.0, split, 0.4, B.a(0.55), N);
             }
         }
         "hundredPercentStackedColumnChart" => {
@@ -1339,9 +1381,9 @@ fn draw_visual_type(p: &Pen, ty: &str) {
         }
         "barChart" => {
             p.line(&[(4.0, 3.5), (4.0, 20.5), (21.0, 20.5)], K.a(0.45));
-            for (y, split) in [(5.5, 12.0), (12.0, 9.0)] {
+            for (y, split, right) in [(5.5, 12.0, 20.0), (12.0, 9.0, 15.0)] {
                 p.rect(4.0, y, split, y + 3.5, 0.4, B, N);
-                p.rect(split, y, 20.0, y + 3.5, 0.4, B.a(0.55), N);
+                p.rect(split, y, right, y + 3.5, 0.4, B.a(0.55), N);
             }
         }
         "hundredPercentStackedBarChart" => {
@@ -1574,6 +1616,51 @@ mod tests {
             );
         }
         assert_eq!(Icon::from_name("no-such-icon"), None);
+    }
+
+    /// Reload's head sits on the end of its arc and points clockwise (the reported fault: a head at
+    /// the arc's start, pointing the other end's way).
+    #[test]
+    fn an_arcs_head_goes_on_where_the_arc_ends() {
+        let (c, r) = ((12.0, 12.0), 8.0);
+        for a1 in [90.0, 200.0, 285.0] {
+            let arc = arc_pts(c, r, r, 0.0, a1);
+            let [.., before, end] = arc[..] else {
+                panic!("an arc has points");
+            };
+            let (tip, dir, size) = arc_head(c, r, a1, 3.6);
+            let (s, co) = rad(dir).sin_cos();
+            let base = (tip.0 - co * size, tip.1 - s * size);
+            assert!(
+                (base.0 - end.0).hypot(base.1 - end.1) < 1e-3,
+                "{a1}: {base:?} {end:?}"
+            );
+            let along = (end.0 - before.0) * co + (end.1 - before.1) * s;
+            assert!(along > 0.0, "{a1}: the head points back along its arc");
+        }
+    }
+
+    /// A polygon that gives a point twice is still filled whole (the Contrast icon's left half
+    /// was cut askew).
+    #[test]
+    fn a_repeated_point_leaves_no_hole_in_the_fill() {
+        let mut half = arc_pts((12.0, 12.0), 9.0, 9.0, 90.0, 270.0);
+        half.push((12.0, 3.0));
+        let v: Vec<Pos2> = half.iter().map(|&(x, y)| pos2(x, y)).collect();
+        let cross = |a: Pos2, b: Pos2| a.x * b.y - b.x * a.y;
+        let whole: f32 = v
+            .iter()
+            .zip(v.iter().cycle().skip(1))
+            .map(|(a, b)| cross(*a, *b))
+            .sum();
+        let filled: f32 = triangulate(&v)
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| v[i as usize]);
+                (cross(a, b) + cross(b, c) + cross(c, a)).abs()
+            })
+            .sum();
+        assert!((filled - whole.abs()).abs() < 0.01, "{filled} of {whole}");
     }
 
     #[test]

@@ -35,7 +35,7 @@
 #[path = "preview_dq_agg.rs"]
 mod agg;
 #[path = "preview_dq_codes.rs"]
-mod codes;
+pub(super) mod codes;
 #[path = "preview_dq_runs.rs"]
 mod runs;
 

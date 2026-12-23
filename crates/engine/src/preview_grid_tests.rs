@@ -819,6 +819,114 @@ fn the_first_rows_of_a_table_are_those_of_its_whole_result() {
     assert!(uncounted > 0, "no table's rows were made without counting them");
 }
 
+/// A whole result kept as columns gives the windows, the searches and the counts of the one written
+/// row by row, whatever its fields, order and filters (values that tie, blanks, a column sorted by
+/// another, a dimension that lacks some keys, numbers too large for a double).
+#[test]
+fn a_whole_result_kept_as_columns_gives_the_same_windows() {
+    let tables: [&[&str]; 13] = [
+        &["Sales[Id]"],
+        &["Product[Product]"],
+        &["Product[Product]", "Sales[Qty]", "[Units]"],
+        &["Sales[Region]"],
+        &["Sales[Amount]"],
+        &["Product[Category]"],
+        &["Sales[Day]"],
+        &["Sales[Region]", "Sales[Day]", "Sales[Product]"],
+        &["Sales[Id]", "Product[Category]", "[Total]"],
+        &["Product[Category]", "[Average]", "Sales[Id]", "[Net]"],
+        &["Sales[Day]", "Sales[Product]", "Sales[Region]", "[Mixed]"],
+        &["Sales[Id]", "[Last day]", "Sum(Sales[Price])"],
+        &["Sales[Region]", "Sales[Big]", "[R1]"],
+    ];
+    let mut s = model(3_000);
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    for (id, p) in [
+        ("page.rename", json!({"page": page, "display_name": "Main"})),
+        // (negative for some rows)
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Net", "expression": "[Total] - 4 * [Cost]"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Big", "data_type": "int64",
+                   "expression": "9007199254740990 + Sales[Id]"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Product", "name": "Place", "data_type": "int64",
+                   "expression": "10 - VALUE(RIGHT(Product[Category], 1))"}),
+        ),
+        (
+            "column.set",
+            json!({"table": "Product", "name": "Product", "sort_by_column": "Place"}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    let mut visuals = Vec::new();
+    for fields in tables {
+        let list: Vec<Value> = fields
+            .iter()
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        for sort in 0..=fields.len() {
+            for (dir, filter) in [("asc", false), ("desc", true)] {
+                let kind = if fields.len() == 1 {
+                    "listSlicer"
+                } else {
+                    "tableEx"
+                };
+                let v = add(&mut s, "Main", kind, json!(list));
+                let at = json!({"page": "Main", "visual": v});
+                let with = |more: Value| {
+                    let mut p = at.clone();
+                    let more = more.as_object().cloned().unwrap_or_default();
+                    p.as_object_mut().unwrap().extend(more);
+                    p
+                };
+                if let Some(f) = sort.checked_sub(1).and_then(|k| fields.get(k)) {
+                    run(
+                        &mut s,
+                        "visual.set_sort",
+                        with(json!({"field": f, "direction": dir})),
+                    );
+                }
+                if filter {
+                    let keep = json!({"field": "Sales[Region]", "in": ["R1", "R3", null]});
+                    run(&mut s, "visual.filter", with(keep));
+                }
+                visuals.push((v, format!("{fields:?} by {sort} {dir}")));
+            }
+        }
+    }
+    let before = super::columns::columns_made();
+    for (v, what) in &visuals {
+        for (offset, limit, search) in [
+            (0, 7, None),
+            (35, 11, None),
+            (150, 100, None),
+            (2_995, 50, None),
+            (100_000, 5, None),
+            (0, 40, Some("1")),
+            (3, 40, Some("blank")),
+        ] {
+            let [rows, columns] = [true, false].map(|off| {
+                super::columns::set_columns_off(off);
+                let p =
+                    json!({"page": "Main", "visual": v, "offset": offset, "limit": limit, "search": search});
+                run(&mut s, "visual.rows", p)["data"].to_string()
+            });
+            assert!(rows.contains("\"status\":\"ok\""), "{what}: {rows}");
+            assert_eq!(rows, columns, "{what} from {offset}, {search:?}");
+        }
+    }
+    let made = super::columns::columns_made() - before;
+    // (values that are dates and ties of a slicer's own are written row by row)
+    assert!(made * 3 > visuals.len() * 2, "{made} of {}", visuals.len());
+}
+
 /// A table of more rows than the evaluators hold draws its first rows on the canvas, those its
 /// export writes, in its order and with its total row, and scrolls through them.
 #[test]

@@ -190,6 +190,8 @@ pub struct HttpConfig {
     pub log_sink: Option<LogSink>,
     /// Serve the live viewer of each workspace at `/w/<id>/view/` ([`viewer`]). Default on.
     pub viewer: bool,
+    /// The viewer's address gives the HTML page (`--ui html`), not the browser app. Default off.
+    pub viewer_html: bool,
     /// The fonts the browser app gets the characters it lacks from (`GET …/view/api/font/…`):
     /// `--font-dir`, `BICRAFT_FONT_DIRS` and the system's on the command line. Default none.
     pub faces: Arc<bicraft_render::face_server::FaceServer>,
@@ -328,6 +330,7 @@ impl Default for HttpConfig {
             log_format: LogFormat::Text,
             log_sink: None,
             viewer: true,
+            viewer_html: false,
             faces: Arc::default(),
             viewer_copies: 1,
             max_viewers: 256,
@@ -745,9 +748,16 @@ impl HttpServer {
         format!("{}://{}/w/{id}/files/", self.state.scheme(), self.addr)
     }
 
-    /// The URL of workspace `id`'s live viewer (`…/view/`).
+    /// The root of workspace `id`'s live viewer (`…/view/`), which opens its page.
     pub fn view_url(&self, id: &str) -> String {
         format!("{}://{}/w/{id}/view/", self.state.scheme(), self.addr)
+    }
+
+    /// The page the live viewer of workspace `id` opens: the browser app (`…/view/app/`), or the
+    /// HTML page with [`HttpConfig::viewer_html`] and in a build without the app.
+    pub fn view_page_url(&self, id: &str) -> String {
+        let app = bicraft_view::webui::opens_app(self.state.config.viewer_html, None);
+        format!("{}{}", self.view_url(id), if app { "app/" } else { "" })
     }
 
     /// Whether the server is draining ([`HttpServer::drain`] started).

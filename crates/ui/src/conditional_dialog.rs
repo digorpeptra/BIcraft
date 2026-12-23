@@ -1587,7 +1587,10 @@ pub fn show(app: &mut App, ctx: &egui::Context, sel: &VisualSel, v: &Value, swat
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(660.0);
-            done = body(ui, &mut d, v, props.as_ref(), &fields, swatches, &state, l);
+            widgets::dialog_body(ui, "bicraft-conditional-format-body", |ui| {
+                body(ui, &mut d, v, props.as_ref(), &fields, swatches, l)
+            });
+            done = footer(ui, &d, &fields, &state, l);
         });
     match done {
         Done::Keep if open => app.panes.format.cf = Some(d),
@@ -1670,9 +1673,8 @@ fn body(
     props: Option<&Value>,
     fields: &[FieldChoice],
     swatches: &[String],
-    state: &Result<(), String>,
     l: Lang,
-) -> Done {
+) {
     let t = Tokens::get(ui.ctx());
     let kind = d.kind();
     ui.label(RichText::new(clip(&d.name, 80)).font(theme::bold(14.0)));
@@ -1793,7 +1795,11 @@ fn body(
         ui.add_space(8.0);
         preview_ui(ui, d, l);
     }
-    ui.add_space(10.0);
+}
+
+/// Why OK is refused, then Remove at the left, OK and Cancel; what the click asks for.
+fn footer(ui: &mut Ui, d: &CfDialog, fields: &[FieldChoice], state: &Result<(), String>, l: Lang) -> Done {
+    let t = Tokens::get(ui.ctx());
     let rule = d.rule(fields, l);
     let can = state.is_ok();
     let mut done = Done::Keep;
@@ -1812,7 +1818,18 @@ fn body(
             .color(t.text_dim),
         );
     }
-    ui.horizontal(|ui| {
+    let ok = rule.as_ref().ok().filter(|_| can);
+    let why = rule
+        .as_ref()
+        .err()
+        .or(state.as_ref().err())
+        .map_or("", String::as_str);
+    let primary = widgets::Primary {
+        label: l.t("OK", "OK"),
+        enabled: ok.is_some(),
+        why,
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |ui| {
         if d.existing {
             let r = ui.add_enabled(
                 can,
@@ -1825,19 +1842,15 @@ fn body(
                 done = Done::Send(d.params(Value::Null));
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                done = Done::Close;
-            }
-            let ok = rule.as_ref().ok().filter(|_| can);
-            let why = rule.as_ref().err().map_or("", String::as_str);
-            if widgets::primary(ui, l.t("OK", "OK"), ok.is_some(), why).clicked()
-                && let Some(r) = ok
-            {
-                done = Done::Send(d.params(r.clone()));
-            }
-        });
     });
+    if footer.cancel.clicked() {
+        done = Done::Close;
+    }
+    if footer.ok()
+        && let Some(r) = ok
+    {
+        done = Done::Send(d.params(r.clone()));
+    }
     done
 }
 

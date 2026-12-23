@@ -43,7 +43,7 @@ pub mod idf;
 pub mod idfmeta;
 pub mod system;
 
-pub use coded::{CellRef, CodedBlock, CodedColumn, MAX_CODED_DISTINCT};
+pub use coded::{CellRef, CodedBlock, CodedColumn, MAX_CODED_DISTINCT, Numbers};
 pub use column::{
     CellValue, ColumnEncoding, EncodingKind, LogicalType, StorageType, convert, decode_column,
     decode_column_with_limits, ids_to_values,

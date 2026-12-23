@@ -284,8 +284,8 @@ fn viewer_report(s: &Session) -> Value {
 #[test]
 fn opens_a_file_and_shows_its_pages_model_and_validation() {
     let dir = Temp::new("open");
-    let (mut h, names, _) = open(dir.path(), (1280.0, 800.0));
-    assert_eq!(h.state().title(), "shop.pbip · rev 0");
+    let (mut h, names, _) = open(dir.path(), (1280.0, 820.0));
+    assert_eq!(h.state().title(), "shop.pbip");
     // the page alone in the window: the Build and Data panes collapsed
     collapse_panes(&mut h);
     assert_eq!(value(h.state(), &names.card), 175.0);
@@ -299,17 +299,17 @@ fn opens_a_file_and_shows_its_pages_model_and_validation() {
     // the page fills the window's width or height, at the window's DPI
     let placed = h.state().placed.unwrap();
     assert!(placed.rect.width() > 900.0, "{placed:?}");
-    // the Model and Validation views, from the view rail
+    // the Model view, from the view rail, and the checks, from the status bar
     h.get_by_label("Model view").click();
     h.step();
     h.step();
     assert_eq!(h.state().tab, Tab::Model);
     h.get_by_label("Model diagram");
     h.get_by_label("1 table · 2 columns · 1 measure · 0 relationships");
-    h.get_by_label("Validation view").click();
+    h.get_by_label("Problems").click();
+    wait(&mut h, "the checks", |a| a.cmd.problems.analysed.is_some());
     h.step();
-    h.step();
-    h.get_by_label("✓ valid");
+    assert_eq!(bicraft_ui::problems_pane::counts(&h.state().cmd.problems).0, 0);
     // the recent files remember it
     assert!(
         h.state()
@@ -318,6 +318,136 @@ fn opens_a_file_and_shows_its_pages_model_and_validation() {
             .iter()
             .any(|p| p.path.ends_with("shop.pbip"))
     );
+}
+
+/// The window takes longer to make than a small file to read: the file is opened meanwhile, with
+/// no frame drawn yet.
+#[test]
+fn a_file_is_opened_before_the_window_is_there() {
+    let dir = Temp::new("before-window");
+    let (path, names) = shop(dir.path());
+    let mut app = crate::app("en-US", None);
+    app.open_path(&path);
+    let (woken, wakes) = std::sync::mpsc::channel();
+    let woken = std::sync::Mutex::new(woken);
+    let notify: bicraft_ui::source::Notify = std::sync::Arc::new(move || {
+        let _ = woken.lock().unwrap().send(());
+    });
+    app.start(&notify);
+    // its answers come: the path, the pages, the first page's data…
+    for _ in 0..3 {
+        let came = wakes.recv_timeout(Duration::from_secs(60));
+        assert!(came.is_ok(), "nothing came before the first frame");
+    }
+    let mut h = harness(app, (1280.0, 820.0));
+    wait(&mut h, "the first snapshot", ready);
+    assert_eq!(value(h.state(), &names.card), 175.0);
+}
+
+/// Everything the source of the file at `path` sends until nothing is left to compute, nor said to be
+/// loading.
+fn updates_of(path: PathBuf) -> Vec<bicraft_ui::source::Update> {
+    use bicraft_ui::source::{Origin, Update, Worker};
+    let origin = Origin::Local {
+        path,
+        lang: "en-US".into(),
+    };
+    let (woken, wakes) = std::sync::mpsc::channel();
+    let woken = std::sync::Mutex::new(woken);
+    let notify = std::sync::Arc::new(move || {
+        let _ = woken.lock().unwrap().send(());
+    });
+    let shell = crate::shell_with(None, None);
+    let worker = Worker::start(origin, notify, &shell.start_source);
+    let mut came = Vec::new();
+    let computed = |u: &Update| match u {
+        Update::Snapshot(l) => !bicraft_engine::watch::data_pending(&l.snap),
+        Update::Error(e) => panic!("{e}"),
+        _ => false,
+    };
+    let status = |u: &&Update| matches!(u, Update::Loading(_) | Update::Status(_));
+    while !came.iter().any(computed) || matches!(came.iter().rfind(status), Some(Update::Loading(_))) {
+        let woken = wakes.recv_timeout(Duration::from_secs(60));
+        assert!(woken.is_ok(), "nothing more after {} updates", came.len());
+        came.extend(worker.poll());
+    }
+    came
+}
+
+/// A file's first page is given with its data before the other pages are computed and before the
+/// file is checked; both come right after, asked for by nobody.
+#[test]
+fn the_first_page_comes_before_the_others_and_the_checks() {
+    use bicraft_ui::source::Update;
+    let dir = Temp::new("first-page");
+    let mut s = Session::new();
+    build_shop(&mut s);
+    // the second page's card is also on the first one, and computed once; this table is not
+    let table = json!({"page": "Second", "visual_type": "tableEx", "x": 40, "y": 200, "width": 300, "height": 200,
+        "fields": [{"role": "Values", "field": "Sales[Category]"}, {"role": "Values", "field": "[Total]"}]});
+    s.execute("visual.add", &table).unwrap();
+    let path = dir.path().join("pages.pbip");
+    s.execute("file.save_as", &json!({"path": path})).unwrap();
+    let snaps: Vec<_> = updates_of(path)
+        .into_iter()
+        .filter_map(|u| match u {
+            Update::Snapshot(l) => Some(l.snap),
+            _ => None,
+        })
+        .collect();
+    let waiting = |s: &Value| bicraft_engine::watch::visuals_waiting(s);
+    let checked = |s: &Value| !s["validation"]["report"].is_null();
+    // the pages without data
+    assert_eq!(waiting(&snaps[0]), (3, 5));
+    assert!(!checked(&snaps[0]));
+    let first = snaps.iter().find(|s| waiting(s).0 == 0).unwrap();
+    assert_eq!(
+        waiting(first),
+        (0, 1),
+        "the second page's table is not computed yet"
+    );
+    assert!(!checked(first));
+    let last = snaps.last().unwrap();
+    assert_eq!(waiting(last), (0, 0));
+    assert!(checked(last));
+}
+
+/// A project keeps no data: the window shows its pages and says which table is loading, until its
+/// data is there.
+#[test]
+fn the_window_says_which_table_is_loading() {
+    use bicraft_ui::source::Update;
+    let dir = Temp::new("loading");
+    let mut s = Session::new();
+    build_shop(&mut s);
+    // a table of the second page only: it loads once the first page is shown
+    let stock = json!({"source_type": "m", "expression": r#"#table({"Units"}, {{3}, {4}})"#});
+    let table = json!({"page": "Second", "visual_type": "tableEx", "x": 40, "y": 200, "width": 300, "height": 200,
+        "fields": [{"role": "Values", "field": "Stock[Units]"}]});
+    for (id, p) in [
+        ("table.add", json!({"name": "Stock", "partition": stock})),
+        (
+            "column.add",
+            json!({"table": "Stock", "name": "Units", "data_type": "int64"}),
+        ),
+        ("visual.add", table),
+    ] {
+        s.execute(id, &p).unwrap();
+    }
+    let path = dir.path().join("two-tables.pbip");
+    s.execute("file.save_as", &json!({"path": path})).unwrap();
+    let came = updates_of(path);
+    let pages = came.iter().position(|u| matches!(u, Update::Snapshot(_)));
+    let said: Vec<_> = came
+        .iter()
+        .enumerate()
+        .filter_map(|(i, u)| match u {
+            Update::Loading(t) => Some((i, t.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(said[..], [(_, "Sales"), (_, "Stock")]), "{said:?}");
+    assert!(pages.unwrap() < said[0].0);
 }
 
 #[test]
@@ -331,7 +461,7 @@ fn french_ui() {
     h.get_by_label("Accueil");
     h.get_by_label("Modélisation");
     h.get_by_label("Vue modèle");
-    h.get_by_label("Rapport");
+    h.get_by_label("Vue rapport");
 }
 
 #[test]
@@ -639,6 +769,8 @@ mod get_data_shots;
 #[cfg(feature = "gpu-tests")]
 mod groups_shots;
 mod headless_tests;
+#[cfg(feature = "gpu-tests")]
+mod icon_shots;
 #[cfg(feature = "gpu-tests")]
 mod keyboard_shots;
 #[cfg(feature = "gpu-tests")]

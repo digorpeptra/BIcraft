@@ -88,7 +88,9 @@ Close & Apply autodetect the relationships of the tables they add, a refresh non
 matching rules Desktop 2.160.1233.0 was seen to follow (G106).
 
 **Viewing and export.** One renderer (`crates/render`) draws report pages for `bicraft-cli render`
-(PNG), PDF export and the app; `bicraft-cli view` adds an HTML viewer. Readers cross-filter,
+(PNG), PDF export and the app, which `bicraft-cli view` and `serve` open in a browser: it follows the
+file or the agent, outlines what they change and opens the saved file in Power BI Desktop (on a
+server, downloads it). Readers cross-filter,
 cross-highlight, drill, follow drillthrough, see report-page tooltips and records, apply
 bookmarks, view as a role, and export a page to PDF (tagged) or a visual's data to CSV or XLSX
 ([render.md](render.md), [view-snapshot.md](view-snapshot.md)).
@@ -125,8 +127,8 @@ what other releases may change).
 Levels from the viewer rows of [parity-checklist.md](parity-checklist.md) (measured by
 `cargo xtask parity`, each a judgement): **supported** (the common case drawn as Desktop draws it),
 **partial** (drawn, with the limits listed), **not drawn**. "Renderer" is `bicraft-cli render`,
-PDF export and the app (desktop and browser), which share one drawing; the HTML viewer of
-`bicraft-cli view` has its own. Drawing fidelity was measured against Desktop 2.158 captures of a
+PDF export and the app (desktop and browser), which share one drawing; the older HTML viewer
+(`--ui html`, kept for one version) has its own. Drawing fidelity was measured against Desktop 2.158 captures of a
 synthetic report: mean similarity 0.981 over 27 visual families ([render.md](render.md) "Results").
 
 **Desktop's built-in visuals**
@@ -155,7 +157,8 @@ synthetic report: mean similarity 0.981 over 27 visual families ([render.md](ren
 Japanese, Korean, Thai, Hindi, Arabic, Hebrew and others draw with a font of the computer, or of the
 server in the browser (`--font-dir`), and as boxes without one, which the app and `report.render` say
 ([render.md](render.md#characters-the-bundled-faces-lack-in-the-app-2026-12-22), G43). Hebrew and Arabic
-are not reordered beside numbers or other text (G254).
+are drawn in the order they are read, beside numbers and other text too, except in the boxes one types
+in (G254).
 
 **BIcraft's own visuals.** Fourteen Power BI custom visuals, written in TypeScript in this
 repository, built by `bicraft_tsbuild` (no Node) and embedded in a report on first use, so
@@ -185,7 +188,7 @@ connectors in Desktop 2.160's Get data, 82 run (G21).
 
 | Source | M functions | How it is tested |
 |---|---|---|
-| Text and CSV files, folders | `File.Contents`, `Csv.Document`, `Lines.*`, `Folder.Files`, `Folder.Contents` | Unit and fuzz tests; CSV streamed into coded columns; refreshed PBIX opened in Desktop (20 M rows) |
+| Text and CSV files, folders | `File.Contents`, `Csv.Document`, `Lines.*`, `Folder.Files`, `Folder.Contents` | Unit and fuzz tests; CSV streamed into packed columns; refreshed PBIX opened in Desktop (20 M rows) |
 | Excel workbooks (`.xlsx`) | `Excel.Workbook` | Unit tests; an Excel-sourced refresh opened in Desktop (G50). `.xls` and `.xlsb` are not read |
 | JSON, XML | `Json.Document`, `Xml.Tables`, `Xml.Document` | Unit and hostile-input tests (no DTD, no external entities); XML shapes are BIcraft's reading of the public reference. Get data's XML entry lists the root element and each nested element path as a table (BIcraft's own Navigator queries, not compared with Desktop, G58) |
 | Web pages, web APIs | `Web.Contents`, `Web.Page`, `Html.Table` | `Web.Contents` against a local test server (`crates/webdata/tests/http_server.rs`), the HTML readers by unit tests; no real site compared with Desktop |

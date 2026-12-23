@@ -1,0 +1,63 @@
+# Kubernetes: the container image, the Helm charts and the workspace controller in a throwaway
+# cluster on the runner (docs/kubernetes.md "Validation").
+#
+# - `cargo xtask deploy kind-smoke`: the image and the server's chart;
+# - `cargo xtask deploy controller-smoke`: the workspace controller's chart.
+#
+# Runs once a day on main, on demand (Actions > Kubernetes > Run workflow), and on a push to a
+# `ci/kube*` branch, which tries a change to deploy/ before it reaches main. Each job builds the
+# image from the sources; nothing is published. docker, kind, helm and kubectl come with the runner.
+name: Kubernetes
+
+on:
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+  push:
+    branches: ["ci/kube*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kubernetes-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in sync with ci.yml.
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  smoke:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [kind-smoke, controller-smoke]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Tools and disk
+        run: |
+          docker version --format '{{.Server.Version}}'
+          docker buildx version
+          kind version
+          helm version --short
+          kubectl version --client
+          df -h /
+
+      - name: cargo xtask deploy ${{ matrix.check }}
+        run: cargo xtask deploy ${{ matrix.check }}

@@ -1,0 +1,132 @@
+//! Data the browser app leaves out of its first download (docs/webui.md, "Parts loaded when asked
+//! for"): the icon gallery, the templates' pictures, the interface's languages. A native build
+//! holds each part as it always did ([`embedded!`]); in the browser the first use of a part asks
+//! for it, the shell fetches it from the page's server and gives it here ([`provide`]).
+//!
+//! A foundation crate: no workspace dependency, usable by every layer (`cargo xtask layers`).
+//!
+//! Role: fetch ui (wasm)
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// The catalogue of Insert › Icons (`bicraft-lucide`).
+pub const ICONS: &str = "icons.bin";
+/// The names and pictures of the report templates (`bicraft-templates`).
+pub const TEMPLATES: &str = "templates.bin";
+/// Largest part accepted.
+pub const MAX_PART_BYTES: usize = 8 << 20;
+
+/// Where a part is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Asked for; its answer has not come.
+    Loading,
+    Here(&'static [u8]),
+    /// The server could not give it ([`retry`] asks again).
+    Failed,
+}
+
+/// Every part asked for, and whether the shell has taken the request.
+static PARTS: Mutex<BTreeMap<String, (State, bool)>> = Mutex::new(BTreeMap::new());
+
+fn parts() -> MutexGuard<'static, BTreeMap<String, (State, bool)>> {
+    PARTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where part `name` is; the first call asks for it.
+pub fn state(name: &str) -> State {
+    let mut parts = parts();
+    if let Some(p) = parts.get(name) {
+        return p.0;
+    }
+    parts.insert(name.to_string(), (State::Loading, false));
+    State::Loading
+}
+
+/// Part `name` once it is here; the first call asks for it.
+pub fn get(name: &str) -> Option<&'static [u8]> {
+    match state(name) {
+        State::Here(b) => Some(b),
+        State::Loading | State::Failed => None,
+    }
+}
+
+/// The parts asked for since the last call: the shell fetches them.
+pub fn take_wanted() -> Vec<String> {
+    parts()
+        .iter_mut()
+        .filter(|(_, p)| p.0 == State::Loading && !p.1)
+        .map(|(name, p)| {
+            p.1 = true;
+            name.clone()
+        })
+        .collect()
+}
+
+/// The shell's answer for part `name`: its bytes, or `None` when the server could not give it. A
+/// part already here stays as it is; its bytes are kept for the life of the app.
+pub fn provide(name: &str, bytes: Option<Vec<u8>>) {
+    let mut parts = parts();
+    let p = parts.entry(name.to_string()).or_insert((State::Loading, true));
+    if matches!(p.0, State::Here(_)) {
+        return;
+    }
+    p.0 = match bytes.filter(|b| !b.is_empty() && b.len() <= MAX_PART_BYTES) {
+        Some(b) => State::Here(Box::leak(b.into_boxed_slice())),
+        None => State::Failed,
+    };
+}
+
+/// Asks again for a part that failed.
+pub fn retry(name: &str) {
+    if let Some(p) = parts().get_mut(name).filter(|p| p.0 == State::Failed) {
+        *p = (State::Loading, false);
+    }
+}
+
+/// The bytes of a part as `Option<&'static [u8]>`: compiled in natively, [`get`] in the browser.
+#[macro_export]
+macro_rules! embedded {
+    ($name:expr, $bytes:expr) => {{
+        #[cfg(not(target_arch = "wasm32"))]
+        let part: Option<&'static [u8]> = Some($bytes);
+        #[cfg(target_arch = "wasm32")]
+        let part: Option<&'static [u8]> = $crate::get($name);
+        part
+    }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_is_asked_for_once_and_again_after_a_failure() {
+        let name = "a-part";
+        let asked = || take_wanted().iter().any(|n| n == name);
+        assert!(!asked());
+        assert_eq!(get(name), None);
+        assert!(asked() && !asked(), "one request, however often it is read");
+        provide(name, None);
+        assert_eq!(state(name), State::Failed);
+        assert!(!asked(), "a failure is not asked for again on its own");
+        retry(name);
+        assert!(asked());
+        provide(name, Some(vec![7]));
+        assert_eq!(get(name), Some(&[7][..]));
+        // a late failure or a retry takes nothing back
+        provide(name, None);
+        retry(name);
+        assert_eq!(get(name), Some(&[7][..]));
+        assert!(!asked());
+    }
+}

@@ -258,5 +258,16 @@
   {"command": "visual.format", "params": {"page": "Overview", "visual": "gauge", "objects": [{"object": "style", "property": "card", "value": false}]}},
   {"command": "visual.format", "params": {"page": "Overview", "visual": "bullet", "objects": [{"object": "style", "property": "card", "value": false}]}},
   {"command": "visual.format", "params": {"page": "Overview", "visual": "dumbbell", "objects": [{"object": "style", "property": "card", "value": false}]}},
+  {"command": "visual.format", "params": {"page": "Overview", "visual": "title", "padding": 0}},
+  {"command": "visual.format", "params": {"page": "Overview", "visual": "trend", "header": false, "subtitle": {"show": false},
+    "legend": {"show": true, "position": "Top", "font_size": 9}, "x_axis": {"font_size": 9}, "y_axis": {"font_size": 9}}},
+  {"command": "visual.format", "params": {"page": "Overview", "visual": "columns", "header": false, "subtitle": {"show": false},
+    "x_axis": {"font_size": 8}, "y_axis": {"font_size": 9}}},
+  {"command": "visual.format", "params": {"page": "Overview", "visual": "matrix", "header": false,
+    "objects": [{"object": "columnHeaders", "property": "fontSize", "value": 10},
+                {"object": "rowHeaders", "property": "fontSize", "value": 10},
+                {"object": "values", "property": "fontSize", "value": 10},
+                {"object": "rowTotal", "property": "fontSize", "value": 10},
+                {"object": "grid", "property": "rowPadding", "value": 0}]}},
   {"command": "file.save_as", "params": {"path": "ridgeline-cycles.pbip"}}
 ]

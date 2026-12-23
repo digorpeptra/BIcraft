@@ -227,7 +227,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(720.0);
-            body(ui, &mut d, &all, &tabs, l, &mut calls, &mut close);
+            widgets::dialog_body(ui, "bicraft-perspectives-body", |ui| {
+                body(ui, &mut d, &all, &tabs, l, &mut calls)
+            });
+            footer(ui, &mut d, &tabs, l, &mut calls, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -238,16 +241,42 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn body(
+/// Save the ticks and name (greyed when nothing changed), then Close.
+fn footer(
     ui: &mut Ui,
     d: &mut Dialog,
-    all: &[String],
     tabs: &[ModelTable],
     l: Lang,
     calls: &mut Vec<Call>,
     close: &mut bool,
 ) {
+    let c = save_call(d, tabs);
+    let primary = widgets::Primary {
+        label: l.t("Save", "Enregistrer"),
+        enabled: c.is_some(),
+        why: if d.name.is_none() {
+            l.t("Create a perspective first.", "Créez d'abord une perspective.")
+        } else {
+            l.t("Nothing to save.", "Rien à enregistrer.")
+        },
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Close", "Fermer"), |_| {});
+    let a11y = l.t("Save the perspective", "Enregistrer la perspective");
+    if let Some(r) = &footer.primary {
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, c.is_some(), a11y));
+    }
+    if footer.ok()
+        && let Some(c) = c
+    {
+        if let Some(n) = c.params.get("new_name").and_then(Value::as_str) {
+            d.name = Some(n.to_string());
+        }
+        calls.push(c);
+    }
+    *close |= footer.cancel.clicked();
+}
+
+fn body(ui: &mut Ui, d: &mut Dialog, all: &[String], tabs: &[ModelTable], l: Lang, calls: &mut Vec<Call>) {
     let t = Tokens::get(ui.ctx());
     ui.horizontal_top(|ui| {
         // a fixed height: the separator between the columns spans it (not the whole screen)
@@ -346,24 +375,6 @@ fn body(
                     }
                 });
         });
-    });
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        let c = save_call(d, tabs);
-        let r = widgets::primary(ui, l.t("Save", "Enregistrer"), c.is_some(), "");
-        let a11y = l.t("Save the perspective", "Enregistrer la perspective");
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, c.is_some(), a11y));
-        if r.clicked()
-            && let Some(c) = c
-        {
-            if let Some(n) = c.params.get("new_name").and_then(Value::as_str) {
-                d.name = Some(n.to_string());
-            }
-            calls.push(c);
-        }
-        if ui.button(l.t("Close", "Fermer")).clicked() {
-            *close = true;
-        }
     });
 }
 

@@ -1433,6 +1433,8 @@ impl Engine<'_, '_> {
                     &move || format!("SUMMARIZECOLUMNS()'s {nv} value columns over {nc} combinations"),
                     nc.saturating_mul(nv).saturating_mul(std::mem::size_of::<V>()),
                 )?);
+                let read = unwrapped.iter().map(|e| CellItem::Expr(e));
+                self.read_dates_first(read, fc, &active, &combos)?;
                 let mut vectors: Vec<Option<Vec<V>>> = Vec::with_capacity(items.len());
                 for (d, e) in direct.iter().zip(&unwrapped) {
                     vectors.push(match d {

@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use crate::codec;
 use crate::encoding::{self as enc, Cur, Phys, PhysType};
 use crate::meta::{self, ChunkMeta, FileMeta, Logical, SchemaElement, Unit};
-use crate::{Budget, Caps, ColumnType, Error, Result, Value};
+use crate::{Budget, Caps, ColumnType, Error, Pages, Result, Value};
 
 /// How physical values become [`Value`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +453,14 @@ fn interleave(out: &mut Vec<Value>, levels: Option<&[u32]>, vals: Vec<Value>) ->
 /// The definition levels of a page; `None` when every value is defined (no per-value
 /// interleaving then, the pages' common case).
 fn levels(cur: &mut Cur, n: usize) -> Result<Option<Vec<u32>>> {
+    // every value defined, written as one run: nothing to unpack
+    let mut run = Cur::new(cur.buf.get(cur.pos..).unwrap_or_default());
+    if let (Ok(header), Ok([1])) = (run.uleb(), run.take(1))
+        && header & 1 == 0
+        && usize::try_from(header >> 1).is_ok_and(|count| count >= n)
+    {
+        return Ok(None);
+    }
     let l = enc::hybrid(cur, 1, n)?;
     if l.iter().any(|x| *x > 1) {
         return Err(bad("a definition level over the maximum"));
@@ -552,13 +560,13 @@ impl Target for AsValues<'_> {
 
 /// Reads the first `take` values of one column chunk of `rows` rows (`data`: the chunk's bytes,
 /// [`chunk_range`]; `(rows, take)`), appending them to `out`; the pages after them are not
-/// decoded.
+/// decoded. `with`: the caps, and the buffers pages are decompressed in.
 pub fn read_chunk(
     data: &[u8],
     chunk: &ChunkMeta,
     leaf: &Leaf,
     (rows, take): (usize, usize),
-    caps: &Caps,
+    with: (&Caps, &Pages),
     budget: &mut Budget,
     out: &mut Vec<Value>,
 ) -> Result<()> {
@@ -567,7 +575,7 @@ pub fn read_chunk(
         chunk,
         leaf,
         (rows, take),
-        caps,
+        with,
         budget,
         &mut AsValues {
             first: out.len(),
@@ -583,12 +591,21 @@ pub fn read_chunk_typed(
     chunk: &ChunkMeta,
     leaf: &Leaf,
     (rows, take): (usize, usize),
-    caps: &Caps,
+    with: (&Caps, &Pages),
     budget: &mut Budget,
+    coded: bool,
 ) -> Result<crate::typed::ColumnValues> {
-    let mut target = crate::typed::AsTyped::new(leaf);
-    read_chunk_into(data, chunk, leaf, (rows, take), caps, budget, &mut target)?;
+    let mut target = crate::typed::AsTyped::new(leaf, take.min(rows), coded);
+    read_chunk_into(data, chunk, leaf, (rows, take), with, budget, &mut target)?;
     Ok(target.finish())
+}
+
+/// The buffer of a page that was decompressed.
+fn used(page: Cow<'_, [u8]>) -> Vec<u8> {
+    match page {
+        Cow::Owned(buffer) => buffer,
+        Cow::Borrowed(_) => Vec::new(),
+    }
 }
 
 fn read_chunk_into<T: Target>(
@@ -596,7 +613,7 @@ fn read_chunk_into<T: Target>(
     chunk: &ChunkMeta,
     leaf: &Leaf,
     (rows, take): (usize, usize),
-    caps: &Caps,
+    (caps, pages): (&Caps, &Pages),
     budget: &mut Budget,
     target: &mut T,
 ) -> Result<()> {
@@ -622,6 +639,8 @@ fn read_chunk_into<T: Target>(
     let goal = rows;
     let mut pos = 0usize;
     let mut dict: Option<T::Dict> = None;
+    // the last page's buffer, for the next one
+    let mut spare = pages.take();
     while target.len() < stop {
         let rest = data
             .get(pos..)
@@ -652,9 +671,10 @@ fn read_chunk_into<T: Target>(
                     )));
                 }
                 let n = usize::try_from(d.num_values).map_err(|_| bad("a negative value count"))?;
-                let bytes = codec::decompress(chunk.codec, body, unc)?;
+                let bytes = codec::decompress(chunk.codec, body, unc, std::mem::take(&mut spare))?;
                 let p = enc::plain(leaf.phys, &mut Cur::new(&bytes), n)?;
                 dict = Some(target.dictionary(p, leaf, budget)?);
+                spare = used(bytes);
             }
             meta::DATA_PAGE => {
                 let d = h.data.ok_or_else(|| bad("a data page without its header"))?;
@@ -662,7 +682,7 @@ fn read_chunk_into<T: Target>(
                 if n > left {
                     return Err(bad("a page holds more values than its column chunk"));
                 }
-                let bytes = codec::decompress(chunk.codec, body, unc)?;
+                let bytes = codec::decompress(chunk.codec, body, unc, std::mem::take(&mut spare))?;
                 let mut cur = Cur::new(&bytes);
                 let lv = if leaf.optional {
                     if d.def_encoding != enc::RLE {
@@ -678,6 +698,7 @@ fn read_chunk_into<T: Target>(
                 };
                 let nn = lv.as_ref().map_or(n, |l| l.iter().filter(|x| **x == 1).count());
                 target.page(&mut cur, d.encoding, lv.as_deref(), nn, dict.as_ref(), budget)?;
+                spare = used(bytes);
             }
             meta::DATA_PAGE_V2 => {
                 let d = h.v2.ok_or_else(|| bad("a data page without its header"))?;
@@ -701,7 +722,7 @@ fn read_chunk_into<T: Target>(
                     .checked_sub(def_len)
                     .ok_or_else(|| bad("levels longer than their page"))?;
                 let bytes: Cow<[u8]> = if d.compressed {
-                    codec::decompress(chunk.codec, vals_bytes, vsize)?
+                    codec::decompress(chunk.codec, vals_bytes, vsize, std::mem::take(&mut spare))?
                 } else if vals_bytes.len() == vsize {
                     Cow::Borrowed(vals_bytes)
                 } else {
@@ -719,11 +740,42 @@ fn read_chunk_into<T: Target>(
                     dict.as_ref(),
                     budget,
                 )?;
+                spare = used(bytes);
             }
             // index pages and page types this reader does not know
             _ => {}
         }
     }
     target.truncate(stop);
+    pages.give(spare);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Definition levels written as runs, as most writers do: `(level, rows)` each.
+    fn runs(runs: &[(u8, u8)]) -> Vec<u8> {
+        runs.iter()
+            .flat_map(|(level, rows)| [rows << 1, *level])
+            .collect()
+    }
+
+    #[test]
+    fn levels_written_as_runs() {
+        let read = |bytes: &[u8], n| levels(&mut Cur::new(bytes), n);
+        // every row has a value, in one run (that may go on past the page) or in several
+        assert_eq!(read(&runs(&[(1, 60)]), 60).unwrap(), None);
+        assert_eq!(read(&runs(&[(1, 60)]), 59).unwrap(), None);
+        assert_eq!(read(&runs(&[(1, 40), (1, 20)]), 60).unwrap(), None);
+        // a first run of values that does not cover the page
+        let some = read(&runs(&[(1, 40), (0, 20)]), 60).unwrap().unwrap();
+        assert_eq!(some.iter().position(|l| *l == 0), Some(40));
+        assert_eq!(some.len(), 60);
+        assert!(read(&runs(&[(1, 40)]), 60).is_err());
+        // no row has one
+        assert_eq!(read(&runs(&[(0, 60)]), 60).unwrap(), Some(vec![0; 60]));
+        assert!(read(&runs(&[(2, 60)]), 60).is_err());
+    }
 }

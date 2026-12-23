@@ -20,10 +20,6 @@ pub struct Caps {
     pub connect: bool,
     /// File > Quit.
     pub quit: bool,
-    /// "Open in Power BI Desktop" (phase 2, docs/webui.md).
-    pub open_in_desktop: bool,
-    /// Download of the saved file (phase 2, docs/webui.md).
-    pub download: bool,
     /// The host keeps some chords for itself (a browser's Ctrl+N): the app shows and takes
     /// [`crate::registry::BROWSER_CHORDS`] instead, the one keyboard difference of the shells.
     pub reserved_keys: bool,
@@ -35,8 +31,6 @@ impl Caps {
         open_files: true,
         connect: true,
         quit: true,
-        open_in_desktop: false,
-        download: false,
         reserved_keys: false,
     };
     /// The browser page: the server and the file are the page's.
@@ -44,8 +38,6 @@ impl Caps {
         open_files: false,
         connect: false,
         quit: false,
-        open_in_desktop: false,
-        download: false,
         reserved_keys: true,
     };
 }
@@ -134,6 +126,12 @@ pub type SignOutSlot = std::rc::Rc<std::cell::RefCell<Option<Result<u64, String>
 /// Ends the window's sign-in on its server ([`Shell::sign_out`]).
 pub type SignOut = Box<dyn Fn(SignOutSlot)>;
 
+/// The answer of [`Shell::open_in_desktop`]: the path opened and whether the session had unsaved
+/// changes (they are not in the file opened), or why it was refused.
+pub type OpenSlot = Slot<Result<(String, bool), String>>;
+/// Asks the page's viewer to open the saved file ([`Shell::open_in_desktop`]).
+pub type OpenInDesktop = Box<dyn Fn(OpenSlot)>;
+
 /// Takes the faces found for characters the bundled ones lack, from any thread.
 pub type FacesFound = Box<dyn FnOnce(bicraft_render::fallback::Answer) + Send>;
 
@@ -145,6 +143,12 @@ pub struct FindFaces {
     /// for characters without a face says to do.
     pub on_server: bool,
 }
+
+/// Takes a part ([`crate::parts`]): its bytes, `None` when the server could not give it.
+pub type PartFound = Box<dyn FnOnce(Option<Vec<u8>>)>;
+
+/// Fetches a part of the app by name from the server the page is on, away from the frame.
+pub type LoadPart = Box<dyn Fn(&str, PartFound)>;
 
 /// Most documents open at once in one window (each holds a source: an engine session on the
 /// desktop, with its model and data). Opening one more is refused with a message.
@@ -218,11 +222,25 @@ pub struct Shell {
     /// `POST /w/<id>/view/api/logout`, docs/auth.md, "Signing out"), offered beside the role in
     /// the status bar; none: no sign-out (the desktop's token is its own to drop).
     pub sign_out: Option<SignOut>,
+    /// Asks the viewer the page came from to open the session's saved file with this computer's
+    /// default application, Power BI Desktop (the page of `bicraft-cli view`, whose launch gave
+    /// it a token for that alone); none: the window has a command for it, or no right to.
+    pub open_in_desktop: Option<OpenInDesktop>,
+    /// The page's server runs no engine command (`bicraft-cli view`, `mcp --view`): the window
+    /// follows the file or the agent's session, its commands are greyed with the reason.
+    pub no_commands: bool,
+    /// The page has no interaction token either (`bicraft-cli view --read-only`): a click changes
+    /// nothing, so nothing on the page takes one, and the reader turns the pages for themselves
+    /// ([`crate::follow`]).
+    pub view_only: bool,
     /// The language given to [`crate::App::new`] was asked for (the desktop's `--lang`), not the
     /// system's: it is used whatever the settings say.
     pub lang_given: bool,
     /// Finds faces for the characters the bundled ones lack; none: they draw as boxes.
     pub find_faces: Option<FindFaces>,
+    /// Loads the parts the browser app leaves out of its first download ([`crate::parts`]); none:
+    /// the build holds them.
+    pub load_part: Option<LoadPart>,
     /// The operating system asks for high contrast (the browser: `forced-colors: active` or
     /// `prefers-contrast: more`): a window without a theme preference starts in the
     /// high-contrast theme with the report pages in high contrast. The desktop sets it from
@@ -266,8 +284,12 @@ impl Shell {
             print: None,
             view_exports: false,
             sign_out: None,
+            open_in_desktop: None,
+            no_commands: false,
+            view_only: false,
             lang_given: false,
             find_faces: None,
+            load_part: None,
             system_high_contrast: false,
             system_contrast: None,
             placement: bicraft_env::Placement::PerUser,

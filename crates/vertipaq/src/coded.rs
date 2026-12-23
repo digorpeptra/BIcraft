@@ -19,13 +19,15 @@ pub struct CodedColumn {
     values: Vec<CellValue>,
     codes: Vec<u32>,
     index: Index,
+    numbers: NumberIndex,
     /// The storage [`CodedColumn::canonicalize`] made the texts canonical for; lost when a value
     /// is added ([`CodedColumn::insert`]).
     canonical: Option<TextStorage>,
 }
 
 /// Distinct values by hash: the first code of each hash, the next code of the same hash in
-/// `next` (`NONE` ends a chain), so text is not held twice.
+/// `next` (`NONE` ends a chain), so text is not held twice. It holds the first `next.len()`
+/// values: those [`CodedColumn::extend_numbers`] adds wait until a value is looked up here.
 #[derive(Debug, Clone, Default)]
 struct Index {
     heads: HashMap<u64, u32, BuildHasherDefault<Prehashed>>,
@@ -33,6 +35,107 @@ struct Index {
 }
 
 const NONE: u32 = u32::MAX;
+
+/// The codes of the distinct numbers of one kind by their bits, in open addressing: a number is
+/// found where it is looked for, not by its hash and then its value, two places far apart in
+/// memory once the values are many.
+#[derive(Debug, Clone, Default)]
+struct NumberIndex {
+    /// [`number_of`]'s.
+    kind: u64,
+    /// The distinct values looked at so far.
+    seen: usize,
+    held: usize,
+    /// The bits and code of each number, `NONE` for a free slot; a power of two of them, at most
+    /// half in use.
+    slots: Vec<(u64, u32)>,
+}
+
+impl NumberIndex {
+    /// Holds every number of `kind` among `values`.
+    fn cover(&mut self, kind: u64, values: &[CellValue]) {
+        if self.kind != kind {
+            *self = NumberIndex {
+                kind,
+                ..NumberIndex::default()
+            };
+        }
+        for (code, v) in (0u32..).zip(values).skip(self.seen) {
+            if let Some((k, bits)) = number_of(v.into())
+                && k == kind
+            {
+                self.add(bits, code);
+            }
+        }
+        self.seen = values.len();
+    }
+
+    /// The slot where `bits` is looked for first.
+    fn start(&self, bits: u64) -> usize {
+        let mixed = u128::from(bits ^ 0x9e37_79b9_7f4a_7c15) * 0x517c_c1b7_2722_0a95_u128;
+        ((mixed >> 64) as usize ^ mixed as usize) & self.slots.len().wrapping_sub(1)
+    }
+
+    /// The code of `bits` when it is in the first slot looked at, else `NONE`.
+    fn first(&self, bits: u64) -> u32 {
+        match self.slots.get(self.start(bits)) {
+            Some((b, code)) if *b == bits => *code,
+            _ => NONE,
+        }
+    }
+
+    fn find(&self, bits: u64) -> Option<u32> {
+        let mut at = self.start(bits);
+        while let Some((b, code)) = self.slots.get(at) {
+            if *code == NONE {
+                return None;
+            }
+            if *b == bits {
+                return Some(*code);
+            }
+            at = (at + 1) & self.slots.len().wrapping_sub(1);
+        }
+        None
+    }
+
+    /// Adds `bits`, which it does not hold.
+    fn add(&mut self, bits: u64, code: u32) {
+        if self.held >= self.slots.len() / 2 {
+            let len = self.slots.len().saturating_mul(2).max(1024);
+            let old = std::mem::replace(&mut self.slots, vec![(0, NONE); len]);
+            for (bits, code) in old.into_iter().filter(|(_, code)| *code != NONE) {
+                self.put(bits, code);
+            }
+        }
+        self.put(bits, code);
+        self.held += 1;
+    }
+
+    /// Puts `bits` in the first free slot.
+    fn put(&mut self, bits: u64, code: u32) {
+        let last = self.slots.len().wrapping_sub(1);
+        let mut at = self.start(bits);
+        while let Some(slot) = self.slots.get_mut(at) {
+            if slot.1 == NONE {
+                *slot = (bits, code);
+                return;
+            }
+            at = (at + 1) & last;
+        }
+    }
+}
+
+/// Rows of numbers of one kind ([`CodedColumn::extend_numbers`]).
+#[derive(Debug, Clone, Copy)]
+pub enum Numbers<'n> {
+    Int(&'n [i64]),
+    Decimal(&'n [i64]),
+    Real(&'n [f64]),
+    DateTime(&'n [f64]),
+}
+
+/// The rows [`CodedColumn::extend_numbers`] looks up at once.
+const TOGETHER: usize = 64;
 
 /// A [`CellValue`] whose text is borrowed.
 #[derive(Debug, Clone, Copy)]
@@ -146,6 +249,7 @@ impl Default for CodedColumn {
                 heads: HashMap::default(),
                 next: vec![NONE],
             },
+            numbers: NumberIndex::default(),
             canonical: None,
         }
     }
@@ -233,6 +337,7 @@ impl CodedColumn {
             self.codes.push(code);
             return Ok(());
         }
+        self.index_all();
         let h = hash_text(t);
         let mut at = self.index.heads.get(&h).copied().unwrap_or(NONE);
         while at != NONE {
@@ -274,6 +379,65 @@ impl CodedColumn {
         Ok(())
     }
 
+    /// Appends rows of numbers, those `blank` flags (none when it is empty) as blanks: the column
+    /// pushing each of them makes.
+    pub fn extend_numbers(&mut self, values: Numbers<'_>, blank: &[bool]) -> Result<(), crate::Error> {
+        match values {
+            Numbers::Int(v) => self.extend_bits(v, blank, |n| n as u64, CellValue::Int),
+            Numbers::Decimal(v) => self.extend_bits(v, blank, |n| n as u64, CellValue::Decimal),
+            Numbers::Real(v) => self.extend_bits(v, blank, f64::to_bits, CellValue::Real),
+            Numbers::DateTime(v) => self.extend_bits(v, blank, f64::to_bits, CellValue::DateTime),
+        }
+    }
+
+    fn extend_bits<T: Copy>(
+        &mut self,
+        values: &[T],
+        blank: &[bool],
+        bits: impl Fn(T) -> u64,
+        cell: impl Fn(T) -> CellValue,
+    ) -> Result<(), crate::Error> {
+        let kind = values.first().and_then(|v| number_of((&cell(*v)).into()));
+        let Some((kind, _)) = kind else {
+            return Ok(());
+        };
+        self.numbers.cover(kind, &self.values);
+        self.codes.reserve(values.len());
+        let mut found = [NONE; TOGETHER];
+        for (block, rows) in values.chunks(TOGETHER).enumerate() {
+            // reads that do not wait for one another: the processor makes them at the same time
+            for (code, v) in found.iter_mut().zip(rows) {
+                *code = self.numbers.first(bits(*v));
+            }
+            let blank = blank.get(block.saturating_mul(TOGETHER)..).unwrap_or_default();
+            for (row, (v, first)) in rows.iter().zip(&found).enumerate() {
+                let code = if blank.get(row).copied().unwrap_or(false) {
+                    0
+                } else if *first != NONE {
+                    *first
+                } else if let Some(code) = self.numbers.find(bits(*v)) {
+                    code
+                } else {
+                    let code = self.add(cell(*v))?;
+                    self.numbers.add(bits(*v), code);
+                    code
+                };
+                self.codes.push(code);
+            }
+        }
+        self.numbers.seen = self.values.len();
+        Ok(())
+    }
+
+    /// Puts in the index the distinct values not there yet.
+    fn index_all(&mut self) {
+        for v in self.values.iter().skip(self.index.next.len()) {
+            let code = u32::try_from(self.index.next.len()).unwrap_or(NONE);
+            let previous = self.index.heads.insert(hash_of(v), code).unwrap_or(NONE);
+            self.index.next.push(previous);
+        }
+    }
+
     fn code_of_ref(&mut self, v: &CellValue) -> Result<u32, crate::Error> {
         if matches!(v, CellValue::Null) {
             return Ok(0);
@@ -285,11 +449,12 @@ impl CodedColumn {
         }
     }
 
-    fn find(&self, h: u64, v: &CellValue) -> Option<u32> {
+    fn find(&mut self, h: u64, v: &CellValue) -> Option<u32> {
         self.find_ref(h, v.into())
     }
 
-    fn find_ref(&self, h: u64, v: CellRef<'_>) -> Option<u32> {
+    fn find_ref(&mut self, h: u64, v: CellRef<'_>) -> Option<u32> {
+        self.index_all();
         let mut at = *self.index.heads.get(&h)?;
         while at != NONE {
             if self
@@ -304,7 +469,16 @@ impl CodedColumn {
         None
     }
 
+    /// Adds a distinct value to the values and the index, which holds all the others.
     fn insert(&mut self, h: u64, v: CellValue) -> Result<u32, crate::Error> {
+        let code = self.add(v)?;
+        let previous = self.index.heads.insert(h, code).unwrap_or(NONE);
+        self.index.next.push(previous);
+        Ok(code)
+    }
+
+    /// Adds a distinct value, not in the index yet.
+    fn add(&mut self, v: CellValue) -> Result<u32, crate::Error> {
         if self.values.len() > MAX_CODED_DISTINCT {
             return Err(crate::Error::LimitExceeded(format!(
                 "more than {MAX_CODED_DISTINCT} distinct values in one column"
@@ -312,8 +486,6 @@ impl CodedColumn {
         }
         let code = u32::try_from(self.values.len())
             .map_err(|_| crate::Error::LimitExceeded("too many distinct values".into()))?;
-        let previous = self.index.heads.insert(h, code).unwrap_or(NONE);
-        self.index.next.push(previous);
         self.values.push(v);
         self.canonical = None;
         Ok(code)
@@ -423,6 +595,47 @@ impl CodedColumn {
         Ok(())
     }
 
+    /// The column of rows given by their codes: 0 for a blank row, else one more than the place of its
+    /// value in `entries`, which are in the order the rows first use them (other codes are an
+    /// error), then any no row uses (not kept). The codes are kept as they are unless two entries
+    /// are equal or one is blank.
+    pub fn from_codes(entries: Vec<CellValue>, mut codes: Vec<u32>) -> Result<Self, crate::Error> {
+        let mut most = 0u32;
+        for &code in &codes {
+            if code > most {
+                if Some(code) != most.checked_add(1) {
+                    return Err(crate::Error::LimitExceeded("a code out of order".into()));
+                }
+                most = code;
+            }
+        }
+        if most as usize > entries.len() {
+            return Err(crate::Error::LimitExceeded("a code out of range".into()));
+        }
+        let mut column = CodedColumn::default();
+        let mut places: Vec<u32> = Vec::with_capacity(entries.len().saturating_add(1));
+        places.push(0);
+        for v in entries.into_iter().take(most as usize) {
+            places.push(match v {
+                CellValue::Null => 0,
+                v => {
+                    let h = hash_of(&v);
+                    match column.find(h, &v) {
+                        Some(code) => code,
+                        None => column.insert(h, v)?,
+                    }
+                }
+            });
+        }
+        if column.values.len() < places.len() {
+            for code in &mut codes {
+                *code = places.get(*code as usize).copied().unwrap_or(0);
+            }
+        }
+        column.codes = codes;
+        Ok(column)
+    }
+
     /// Rows `start..end`, as a column of their own (its distinct values those of these rows).
     pub fn range(&self, start: usize, end: usize) -> Option<CodedColumn> {
         let codes = self.codes.get(start..end)?;
@@ -513,12 +726,20 @@ impl CodedColumn {
             .saturating_add(text)
             .saturating_add(self.index.next.capacity().saturating_mul(4))
             .saturating_add(self.index.heads.capacity().saturating_mul(17))
+            .saturating_add(
+                self.numbers
+                    .slots
+                    .capacity()
+                    .saturating_mul(size_of::<(u64, u32)>()),
+            )
     }
 
     /// Frees spare capacity once the column is complete.
     pub fn shrink_to_fit(&mut self) {
         self.codes.shrink_to_fit();
         self.values.shrink_to_fit();
+        // made again if more numbers come
+        self.numbers = NumberIndex::default();
     }
 }
 
@@ -544,19 +765,26 @@ fn hash_of(v: &CellValue) -> u64 {
     hash_ref(v.into())
 }
 
-fn hash_ref(v: CellRef<'_>) -> u64 {
-    let (kind, bits) = match v {
-        CellRef::Null => {
-            let mut h = Fx(0);
-            h.add(0);
-            return h.finish();
-        }
-        CellRef::Text(s) => return hash_text(s),
+/// The kind and bits of a value of fixed size: two values are the same when both are.
+fn number_of(v: CellRef<'_>) -> Option<(u64, u64)> {
+    Some(match v {
+        CellRef::Null | CellRef::Text(_) => return None,
         CellRef::Int(n) => (1, n as u64),
         CellRef::Real(x) => (2, x.to_bits()),
         CellRef::Bool(b) => (4, u64::from(b)),
         CellRef::DateTime(x) => (5, x.to_bits()),
         CellRef::Decimal(n) => (6, n as u64),
+    })
+}
+
+fn hash_ref(v: CellRef<'_>) -> u64 {
+    let Some((kind, bits)) = number_of(v) else {
+        if let CellRef::Text(s) = v {
+            return hash_text(s);
+        }
+        let mut h = Fx(0);
+        h.add(0);
+        return h.finish();
     };
     let mut h = Fx(0);
     h.add(kind);
@@ -783,6 +1011,132 @@ mod tests {
         *seed ^= *seed >> 7;
         *seed ^= *seed << 17;
         (*seed % n as u64) as usize
+    }
+
+    /// Numbers appended many at once, between values that come in every other way, make the column
+    /// pushing each row makes: few or many distinct ones, of one kind or several, with blanks,
+    /// doubles by their bits.
+    #[test]
+    fn numbers_appended_together_make_the_pushed_column() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        for round in 0..120 {
+            // up to more than the first table holds
+            let distinct = [3, 40, 3000][round % 3];
+            let (mut got, mut want) = (CodedColumn::default(), CodedColumn::default());
+            for _ in 0..1 + next(&mut seed, 6) {
+                let n = next(&mut seed, 700);
+                let ints: Vec<i64> = (0..n)
+                    .map(|_| (next(&mut seed, distinct) as i64 - 1) * [1, 1 << 40][round % 2])
+                    .collect();
+                let reals: Vec<f64> = (0..n)
+                    .map(|_| match next(&mut seed, distinct) {
+                        0 => 0.0,
+                        1 => -0.0,
+                        2 => f64::NAN,
+                        x => x as f64 / 4.0,
+                    })
+                    .collect();
+                let blank: Vec<bool> = match next(&mut seed, 3) {
+                    0 => Vec::new(),
+                    _ => (0..n).map(|_| next(&mut seed, 5) == 0).collect(),
+                };
+                // most rounds keep to one kind
+                let kind = if next(&mut seed, 3) > 0 {
+                    round % 4
+                } else {
+                    next(&mut seed, 6)
+                };
+                type Cell<'a> = &'a dyn Fn(usize) -> CellValue;
+                let (numbers, cell): (Numbers<'_>, Cell<'_>) = match kind {
+                    0 => (Numbers::Int(&ints), &|i| CellValue::Int(ints[i])),
+                    1 => (Numbers::Decimal(&ints), &|i| CellValue::Decimal(ints[i])),
+                    2 => (Numbers::Real(&reals), &|i| CellValue::Real(reals[i])),
+                    3 => (Numbers::DateTime(&reals), &|i| CellValue::DateTime(reals[i])),
+                    kind => {
+                        let more: Vec<CellValue> = (0..n)
+                            .map(|i| match i % 3 {
+                                0 => CellValue::Int(ints[i]),
+                                1 => CellValue::Real(reals[i]),
+                                _ => CellValue::Text(ints[i].to_string()),
+                            })
+                            .collect();
+                        if kind == 4 {
+                            got.extend(more.clone()).unwrap();
+                        } else {
+                            got.append(&CodedColumn::from_values(more.clone()).unwrap())
+                                .unwrap();
+                        }
+                        got.push_str("5").unwrap();
+                        want.extend(more).unwrap();
+                        want.push(CellValue::Text("5".into())).unwrap();
+                        continue;
+                    }
+                };
+                got.extend_numbers(numbers, &blank).unwrap();
+                for i in 0..n {
+                    let blank = blank.get(i).copied().unwrap_or(false);
+                    want.push(if blank { CellValue::Null } else { cell(i) }).unwrap();
+                }
+                if next(&mut seed, 4) == 0 {
+                    got.shrink_to_fit();
+                }
+            }
+            assert_eq!(got.codes(), want.codes(), "round {round}");
+            assert_eq!(format!("{:?}", got.distinct()), format!("{:?}", want.distinct()));
+        }
+    }
+
+    /// A column made of a dictionary's entries and codes in the order the rows first use them is the one
+    /// pushing each row makes, equal and blank entries included; other codes are an error.
+    #[test]
+    fn a_column_of_codes_is_the_pushed_one() {
+        let pool = [
+            CellValue::Null,
+            CellValue::Int(1),
+            CellValue::Int(2),
+            CellValue::Real(0.0),
+            CellValue::Real(-0.0),
+            CellValue::Real(f64::NAN),
+            CellValue::Real(2.0),
+            CellValue::Text("a".into()),
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        for round in 0..500 {
+            // from no repeated entry to many
+            let entries: Vec<CellValue> = match round % 3 {
+                0 => (0..5).map(CellValue::Int).collect(),
+                _ => (0..8)
+                    .map(|_| pool[next(&mut seed, pool.len())].clone())
+                    .collect(),
+            };
+            let mut most = 0;
+            let codes: Vec<u32> = (0..next(&mut seed, 40))
+                .map(|_| {
+                    let code = next(&mut seed, (most + 2).min(entries.len() + 1));
+                    most = most.max(code);
+                    code as u32
+                })
+                .collect();
+            let row = |c: &u32| match c {
+                0 => CellValue::Null,
+                c => entries[*c as usize - 1].clone(),
+            };
+            let want = CodedColumn::from_values(codes.iter().map(row).collect()).unwrap();
+            let mut got = CodedColumn::from_codes(entries.clone(), codes).unwrap();
+            assert_eq!(got.codes(), want.codes());
+            assert_eq!(format!("{:?}", got.distinct()), format!("{:?}", want.distinct()));
+            // it goes on as a pushed column does
+            let mut want = want;
+            for v in &pool {
+                got.push(v.clone()).unwrap();
+                want.push(v.clone()).unwrap();
+            }
+            assert_eq!(got.codes(), want.codes());
+        }
+        let two = || vec![CellValue::Int(1), CellValue::Int(2)];
+        assert!(CodedColumn::from_codes(two(), vec![1, 0, 2, 1]).is_ok());
+        assert!(CodedColumn::from_codes(two(), vec![2, 1]).is_err());
+        assert!(CodedColumn::from_codes(two(), vec![1, 2, 3]).is_err());
     }
 
     /// G236: a column made canonical is, value for value and code for code, the one mapping its

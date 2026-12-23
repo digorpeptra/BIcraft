@@ -4,7 +4,8 @@
 //! Every row of [`crate::COMMANDS`] declares these next to its `server` policy, so a new command
 //! has to decide them:
 //!
-//! - `place`: a ribbon tab and group ([`Place::ribbon`]), a context menu ([`Place::menu`]) or the
+//! - `place`: a ribbon tab and group ([`Place::ribbon`]), the title row ([`Place::title_row`]), a
+//!   context menu ([`Place::menu`]), a pane or a view that does it ([`Place::pane`]) or the
 //!   command palette only ([`Place::palette`]), with a short UI label and an icon name (the
 //!   kebab-case names of the UI's code-drawn icons; `docs/design.md` §6);
 //! - `shortcut`: an optional key chord (`Ctrl+S`, `F5`, `Delete`), unique across the table;
@@ -31,7 +32,6 @@ pub enum Tab {
     File,
     Home,
     Insert,
-    Report,
     Model,
     /// Desktop's Design tab: themes and the page's size and background (G127).
     Design,
@@ -48,11 +48,10 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 13] = [
+    pub const ALL: [Tab; 12] = [
         Tab::File,
         Tab::Home,
         Tab::Insert,
-        Tab::Report,
         Tab::Model,
         Tab::Design,
         Tab::Analyze,
@@ -70,7 +69,6 @@ impl Tab {
             Tab::File => "file",
             Tab::Home => "home",
             Tab::Insert => "insert",
-            Tab::Report => "report",
             Tab::Model => "model",
             Tab::Design => "design",
             Tab::Analyze => "analyze",
@@ -89,7 +87,6 @@ impl Tab {
             Tab::File => "File",
             Tab::Home => "Home",
             Tab::Insert => "Insert",
-            Tab::Report => "Report",
             Tab::Model => "Model",
             Tab::Design => "Design",
             Tab::Analyze => "Analyze",
@@ -149,8 +146,12 @@ impl Menu {
 pub enum At {
     /// A group of a ribbon tab.
     Ribbon { tab: Tab, group: &'static str },
+    /// The window's title row (Save, Undo and Redo at its left, in every view).
+    TitleRow,
     /// A context menu.
     Menu(Menu),
+    /// A pane, a view's own bar or a window, by its English name (`"Filters pane"`).
+    Pane(&'static str),
     /// Only the command palette (Ctrl+Shift+P).
     Palette,
 }
@@ -175,10 +176,28 @@ impl Place {
         }
     }
 
+    /// A button of the title row, or an item of one of its menus.
+    pub const fn title_row(label: &'static str, icon: &'static str) -> Self {
+        Self {
+            at: At::TitleRow,
+            label,
+            icon,
+        }
+    }
+
     /// An item of context menu `menu`.
     pub const fn menu(menu: Menu, label: &'static str, icon: &'static str) -> Self {
         Self {
             at: At::Menu(menu),
+            label,
+            icon,
+        }
+    }
+
+    /// A control of the pane, view or window `pane`.
+    pub const fn pane(pane: &'static str, label: &'static str, icon: &'static str) -> Self {
+        Self {
+            at: At::Pane(pane),
             label,
             icon,
         }
@@ -204,9 +223,14 @@ impl Serialize for Place {
                 m.serialize_entry("contextual", &tab.contextual())?;
                 m.serialize_entry("group", group)?;
             }
+            At::TitleRow => m.serialize_entry("kind", "title_row")?,
             At::Menu(menu) => {
                 m.serialize_entry("kind", "menu")?;
                 m.serialize_entry("menu", menu.name())?;
+            }
+            At::Pane(pane) => {
+                m.serialize_entry("kind", "pane")?;
+                m.serialize_entry("pane", pane)?;
             }
             At::Palette => m.serialize_entry("kind", "palette")?,
         }

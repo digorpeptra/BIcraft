@@ -368,7 +368,7 @@ impl Engine<'_, '_> {
         for f in filters.iter().take(MAX_FILTERS) {
             let bits = match &f.kind {
                 FKind::Codes(b) | FKind::Rows(b) => Some(b),
-                FKind::Link(_) => None,
+                FKind::Link(_) | FKind::Fact(..) => None,
                 FKind::Code(x) => {
                     let Some(c) = f.cols.first().copied() else {
                         labels.push(clip(self.filter_label(f)));
@@ -584,6 +584,19 @@ impl Engine<'_, '_> {
             FKind::Link(l) => {
                 let name = |t: usize| self.tabs.get(t).map(|i| i.name.as_str()).unwrap_or_default();
                 format!("'{}' rows reaching the same '{}' rows", name(f.table), name(l.to))
+            }
+            FKind::Fact(k, i) => {
+                let name = |t: usize| self.tabs.get(t).map(|i| i.name.as_str()).unwrap_or_default();
+                let (table, filters) = k.parts();
+                if *i > 0 {
+                    return format!(
+                        "'{}' rows reached by those kept of '{}'",
+                        name(f.table),
+                        name(table)
+                    );
+                }
+                let by: Vec<String> = filters.iter().map(|x| self.filter_label(x)).collect();
+                format!("'{}' rows where {}", name(table), by.join(" and "))
             }
         }
     }

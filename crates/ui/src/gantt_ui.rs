@@ -210,7 +210,7 @@ fn member_text(m: &Value, l: Lang) -> String {
 /// The expand/collapse buttons of the page's Gantts: (visual, report rectangle, label, action).
 fn toggles(app: &App) -> Vec<(String, Rect, String, Value)> {
     let l = app.lang;
-    let Some((_, Ok(img))) = app.shown.as_ref() else {
+    let Some((_, Ok(img))) = app.shown.as_ref().filter(|_| !app.shell.view_only) else {
         return Vec::new();
     };
     img.hits

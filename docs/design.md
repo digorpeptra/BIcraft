@@ -155,7 +155,8 @@ Sans Regular (Bold in the semibold and bold families) for Greek, Cyrillic, curre
 superscripts, then Noto Sans Symbols 2, Noto Sans Math and Noto Sans Symbols for shapes, arrows
 and operators. The report pages embed them anyway, so the chrome gets them for no extra bytes,
 and a measure named `CA Δ N-1` looks the same in an answer grid and on the page. Other glyphs
-come from egui's embedded faces (Ubuntu Light, Noto Emoji…; already in the chain); a character
+come from egui's embedded faces (Ubuntu Light, Noto Emoji…; already in the chain on the desktop,
+sent by the server in the browser, [webui.md](webui.md#size)); a character
 none has takes the face found for the report pages (below), and until then is drawn by egui as its
 replacement box, never dropped.
 
@@ -178,7 +179,7 @@ never typed, so no glyph is missing anywhere. API: `theme::font(size)`, `theme::
 |---|---|
 | Title row height (`TITLE_H`) | 38 |
 | Tab row | 28 (tabs 24 high, 18 px horizontal padding, 2 px apart, first at x = 12) |
-| Ribbon card | inset 8 px from the window, top at 30, content `RIBBON_H` 66 + 10, radius 10, 1 px `card_border` line under it |
+| Ribbon card (`widgets::ribbon_card`, the Power Query editor's too) | inset 8 px from the window, top at 30, content `RIBBON_H` 66, the groups' names 14, + 8, radius 10, 1 px `card_border` line under it |
 | Ribbon collapsed | tab row + 4 |
 | Status bar | 28 |
 | View rail (left edge, under the ribbon) | 44 wide, `chrome`; buttons 44 × 40, 20 px icon, selected: `selected` fill (radius 4) and a 3 × 20 `accent` bar on the left edge |
@@ -190,7 +191,7 @@ never typed, so no glyph is missing anywhere. API: `theme::font(size)`, `theme::
 | Corner radii | buttons and hovers 4, egui widgets 5, menus 8, windows/cards 10, pills 11 (full), primary pill 13 |
 | Shadows | window `[0,4] blur 18`, popup `[0,3] blur 12`, page: `shadow` rect offset 1.5 px down, 1 px larger, radius 2 |
 | Pane section header | 26 high, chevron at x+8, title at x+18 |
-| Dialog | min width 340, label column 120, field 180, buttons 72 × 24 |
+| Dialog | min width 340, label column 120, field 180; footer buttons at least 72 × 26 |
 
 ## 5. Chrome layout
 
@@ -199,10 +200,10 @@ under the OS title bar, as DeckCraft on Windows and Linux):
 
 ```text
 ┌ title row (chrome, 38) ────────────────────────────────────────────────────────────────────┐
-│ [logo] [open][reload]      Sales.pbix · PBIX · rev 12 · ● model        [◐][search][Open in Desktop] │
-├ tab row (chrome, 28): File Home Report Modeling Data Analyze View Optimize (contextual: Visual, …) ┤
+│ [logo] [save][undo ▾][redo] Sales.pbix · PBIX · ● Unsaved changes       [◐ ▾][settings][search]      │
+├ tab row (chrome, 28): File Home Insert Modeling Design Analyze View Optimize (contextual: Visual, …) ┤
 │ ╭ ribbon card (card, radius 10) ───────────────────────────────────────────────────────────╮ │
-│ │ groups of big and small buttons for the active tab, separators 13 px                     │ │
+│ │ groups of big and small buttons with their name below, separators 13 px                  │ │
 │ ╰──────────────────────────────────────────────────────────────────────────────────────────╯ │
 ├ formula bar (chrome, with a measure, calculated column or table selected): ✗ ✓ Name = DAX … ┤
 ├ left pane (chrome) ┬ canvas (canvas) ────────────────────────────┬ right pane (card) ───────┤
@@ -211,41 +212,34 @@ under the OS title bar, as DeckCraft on Windows and Linux):
 ├ status bar (chrome, 28): Page 2 of 7 · message (contextual, 6 s)  ── role · ● live · zoom ─┤
 ```
 
-- **Title row** (DeckCraft `ribbon::title_bar`): left, the logo then quick-access icon toggles
-  (Open and Recent when the shell can open files, Reload; Reload has no shortcut: F5 is the
-  registry's `model.refresh`); centre, the document title with its
-  pills (§7); right, right-to-left: the primary pill button, search (command palette, Ctrl+Shift+P),
-  the light/dark toggle. Double-click and drag move the window on the desktop only when the shell
+- **Title row** (DeckCraft `ribbon::title_bar`): left, the logo then the quick-access icons
+  (`title_row.rs`): Save, with a 3.5 px `accent` dot while there are unsaved changes, Undo with
+  History in its menu, Redo; centre, the document title with its
+  pills (§7); right, right-to-left: search (command palette, Ctrl+Shift+P), Settings, the light/dark toggle
+  with the three themes in its menu. A reading view has the search and the theme only. Double-click and drag move the window on the desktop only when the shell
   draws its own decorations (not now).
 - **Tab row** (DeckCraft `ribbon::show`): the tabs of the engine's command registry
-  ([commands-ui.md](commands-ui.md), ROADMAP M11): File (the Backstage), Home, Insert, Report, Model,
+  ([commands-ui.md](commands-ui.md), ROADMAP M11): File (the Backstage), Home, Insert, Modeling,
   Design, Analyze, View, Optimize, then contextual tabs in `contextual` colour that appear with a selection (a
   visual selected on the canvas → **Format** (Interactions, Arrange) then **Visual**, Desktop's
   order of its Format and Data/Drill tabs; a table or column in the Model view → **Table**; a
   measure → **Measure**; a table in the Data view → **Table**, its Table tools, with the Column
-  tools when a column is selected). Insert, Report, Design, Format and Visual show the Report view, Measure
-  the Model view (Table keeps the view it appeared in); the Validation view is Analyze's; Home,
+  tools when a column is selected). Insert, Design, Format and Visual show the Report view, Measure
+  the Model view (Table keeps the view it appeared in); Home,
   Modeling, Analyze, View and Optimize keep the view shown; the view rail shows the Data view (G127).
   The active tab is semibold with a 3 px `accent` underline (width − 20); hover is a rounded
   `hover` fill; clicking the active tab (or double-clicking any) collapses the ribbon card, state
-  kept in the prefs. The **Home** tab replaces the egui menu bar (File, View) of today.
-- **Ribbon card**: DeckCraft's white card with groups (`widgets::group` + `separator`). Each tab
-  starts with the view's own controls (pure UI state), then one group per registry group, in the
-  registry's order (`crate::ribbon`): a group of one or two commands has big buttons, a larger one
-  columns of three small buttons; the card scrolls sideways when a tab is wider than the window.
-  - Home: File (Open, Connect to server, Reload, Recent files ▾, Recent servers ▾, Quit), Display
-    (Light/Dark), then Share, Data, Calculations, Queries, Undo.
-  - Report: Pages (Previous, Next), then Report, Visuals, Report
-    measures, Spec, Pages.
-  - Model: View (Fit, Zoom −/+, Actual size), then Properties, Relationships, Calculations,
-    Calculation groups, Security, Translations.
-  - Data, View: the registry's groups only. Analyze: Show validation, the registry's groups, then
-    the validation counts. Optimize (Desktop's tab of that name, G60): Pause visuals (Pause
-    visuals, Refresh all visuals), Optimization presets, then the Performance analyzer button
-    that Analyze › Performance also has.
-  - Contextual Visual, Table, Measure: the registry's groups for the selected object.
-  Every command button has its label (EN/FR), icon and a tooltip (the engine's label, the
-  shortcut, the id); greyed, the tooltip adds the reason (`commands.disabled` of the snapshot, the
+  kept in the prefs.
+- **Ribbon card**: DeckCraft's white card with groups (`widgets::group` + `separator`), each with
+  its name centred under it in `text_dim`. Which button is big, small or in a menu, and the order
+  of the groups, is a table per tab (`ribbon_layout.rs`), the most used first: the card scrolls
+  sideways when a tab is wider than the window, so what is out of sight is what is used least.
+  Every tab fits a window 1440 wide in the seven languages, Home and Modeling one 1100 wide in
+  English (`the_ribbon_fits_the_usual_windows`). A button whose work a pane or a dialog does opens
+  it; the parameters form is for the commands that have neither.
+  Every command button has its label (EN/FR), icon and a tooltip (one sentence saying what it
+  does, in the app's language, then the shortcut; the id too behind the Options' developer
+  setting); greyed, the tooltip adds the reason (`commands.disabled` of the snapshot, the
   reader role on top). A click runs the command, opens the parameters form when it needs values,
   or shows a read command's answer. Groups whose shell lacks the capability are absent, never
   disabled-for-ever (`shell::Caps`).
@@ -261,13 +255,23 @@ under the OS title bar, as DeckCraft on Windows and Linux):
   (`widgets::section`). Visual details, page info, model details all live here.
 - **View rail** (`view_rail::show`): a 44 px `chrome` strip at the window's left edge, under the
   ribbon and the banners, left of the formula bar, the canvas and the page tabs, above the status
-  bar; one icon button per view (Report, Data, Model, DAX query, TMDL, Validation). The view shown
+  bar; one icon button per view (Report, Data, Model, DAX query, TMDL; the checks are the Problems
+  pane, 2026-12-23). The view shown
   has the `selected` fill and an `accent` bar on its left edge (a shape as well as a colour), a
   hovered one the `hover` fill; icons in `text`.
 - **Right rail**: the closed right panes share **one** 30 px `chrome` strip at the window's edge,
   one icon per closed pane (layers, pin, link, table, chart, filter, top to bottom), so closing a
   pane never costs another strip: the canvas keeps its width. A click opens that pane
   (`panes::RAIL`); the icon says which pane it opens.
+- **Room for the page** (`panes::fit`): the panes never take more than about 62 % of the width between
+  the view rail and the right rail. When those open need more, the ones asked for longest ago wait
+  on the right rail (the Performance analyzer and the Problems pane too, with an icon there only
+  then); a click shows one in the place of another, and a wider window shows them all again: the
+  preferences keep them open, at their widths. At first Filters waits before Data, Data before
+  Build. The three panes open by default fit from 1280 wide; in a window narrower than 1280 the
+  Filters pane starts closed, on the right rail, until the person opens it (their open or close is
+  kept in the preferences and then decides at every width; a saved "collapsed" from before counts,
+  a saved "open" does not, since it was always written).
 - **Selection pane**: a fourth right pane, rightmost and closed by default (its rail icon opens
   it), 230 wide and resizable within the panes' range. Rows 20 px high,
   indented 12 px per group level (96 px at most), the group's fold chevron then its label, the
@@ -285,14 +289,16 @@ under the OS title bar, as DeckCraft on Windows and Linux):
   checkboxes, sit in a bottom panel at the pane's foot so a short window never clips them.
 - **Sync slicers pane**: left of the Bookmarks pane, closed by default (its rail icon opens it),
   230 wide. The slicers are grouped under their page's name (`text_dim` 12 pt
-  semibold), each row its title (or type) and, when grouped, the group's name and the options it
+  semibold), each row its title (or its type and field, "Slicer: Region") and, when grouped, the group's name and the options it
   carries (`fields · filters`, `text_faint`). The footer holds the group name field, the Fields /
   Filters checkboxes and the Synchronize / Unsync buttons, in a bottom panel.
 - **Status bar** (DeckCraft `status::status_bar`): left "Page 2 of 7" (12 pt, `text_dim`), the
   language, then the transient message in `contextual` for 6 s; right, right-to-left: fit icon,
   zoom %, zoom in, a 110 px log slider 10–400 %, zoom out, then view buttons (Report, Model,
   Validation as small icons, the active one `selected`), then the role, the connection pill and the
-  last-command pill.
+  last action in words ("Page added", "Failed: New measure"), gone after 6 s and announced to
+  screen readers; nothing is shown for view changes and clicks on the page, nor in the reading
+  view.
 - **Start screen** (DeckCraft `dialogs::start_screen`): shown when nothing is open, in the canvas:
   the logo 40 px and "BIcraft" 26 semibold, 40 px left inset; "Open…" and "Connect to server…"
   buttons; Recent files and Recent servers as link lists. The browser never shows it (its source
@@ -349,7 +355,7 @@ tooltip) so egui_kittest and AccessKit find it.
 | `drop_button` | button with painted chevron (no ▾ glyph) |
 | Popover | `Popup::menu`, `card` fill, radius 8, popup shadow; slicer popups (dropdown, between, relative date, text) use it with `CloseOnClickOutside` like DeckCraft's colour popup |
 | Tooltip | egui tooltip under `apply` (`card`, `card_border`, radius 8); data-point tooltips: rows as a two-column grid, the highlighted value semibold |
-| Dialog | DeckCraft `dialogs::show`: `egui::Window`, not collapsible or resizable, anchored centre −40 px, min width 340, `field` rows (label 120, field 180), buttons right-aligned: primary (OK label) then Cancel, Enter = OK, Escape = Cancel |
+| Dialog | DeckCraft `dialogs::show`: `egui::Window`, not collapsible, anchored centre, min width 340, `field` rows (label 120, field 180). The body is in `widgets::dialog_body` (it scrolls when the window is low), then `widgets::dialog_footer`: a separator, other actions at the left, and at the right the primary button then Cancel; a manager's plain Close at the same place. A disabled primary button says why on hover. Enter = OK, Escape = Cancel. Every dialog is checked by `crates/ui/src/tests/dialog_footer_ui_tests.rs` |
 | Command palette | DeckCraft `menus::palette`: Ctrl+Shift+P, a 520 × 380 window 90 px from the top, a search field, selectable rows with shortcuts in `text_faint`, ↑ ↓ Enter Escape |
 | Error bar (new) | card on `err_soft`, radius 8, `warning` icon in `err`, text `err_text` wrapped (at most 120 px high, then it scrolls), close × 20 px |
 | Empty state | logo or icon 32 px, `Heading` line, `text_dim` sub-line, optional primary pill |
@@ -359,9 +365,9 @@ Pill states (header and status bar):
 | Pill | Look |
 |---|---|
 | format (`PBIX`, `PBIP`, `PBIT`, `BIM`, `server`) | neutral |
-| `rev 12` | neutral, monospace digits |
-| unsaved `● model`, `● report` | dot in `accent`, text `text` |
-| last command `✓ report.set_visual 12:03` / `✕ …` | dot `ok` / `err`; flashes (`accent_soft` fill fading over 1 s) when it changes |
+| unsaved: `● Unsaved changes` (tooltip: model, report, Power Query), else `Saved` for a file | dot in `accent`, text `text` / neutral |
+| `rev 12` (developer setting only) | neutral, monospace digits |
+| last action `✓ Page added` / `✕ Failed: …`, 6 s (developer setting: `✓ report.add_page`, kept) | dot `ok` / `err` |
 | connection: connecting / live / offline · retrying in N s | dot `warn` / `live` / `err` |
 | role: reader / editor | neutral; editor with an `accent` dot |
 | newer snapshot version | `warn` dot, tooltip with the version |
@@ -372,7 +378,7 @@ Pill states (header and status bar):
   black (21:1), every text token at 7:1 or more on the chrome, cards, fields, hover and selected
   rows (WCAG 1.4.6, `high_contrast_tokens_meet_7_to_1`), white borders, yellow marks, ring and
   links, no shadow. It is egui's dark style with a black chrome (`Tokens::get` tells it from dark
-  by the panel fill). Home › High contrast picks it; `"theme": "high-contrast"` in the prefs. The
+  by the panel fill). The theme button's menu picks it; `"theme": "high-contrast"` in the prefs. The
   browser follows the system's high contrast (`forced-colors: active` or `prefers-contrast:
   more`) while no theme is stored. The desktop does the same with Windows contrast themes, read
   once at start from the per-user high-contrast flags (`HKCU\Control Panel\Accessibility\HighContrast`
@@ -385,8 +391,7 @@ Pill states (header and status bar):
   (`Shell::system_contrast`): turned on, the window goes to High contrast with the pages in high
   contrast; turned off, back to the theme and pages it had, unless a theme was chosen meanwhile;
   the preferences keep the user's theme (`a_contrast_change_while_running_is_followed`).
-- **Light by default**, whatever the OS says. The toggle (title row, Home tab, palette command
-  "Dark mode") switches and repaints at once (`theme::apply`).
+- **Light by default**, whatever the OS says. The toggle (the title row's "Dark mode") switches and repaints at once (`theme::apply`).
 - Kept as `"theme": "light" | "dark"` in the prefs (`crates/ui/src/prefs.rs`), saved through the
   shell's `PrefsStore`: the desktop's settings file; in the browser a new store over
   `localStorage` that holds **only UI preferences** (theme, fit mode, ribbon collapsed, remembered
@@ -400,22 +405,22 @@ Pill states (header and status bar):
 
 | BIcraft screen (today) | DeckCraft component | Notes |
 |---|---|---|
-| Menu bar File / View | Home tab of the ribbon + title-row quick access + start screen | menu bar removed |
+| Menu bar File / View | File view + title-row quick access + start screen | menu bar removed |
 | Tabs Report / Model / Validation (`selectable_label`s) | ribbon tab row | Visual / Table as contextual tabs |
 | Report: page list (left `selectable_label`s) | removed (2026-11-05): the page tabs at the bottom are the one page navigator | the user kept only the bottom tabs |
 | Report: page canvas | slide canvas (`canvas.rs`): `canvas` fill, page shadow, status-bar zoom | the page pixels stay `bicraft-render`'s |
 | Report: visual details (parity item) | right task pane (`panes.rs`) with sections | fields, data preview, position, raw JSON |
 | Report: slicer popups | `Popup::menu` + colour-popup close behaviour | fields as §7 |
 | Model: diagram | canvas + DeckCraft cards (`card`, radius 10, `card_border`, `shadow`) | `Pal` → tokens; selected card `ring` |
-| Model: bar (− + 100 % Fit) | Modeling tab ribbon group in the Model view + status-bar zoom | |
+| Model: bar (− + 100 % Fit) | status-bar zoom | |
 | Model: details panel | right task pane | |
-| Validation | canvas with cards per section (`card`, radius 10), rows with `err`/`warn` icons | jumps → contextual tabs |
+| Validation | the Problems pane: one row per finding, severity icon and word | a click leads to its object |
 | Header: file, format | title row centre: name + format pill | path in the tooltip (RTL-clipped) |
 | Header: rev, unsaved | title row pills | DeckCraft's "— Edited" suffix as pills |
 | Header: last command, connection, role | status bar pills, right side | |
 | Status line + spinner | status bar left (transient message in `contextual`, §5) + spinner | |
-| Open in Power BI Desktop | title row primary pill (DeckCraft's "Present") | only with `Caps::open_in_desktop`; unsaved warning as a `warn` dot |
-| Download (server) | Home tab File group | with `Caps::download` |
+| Open in Power BI Desktop | Home › Share | only with `Caps::open_in_desktop` |
+| Download (server) | File view | with `Caps::download` |
 | Connect dialog | DeckCraft dialog (`dialogs::show`, `buttons`, `field`) | token field masked; primary "Connect" |
 | Red error bar | error bar card (§7) | |
 | Empty states | start screen / empty state widget | |
@@ -497,7 +502,7 @@ the primary pill is absent without `Caps::open_in_desktop`; the browser caps sho
 
 Screenshots (not in `ci`: `cargo xtask heavy` runs them when wgpu finds an adapter; `gpu-tests`
 feature, `BICRAFT_DESKTOP_SHOTS=DIR`): the Report (with a selected visual), Model (with a
-selected table) and Validation tabs, the start screen and the Connect dialog, each in light and dark, at 1280 × 800, pixels-per-point 1 and 2. The **browser**
+selected table) tabs, the Problems pane, the start screen and the Connect dialog, each in light and dark, at 1280 × 800, pixels-per-point 1 and 2. The **browser**
 set: the same screens from `bicraft-cli view … --ui egui` in one headless browser (WebGPU, then
 WebGL2), same size and DPI, captured over WebDriver BiDi as in [webui.md](webui.md). Compared
 pairwise (desktop vs browser) with a small per-pixel tolerance for rasterisation differences;
@@ -520,7 +525,10 @@ Built in `crates/ui` and used by both shells, identically:
 | `page_tabs.rs` | the Report view's page tabs (32 px strip on `chrome`; tabs 26 high, the shown one on `card` with a 3 px `accent` bar and a semibold label; hidden ones `text_faint` with `eye-off`; `⚠ N` in `warn`, `✕ N` in `err`; drag mark 2 px `ring`; focus ring 1.5 px `ring`) |
 | `actions.rs` | every engine command the buttons run (ids and parameters) |
 | `registry.rs`, `registry_table.rs` | the engine's command registry as data (generated from `bicraft_engine::COMMANDS`, checked by a test): ids, labels (FR by id), places, icons, shortcuts, needs, forms, effects; `enabled` from the snapshot's `commands.disabled` and the role |
-| `ribbon.rs` | the registry's tabs (File, Home, Insert, Report, Model, Design, Analyze, View, Optimize; contextual Visual, Table, Measure), groups and buttons, the click (File view flows, the form, the command, a read command's answer window), the shortcuts |
+| `ribbon.rs` | the registry's tabs (File, Home, Insert, Modeling, Design, Analyze, View, Optimize; contextual Format, Visual, Table, Measure), their buttons, the click (File view flows, the form, the command, a read command's answer window), the shortcuts |
+| `ribbon_layout.rs` | each tab's groups in their order: big and small buttons, menus, and the controls that are view state |
+| `title_row.rs` | the title row's Save, Undo, Redo, theme and Settings |
+| `measure_tools.rs` | the Measure tab's name, home table and format controls |
 | `menus.rs` | the right-click menus of the selected visuals (Copy, Paste, Duplicate, Delete visual, Sort), of the empty page (Paste) and of the model diagram's objects; the page tab's menu adds Open on this page |
 | `form.rs` | the parameters form of any command, `form::open(app, id, prefill)`, shared by the ribbon, the menus and the palette |
 | `palette.rs` | the command palette (Ctrl+Shift+P) over the registry, with the ribbon's enabled state |
@@ -535,7 +543,7 @@ Built in `crates/ui` and used by both shells, identically:
 
 Differences from the specification above, on purpose:
 
-- **No quick-access Open in the title row**: Open, Recent and Connect are in the Home ribbon and
+- **No quick-access Open in the title row**: Open, Recent and Connect are in the File view and
   on the start screen, so the title row, the ribbons of the views and the status bar are the same
   in both shells and the frames test (`the_desktop_and_the_browser_draw_the_same_frames`) still
   compares every pixel the two shells draw outside the Home tab.
@@ -544,8 +552,8 @@ Differences from the specification above, on purpose:
   File tab (`contextual` text) comes first in the tab row. Icons added: `save`, `back`, `pin`,
   `copy` (46 in all). The frames test also compares Info, Export, the page tabs and the document
   tabs (`the_new_screens_draw_the_same_frames_in_both_shells`).
-- The ribbon is the command registry's (M11): the Validation tab became Analyze (its Show
-  validation button and the validation counts), Data and View were added, and the contextual
+- The ribbon is the command registry's (M11): the Validation tab became Analyze,
+  View was added, and the contextual
   Visual, Table and Measure tabs appear with a selection. The frames test covers every tab but
   Home (`the_ribbon_tabs_draw_the_same_frames_in_both_shells`).
 - The command palette (`palette.rs`, M11.2) follows §7: 520 × 380 at 90 px from the top, a search

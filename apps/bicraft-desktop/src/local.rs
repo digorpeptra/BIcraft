@@ -1,59 +1,101 @@
 //! A local file or project: an engine session on the worker thread, as `bicraft-cli view` runs it
-//! (`apps/bicraft-cli/src/view_cmd.rs`): the snapshot is published again while visuals wait for
-//! their data, the files are watched ([`bicraft_engine::watch`]) and re-read when they change,
+//! (`apps/bicraft-cli/src/view_cmd.rs`): the page shown is published as soon as its visuals have
+//! their data, then the other pages, the files are watched ([`bicraft_engine::watch`]) and re-read when they change,
 //! clicks run as `view.interact` on the session (reader state only), and the window's buttons run
 //! engine commands on it ([`Request::Command`]: pages, Save, Save As, Export). A command that
 //! moves the session to another file (Save As, a new project) moves the watcher with it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
-use bicraft_engine::watch::{POLL, Watcher, data_pending};
+use bicraft_engine::watch::{POLL, Watcher, data_pending, visuals_waiting};
 use bicraft_engine::{RecoveryConfig, Session, SnapshotLimits, Source, UiLanguage};
+use bicraft_env::timings;
 use serde_json::json;
 
 use bicraft_ui::app::with_path;
 use bicraft_ui::source::{Link, Loaded, Request, Update};
 
-/// The session's snapshot and images; returns whether visuals still wait for their data.
-pub fn publish(session: &Session, seq: &mut u64, link: &Link) -> bool {
-    let pending = send(session, session.snapshot(), seq, link);
+/// The longest a snapshot computes the shown page's visuals before it is sent with those that are
+/// ready, in milliseconds (a visual once started is finished).
+const SLICE_MS: u64 = 100;
+
+/// What a snapshot brings to the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// The shown page's data, of a file just opened: what its checks find comes with the rest.
+    Opened,
+    /// The shown page's data.
+    Shown,
+    /// Every page's.
+    Rest,
+}
+
+/// What is left to publish: the next part, and the visuals still waiting for their data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Left {
+    pub part: Part,
+    pub waiting: usize,
+}
+
+/// Sends the session's snapshot and images, with the data of `part` that is ready or takes one
+/// slice; returns what is left.
+pub fn publish(session: &Session, part: Part, seq: &mut u64, link: &Link) -> Option<Left> {
+    let limits = match part {
+        Part::Opened | Part::Shown => SnapshotLimits {
+            shown_page_only: true,
+            data_budget_ms: SLICE_MS,
+            validate: part == Part::Shown,
+            ..SnapshotLimits::default()
+        },
+        Part::Rest => SnapshotLimits::default(),
+    };
+    let snap = session.snapshot_with(&limits);
+    let (shown, waiting) = visuals_waiting(&snap);
+    let part = if shown > 0 { part } else { Part::Rest };
+    let left = data_pending(&snap).then_some(Left { part, waiting });
+    send(session, snap, seq, link);
     // once published: the aggregation jobs the snapshot's visuals asked for
     session.background_work();
-    pending
+    left
 }
 
-/// A file just opened: its pages without their visuals' data first (a snapshot that runs no
-/// query; results already cached are kept), so the window draws the report while the next
-/// snapshot runs the queries ([`publish`]), instead of a blank page until they are all done.
-pub fn publish_opened(session: &Session, seq: &mut u64, link: &Link) -> bool {
+/// A file just opened: its pages without their visuals' data nor what its checks find (a snapshot
+/// that runs no query; results already cached are kept), so the window draws the report while the
+/// next one runs the shown page's queries, instead of a blank page until they are all done.
+pub fn publish_opened(session: &Session, seq: &mut u64, link: &Link) -> Option<Left> {
     let layout = SnapshotLimits {
         data_budget_ms: 0,
+        validate: false,
         ..SnapshotLimits::default()
     };
-    if send(session, session.snapshot_with(&layout), seq, link) {
-        publish(session, seq, link)
-    } else {
-        false
-    }
+    let snap = session.snapshot_with(&layout);
+    let pending = data_pending(&snap);
+    send(session, snap, seq, link);
+    pending
+        .then(|| publish(session, Part::Opened, seq, link))
+        .flatten()
 }
 
-/// Sends `snap` with the session's images; returns whether visuals still wait for their data.
-fn send(session: &Session, snap: serde_json::Value, seq: &mut u64, link: &Link) -> bool {
+/// Sends `snap` with the session's images.
+fn send(session: &Session, snap: serde_json::Value, seq: &mut u64, link: &Link) {
     let assets = session
         .snapshot_assets()
         .into_iter()
         .map(|a| (a.id, a.bytes))
         .collect();
-    let pending = data_pending(&snap);
     *seq = seq.saturating_add(1);
+    if timings::on() {
+        timings::mark(&format!("snapshot {seq} ready"));
+    }
     link.send(Update::Snapshot(Loaded {
         snap: Arc::new(snap),
         assets: Arc::new(assets),
         seq: *seq,
     }));
-    pending
 }
 
 /// Opens `path` in `session`; errors go to the window (the file may be half-written: the next
@@ -62,7 +104,10 @@ fn send(session: &Session, snap: serde_json::Value, seq: &mut u64, link: &Link) 
 fn open(session: &mut Session, path: &Path, link: &Link) {
     link.send(Update::Status(format!("{}…", path.display())));
     let shown = path.display().to_string();
-    match session.execute("file.open", &json!({"path": path})) {
+    timings::mark("file.open starts");
+    let opened = session.execute("file.open", &json!({"path": path}));
+    timings::mark("file.open done");
+    match opened {
         Ok(_) => {
             if let Some(why) = &session.report_error {
                 link.send(Update::Error(with_path(&shown, why)));
@@ -196,6 +241,13 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
     session.set_recovery(journal);
     // the window's Cancel stops a running DAX query before the queue reaches `dax.cancel`
     session.set_cancel(Some(Arc::clone(&link.cancel)));
+    // a table whose rows are not in the file: the window says it loads until the next snapshot
+    let loading = Arc::new(AtomicBool::new(false));
+    let (told, say) = (Arc::clone(&loading), link.updates());
+    session.set_loading(move |table| {
+        told.store(true, Ordering::SeqCst);
+        say(Update::Loading(table.to_string()));
+    });
     match &start {
         Start::New((dir, name, template)) => {
             link.send(Update::Status(format!("{}…", path.display())));
@@ -225,13 +277,19 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
     let mut left = publish_opened(&session, &mut seq, link);
     link.send(Update::Status(String::new()));
     let mut watcher = Watcher::new(&path, &session);
+    let mut pause = Duration::ZERO;
     loop {
-        match link.requests.recv_timeout(POLL) {
+        if loading.swap(false, Ordering::SeqCst) {
+            link.send(Update::Status(String::new()));
+        }
+        // the window's requests go first; with none, what is left to publish does not wait
+        let wait = if left.is_some() { pause } else { POLL };
+        match link.requests.recv_timeout(wait) {
             Ok(Request::Interact(action)) => {
                 let r = session.execute("view.interact", &action);
-                link.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+                link.cancel.store(false, Ordering::SeqCst);
                 if r.is_ok() {
-                    left = publish(&session, &mut seq, link);
+                    left = publish(&session, Part::Shown, &mut seq, link);
                 }
                 link.send(Update::Interacted(r));
             }
@@ -241,7 +299,7 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
                 let result = session.execute_with_cancel(&id, &params, link.calls.flag(tag));
                 link.calls.done(tag);
                 // a Cancel was for this command (or came after it): the next ones run in full
-                link.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+                link.cancel.store(false, Ordering::SeqCst);
                 // the session may have moved to another file (Save As, a new project, Open)
                 if let Some(p) = session_path(&session) {
                     path = p;
@@ -251,7 +309,7 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
                 }
                 // read-only commands change nothing: no new snapshot, no new render
                 if session.revision != before {
-                    left = publish(&session, &mut seq, link);
+                    left = publish(&session, Part::Shown, &mut seq, link);
                 }
                 link.send(Update::Ran { tag, result });
             }
@@ -268,7 +326,7 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
             }),
             // a recovered model has no file to read again until it is saved
             Ok(Request::Reload) if path.as_os_str().is_empty() => {
-                left = publish(&session, &mut seq, link);
+                left = publish(&session, Part::Shown, &mut seq, link);
             }
             Ok(Request::Reload) => {
                 open(&mut session, &path, link);
@@ -284,8 +342,11 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
                     left = publish_opened(&session, &mut seq, link);
                     watcher.reloaded(&path, &session);
                     link.send(Update::Status(String::new()));
-                } else if left {
-                    left = publish(&session, &mut seq, link);
+                } else if let Some(l) = left {
+                    let next = publish(&session, l.part, &mut seq, link);
+                    // a visual that stays without data is asked for again, but not in a tight loop
+                    pause = if next == left { POLL } else { Duration::ZERO };
+                    left = next;
                 }
             }
         }

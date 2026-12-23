@@ -194,7 +194,7 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
        bicraft-cli env apply PATH PROFILE [--env-file FILE] [--dry-run]
        bicraft-cli env check PATH PROFILE [--env-file FILE]
                         (profiles of bicraft.env.yaml; check exits 1 when the profile leaves gaps)
-       bicraft-cli mcp [--view [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only]]
+       bicraft-cli mcp [--view [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only] [--ui html|egui]]
        bicraft-cli lsp [--model PATH]   (language server on stdio for .tmdl, .dax and .m files: docs/lsp.md)
        bicraft-cli serve --root DIR [--listen 127.0.0.1:7878] [--allow-network] [--allow-origin ORIGIN]...
                          [--max-body-bytes N] [--queue N] [--max-connections N] [--max-connections-per-address N]
@@ -207,14 +207,15 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
                          [--tls-cert FILE --tls-key FILE [--tls-client-ca FILE [--tls-client-crl FILE]... [--tls-client-ocsp off|prefer|require] [--tls-require-client-cert]] [--metrics-tls]]
                          [--max-upload-bytes N] [--shutdown-grace SECS] [--idle-timeout SECS]
                          [--ready-memory-percent P] [--drain-on-stdin-close]
-                         [--no-viewer] [--viewer-copies N] [--max-viewers N] [--font-dir DIR]...
+                         [--no-viewer | --ui html|egui] [--viewer-copies N] [--max-viewers N] [--font-dir DIR]...
                          [--max-concurrent-reads N] [--max-views-per-user N] [--max-views N] [--view-idle SECS]
                          [--recovery-dir DIR] [--allow-autosave] [--read-only]
                          [--viewer-control [--viewer-control-file F]] [--local-offset ±HH:MM|MIN|UTC|machine]
                          (MCP over Streamable HTTP, revision 2026-07-28, at /w/<WORKSPACE>/mcp, one workspace
                          per subfolder of DIR, tool paths confined to it; loopback only unless an
                          authentication mode is configured: docs/auth.md; files at /w/<WORKSPACE>/files/,
-                         the live viewer at /w/<WORKSPACE>/view/ (private views; readers see saved files),
+                         the live viewer at /w/<WORKSPACE>/view/ (private views; readers see saved files;
+                         --ui html: the HTML page the app replaced, for this version only),
                          --viewer-control: the UI control channel relayed to editors' app pages,
                          --read-only: every caller a reader, nothing written (read replicas of one folder),
                          probes /healthz and /readyz, graceful drain on SIGTERM or Ctrl+C:
@@ -246,8 +247,8 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
        bicraft-cli view PATH [--port N] [--open] [--data-root DIR] [--lang TAG] [--culture NAME]
                          [--as-of YYYY-MM-DD] [--cache-abf CACHE.abf] [--no-open-button] [--read-only]
                          [--ui html|egui] [--control [--control-file F]] [--font-dir DIR]...
-                         (egui: the desktop app's UI in the browser at /app/, docs/webui.md; --control:
-                         the UI control channel relayed to that page, its token in an owner-only file)
+                         (the desktop app's UI in the browser at /app/, docs/webui.md; --ui html: the
+                         HTML page it replaced, for this version only; --control: the UI control channel relayed to that page, its token in an owner-only file)
        bicraft-cli ui [--control FILE | --view | --serve] [--url URL] [--workspace ID] [--view-id V]
                          METHOD [PARAMS-JSON] [--out FILE.png]
                          (drives a running app through its control channel: bicraft --control,

@@ -652,6 +652,8 @@ pub struct Editor {
     /// The Advanced editor's and the formula bar's completion lists (M11.35).
     pub m_advanced: MAssist,
     pub m_formula: MAssist,
+    /// The formula bar shows up to [`BAR_ROWS_OPEN`] lines (its chevron).
+    pub formula_open: bool,
     /// A query was moved up or down: Close & Apply writes the list's order (`query.apply`
     /// `order`, as `query.move`).
     pub reordered: bool,
@@ -901,6 +903,7 @@ pub fn open(app: &mut App, new: Vec<(String, String)>, data_root: Option<String>
         deps: None,
         m_advanced: MAssist::default(),
         m_formula: MAssist::default(),
+        formula_open: false,
         reordered: false,
         props: None,
         step_props: None,
@@ -3316,7 +3319,8 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
 
 /// Draws the open window.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut e) = app.cmd.pq.clone() else { return };
+    // taken, not copied: it holds every preview read
+    let Some(mut e) = app.cmd.pq.take() else { return };
     e.clipboard = app.shell.read_clipboard.is_some();
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
@@ -3336,78 +3340,39 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            // a narrow window scrolls the ribbon sideways rather than growing past the screen
-            editor_tabs(ui, &e, l, &mut acts);
-            egui::ScrollArea::horizontal()
-                .id_salt("bicraft-pq-ribbon")
-                .show(ui, |ui| match e.tab {
-                    EditorTab::Home => ribbon(ui, &e, l, &mut acts),
-                    EditorTab::Transform => {
-                        let mut more = Vec::new();
-                        crate::pq_tabs::transform_ribbon(ui, &e, l, &mut more);
-                        acts.extend(more.into_iter().map(Act::of));
-                    }
-                    EditorTab::AddColumn => {
-                        let mut more = Vec::new();
-                        crate::pq_tabs::add_column_ribbon(ui, &e, l, &mut more);
-                        acts.extend(more.into_iter().map(Act::of));
-                    }
-                    EditorTab::View => view_ribbon(ui, &e, l, &mut acts),
-                    EditorTab::Tools => tools_ribbon(ui, &e, l, &mut acts),
-                });
-            ui.separator();
-            if let Some(c) = e.confirm.clone() {
-                confirm_ui(ui, &mut e, &c, l, &t, &mut acts);
-            }
-            if e.props.is_some() {
-                props_ui(ui, &mut e, l, &t, &mut acts);
-            }
-            if e.advanced.is_none() {
-                formula_bar(ui, &mut e, l, &mut acts);
-            }
-            if let Some(f) = e.form.clone() {
-                let mut f = f;
-                form_ui(ui, &e, &mut f, l, &t, &mut acts);
-                e.form = Some(f);
-            }
-            if e.filter.is_some() {
-                filter_ui(ui, &mut e, l, &t, &mut acts);
-            }
-            if let Some(p) = &e.problem {
-                ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
-            }
-            match &export {
-                Some(None) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(l.t("Exporting…", "Export en cours…"));
+            // the main window's band: the tab row, then the ribbon's card
+            egui::Frame::NONE
+                .fill(t.chrome)
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    editor_tabs(ui, &e, l, &mut acts);
+                    widgets::ribbon_card(ui, "bicraft-pq-ribbon", l, |ui| match e.tab {
+                        EditorTab::Home => ribbon(ui, &e, l, &mut acts),
+                        EditorTab::Transform => {
+                            let mut more = Vec::new();
+                            crate::pq_tabs::transform_ribbon(ui, &e, l, &mut more);
+                            acts.extend(more.into_iter().map(Act::of));
+                        }
+                        EditorTab::AddColumn => {
+                            let mut more = Vec::new();
+                            crate::pq_tabs::add_column_ribbon(ui, &e, l, &mut more);
+                            acts.extend(more.into_iter().map(Act::of));
+                        }
+                        EditorTab::View => view_ribbon(ui, &e, l, &mut acts),
+                        EditorTab::Tools => tools_ribbon(ui, &e, l, &mut acts),
                     });
-                }
-                Some(Some(Ok(v))) => {
-                    let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(0);
-                    let path = v.get("path").and_then(Value::as_str).unwrap_or("");
-                    ui.label(
-                        RichText::new(crate::tr!(
-                            l,
-                            "✓ Written: {path} ({rows} rows)",
-                            "✓ Écrit : {path} ({rows} lignes)",
-                            path = clip(path, 200),
-                            rows
-                        ))
-                        .color(t.ok),
-                    );
-                }
-                Some(Some(Err(err))) => {
-                    ui.label(RichText::new(format!("✕ {}", clip(err, 400))).color(t.err));
-                }
-                None => {}
+                });
+            if e.advanced.is_none() {
+                formula_bar(ui, &mut e, l, &t, &mut acts);
             }
-            if let Some(n) = e.native.clone() {
-                native_ui(ui, &n, l, &t, &mut acts);
-            }
-            if let Some(d) = e.diagnosis.clone() {
-                diagnosis_ui(ui, &d, l, &t, &mut acts);
-            }
+            // the questions, forms and messages scroll rather than push the panes out of the window
+            let keep = if e.advanced.is_some() { 220.0 } else { PANES_MIN };
+            egui::ScrollArea::vertical()
+                .id_salt("bicraft-pq-cards")
+                .auto_shrink([false, true])
+                .max_height((ui.available_height() - keep).max(64.0))
+                .show(ui, |ui| cards_ui(ui, &mut e, &export, l, &t, &mut acts));
             if e.advanced.is_some() {
                 advanced_ui(ui, &mut e, l, &t, &mut acts);
                 return;
@@ -3418,7 +3383,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 return;
             }
-            let h = ui.available_height() - 4.0;
+            // never negative: egui refuses the height (a panic with debug assertions)
+            let h = (ui.available_height() - 4.0).max(PANES_MIN);
             ui.horizontal_top(|ui| {
                 queries_pane(ui, &mut e, l, &t, h, &mut acts);
                 rule(ui, &t, h);
@@ -3429,7 +3395,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     preview_ui(ui, &mut e, l, &t, &mut acts);
                 });
                 rule(ui, &t, h);
-                steps_pane(ui, &mut e, l, &t, &mut acts);
+                steps_pane(ui, &mut e, l, &t, h, &mut acts);
             });
         });
     if !open && e.has_changes() {
@@ -3639,6 +3605,67 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// What the window says or asks between its formula bar and its panes: the question, the query's
+/// properties, the step's form, the filter menu, the messages, the native query, the diagnostics.
+fn cards_ui(
+    ui: &mut Ui,
+    e: &mut Editor,
+    export: &Option<Option<Result<Value, String>>>,
+    l: Lang,
+    t: &Tokens,
+    acts: &mut Vec<Act>,
+) {
+    if let Some(c) = e.confirm.clone() {
+        confirm_ui(ui, e, &c, l, t, acts);
+    }
+    if e.props.is_some() {
+        props_ui(ui, e, l, t, acts);
+    }
+    if let Some(f) = e.form.clone() {
+        let mut f = f;
+        form_ui(ui, e, &mut f, l, t, acts);
+        e.form = Some(f);
+    }
+    if e.filter.is_some() {
+        filter_ui(ui, e, l, t, acts);
+    }
+    if let Some(p) = &e.problem {
+        ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
+    }
+    match export {
+        Some(None) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(l.t("Exporting…", "Export en cours…"));
+            });
+        }
+        Some(Some(Ok(v))) => {
+            let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(0);
+            let path = v.get("path").and_then(Value::as_str).unwrap_or("");
+            ui.label(
+                RichText::new(crate::tr!(
+                    l,
+                    "✓ Written: {path} ({rows} rows)",
+                    "✓ Écrit : {path} ({rows} lignes)",
+                    path = clip(path, 200),
+                    rows
+                ))
+                .color(t.ok),
+            );
+        }
+        Some(Some(Err(err))) => {
+            ui.label(RichText::new(format!("✕ {}", clip(err, 400))).color(t.err));
+        }
+        None => {}
+    }
+    if let Some(n) = e.native.clone() {
+        native_ui(ui, &n, l, t, acts);
+    }
+    if let Some(d) = e.diagnosis.clone() {
+        diagnosis_ui(ui, &d, l, t, acts);
+    }
+}
+
 /// A question of the window (delete a query, close with changes).
 fn confirm_ui(ui: &mut Ui, e: &mut Editor, c: &Confirm, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     egui::Frame::new()
@@ -3740,13 +3767,7 @@ fn props_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Act
                 name.request_focus();
             }
             let r = ui.label(l.t("Description", "Description"));
-            ui.add(
-                egui::TextEdit::multiline(&mut p.description)
-                    .char_limit(10_000)
-                    .desired_rows(3)
-                    .desired_width(320.0),
-            )
-            .labelled_by(r.id);
+            description_field(ui, &mut p.description, 320.0, r.id);
             let mut load = p.load;
             if ui
                 .add_enabled(
@@ -3785,23 +3806,16 @@ fn props_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Act
                 ))
                 .color(t.text_dim),
             );
-            ui.horizontal(|ui| {
-                let ok = !busy && !p.name.trim().is_empty();
-                if widgets::primary(
-                    ui,
-                    l.t("OK", "OK"),
-                    ok,
-                    l.t("A query needs a name.", "Une requête a besoin d'un nom."),
-                )
-                .clicked()
-                    && ok
-                {
-                    acts.push(Act::PropsOk);
-                }
-                if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                    close = true;
-                }
-            });
+            let primary = widgets::Primary {
+                label: l.t("OK", "OK"),
+                enabled: !busy && !p.name.trim().is_empty(),
+                why: l.t("A query needs a name.", "Une requête a besoin d'un nom."),
+            };
+            let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+            if footer.ok() {
+                acts.push(Act::PropsOk);
+            }
+            close |= footer.cancel.clicked();
         });
     if close {
         e.props = None;
@@ -3868,7 +3882,7 @@ fn advanced_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
         .color(t.text_dim),
     );
     let label = l.t("Query M", "M de la requête");
-    let h = (ui.available_height() - 40.0).max(120.0);
+    let h = (ui.available_height() - 52.0).max(120.0);
     egui::ScrollArea::vertical()
         .id_salt("bicraft-pq-advanced")
         .max_height(h)
@@ -3883,15 +3897,18 @@ fn advanced_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
                 18,
                 f32::INFINITY,
                 !busy,
+                true,
                 l,
             );
         });
     let can_format = !busy && !text.trim().is_empty();
     let unchanged = *text == draft;
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, l.t("Done", "Terminé"), !busy, "").clicked() && !busy {
-            acts.push(Act::AdvancedDone);
-        }
+    let done = widgets::Primary {
+        label: l.t("Done", "Terminé"),
+        enabled: !busy,
+        why: l.t("Loading…", "Chargement…"),
+    };
+    let footer = widgets::dialog_footer(ui, Some(done), l.t("Cancel", "Annuler"), |ui| {
         if ui
             .add_enabled(can_format, egui::Button::new(l.t("Format", "Mettre en forme")))
             .on_hover_text(l.t(
@@ -3902,16 +3919,19 @@ fn advanced_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
         {
             acts.push(Act::Format(true));
         }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            // changes made here are lost: asked first
-            if unchanged {
-                e.advanced = None;
-                e.problem = None;
-            } else {
-                e.confirm = Some(Confirm::DiscardAdvanced);
-            }
-        }
     });
+    if footer.ok() {
+        acts.push(Act::AdvancedDone);
+    }
+    if footer.cancel.clicked() {
+        // changes made here are lost: asked first
+        if unchanged {
+            e.advanced = None;
+            e.problem = None;
+        } else {
+            e.confirm = Some(Confirm::DiscardAdvanced);
+        }
+    }
 }
 
 /// The comparisons a column's Text or Number filters offer (indexes into [`OPS`]).
@@ -4043,15 +4063,21 @@ fn filter_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Ac
                     }
                 }
             }
-            ui.horizontal(|ui| {
-                let ticked = matches!(&f.values, Some(Ok(v)) if v.iter().any(|x| x.1));
-                if widgets::primary(ui, l.t("OK", "OK"), !busy && ticked, "").clicked() && !busy && ticked {
-                    acts.push(Act::FilterOk);
-                }
-                if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                    close = true;
-                }
-            });
+            let ticked = matches!(&f.values, Some(Ok(v)) if v.iter().any(|x| x.1));
+            let primary = widgets::Primary {
+                label: l.t("OK", "OK"),
+                enabled: !busy && ticked,
+                why: if busy {
+                    l.t("Loading…", "Chargement…")
+                } else {
+                    l.t("Tick at least one value.", "Cochez au moins une valeur.")
+                },
+            };
+            let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+            if footer.ok() {
+                acts.push(Act::FilterOk);
+            }
+            close |= footer.cancel.clicked();
         });
     if close {
         e.filter = None;
@@ -4109,9 +4135,8 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
         "Le modèle n'a pas d'autre requête.",
     );
     ui.horizontal(|ui| {
-        ui.set_height(widgets::RIBBON_H);
         // Close & Apply, Discard changes, Advanced editor
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Query", l), |ui| {
             let apply = if changed {
                 l.t("Close &\nApply", "Fermer et\nappliquer")
             } else {
@@ -4178,7 +4203,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
             });
         });
         // Manage columns
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Columns", l), |ui| {
             widgets::rows(ui, |ui| {
                 if tbutton(
                     ui,
@@ -4238,7 +4263,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
             }
         });
         // Reduce and sort rows
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Rows", l), |ui| {
             widgets::rows(ui, |ui| {
                 if tbutton(
                     ui,
@@ -4316,7 +4341,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
             });
         });
         // Combine
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Combine", l), |ui| {
             if tbutton(
                 ui,
                 (Icon::Group, BIG),
@@ -4384,7 +4409,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
             });
         });
         // Transform
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Transform", l), |ui| {
             widgets::rows(ui, |ui| {
                 if tbutton(
                     ui,
@@ -4446,9 +4471,10 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
     });
 }
 
-/// The editor ribbon's tab strip (Home, View).
+/// The editor ribbon's tab strip (Home to Tools), the main ribbon's.
 fn editor_tabs(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
         for (tab, label) in [
             (EditorTab::Home, l.t("Home", "Accueil")),
             (EditorTab::Transform, l.t("Transform", "Transformer")),
@@ -4456,7 +4482,7 @@ fn editor_tabs(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
             (EditorTab::View, l.t("View", "Affichage")),
             (EditorTab::Tools, l.t("Tools", "Outils")),
         ] {
-            let r = ui.selectable_label(e.tab == tab, RichText::new(label).font(theme::bold(13.0)));
+            let r = widgets::tab(ui, label, e.tab == tab, false);
             if r.clicked() && e.tab != tab {
                 acts.push(Act::Tab(tab));
             }
@@ -4470,9 +4496,8 @@ fn view_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
     let ready = !e.busy && e.step.is_some() && e.advanced.is_none();
     let why = l.t("Pick a query.", "Choisissez une requête.");
     ui.horizontal(|ui| {
-        ui.set_height(widgets::RIBBON_H);
         // Data preview
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Data preview", l), |ui| {
             widgets::rows(ui, |ui| {
                 for (which, on, label, tip) in [
                     (
@@ -4534,7 +4559,7 @@ fn view_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
             });
         });
         // Step changes (G121, BIcraft's own)
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Step changes", l), |ui| {
             widgets::rows(ui, |ui| {
                 let mut v = e.step_diff;
                 let r = ui
@@ -4553,7 +4578,7 @@ fn view_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
             });
         });
         // Dependencies
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Dependencies", l), |ui| {
             if tbutton(
                 ui,
                 (Icon::Model, BIG),
@@ -4569,7 +4594,7 @@ fn view_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
             }
         });
         // Advanced
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Advanced", l), |ui| {
             if tbutton(
                 ui,
                 (Icon::Edit, BIG),
@@ -4602,8 +4627,7 @@ fn tools_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
     });
     let native = step.is_some() && fold.as_ref().is_some_and(|f| f.native);
     ui.horizontal(|ui| {
-        ui.set_height(widgets::RIBBON_H);
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Step", l), |ui| {
             if tbutton(
                 ui,
                 (Icon::Play, BIG),
@@ -4643,27 +4667,68 @@ fn tools_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
     });
 }
 
-fn formula_bar(ui: &mut Ui, e: &mut Editor, l: Lang, acts: &mut Vec<Act>) {
+/// Lines the formula bar shows: folded, and at most once expanded. A longer formula scrolls.
+const BAR_ROWS: usize = 2;
+const BAR_ROWS_OPEN: usize = 6;
+/// The panes' least height, kept under the bar and the cards.
+const PANES_MIN: f32 = 120.0;
+
+fn formula_bar(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     let has = e.step.is_some();
     let names = m_names(e, true);
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         // the field keeps its own name (egui 0.37's `labelled_by` would name it "fx" instead)
         ui.label(RichText::new("fx").font(theme::bold(13.0)));
         let label = l.t("Formula of the step", "Formule de l'étape");
-        let w = (ui.available_width() - 270.0).max(120.0);
+        let w = (ui.available_width() - 330.0).max(120.0);
         let enabled = has && !e.busy;
-        m_box::show(
-            ui,
-            &mut e.formula,
-            &mut e.m_formula,
-            egui::Id::unique("bicraft-pq-formula-text"),
-            label,
-            &names,
-            2,
-            w,
-            enabled,
-            l,
-        );
+        let id = egui::Id::unique("bicraft-pq-formula-text");
+        let rows = if e.formula_open { BAR_ROWS_OPEN } else { BAR_ROWS };
+        let h = ui.text_style_height(&egui::TextStyle::Monospace) * rows as f32;
+        let focused = ui.memory(|m| m.has_focus(id));
+        egui::Frame::NONE
+            .fill(t.field_bg)
+            .stroke(egui::Stroke::new(1.0, if focused { t.ring } else { t.border }))
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(4, 2))
+            .show(ui, |ui| {
+                ui.set_width(w);
+                egui::ScrollArea::vertical()
+                    // another step's formula starts at its first line
+                    .id_salt(("bicraft-pq-formula", e.selected, &e.step))
+                    .max_height(h)
+                    .min_scrolled_height(h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        m_box::show(
+                            ui,
+                            &mut e.formula,
+                            &mut e.m_formula,
+                            id,
+                            label,
+                            &names,
+                            BAR_ROWS,
+                            f32::INFINITY,
+                            enabled,
+                            false,
+                            l,
+                        );
+                    });
+            });
+        let (icon, tip) = if e.formula_open {
+            (
+                Icon::ChevronUp,
+                l.t("Collapse the formula bar", "Réduire la barre de formule"),
+            )
+        } else {
+            (
+                Icon::ChevronDown,
+                l.t("Expand the formula bar", "Développer la barre de formule"),
+            )
+        };
+        if widgets::icon_toggle(ui, icon, tip, true, false).clicked() {
+            e.formula_open = !e.formula_open;
+        }
         let current = e
             .selected
             .and_then(|i| e.queries.get(i))
@@ -5128,10 +5193,16 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                         field(ui, l.t("Else", "Sinon"), otherwise, 90.0);
                     }
                 }
-                if widgets::primary(ui, l.t("OK", "OK"), !e.busy, "").clicked() && !e.busy {
+                let primary = widgets::Primary {
+                    label: l.t("OK", "OK"),
+                    enabled: !e.busy,
+                    why: l.t("Loading…", "Chargement…"),
+                };
+                let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+                if footer.ok() {
                     acts.push(Act::SubmitForm);
                 }
-                if ui.button(l.t("Cancel", "Annuler")).clicked() {
+                if footer.cancel.clicked() {
                     acts.push(Act::CancelForm);
                 }
             });
@@ -5850,9 +5921,10 @@ fn group_menu(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
     }
 }
 
-fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, h: f32, acts: &mut Vec<Act>) {
     ui.vertical(|ui| {
         ui.set_width(230.0);
+        ui.set_height(h);
         ui.label(RichText::new(l.t("Applied steps", "Étapes appliquées")).font(theme::bold(13.0)));
         let rows: Vec<StepRow> = e
             .selected
@@ -5866,15 +5938,17 @@ fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
         let busy = e.busy;
         egui::ScrollArea::vertical()
             .id_salt("bicraft-pq-steps")
-            .max_height(320.0)
+            // the selected step's commands keep their place under a long list
+            .max_height((h - 200.0).clamp(60.0, 320.0))
             .show(ui, |ui| {
                 for (i, r) in rows.iter().enumerate() {
                     let on = e.step.as_deref() == Some(r.name.as_str());
                     // the step's description (Properties), else the function it calls
                     let tip = r
                         .description
-                        .clone()
-                        .or_else(|| r.function.clone())
+                        .as_deref()
+                        .or(r.function.as_deref())
+                        .map(|d| clip(d, 400))
                         .unwrap_or_default();
                     let fold = match &folding {
                         Some(Ok(f)) => f.iter().find(|x| x.name == r.name).cloned(),
@@ -5920,117 +5994,133 @@ fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
         }
         let Some(step) = e.step.clone() else { return };
         ui.separator();
-        let busy = e.busy;
-        if e.step_props.is_some() {
-            step_props_ui(ui, e, busy, l, acts);
-        }
-        match e.rename.as_mut() {
-            Some(new_name) => {
-                let r = ui.label(l.t("New step name", "Nouveau nom d'étape"));
-                ui.add(
-                    egui::TextEdit::singleline(new_name)
-                        .char_limit(256)
-                        .desired_width(200.0),
-                )
-                .labelled_by(r.id);
-                let name = new_name.clone();
-                ui.horizontal(|ui| {
-                    let ok = !busy && !name.trim().is_empty() && name != step;
-                    if ui
-                        .add_enabled(ok, egui::Button::new(l.t("Rename", "Renommer")))
-                        .clicked()
-                    {
-                        acts.push(Act::Rename(name.trim().to_string()));
-                    }
-                    if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                        e.rename = None;
-                    }
-                });
-            }
-            None => {
-                if widgets::small_button(
-                    ui,
-                    Icon::Rename,
-                    l.t("Rename step", "Renommer l'étape"),
-                    !busy,
-                    false,
-                )
-                .clicked()
-                    && !busy
-                {
-                    e.rename = Some(step.clone());
-                }
-            }
-        }
-        let many = rows.len() > 1;
-        let del = widgets::small_button(
-            ui,
-            Icon::Delete,
-            l.t("Delete step", "Supprimer l'étape"),
-            !busy && many,
-            false,
-        );
-        let del = if many {
-            del
-        } else {
-            del.on_hover_text(l.t(
-                "A query keeps at least one step.",
-                "Une requête garde au moins une étape.",
-            ))
-        };
-        if del.clicked() && !busy && many {
-            acts.push(Act::Remove(step.clone()));
-        }
-        let gear = !busy
-            && rows
-                .iter()
-                .find(|r| r.name == step)
-                .and_then(|r| r.settings.as_ref())
-                .is_some_and(|v| crate::pq_tabs::has_settings(v, l));
-        if widgets::small_button(
-            ui,
-            Icon::Settings,
-            l.t("Step settings", "Paramètres de l'étape"),
-            gear,
-            false,
-        )
-        .on_hover_text(if gear {
-            l.t(
-                "Change the values this step was written with",
-                "Modifier les valeurs avec lesquelles cette étape a été écrite",
-            )
-        } else {
-            l.t(
-                "This step has no settings: change its formula.",
-                "Cette étape n'a pas de paramètres : modifiez sa formule.",
-            )
-        })
-        .clicked()
-            && gear
-        {
-            acts.push(Act::Settings(step.clone()));
-        }
-        if widgets::small_button(
-            ui,
-            Icon::Plus,
-            l.t("Insert step after", "Insérer une étape après"),
-            !busy,
-            false,
-        )
-        .clicked()
-            && !busy
-        {
-            acts.push(Act::InsertAfter);
-        }
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(l.t(
-                "Each transform adds a step after the step shown.",
-                "Chaque transformation ajoute une étape après l'étape affichée.",
-            ))
-            .color(t.text_dim),
-        );
+        egui::ScrollArea::vertical()
+            .id_salt("bicraft-pq-step-tools")
+            .auto_shrink([false, true])
+            .show(ui, |ui| step_tools_ui(ui, e, &rows, step, l, t, acts));
     });
+}
+
+/// The commands of the step shown, under the list: its properties and name fields when asked.
+fn step_tools_ui(
+    ui: &mut Ui,
+    e: &mut Editor,
+    rows: &[StepRow],
+    step: String,
+    l: Lang,
+    t: &Tokens,
+    acts: &mut Vec<Act>,
+) {
+    let busy = e.busy;
+    if e.step_props.is_some() {
+        step_props_ui(ui, e, busy, l, acts);
+    }
+    match e.rename.as_mut() {
+        Some(new_name) => {
+            let r = ui.label(l.t("New step name", "Nouveau nom d'étape"));
+            ui.add(
+                egui::TextEdit::singleline(new_name)
+                    .char_limit(256)
+                    .desired_width(200.0),
+            )
+            .labelled_by(r.id);
+            let name = new_name.clone();
+            ui.horizontal(|ui| {
+                let ok = !busy && !name.trim().is_empty() && name != step;
+                if ui
+                    .add_enabled(ok, egui::Button::new(l.t("Rename", "Renommer")))
+                    .clicked()
+                {
+                    acts.push(Act::Rename(name.trim().to_string()));
+                }
+                if ui.button(l.t("Cancel", "Annuler")).clicked() {
+                    e.rename = None;
+                }
+            });
+        }
+        None => {
+            if widgets::small_button(
+                ui,
+                Icon::Rename,
+                l.t("Rename step", "Renommer l'étape"),
+                !busy,
+                false,
+            )
+            .clicked()
+                && !busy
+            {
+                e.rename = Some(step.clone());
+            }
+        }
+    }
+    let many = rows.len() > 1;
+    let del = widgets::small_button(
+        ui,
+        Icon::Delete,
+        l.t("Delete step", "Supprimer l'étape"),
+        !busy && many,
+        false,
+    );
+    let del = if many {
+        del
+    } else {
+        del.on_hover_text(l.t(
+            "A query keeps at least one step.",
+            "Une requête garde au moins une étape.",
+        ))
+    };
+    if del.clicked() && !busy && many {
+        acts.push(Act::Remove(step.clone()));
+    }
+    let gear = !busy
+        && rows
+            .iter()
+            .find(|r| r.name == step)
+            .and_then(|r| r.settings.as_ref())
+            .is_some_and(|v| crate::pq_tabs::has_settings(v, l));
+    if widgets::small_button(
+        ui,
+        Icon::Settings,
+        l.t("Step settings", "Paramètres de l'étape"),
+        gear,
+        false,
+    )
+    .on_hover_text(if gear {
+        l.t(
+            "Change the values this step was written with",
+            "Modifier les valeurs avec lesquelles cette étape a été écrite",
+        )
+    } else {
+        l.t(
+            "This step has no settings: change its formula.",
+            "Cette étape n'a pas de paramètres : modifiez sa formule.",
+        )
+    })
+    .clicked()
+        && gear
+    {
+        acts.push(Act::Settings(step.clone()));
+    }
+    if widgets::small_button(
+        ui,
+        Icon::Plus,
+        l.t("Insert step after", "Insérer une étape après"),
+        !busy,
+        false,
+    )
+    .clicked()
+        && !busy
+    {
+        acts.push(Act::InsertAfter);
+    }
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(l.t(
+            "Each transform adds a step after the step shown.",
+            "Chaque transformation ajoute une étape après l'étape affichée.",
+        ))
+        .color(t.text_dim),
+    );
 }
 
 /// A step's Properties: its name and description (the `//` lines above it in the query's M), sent
@@ -6051,25 +6141,38 @@ fn step_props_ui(ui: &mut Ui, e: &mut Editor, busy: bool, l: Lang, acts: &mut Ve
         name.request_focus();
     }
     let r = ui.label(l.t("Description", "Description"));
-    ui.add(
-        egui::TextEdit::multiline(&mut p.description)
-            .char_limit(10_000)
-            .desired_rows(3)
-            .desired_width(200.0),
-    )
-    .labelled_by(r.id);
-    ui.horizontal(|ui| {
-        let ok = !busy && !p.name.trim().is_empty();
-        if ui.add_enabled(ok, egui::Button::new(l.t("OK", "OK"))).clicked() && ok {
-            acts.push(Act::StepPropsOk);
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            close = true;
-        }
-    });
+    description_field(ui, &mut p.description, 200.0, r.id);
+    let primary = widgets::Primary {
+        label: l.t("OK", "OK"),
+        enabled: !busy && !p.name.trim().is_empty(),
+        why: l.t("A step needs a name.", "Une étape a besoin d'un nom."),
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+    if footer.ok() {
+        acts.push(Act::StepPropsOk);
+    }
+    close |= footer.cancel.clicked();
     if close {
         e.step_props = None;
     }
+}
+
+/// A description's field, `w` wide: three lines, six at most, then it scrolls.
+fn description_field(ui: &mut Ui, text: &mut String, w: f32, label: egui::Id) {
+    let h = ui.text_style_height(&egui::TextStyle::Body) * 6.0;
+    egui::ScrollArea::vertical()
+        .id_salt("bicraft-pq-description")
+        .max_height(h)
+        .min_scrolled_height(h)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .char_limit(10_000)
+                    .desired_rows(3)
+                    .desired_width(w),
+            )
+            .labelled_by(label);
+        });
 }
 
 /// A folding indicator's icon, colour and words (English, French): never the colour alone.
@@ -6452,7 +6555,12 @@ fn error_context_ui(ui: &mut Ui, c: &ErrorContext, shown: &str, l: Lang, t: &Tok
                 None => l.t("The step's M:", "Le M de l'étape :").to_string(),
             };
             ui.label(RichText::new(head).color(t.text_dim));
-            ui.label(RichText::new(clip(&c.expression, 400)).monospace());
+            egui::ScrollArea::vertical()
+                .id_salt("bicraft-pq-error-m")
+                .max_height(90.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(clip(&c.expression, 400)).monospace())
+                });
         }
         let fix = c.fix(l);
         if !fix.is_empty() {
@@ -6788,109 +6896,154 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                 .auto_shrink([false, false])
                 .max_height((ui.available_height() - below).max(80.0))
                 .show(ui, |ui| {
-                    egui::Grid::new("bicraft-pq-grid")
-                        .striped(true)
-                        .spacing(egui::vec2(12.0, 3.0))
+                    // the Data view's grid: the header's band, a line under each row and after each
+                    // column, numbers on the right
+                    let band = ui.painter().add(egui::Shape::Noop);
+                    let mut lefts = Vec::new();
+                    let mut lines = Vec::new();
+                    let grid = egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(6, 0))
                         .show(ui, |ui| {
-                            for (n, ty) in &p.columns {
-                                let on = picked.contains(n);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    let label =
-                                        crate::tr!(l, "Change type of {n}", "Modifier le type de {n}", n);
-                                    let r = ui.add_enabled_ui(!busy, |ui| {
-                                        ui.menu_button(RichText::new(type_badge(ty)).small(), |ui| {
-                                            for x in TYPES {
-                                                if ui.button(pick(l, x)).clicked() {
-                                                    acts.push(Act::Run(json!({"kind": "change_type",
-                                                        "columns": [{"column": n, "type": x.0}]})));
-                                                    ui.close();
-                                                }
+                            egui::Grid::new("bicraft-pq-grid")
+                                .spacing(egui::vec2(12.0, 0.0))
+                                .min_row_height(crate::data_view::ROW_H)
+                                .show(ui, |ui| {
+                                    for (n, ty) in &p.columns {
+                                        let on = picked.contains(n);
+                                        let head = ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            let label = crate::tr!(
+                                                l,
+                                                "Change type of {n}",
+                                                "Modifier le type de {n}",
+                                                n
+                                            );
+                                            let r = ui.add_enabled_ui(!busy, |ui| {
+                                                ui.menu_button(RichText::new(type_badge(ty)).small(), |ui| {
+                                                    for x in TYPES {
+                                                        if ui.button(pick(l, x)).clicked() {
+                                                            acts.push(Act::Run(
+                                                                json!({"kind": "change_type",
+                                                        "columns": [{"column": n, "type": x.0}]}),
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                })
+                                            });
+                                            r.inner
+                                                .response
+                                                .on_hover_text(format!("{ty} · {label}"))
+                                                .widget_info(|| {
+                                                    egui::WidgetInfo::labeled(
+                                                        egui::Role::Button,
+                                                        !busy,
+                                                        &label,
+                                                    )
+                                                });
+                                            let r = ui
+                                                .selectable_label(
+                                                    on,
+                                                    RichText::new(clip(n, MAX_CELL)).font(theme::bold(12.0)),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{ty} · {}",
+                                                    crate::chord_label::label(
+                                                        l.t(
+                                                            "click to pick, Ctrl+click to add",
+                                                            "cliquez pour choisir, Ctrl+clic pour ajouter"
+                                                        ),
+                                                        ui.ctx().os(),
+                                                    )
+                                                ));
+                                            if r.clicked() {
+                                                toggle = Some((n.clone(), add));
                                             }
-                                        })
-                                    });
-                                    r.inner
-                                        .response
-                                        .on_hover_text(format!("{ty} · {label}"))
-                                        .widget_info(|| {
-                                            egui::WidgetInfo::labeled(egui::Role::Button, !busy, &label)
+                                            // right click, Shift+F10 or the Menu key: the column commands
+                                            // on the picked columns, or on this one alone when it was not
+                                            // picked (#36)
+                                            let cols = if on { e.columns.clone() } else { vec![n.clone()] };
+                                            let menu = crate::keyboard::context_menu(&r, |ui| {
+                                                header_menu(ui, e, &cols, l, acts)
+                                            });
+                                            if menu.is_some() && !on {
+                                                toggle = Some((n.clone(), false));
+                                            }
+                                            let label = crate::tr!(l, "Filter {n}", "Filtrer {n}", n);
+                                            let open = filtering.as_deref() == Some(n.as_str());
+                                            let r =
+                                                widgets::small_button(ui, Icon::ChevronDown, "", !busy, open)
+                                                    .on_hover_text(&label);
+                                            r.widget_info(|| {
+                                                egui::WidgetInfo::labeled(egui::Role::Button, !busy, &label)
+                                            });
+                                            if r.clicked() && !busy {
+                                                acts.push(Act::Filter(n.clone()));
+                                            }
                                         });
-                                    let r = ui
-                                        .selectable_label(
-                                            on,
-                                            RichText::new(clip(n, MAX_CELL)).font(theme::bold(12.0)),
-                                        )
-                                        .on_hover_text(format!(
-                                            "{ty} · {}",
-                                            crate::chord_label::label(
-                                                l.t(
-                                                    "click to pick, Ctrl+click to add",
-                                                    "cliquez pour choisir, Ctrl+clic pour ajouter"
-                                                ),
-                                                ui.ctx().os(),
-                                            )
-                                        ));
-                                    if r.clicked() {
-                                        toggle = Some((n.clone(), add));
+                                        lefts.push(head.response.rect.min.x);
                                     }
-                                    // right click, Shift+F10 or the Menu key: the column commands
-                                    // on the picked columns, or on this one alone when it was not
-                                    // picked (#36)
-                                    let cols = if on { e.columns.clone() } else { vec![n.clone()] };
-                                    let menu = crate::keyboard::context_menu(&r, |ui| {
-                                        header_menu(ui, e, &cols, l, acts)
-                                    });
-                                    if menu.is_some() && !on {
-                                        toggle = Some((n.clone(), false));
+                                    ui.end_row();
+                                    lines.push(ui.cursor().min.y);
+                                    let of = |n: &str| {
+                                        profiled.and_then(|pr| pr.columns.iter().find(|c| c.name == n))
+                                    };
+                                    if e.quality {
+                                        for (n, _) in &p.columns {
+                                            quality_cell(ui, n, of(n), l, t);
+                                        }
+                                        ui.end_row();
+                                        lines.push(ui.cursor().min.y);
                                     }
-                                    let label = crate::tr!(l, "Filter {n}", "Filtrer {n}", n);
-                                    let open = filtering.as_deref() == Some(n.as_str());
-                                    let r = widgets::small_button(ui, Icon::ChevronDown, "", !busy, open)
-                                        .on_hover_text(&label);
-                                    r.widget_info(|| {
-                                        egui::WidgetInfo::labeled(egui::Role::Button, !busy, &label)
-                                    });
-                                    if r.clicked() && !busy {
-                                        acts.push(Act::Filter(n.clone()));
+                                    if e.distribution {
+                                        for (n, _) in &p.columns {
+                                            distribution_cell(ui, n, of(n), l, t);
+                                        }
+                                        ui.end_row();
+                                        lines.push(ui.cursor().min.y);
+                                    }
+                                    for row in &p.rows {
+                                        for (v, (n, ty)) in row.iter().zip(&p.columns) {
+                                            let text = RichText::new(cell(v, l)).font(theme::font(12.0));
+                                            let text = if v.is_null() {
+                                                text.color(t.text_faint)
+                                            } else {
+                                                text.color(t.text)
+                                            };
+                                            // focusable, for Shift+F10 and the Menu key
+                                            let text = egui::Label::new(text).sense(egui::Sense::click());
+                                            let r = if v.is_number() {
+                                                let right = egui::Layout::right_to_left(egui::Align::Center);
+                                                ui.with_layout(right, |ui| ui.add(text)).inner
+                                            } else {
+                                                ui.add(text)
+                                            };
+                                            // right click: the cell's menu, its column picked alone (#36)
+                                            let menu = crate::keyboard::context_menu(&r, |ui| {
+                                                cell_menu(ui, e, (n, ty), v, l, acts)
+                                            });
+                                            if menu.is_some() && e.columns != [n.as_str()] {
+                                                toggle = Some((n.clone(), false));
+                                            }
+                                        }
+                                        ui.end_row();
+                                        lines.push(ui.cursor().min.y);
                                     }
                                 });
-                            }
-                            ui.end_row();
-                            let of =
-                                |n: &str| profiled.and_then(|pr| pr.columns.iter().find(|c| c.name == n));
-                            if e.quality {
-                                for (n, _) in &p.columns {
-                                    quality_cell(ui, n, of(n), l, t);
-                                }
-                                ui.end_row();
-                            }
-                            if e.distribution {
-                                for (n, _) in &p.columns {
-                                    distribution_cell(ui, n, of(n), l, t);
-                                }
-                                ui.end_row();
-                            }
-                            for row in &p.rows {
-                                for (v, (n, ty)) in row.iter().zip(&p.columns) {
-                                    let text = RichText::new(cell(v, l));
-                                    let text = if v.is_null() {
-                                        text.color(t.text_faint)
-                                    } else {
-                                        text.color(t.text)
-                                    };
-                                    // focusable, for Shift+F10 and the Menu key
-                                    let r = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
-                                    // right click: the cell's menu, its column picked alone (#36)
-                                    let menu = crate::keyboard::context_menu(&r, |ui| {
-                                        cell_menu(ui, e, (n, ty), v, l, acts)
-                                    });
-                                    if menu.is_some() && e.columns != [n.as_str()] {
-                                        toggle = Some((n.clone(), false));
-                                    }
-                                }
-                                ui.end_row();
-                            }
                         });
+                    let rect = grid.response.rect;
+                    let line = egui::Stroke::new(1.0, t.separator);
+                    if let Some(y) = lines.first() {
+                        let head = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, *y));
+                        ui.painter()
+                            .set(band, egui::Shape::rect_filled(head, 2, t.chrome));
+                    }
+                    for y in &lines {
+                        ui.painter().hline(rect.x_range(), y - 0.5, line);
+                    }
+                    for x in lefts.iter().skip(1).map(|x| x - 6.5).chain([rect.max.x - 0.5]) {
+                        ui.painter().vline(x, rect.y_range(), line);
+                    }
                 });
             if p.truncated {
                 ui.label(

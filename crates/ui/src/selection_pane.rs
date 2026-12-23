@@ -15,7 +15,7 @@ use crate::App;
 use crate::canvas;
 use crate::i18n::Lang;
 use crate::icons::Icon;
-use crate::panes::exec;
+use crate::panes::{exec, need, reason};
 use crate::ribbon;
 use crate::theme::Tokens;
 use crate::widgets;
@@ -52,7 +52,7 @@ struct Row {
 }
 
 /// The page shown and its rows, in the pane's order.
-fn rows(app: &App, l: Lang) -> Option<(String, Vec<Row>)> {
+fn rows(app: &App) -> Option<(String, Vec<Row>)> {
     let snap = &app.loaded.as_ref()?.snap;
     let page = snap.pointer(&format!("/report/pages/{}", app.active_page()))?;
     let page_name = page.get("name")?.as_str()?.to_string();
@@ -94,28 +94,13 @@ fn rows(app: &App, l: Lang) -> Option<(String, Vec<Row>)> {
     for list in children.values_mut() {
         front_to_back(list);
     }
-    let label = |v: &Value| -> String {
-        let title = v
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|t| !t.trim().is_empty());
-        let ty = v.get("type").and_then(Value::as_str);
-        title
-            .map(str::to_string)
-            .or_else(|| {
-                ty.and_then(|t| crate::panes::type_label(t, l))
-                    .map(str::to_string)
-            })
-            .or_else(|| ty.map(str::to_string))
-            .unwrap_or_else(|| l.t("Group", "Groupe").to_string())
-    };
     let make = |i: usize, depth: usize| -> Option<Row> {
         let v = visuals.get(i)?;
         let name = v.get("name")?.as_str()?.to_string();
         let group = v.get("type").is_none_or(Value::is_null);
         Some(Row {
             hidden: v.get("hidden").and_then(Value::as_bool).unwrap_or(false),
-            label: label(v),
+            label: crate::panes::visual_label(app, v),
             group,
             foldable: children.contains_key(&lower(&name)),
             depth,
@@ -190,7 +175,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         app.save_prefs();
         return;
     }
-    let Some((page, rows)) = rows(app, l) else {
+    let Some((page, rows)) = rows(app) else {
         ui.label(
             RichText::new(l.t(
                 "Open a report to select its visuals.",
@@ -205,7 +190,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             RichText::new(l.t("This page has no visuals.", "Cette page n'a aucun visuel.")).color(t.text_dim),
         );
     }
-    let edit = ribbon::state(app, "visual.set_hidden").is_ok();
+    let edit = ribbon::state(app, "visual.set_hidden");
     let rename_ok = ribbon::state(app, "visual.rename_group").is_ok();
     let mut act: Option<(&'static str, Value)> = None;
     let mut select: Option<(String, bool)> = None;
@@ -225,55 +210,69 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let order_ok = !sel.is_empty() && ribbon::state(app, "visual.order").is_ok();
-                if widgets::small_button(
+                let pick = l.t("select a visual", "sélectionnez un visuel");
+                let order = need(ribbon::state(app, "visual.order"), !sel.is_empty(), pick);
+                let r = widgets::small_button(
                     ui,
                     Icon::ChevronUp,
                     l.t("Move forward", "Avancer"),
-                    order_ok,
+                    order.is_ok(),
                     false,
-                )
-                .clicked()
-                {
+                );
+                if reason(r, l, &order).clicked() {
                     act = Some((
                         "visual.order",
                         json!({"page": page, "visuals": sel, "to": "forward"}),
                     ));
                 }
-                if widgets::small_button(
+                let r = widgets::small_button(
                     ui,
                     Icon::ChevronDown,
                     l.t("Move backward", "Reculer"),
-                    order_ok,
+                    order.is_ok(),
                     false,
-                )
-                .clicked()
-                {
+                );
+                if reason(r, l, &order).clicked() {
                     act = Some((
                         "visual.order",
                         json!({"page": page, "visuals": sel, "to": "backward"}),
                     ));
                 }
-                let group_ok = sel.len() >= 2 && ribbon::state(app, "visual.group").is_ok();
-                if widgets::small_button(ui, Icon::Group, l.t("Group", "Grouper"), group_ok, false).clicked()
-                {
+                let group = need(
+                    ribbon::state(app, "visual.group"),
+                    sel.len() >= 2,
+                    l.t("select two visuals or more", "sélectionnez au moins deux visuels"),
+                );
+                let r = widgets::small_button(ui, Icon::Group, l.t("Group", "Grouper"), group.is_ok(), false);
+                if reason(r, l, &group).clicked() {
                     act = Some(("visual.group", json!({"page": page, "visuals": sel})));
                 }
-                let ungroup_ok = primary.is_some() && ribbon::state(app, "visual.ungroup").is_ok();
-                if widgets::small_button(ui, Icon::Ungroup, l.t("Ungroup", "Dissocier"), ungroup_ok, false)
-                    .clicked()
+                let ungroup = need(ribbon::state(app, "visual.ungroup"), primary.is_some(), pick);
+                let r = widgets::small_button(
+                    ui,
+                    Icon::Ungroup,
+                    l.t("Ungroup", "Dissocier"),
+                    ungroup.is_ok(),
+                    false,
+                );
+                if reason(r, l, &ungroup).clicked()
                     && let Some(name) = &primary
                 {
                     act = Some(("visual.ungroup", json!({"page": page, "visual": name})));
                 }
-                if widgets::small_button(
+                let rename = need(
+                    ribbon::state(app, "visual.rename_group"),
+                    is_group,
+                    l.t("select a group", "sélectionnez un groupe"),
+                );
+                let r = widgets::small_button(
                     ui,
                     Icon::Rename,
                     l.t("Rename group", "Renommer le groupe"),
-                    is_group && rename_ok,
+                    rename.is_ok(),
                     false,
-                )
-                .clicked()
+                );
+                if reason(r, l, &rename).clicked()
                     && let Some(row) = primary.as_deref().and_then(|n| rows.iter().find(|r| r.name == n))
                 {
                     app.selection.renaming = Some((row.name.clone(), row.label.clone()));
@@ -283,15 +282,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             // Tab order: the keyboard order of every visual of the page, moved one step at a time.
             let total = rows.iter().filter(|_| app.selection.tab_order).count();
             ui.horizontal_wrapped(|ui| {
-                if widgets::small_button(
+                let tab_order = ribbon::state(app, "visual.tab_order");
+                let r = widgets::small_button(
                     ui,
                     Icon::Sort,
                     l.t("Tab order", "Ordre de tabulation"),
-                    ribbon::state(app, "visual.tab_order").is_ok(),
+                    tab_order.is_ok(),
                     app.selection.tab_order,
-                )
-                .clicked()
-                {
+                );
+                if reason(r, l, &tab_order).clicked() {
                     app.selection.tab_order = !app.selection.tab_order;
                 }
                 if app.selection.tab_order && total > 1 {
@@ -308,7 +307,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         }
                         let mut names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
                         names.swap(row, target as usize);
-                        if widgets::icon_toggle(
+                        let r = widgets::icon_toggle(
                             ui,
                             if dir < 0 {
                                 Icon::ChevronUp
@@ -320,11 +319,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             } else {
                                 l.t("Later in the tab order", "Plus tard dans l'ordre")
                             },
-                            ribbon::state(app, "visual.tab_order").is_ok(),
+                            tab_order.is_ok(),
                             false,
-                        )
-                        .clicked()
-                        {
+                        );
+                        if reason(r, l, &tab_order).clicked() {
                             act = Some(("visual.tab_order", json!({"page": page, "visuals": names})));
                         }
                     };
@@ -399,12 +397,20 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         if row.selected {
                             text = text.strong();
                         }
-                        let resp = ui.add(
-                            egui::Button::new(text)
-                                .frame(false)
-                                .min_size(vec2(0.0, 20.0))
-                                .sense(Sense::click()),
-                        );
+                        // a long name is cut before the eye (and the tab order's number)
+                        let right = if app.selection.tab_order { 64.0 } else { 32.0 };
+                        let resp = ui
+                            .scope(|ui| {
+                                ui.set_max_width((ui.available_width() - right).max(20.0));
+                                ui.add(
+                                    egui::Button::new(text)
+                                        .frame(false)
+                                        .truncate()
+                                        .min_size(vec2(0.0, 20.0))
+                                        .sense(Sense::click()),
+                                )
+                            })
+                            .inner;
                         if resp.clicked() {
                             let add = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
                             select = Some((row.name.clone(), add));
@@ -423,7 +429,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         {
                             act = Some(picked);
                         }
-                        resp.on_hover_text(&row.name);
+                        resp.on_hover_text(format!("{}\n{}", row.label, row.name));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let tip = if row.hidden {
@@ -432,7 +438,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             crate::tr!(l, "Hide {label}", "Masquer {label}", label = row.label)
                         };
                         let icon = if row.hidden { Icon::EyeOff } else { Icon::Eye };
-                        if widgets::icon_toggle(ui, icon, &tip, edit, false).clicked() {
+                        let r = widgets::icon_toggle(ui, icon, &tip, edit.is_ok(), false);
+                        if reason(r, l, &edit).clicked() {
                             act = Some((
                                 "visual.set_hidden",
                                 json!({"page": page, "visual": row.name, "hidden": !row.hidden}),

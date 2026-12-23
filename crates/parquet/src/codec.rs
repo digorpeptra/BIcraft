@@ -40,8 +40,8 @@ pub fn name(codec: i32) -> String {
 }
 
 /// Decompresses one page to exactly `size` bytes; an uncompressed page is the input itself,
-/// not a copy of it.
-pub fn decompress<'a>(codec: i32, input: &'a [u8], size: usize) -> Result<Cow<'a, [u8]>> {
+/// not a copy of it. `spare`: a buffer the page may be written in, such as the page before's.
+pub fn decompress<'a>(codec: i32, input: &'a [u8], size: usize, spare: Vec<u8>) -> Result<Cow<'a, [u8]>> {
     if codec == UNCOMPRESSED {
         if input.len() != size {
             return Err(bad(
@@ -52,7 +52,7 @@ pub fn decompress<'a>(codec: i32, input: &'a [u8], size: usize) -> Result<Cow<'a
         return Ok(Cow::Borrowed(input));
     }
     let out = match codec {
-        SNAPPY => snappy(input, size)?,
+        SNAPPY => snappy(input, size, spare)?,
         GZIP => {
             let mut out = Vec::new();
             flate2::read::MultiGzDecoder::new(input)
@@ -68,11 +68,11 @@ pub fn decompress<'a>(codec: i32, input: &'a [u8], size: usize) -> Result<Cow<'a
                 .map_err(|e| bad("ZSTD", &e.to_string()))?;
             out
         }
-        LZ4_RAW => lz4_block(input, size)?,
+        LZ4_RAW => lz4_block(input, size, spare)?,
         LZ4_HADOOP => match lz4_hadoop(input, size) {
             Ok(out) => out,
             // some writers put a bare LZ4 block under this codec
-            Err(_) => lz4_block(input, size)?,
+            Err(_) => lz4_block(input, size, spare)?,
         },
         other => {
             return Err(Error::Unsupported(format!(
@@ -103,87 +103,222 @@ fn varint32(input: &[u8], pos: &mut usize) -> Option<u64> {
     None
 }
 
-/// Copies `len` bytes from `offset` back in `out` (the ranges may overlap).
-fn back_copy(out: &mut Vec<u8>, offset: usize, len: usize, max: usize, codec: &str) -> Result<()> {
-    if offset == 0 || offset > out.len() {
-        return Err(bad(codec, "a copy reaches before the start"));
-    }
-    if out.len().saturating_add(len) > max {
-        return Err(bad(codec, "longer than announced"));
-    }
-    let start = out.len() - offset;
-    for i in 0..len {
-        let b = *out.get(start + i).ok_or_else(|| bad(codec, "bad copy"))?;
-        out.push(b);
-    }
-    Ok(())
+/// A page being decompressed: a buffer of the most bytes it may take, filled from its start.
+/// Short copies are made in whole words that may run past their end where there is room: the
+/// bytes after it are written later, or the page is refused for its size.
+struct Out {
+    buf: Vec<u8>,
+    at: usize,
+    codec: &'static str,
 }
 
-/// A raw Snappy block.
-pub fn snappy(input: &[u8], max: usize) -> Result<Vec<u8>> {
+impl Out {
+    /// `spare`: a buffer whose memory is used again (its bytes do not matter).
+    fn new(mut spare: Vec<u8>, max: usize, codec: &'static str) -> Result<Self> {
+        let more = max.saturating_sub(spare.len());
+        spare
+            .try_reserve_exact(more)
+            .map_err(|_| Error::Limit(format!("cannot hold a Parquet page of {max} bytes")))?;
+        spare.resize(max, 0);
+        Ok(Self {
+            buf: spare,
+            at: 0,
+            codec,
+        })
+    }
+
+    /// Where `len` more bytes end, when they fit.
+    #[inline]
+    fn end(&self, len: usize) -> Result<usize> {
+        match self.at.checked_add(len) {
+            Some(end) if end <= self.buf.len() => Ok(end),
+            _ => Err(bad(self.codec, "longer than announced")),
+        }
+    }
+
+    /// Appends the `len` bytes of `input` at `pos`.
+    #[inline]
+    fn literal(&mut self, input: &[u8], pos: usize, len: usize) -> Result<()> {
+        let from = input.get(pos..).filter(|b| b.len() >= len);
+        let from = from.ok_or_else(|| bad(self.codec, "truncated literal"))?;
+        let end = self.end(len)?;
+        let to = self.buf.get_mut(self.at..).unwrap_or_default();
+        if len <= 16
+            && let (Some(from), Some(to)) = (from.first_chunk::<16>(), to.first_chunk_mut::<16>())
+        {
+            *to = *from;
+        } else if let (Some(from), Some(to)) = (from.get(..len), to.get_mut(..len)) {
+            to.copy_from_slice(from);
+        }
+        self.at = end;
+        Ok(())
+    }
+
+    /// Appends the `len` bytes that start `offset` back (they may run into the ones appended).
+    #[inline]
+    fn copy(&mut self, offset: usize, len: usize) -> Result<()> {
+        let end = self.end(len)?;
+        let from = match self.at.checked_sub(offset) {
+            Some(from) if offset > 0 => from,
+            _ => return Err(bad(self.codec, "a copy reaches before the start")),
+        };
+        let at = self.at;
+        self.at = end;
+        if offset >= 8 && end.saturating_add(8) <= self.buf.len() {
+            let mut done = 0;
+            while done < len {
+                let word = self.buf.get(from + done..).and_then(<[u8]>::first_chunk::<8>);
+                let word = *word.ok_or_else(|| bad(self.codec, "bad copy"))?;
+                let to = self.buf.get_mut(at + done..);
+                if let Some(to) = to.and_then(<[u8]>::first_chunk_mut::<8>) {
+                    *to = word;
+                }
+                done += 8;
+            }
+            return Ok(());
+        }
+        // what is copied repeats every `offset` bytes, so what is written can be copied in turn
+        let mut done = 0;
+        while done < len {
+            let n = (offset + done).min(len - done);
+            self.buf.copy_within(from..from + n, at + done);
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.buf.truncate(self.at);
+        self.buf
+    }
+}
+
+/// A Snappy copy by its tag: its length, then in the next bytes the number of offset bytes after
+/// the tag and the part of the offset the tag holds. Zero for a literal and for a copy of four
+/// offset bytes.
+const SNAPPY_COPIES: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut tag = 0;
+    while tag < 256 {
+        table[tag] = match tag & 3 {
+            1 => (4 + ((tag >> 2) & 7)) | (1 << 8) | ((tag >> 5) << 24),
+            2 => ((tag >> 2) + 1) | (2 << 8),
+            _ => 0,
+        } as u32;
+        tag += 1;
+    }
+    table
+};
+
+/// Appends the elements at `pos` that lie well inside both buffers, up to the first one that does
+/// not or is of a rarer form (a long literal, a copy of bytes less than eight back): the caller
+/// reads that one with every check. Numbers written in full alternate short literals with copies
+/// of one and two offset bytes in no order a processor can predict, so both kinds of copy are read
+/// the same way, from a table.
+fn snappy_short(input: &[u8], pos: &mut usize, out: &mut Out) {
+    let buf = out.buf.as_mut_slice();
+    let (mut at, mut to) = (*pos, out.at);
+    // a tag and the most bytes a short literal has; the longest copy and the word past its end
+    while let Some(next) = input.get(at..).and_then(<[u8]>::first_chunk::<17>) {
+        let Some(room) = buf.get_mut(to..).and_then(<[u8]>::first_chunk_mut::<72>) else {
+            break;
+        };
+        let [tag, literal @ ..] = next;
+        if tag & 3 == 0 {
+            let len = usize::from(tag >> 2) + 1;
+            if len > 16 {
+                break;
+            }
+            if let Some(room) = room.first_chunk_mut::<16>() {
+                *room = *literal;
+            }
+            at += 1 + len;
+            to += len;
+            continue;
+        }
+        let copy = SNAPPY_COPIES[usize::from(*tag)];
+        let (len, bytes) = ((copy & 0xff) as usize, ((copy >> 8) & 0xff) as usize);
+        let [b0, b1, ..] = *literal;
+        let low = usize::from(u16::from_le_bytes([b0, b1])) & ((1 << (8 * bytes)) - 1);
+        let offset = low | ((copy >> 24) << 8) as usize;
+        // zero for a copy of four offset bytes
+        if offset < 8 || offset > to {
+            break;
+        }
+        let from = to - offset;
+        let mut done = 0;
+        while done < len {
+            let Some(word) = buf.get(from + done..).and_then(<[u8]>::first_chunk::<8>) else {
+                break;
+            };
+            let word = *word;
+            if let Some(room) = buf.get_mut(to + done..).and_then(<[u8]>::first_chunk_mut::<8>) {
+                *room = word;
+            }
+            done += 8;
+        }
+        at += 1 + bytes;
+        to += len;
+    }
+    (*pos, out.at) = (at, to);
+}
+
+/// A raw Snappy block; `spare`: a buffer to write it in.
+pub fn snappy(input: &[u8], max: usize, spare: Vec<u8>) -> Result<Vec<u8>> {
     let mut pos = 0;
     let n = varint32(input, &mut pos).ok_or_else(|| bad("Snappy", "bad length"))?;
     let n = usize::try_from(n).map_err(|_| bad("Snappy", "bad length"))?;
     if n > max {
         return Err(bad("Snappy", "longer than the page header says"));
     }
-    let mut out = Vec::with_capacity(n);
-    let byte = |pos: &mut usize| -> Result<usize> {
-        let b = *input.get(*pos).ok_or_else(|| bad("Snappy", "truncated"))?;
-        *pos += 1;
-        Ok(usize::from(b))
+    let mut out = Out::new(spare, n, "Snappy")?;
+    // the little-endian number in the next `len` bytes (at most 4)
+    let number = |pos: &mut usize, len: usize| -> Result<usize> {
+        let mut v = 0usize;
+        for i in 0..len {
+            let b = *input.get(*pos).ok_or_else(|| bad("Snappy", "truncated"))?;
+            v |= usize::from(b) << (8 * i);
+            *pos += 1;
+        }
+        Ok(v)
     };
-    while pos < input.len() {
-        let tag = byte(&mut pos)?;
+    loop {
+        snappy_short(input, &mut pos, &mut out);
+        let Some(&tag) = input.get(pos) else { break };
+        let tag = usize::from(tag);
+        pos += 1;
         match tag & 3 {
             0 => {
                 let mut len = tag >> 2;
                 if len >= 60 {
-                    let extra = len - 59;
-                    len = 0;
-                    for i in 0..extra {
-                        len |= byte(&mut pos)? << (8 * i);
-                    }
+                    len = number(&mut pos, len - 59)?;
                 }
                 let len = len + 1;
-                let end = pos.checked_add(len).ok_or_else(|| bad("Snappy", "bad literal"))?;
-                let lit = input
-                    .get(pos..end)
-                    .ok_or_else(|| bad("Snappy", "truncated literal"))?;
-                if out.len() + len > n {
-                    return Err(bad("Snappy", "longer than announced"));
-                }
-                out.extend_from_slice(lit);
-                pos = end;
+                out.literal(input, pos, len)?;
+                pos += len;
             }
             1 => {
-                let len = 4 + ((tag >> 2) & 7);
-                let offset = ((tag >> 5) << 8) | byte(&mut pos)?;
-                back_copy(&mut out, offset, len, n, "Snappy")?;
+                let offset = ((tag >> 5) << 8) | number(&mut pos, 1)?;
+                out.copy(offset, 4 + ((tag >> 2) & 7))?;
             }
             2 => {
-                let len = (tag >> 2) + 1;
-                let offset = byte(&mut pos)? | (byte(&mut pos)? << 8);
-                back_copy(&mut out, offset, len, n, "Snappy")?;
+                let offset = number(&mut pos, 2)?;
+                out.copy(offset, (tag >> 2) + 1)?;
             }
             _ => {
-                let len = (tag >> 2) + 1;
-                let mut offset = 0usize;
-                for i in 0..4 {
-                    offset |= byte(&mut pos)? << (8 * i);
-                }
-                back_copy(&mut out, offset, len, n, "Snappy")?;
+                let offset = number(&mut pos, 4)?;
+                out.copy(offset, (tag >> 2) + 1)?;
             }
         }
     }
-    if out.len() != n {
+    if out.at != n {
         return Err(bad("Snappy", "shorter than announced"));
     }
-    Ok(out)
+    Ok(out.finish())
 }
 
-/// One LZ4 block, appended to `out` (at most `max` bytes in all).
-fn lz4_into(input: &[u8], out: &mut Vec<u8>, max: usize) -> Result<()> {
+/// One LZ4 block, appended to `out`.
+fn lz4_into(input: &[u8], out: &mut Out) -> Result<()> {
     let mut pos = 0;
     let byte = |pos: &mut usize| -> Result<usize> {
         let b = *input.get(*pos).ok_or_else(|| bad("LZ4", "truncated"))?;
@@ -205,15 +340,8 @@ fn lz4_into(input: &[u8], out: &mut Vec<u8>, max: usize) -> Result<()> {
     loop {
         let token = byte(&mut pos)?;
         let lit = long(&mut pos, token >> 4)?;
-        let end = pos.checked_add(lit).ok_or_else(|| bad("LZ4", "bad literal"))?;
-        let bytes = input
-            .get(pos..end)
-            .ok_or_else(|| bad("LZ4", "truncated literal"))?;
-        if out.len().saturating_add(lit) > max {
-            return Err(bad("LZ4", "longer than the page header says"));
-        }
-        out.extend_from_slice(bytes);
-        pos = end;
+        out.literal(input, pos, lit)?;
+        pos += lit;
         if pos == input.len() {
             return Ok(());
         }
@@ -221,15 +349,15 @@ fn lz4_into(input: &[u8], out: &mut Vec<u8>, max: usize) -> Result<()> {
         let len = long(&mut pos, token & 15)?
             .checked_add(4)
             .ok_or_else(|| bad("LZ4", "bad length"))?;
-        back_copy(out, offset, len, max, "LZ4")?;
+        out.copy(offset, len)?;
     }
 }
 
-/// A bare LZ4 block (`LZ4_RAW`).
-pub fn lz4_block(input: &[u8], max: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(max);
-    lz4_into(input, &mut out, max)?;
-    Ok(out)
+/// A bare LZ4 block (`LZ4_RAW`); `spare`: a buffer to write it in.
+pub fn lz4_block(input: &[u8], max: usize, spare: Vec<u8>) -> Result<Vec<u8>> {
+    let mut out = Out::new(spare, max, "LZ4")?;
+    lz4_into(input, &mut out)?;
+    Ok(out.finish())
 }
 
 fn be32(input: &[u8], pos: usize) -> Option<usize> {
@@ -240,7 +368,7 @@ fn be32(input: &[u8], pos: usize) -> Option<usize> {
 /// Hadoop's framing of LZ4: frames of `[decompressed size][compressed size][block]`, sizes
 /// big-endian.
 pub fn lz4_hadoop(input: &[u8], max: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(max);
+    let mut out = Out::new(Vec::new(), max, "LZ4")?;
     let mut pos = 0;
     while pos < input.len() {
         let (Some(size), Some(clen)) = (be32(input, pos), be32(input, pos + 4)) else {
@@ -249,19 +377,31 @@ pub fn lz4_hadoop(input: &[u8], max: usize) -> Result<Vec<u8>> {
         pos += 8;
         let end = pos.checked_add(clen).ok_or_else(|| bad("LZ4", "bad frame"))?;
         let block = input.get(pos..end).ok_or_else(|| bad("LZ4", "truncated frame"))?;
-        let before = out.len();
-        lz4_into(block, &mut out, max)?;
-        if out.len() - before != size {
+        let before = out.at;
+        lz4_into(block, &mut out)?;
+        if out.at - before != size {
             return Err(bad("LZ4", "a frame's size differs from its header's"));
         }
         pos = end;
     }
-    Ok(out)
+    Ok(out.finish())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snappy(input: &[u8], max: usize) -> Result<Vec<u8>> {
+        super::snappy(input, max, vec![0xEE; 7])
+    }
+
+    fn lz4_block(input: &[u8], max: usize) -> Result<Vec<u8>> {
+        super::lz4_block(input, max, vec![0xEE; 7])
+    }
+
+    fn decompress(codec: i32, input: &[u8], size: usize) -> Result<Vec<u8>> {
+        super::decompress(codec, input, size, Vec::new()).map(Cow::into_owned)
+    }
 
     #[test]
     fn snappy_literals_and_the_three_copy_forms() {
@@ -288,11 +428,63 @@ mod tests {
         let mut framed = 9u32.to_be_bytes().to_vec();
         framed.extend((block.len() as u32).to_be_bytes());
         framed.extend(block);
-        assert_eq!(decompress(LZ4_HADOOP, &framed, 9).unwrap().as_ref(), b"ababababz");
-        assert_eq!(decompress(LZ4_HADOOP, &block, 9).unwrap().as_ref(), b"ababababz");
+        assert_eq!(decompress(LZ4_HADOOP, &framed, 9).unwrap(), b"ababababz");
+        assert_eq!(decompress(LZ4_HADOOP, &block, 9).unwrap(), b"ababababz");
         assert!(lz4_block(&block, 4).is_err());
         assert!(lz4_block(&[0x0f, 0xff], 64).is_err());
         assert!(lz4_block(&[0x10, b'a', 5, 0], 64).is_err());
+    }
+
+    /// Blocks of random literals and copies (every offset up to 40 and some far ones, every
+    /// length), checked against the format's definition read byte by byte: the whole-word copies
+    /// write past an element's end, which must never show.
+    #[test]
+    fn random_copies_match_the_byte_by_byte_definition() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..400 {
+            let (mut want, mut elements): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+            let (mut lz4, mut literals): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+            for _ in 0..1 + below(12) {
+                let lit: Vec<u8> = (0..1 + below(20)).map(|_| below(256) as u8).collect();
+                elements.push(((lit.len() - 1) << 2) as u8);
+                elements.extend(&lit);
+                want.extend(&lit);
+                literals.extend(&lit);
+                let far = below(3) == 0;
+                let offset = 1 + below(if far { want.len() } else { want.len().min(40) });
+                let len = 4 + below(60);
+                elements.push((((len - 1) << 2) | 2) as u8);
+                elements.extend((offset as u16).to_le_bytes());
+                for _ in 0..len {
+                    want.push(want[want.len() - offset]);
+                }
+                // the same as an LZ4 sequence: lengths of 15 and more go on in the next bytes
+                let token = (literals.len().min(15) << 4) | (len - 4).min(15);
+                lz4.push(token as u8);
+                if literals.len() >= 15 {
+                    lz4.push((literals.len() - 15) as u8);
+                }
+                lz4.append(&mut literals);
+                lz4.extend((offset as u16).to_le_bytes());
+                if len - 4 >= 15 {
+                    lz4.push((len - 4 - 15) as u8);
+                }
+            }
+            let mut block = vec![(want.len() & 0x7f) as u8 | 0x80, (want.len() >> 7) as u8];
+            block.extend(elements);
+            assert_eq!(snappy(&block, want.len()).unwrap(), want);
+            // an LZ4 block ends with literals
+            lz4.extend([0x10, b'z']);
+            want.push(b'z');
+            assert_eq!(lz4_block(&lz4, want.len()).unwrap(), want);
+            assert!(lz4_block(&lz4, want.len() - 1).is_err());
+        }
     }
 
     #[test]
@@ -302,14 +494,14 @@ mod tests {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(&text).unwrap();
         let gz = gz.finish().unwrap();
-        assert_eq!(decompress(GZIP, &gz, text.len()).unwrap().as_ref(), text);
+        assert_eq!(decompress(GZIP, &gz, text.len()).unwrap(), text);
         assert!(decompress(GZIP, &gz, text.len() - 1).is_err());
         // a ZSTD frame holding one raw block: magic, descriptor (single segment, 1-byte size),
         // size, block header (last, raw, size 5)
         let mut z = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, 5];
         z.extend([(5 << 3) | 1, 0, 0]);
         z.extend(b"hello");
-        assert_eq!(decompress(ZSTD, &z, 5).unwrap().as_ref(), b"hello");
+        assert_eq!(decompress(ZSTD, &z, 5).unwrap(), b"hello");
         assert!(decompress(ZSTD, &z, 4).is_err());
         assert!(decompress(ZSTD, &z[..8], 5).is_err());
     }

@@ -194,15 +194,15 @@ fn read_chunk(part: &[u8], offset: usize, session: usize) -> Result<(RawChunk<'_
     ))
 }
 
-struct Parsed<'a> {
-    layout: Layout,
+pub(crate) struct Parsed<'a> {
+    pub layout: Layout,
     header: Option<MultiThreadedHeader>,
     chunks: Vec<RawChunk<'a>>,
     sessions: usize,
     trailing_bytes: usize,
 }
 
-fn parse(part: &[u8]) -> Result<Parsed<'_>, Error> {
+pub(crate) fn parse(part: &[u8]) -> Result<Parsed<'_>, Error> {
     let layout = detect_layout(part)?;
     let mut chunks = Vec::new();
     match layout {
@@ -401,7 +401,7 @@ pub fn decodes_on_fast_path(part: &[u8]) -> bool {
 }
 
 /// The chunks as decoder units: (session, payload, expected size).
-fn units<'a>(parsed: &Parsed<'a>) -> Vec<Unit<'a>> {
+pub(crate) fn units<'a>(parsed: &Parsed<'a>) -> Vec<Unit<'a>> {
     parsed
         .chunks
         .iter()

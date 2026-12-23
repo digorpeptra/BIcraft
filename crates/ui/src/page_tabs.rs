@@ -15,6 +15,7 @@ use crate::actions::{self, Call, PAGE_TYPES};
 use crate::app::{Confirm, Then, clip};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
+use crate::widgets;
 
 /// Height of the tab strip.
 pub const TABS_H: f32 = 32.0;
@@ -22,7 +23,7 @@ pub const TABS_H: f32 = 32.0;
 const MAX_LABEL: usize = 40;
 
 /// The engine commands the page tab's menu runs (the registry's page-tab menu, ROADMAP M11;
-/// Duplicate is `report.extract` then `report.apply`, on the Report tab too).
+/// Duplicate is `report.extract` then `report.apply`).
 pub const MENU: &[&str] = &[
     "page.rename",
     "page.remove",
@@ -45,6 +46,31 @@ pub struct TabPage {
     pub kind: String,
     pub errors: usize,
     pub warnings: usize,
+}
+
+/// The status bar's Previous page and Next page: the visible pages, in order.
+pub fn steps(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let names = app.page_names();
+    let visible: Vec<usize> = (0..names.len())
+        .filter(|i| names.get(*i).is_some_and(|p| !p.2))
+        .collect();
+    let pos = visible.iter().position(|&i| i == app.active_page());
+    let at = |p: Option<usize>| p.and_then(|p| visible.get(p)).and_then(|i| names.get(*i));
+    let prev = at(pos.and_then(|p| p.checked_sub(1)));
+    let next = at(pos.and_then(|p| p.checked_add(1)));
+    let mut go = None;
+    for (icon, label, page) in [
+        (Icon::ChevronLeft, l.t("Previous page", "Page précédente"), prev),
+        (Icon::ChevronRight, l.t("Next page", "Page suivante"), next),
+    ] {
+        if widgets::icon_toggle(ui, icon, label, page.is_some(), false).clicked() {
+            go = page.map(|p| p.0.clone());
+        }
+    }
+    if let Some(page) = go {
+        app.interact(json!({"action": "page", "page": page}));
+    }
 }
 
 /// The pages of a snapshot (at most 1,000, as the page list).

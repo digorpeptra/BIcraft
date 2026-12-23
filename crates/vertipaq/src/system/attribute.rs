@@ -123,24 +123,11 @@ pub fn build_attribute_hierarchy_with(
         has_blank |= *id == BLANK_DATA_ID;
         max_id = max_id.max(*id);
     }
-    let sort_keys: Option<HashMap<u32, &CellValue>> = options
-        .sort_by
-        .map(|keys| keys.iter().map(|(id, v)| (*id, v)).collect());
-
-    // each text's key is made once, not at every comparison
-    let own = Ranked::of(entries.iter().map(|(_, v)| v), collation);
-    let by = sort_keys.as_ref().map(|keys| {
-        let key = |(id, _): &(u32, CellValue)| keys.get(id).copied().unwrap_or(&CellValue::Null);
-        Ranked::of(entries.iter().map(key), collation)
-    });
-    let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by(|&a, &b| {
-        let id = |i: usize| entries.get(i).map(|e| e.0);
-        by.as_ref()
-            .map_or(Ordering::Equal, |by| by.compare(a, b))
-            .then_with(|| own.compare(a, b))
-            .then_with(|| id(a).cmp(&id(b)))
-    });
+    let order = match options.sort_by {
+        None => number_order(entries),
+        Some(_) => None,
+    };
+    let order = order.unwrap_or_else(|| sorted_order(entries, collation, options));
     let order: Vec<&(u32, CellValue)> = order.iter().filter_map(|&i| entries.get(i)).collect();
     let members: Vec<u32> = order.iter().map(|(id, _)| *id).collect();
 
@@ -200,6 +187,61 @@ pub fn build_attribute_hierarchy_with(
         string_value_max_length,
         positions,
     })
+}
+
+/// The places of `entries` in the order of the sort-by column's values, of their own then of
+/// their ids.
+fn sorted_order(
+    entries: &[(u32, CellValue)],
+    collation: &Collation,
+    options: &AttributeHierarchyOptions<'_>,
+) -> Vec<usize> {
+    let sort_keys: Option<HashMap<u32, &CellValue>> = options
+        .sort_by
+        .map(|keys| keys.iter().map(|(id, v)| (*id, v)).collect());
+
+    // each text's key is made once, not at every comparison
+    let own = Ranked::of(entries.iter().map(|(_, v)| v), collation);
+    let by = sort_keys.as_ref().map(|keys| {
+        let key = |(id, _): &(u32, CellValue)| keys.get(id).copied().unwrap_or(&CellValue::Null);
+        Ranked::of(entries.iter().map(key), collation)
+    });
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        let id = |i: usize| entries.get(i).map(|e| e.0);
+        by.as_ref()
+            .map_or(Ordering::Equal, |by| by.compare(a, b))
+            .then_with(|| own.compare(a, b))
+            .then_with(|| id(a).cmp(&id(b)))
+    });
+    order
+}
+
+/// [`sorted_order`] by their own values when they are blanks and numbers of one kind, whose bits
+/// give the order [`compare_values`] does; `None` for others.
+fn number_order(entries: &[(u32, CellValue)]) -> Option<Vec<usize>> {
+    let kind = |v: &CellValue| std::mem::discriminant(v);
+    let first = entries
+        .iter()
+        .map(|(_, v)| v)
+        .find(|v| !matches!(v, CellValue::Null))?;
+    let mut keys = Vec::with_capacity(entries.len());
+    for (i, (id, v)) in entries.iter().enumerate() {
+        let key = match v {
+            CellValue::Null => None,
+            v if kind(v) != kind(first) => return None,
+            CellValue::Int(n) | CellValue::Decimal(n) => Some(*n),
+            CellValue::Real(_) | CellValue::DateTime(_) => {
+                // as `f64::total_cmp` orders them
+                let bits = number(v)?.to_bits() as i64;
+                Some(bits ^ (((bits >> 63) as u64) >> 1) as i64)
+            }
+            CellValue::Text(_) | CellValue::Bool(_) => return None,
+        };
+        keys.push((key, *id, u32::try_from(i).ok()?));
+    }
+    keys.sort_unstable();
+    Some(keys.into_iter().map(|(_, _, i)| i as usize).collect())
 }
 
 /// Values to sort, each text with the bytes that order it ([`Collation::sort_bytes`]).
@@ -338,6 +380,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Numbers of one kind sorted by their bits are in the order of [`compare_values`], blanks,
+    /// both zeros, infinities and values that are no number included; numbers of two kinds are left
+    /// to it.
+    #[test]
+    fn numbers_sorted_by_their_bits_are_in_the_same_order() {
+        let c = Collation::default();
+        let general = |e: &[(u32, CellValue)]| sorted_order(e, &c, &AttributeHierarchyOptions::default());
+        let ints = [5, -5, 0, i64::MAX, i64::MIN, -1, 1 << 53, (1 << 53) + 1];
+        let reals = [
+            1.5,
+            -1.5,
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+            5e-324,
+            -5e-324,
+        ];
+        let columns: [Vec<CellValue>; 4] = [
+            ints.map(CellValue::Int).to_vec(),
+            ints.map(CellValue::Decimal).to_vec(),
+            reals.map(CellValue::Real).to_vec(),
+            reals.map(CellValue::DateTime).to_vec(),
+        ];
+        for (i, values) in columns.iter().enumerate() {
+            // ids in the order of the rows, then against it, a blank between them
+            for turned in [false, true] {
+                let mut entries: Vec<(u32, CellValue)> = (3..).zip(values.iter().cloned()).collect();
+                entries.insert(4, (2, CellValue::Null));
+                if turned {
+                    entries.reverse();
+                }
+                assert_eq!(number_order(&entries), Some(general(&entries)), "{entries:?}");
+                let mixed = columns[(i + 1) % 4].first().cloned().unwrap();
+                entries.push((90, mixed));
+                assert_eq!(number_order(&entries), None);
+            }
+        }
+        assert_eq!(number_order(&[(3, text("a"))]), None);
     }
 
     #[test]

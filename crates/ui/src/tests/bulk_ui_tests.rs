@@ -88,7 +88,7 @@ fn find_and_replace_previews_then_applies_the_ticked_objects() {
     let mut h = app("en-US");
     h.state_mut().ribbon_tab = RTab::Model;
     steps(&mut h, 2);
-    click(&mut h, "Find and replace in DAX");
+    super::ribbon_tests::pick(&mut h, "Find and replace in DAX");
     {
         let d = h
             .state_mut()
@@ -181,11 +181,11 @@ fn the_dialogs_speak_french() {
     let mut h = app("fr-FR");
     h.state_mut().ribbon_tab = RTab::Model;
     steps(&mut h, 2);
-    click(&mut h, "Rechercher et remplacer dans le DAX");
+    super::ribbon_tests::pick(&mut h, "Rechercher et remplacer dans le DAX");
     h.get_by_label("Respecter la casse");
     h.get_by_label("Mot entier");
     h.state_mut().cmd.bulk_replace = None;
-    click(&mut h, "Mesures depuis un gabarit");
+    super::ribbon_tests::pick(&mut h, "Mesures depuis un gabarit");
     h.get_by_label("Cumul annuel");
     h.get_by_label("Évolution sur un an (%)");
 }

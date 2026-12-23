@@ -1128,7 +1128,7 @@ fn chunk_at(
 }
 
 /// Appends `more` (the next rows of the same columns) to `all` (empty: the columns of `more`),
-/// each column on a thread of its own when the rows are many.
+/// each column on a thread of its own when the cells are many.
 fn append_values(all: &mut Cols, more: Vec<(String, Values)>) -> Result<(), String> {
     if all.is_empty() {
         *all = more
@@ -1136,7 +1136,7 @@ fn append_values(all: &mut Cols, more: Vec<(String, Values)>) -> Result<(), Stri
             .map(|(n, _)| (n.clone(), CodedColumn::default()))
             .collect();
     }
-    let rows = more.first().map_or(0, |(_, v)| v.len());
+    let cells = more.iter().map(|(_, v)| v.len()).fold(0, usize::saturating_add);
     let mut by_column: Vec<Option<Values>> = all.iter().map(|_| None).collect();
     for (name, values) in more {
         let slot = all
@@ -1150,7 +1150,7 @@ fn append_values(all: &mut Cols, more: Vec<(String, Values)>) -> Result<(), Stri
         .iter_mut()
         .zip(by_column)
         .filter_map(|((_, column), values)| values.map(|v| (column, v)));
-    if rows < PARALLEL_APPEND {
+    if cells < PARALLEL_APPEND {
         for (column, values) in pairs {
             values.append_to(column).map_err(|e| e.to_string())?;
         }
@@ -1167,8 +1167,9 @@ fn append_values(all: &mut Cols, more: Vec<(String, Values)>) -> Result<(), Stri
     })
 }
 
-/// The rows of a chunk from which its columns are appended each on a thread of its own.
-const PARALLEL_APPEND: usize = 1 << 16;
+/// The cells of a chunk (a wide table's chunks have few rows) from which its columns are appended
+/// each on a thread of its own.
+const PARALLEL_APPEND: usize = 1 << 18;
 
 /// [`literal_data`] of a table of several partitions: each `m` partition's query runs on its
 /// own; the rows are concatenated in partition order.
