@@ -54,6 +54,16 @@ listed below.
 | IANA time zone database (via the `jiff-tzdb` crate; Windows builds of the desktop app and the CLI) | The tz database contributors and the crate authors | [crates.io/crates/jiff-tzdb](https://crates.io/crates/jiff-tzdb) | Public domain (data); crate Unlicense OR MIT | The machine's time zone for Power Query's local clock (`bicraft-locale` feature `clock`) |
 | Ubuntu Light, Hack, Noto Emoji and an emoji icon font with its five-glyph `egui-icons` subset (egui's default fonts, via the `epaint_default_fonts` crate; Noto Emoji and the full icon font through egui's `monochrome_emoji_fonts` feature) | Canonical; Source Foundry and Bitstream; Google; the egui authors | [crates.io/crates/epaint_default_fonts](https://crates.io/crates/epaint_default_fonts) | Ubuntu Font Licence 1.0; MIT/Bitstream Vera; OFL-1.1; MIT and OFL-1.1 (texts in `THIRD_PARTY_CRATES.md`) | Fallback glyphs of the app's UI (not the report pages) |
 
+## Third-party files shipped in the Linux AppImage only
+
+Not in the repository, but for their licences: `cargo xtask dist` downloads them, checks their pinned
+SHA-256 and packs them unmodified.
+
+| Material | Author | Source | Licence | Used for |
+|---|---|---|---|---|
+| `runtime-x86_64`, the AppImage type 2 runtime | probonopd and the AppImage contributors | [AppImage/type2-runtime](https://github.com/AppImage/type2-runtime) release `20251108` | MIT (`licenses/appimage-runtime/`) | The executable at the start of the AppImage |
+| libxkbcommon, libxkbcommon-x11, libxcb-xkb, libXcursor, libXrender, libXfixes, libXi, libXext, libwayland-egl | the X.Org, XCB, xkbcommon and Wayland contributors (named in each licence file) | Ubuntu 22.04 packages, versions in `licenses/appimage-libraries/SOURCE.txt` | MIT/X11 style (`licenses/appimage-libraries/`) | The app's window where the system lacks one of them |
+
 ## Format descriptions used as references (nothing copied)
 
 | Material | Author | Source | Licence | Used for |

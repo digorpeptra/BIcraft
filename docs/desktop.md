@@ -1901,8 +1901,9 @@ WSL Ubuntu, but not yet run in a full Linux desktop session.
 (`xtask/src/dist/appimage.rs`), from the same binaries and the same `packaging/linux/` files: an
 AppDir with `AppRun`, the menu entry and the 256 px icon at its top (and as `.DirIcon`), the
 archive's `bin/` and `share/` under `usr/` (`usr/share/metainfo` included), packed as a SquashFS
-image (gzip) behind AppImage's type 2 runtime. It bundles no library beyond the archive's: the GPU,
-X11 and Wayland libraries stay the system's, and the glibc floor is the archive's.
+image (gzip) behind AppImage's type 2 runtime. It also carries the X11 and Wayland client libraries a
+minimal machine may lack ([below](#the-libraries-of-the-window)); the graphics drivers, libX11,
+libxcb and glibc stay the system's, and the glibc floor is the archive's.
 
 - `AppRun` (`packaging/linux/AppRun`) starts the desktop app. It runs `bicraft-cli` instead when
   the AppImage is called by that name (a link `bicraft-cli` to it, on `PATH`, for MCP clients
@@ -1917,10 +1918,58 @@ X11 and Wayland libraries stay the system's, and the glibc floor is the archive'
   `<target>/appimage/` and checked against its pinned SHA-256 (THIRD_PARTY_NOTICES.md); BIcraft
   itself never downloads anything.
 - The smoke test runs the AppImage with `--appimage-extract-and-run`: the app's `--version` and
-  offscreen render, `cli --version`, and `validate-model` through a link named `bicraft-cli`.
+  offscreen render, `cli --version`, and `validate-model` through a link named `bicraft-cli`. It
+  then extracts it, checks in the dynamic loader's trace that every bundled library loads from the
+  image, and, when `Xvfb` is on `PATH`, opens the app in a real window under it, driven through
+  its control channel: once through `AppRun`, once as the copy that uses the bundled libraries.
 - Not done yet ([gaps.md](gaps.md) G163): no update information (zsync) nor signature, and
   `--register` does not exist on Linux, so the menu entry comes from an AppImage integration tool
   (or from the archive's `install.sh`).
+
+#### The libraries of the window
+
+On Linux the desktop app links to glibc and libgcc only and loads everything a window needs by name
+at run time. The audit of 2026-12-22 (gap G260; the sources of the crates in `Cargo.lock`, then runs under
+Xvfb on an Ubuntu 26.04 without libXcursor, libxkbcommon-x11, EGL or OpenGL):
+
+| Library | Loaded by | Session | When it is missing | In the AppImage |
+|---|---|---|---|---|
+| `libX11.so.6`, `libX11-xcb.so.1` | winit (`x11-dl`) | X11, required | the window does not open | No: they belong together and to the system's X11 data (locales, input methods), and the drivers use them too |
+| `libxcb.so.1` | winit (`x11rb`) | X11, required | as above; libX11 is linked to it | No: the drivers share its connection |
+| `libXcursor.so.1`, which needs `libXrender.so.1`, `libXfixes.so.3` | winit (`x11-dl`) | X11, required | the window does not open | Yes |
+| `libXi.so.6`, which needs `libXext.so.6` | winit (`x11-dl`) | X11, required | the window does not open | Yes |
+| `libxkbcommon.so.0` | winit (`xkbcommon-dl`) | both, required | winit panics | Yes |
+| `libxkbcommon-x11.so.0`, which needs `libxcb-xkb.so.1` | winit (`xkbcommon-dl`) | X11, required | winit panics | Yes, the same version as libxkbcommon |
+| `libwayland-client.so.0` | winit (`wayland-sys`) | Wayland, required | the window does not open | No: the driver's EGL uses the same copy and may need a newer one |
+| `libwayland-egl.so.1` | wgpu, glutin (`wayland-sys`) | Wayland with OpenGL | they panic; Vulkan does without | Yes |
+| `libvulkan.so.1` | wgpu (`ash`) | optional | wgpu draws with OpenGL | No: driver |
+| `libEGL.so.1` (or `libGL.so.1` for GLX) | wgpu (`khronos-egl`), glutin | required without Vulkan | the window does not open | No: driver |
+| `libdbus-1.so.3` | rfd | optional | file dialogs use `zenity` instead of the desktop portal | No: its licence (AFL-2.1 or GPL-2.0) is not on our list |
+
+The rest loads nothing: the clipboard (`arboard` speaks X11 itself; under Wayland `smithay-clipboard`
+goes through libwayland-client), AccessKit and the contrast preference (`zbus`), the cursor theme under
+Wayland. Input methods go through libX11 or the Wayland compositor.
+
+- **The system's libraries first.** `bicraft` tries the libraries above before it opens its window
+  (`apps/bicraft-desktop/src/window_libs.rs`). When they are all there it uses them: a newer
+  libxkbcommon suits the system's own Compose files better than the bundled 1.4, which skips the
+  key names it does not know. When one is missing, the AppImage's `usr/bin/bicraft` replaces itself
+  with `usr/lib/bicraft/bin/bicraft`, the same program (its bytes are in the image once), whose
+  search path (`DT_RPATH`, `$ORIGIN/../window-libs`) reaches the bundled set. No
+  `LD_LIBRARY_PATH` is set, as the programs the app starts (a browser, `xdg-open`) would inherit it.
+- **What still misses is said.** When a library is missing and not bundled, or in the archive, the
+  app prints its name and the packages to install on Debian and Ubuntu, Fedora and Arch, and ends with
+  exit code 1. Without a driver it says which packages have Mesa's. The messages go to standard
+  error: an app started from the menu shows nothing.
+- **Keyboard data.** X11 and Wayland send the keyboard layout themselves, so the files of xkb-data
+  (`/usr/share/X11/xkb`) are not read, but libxkbcommon refuses to start without their folder. The
+  bundled one is given another folder (`XKB_CONFIG_ROOT`) when it is absent; a system's libxkbcommon
+  comes with it (a dependency of its package). Without `/usr/share/X11/locale` (libx11-data) there
+  is no Compose key nor dead keys.
+- **Where they come from.** Nine packages of Ubuntu 22.04, the release the binaries are built on (so
+  no newer glibc is needed), pinned by version and SHA-256 in `xtask/src/dist/libs.rs` and downloaded
+  like the runtime, from snapshot.ubuntu.com or else Launchpad. All have MIT/X11-style licences
+  (THIRD_PARTY_NOTICES.md).
 
 ## Building and distribution
 

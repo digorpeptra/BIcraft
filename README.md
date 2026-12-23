@@ -410,7 +410,8 @@ ranked; [CHANGELOG.md](CHANGELOG.md) has the changes by release and
 
 ## Downloads
 
-The current release is **v0.12.0** (2026-12-23), with the interface in German, Spanish,
+The current release is **v0.12.1** (2026-12-23), whose AppImage opens on a minimal Linux system. It
+follows v0.12.0 of the same day, with the interface in German, Spanish,
 Brazilian Portuguese, Japanese and Simplified Chinese, a faster engine and Power Query, a
 three-way merge of project files, several visuals formatted at once, and exports and an owner's
 screen for embedded reports (v0.1.0 came out on 2026-11-28,
@@ -432,10 +433,10 @@ checksum per archive, and, since v0.6.0, a CycloneDX bill of materials of both p
 
 | Platform | Archive | Holds |
 |---|---|---|
-| Windows x64 (Windows 10 or later) | `bicraft-0.12.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
-| Linux x64 (glibc) | `bicraft-0.12.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
-| Linux x64 (glibc), no install | `bicraft-0.12.0-x86_64.AppImage` | the Linux archive's two programs, menu entry and icons in one file that runs as it is (see below) |
-| macOS, Apple silicon or Intel | `bicraft-0.12.0-macos-arm64.tar.gz`, `bicraft-0.12.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Windows x64 (Windows 10 or later) | `bicraft-0.12.1-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
+| Linux x64 (glibc) | `bicraft-0.12.1-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Linux x64 (glibc), no install | `bicraft-0.12.1-x86_64.AppImage` | the Linux archive's two programs, menu entry and icons in one file that runs as it is (see below) |
+| macOS, Apple silicon or Intel | `bicraft-0.12.1-macos-arm64.tar.gz`, `bicraft-0.12.1-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
 
 Both run from the extracted folder. `install.ps1` copies the two programs to
 `%LOCALAPPDATA%\bicraft\bin`; `install.sh` copies `bin/` and `share/` under `~/.local` (or a
@@ -455,21 +456,23 @@ stay in the user's credential store (Windows) or folder, never on the stick
 The Linux programs are linked against glibc (dynamically, built on Ubuntu 22.04); the archive's
 README states the oldest glibc they need. The desktop app needs a graphical session (Wayland or
 X11) and a Vulkan or OpenGL driver. It has been built and checked in WSL Ubuntu (its offscreen
-render of a project, `bicraft FILE --render`), but not yet run in a full Linux desktop session.
+render of a project, `bicraft FILE --render`) and its window under Xvfb, but not yet run in a full
+Linux desktop session. When a library of the window is missing, it names the package to install.
 
 **AppImage (Linux, from v0.9.0).** `bicraft-<version>-x86_64.AppImage`, next to the Linux
 archive, is the same two programs and desktop files in one file that runs without installing:
 
 ```sh
-chmod +x bicraft-0.12.0-x86_64.AppImage
-./bicraft-0.12.0-x86_64.AppImage Sales.pbix        # the desktop app
-./bicraft-0.12.0-x86_64.AppImage cli --version     # the CLI: `cli` first, or a link named bicraft-cli
+chmod +x bicraft-0.12.1-x86_64.AppImage
+./bicraft-0.12.1-x86_64.AppImage Sales.pbix        # the desktop app
+./bicraft-0.12.1-x86_64.AppImage cli --version     # the CLI: `cli` first, or a link named bicraft-cli
 ```
 
 It mounts itself with FUSE (`fusermount3` or `fusermount`, from the `fuse3` or `fuse` package).
 Where FUSE is missing (containers, some minimal installs), add `--appimage-extract-and-run` as the
-first argument: it extracts to a temporary folder and runs from there. Like the archive, it bundles
-no system library: it needs the same glibc, graphical session and driver.
+first argument: it extracts to a temporary folder and runs from there. It carries the window
+libraries a minimal system may lack (libxkbcommon, libXcursor and others); like the
+archive, it needs the same glibc, graphical session and driver.
 
 **macOS.** The desktop app needs macOS 11 (Big Sur) or later: it links a system library that
 macOS 11 added (`UniformTypeIdentifiers`), and on an older release it stops at launch with a

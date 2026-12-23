@@ -34,6 +34,8 @@ pub mod local;
 pub mod prefs;
 pub mod register;
 pub mod remote;
+#[cfg(any(target_os = "linux", test))]
+pub mod window_libs;
 
 pub use bicraft_ui::App;
 

@@ -58,6 +58,11 @@ windows-registry = "0.101"
 # The desktop portal's contrast preference over the session bus (src/contrast.rs; MIT): already in
 # the Linux build through AccessKit (accesskit_unix), with its blocking API added.
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+# The window's libraries, looked for before winit loads them (src/window_libs.rs; MIT): winit's own
+# loaders, so the versions and features winit already builds.
+wayland-sys = { version = "0.31", features = ["client", "egl", "dlopen"] }
+x11-dl = "2.21"
+xkbcommon-dl = { version = "0.4", features = ["x11"] }
 
 [dev-dependencies]
 egui_kittest = "0.38"

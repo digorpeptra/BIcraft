@@ -9641,8 +9641,9 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   desktop app, or the CLI when called as `bicraft-cli` or with `cli` first. The smoke test runs
   it with `--appimage-extract-and-run`; `SHA256SUMS`, the bill of materials and the release
   workflow include it ([desktop.md](desktop.md#the-appimage)).
-- **Left.** Not run in a full Linux desktop session with FUSE, nor on another distribution than
-  WSL Ubuntu. No update information (`.upd_info`, zsync) and no signature. The runtime links
+- **Left.** Not run in a full Linux desktop session with FUSE; its window was opened under Xvfb
+  on Ubuntu 26.04 only (G260). What the app says when a library or the graphics driver is missing goes to
+  standard error, so a start from the menu shows nothing. No update information (`.upd_info`, zsync) and no signature. The runtime links
   libfuse (LGPL-2.1) statically: the release ships its licence file, which names the libraries,
   but not their licence texts nor a written offer of their sources; the maintainers to decide
   what the release must carry. The desktop app has no `--register` on Linux, so the menu entry

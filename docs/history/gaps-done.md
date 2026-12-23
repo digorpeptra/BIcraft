@@ -2967,3 +2967,22 @@ orders; BIcraft's own visuals, exports and `ORDER BY` use the default order for 
 - **Where.** `crates/collation/src/desktop.rs` and its callers in `crates/engine/src/preview*.rs`,
   `crates/render/src/data.rs`.
 - **Effort.** M.
+
+### G260. The AppImage on a system without its window's libraries (2026-12-22, closed 2026-12-22)
+
+The AppImage catalogue's automatic test ran `bicraft-0.11.1-x86_64.AppImage` on a minimal Ubuntu
+22.04 under Xvfb: instead of a window, winit's loader panicked with "Library libxkbcommon-x11.so
+could not be loaded". The AppDir carried no library, and the smoke test never opened a window on
+Linux.
+
+- **Done (2026-12-22).** The libraries a Linux window loads by name are audited
+  ([desktop.md](../desktop.md#the-libraries-of-the-window)). The AppImage carries nine of them from
+  pinned Ubuntu 22.04 packages (`xtask/src/dist/libs.rs`), used only where the system lacks one: the
+  app checks before it opens its window (`apps/bicraft-desktop/src/window_libs.rs`) and then
+  replaces itself with its second entry in the image, whose search path reaches them. Where a
+  library is still missing, in the archive or because it stays the system's, the app names it and the
+  package to install on Debian, Ubuntu, Fedora and Arch and ends with exit code 1; without a graphics
+  driver it says which packages have one. Licences, notices and bill of materials list the nine. The
+  smoke test checks that each loads from the image and, with `Xvfb`, opens the AppImage's window
+  twice; the release workflow installs it.
+- **Effort.** S.

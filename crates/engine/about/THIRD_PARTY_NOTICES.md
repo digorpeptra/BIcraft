@@ -510,6 +510,25 @@ under its own permissive licence (no source was copied); GZIP pages use `flate2`
 | License | MIT. Copyright (c) 2004-23 probonopd. The runtime links musl libc, libfuse, squashfuse, libzstd and zlib statically, under the terms its licence names |
 | Used in | `bicraft-VERSION-x86_64.AppImage` only, unmodified, with its licence in `usr/share/doc/bicraft/licenses/appimage-runtime/` (copy in [`licenses/appimage-runtime/`](licenses/appimage-runtime/)); no BIcraft program contains it |
 
+## X11 and Wayland client libraries (MIT/X11 style; the Linux AppImage only)
+
+The unmodified library files of nine Ubuntu 22.04 (jammy, amd64) packages, in
+`usr/lib/bicraft/window-libs/` of `bicraft-VERSION-x86_64.AppImage`, loaded at run time where the
+system lacks one; no BIcraft program contains them. `cargo xtask dist` checks each package's SHA-256
+(`xtask/src/dist/libs.rs`). Their licences are in
+[`licenses/appimage-libraries/`](licenses/appimage-libraries/), shipped in the AppImage.
+
+| Library | Package | Upstream | Copyright (first holders; all in the licence file) |
+|---|---|---|---|
+| `libxkbcommon.so.0`, `libxkbcommon-x11.so.0` | `libxkbcommon0`, `libxkbcommon-x11-0` 1.4.0-1 | <https://xkbcommon.org/> | The Open Group; Dan Nicholson; Silicon Graphics; Digital Equipment Corporation |
+| `libxcb-xkb.so.1` | `libxcb-xkb1` 1.14-3ubuntu3 | <https://xcb.freedesktop.org/> | Bart Massey, Jamey Sharp and Josh Triplett |
+| `libXcursor.so.1` | `libxcursor1` 1:1.2.0-2build4 | <https://www.x.org/> | Keith Packard |
+| `libXrender.so.1` | `libxrender1` 1:0.9.10-1build4 | <https://www.x.org/> | Keith Packard; SuSE |
+| `libXfixes.so.3` | `libxfixes3` 1:6.0.0-1 | <https://www.x.org/> | Keith Packard; Oracle |
+| `libXi.so.6` | `libxi6` 2:1.8-1build1 | <https://www.x.org/> | The Open Group; Hewlett-Packard; Peter Hutterer; Red Hat |
+| `libXext.so.6` | `libxext6` 2:1.3.4-1build1 | <https://www.x.org/> | The Open Group; Digital Equipment Corporation and others |
+| `libwayland-egl.so.1` | `libwayland-egl1` 1.20.0-1 | <https://wayland.freedesktop.org/> | Kristian Høgsberg; Intel; Collabora and others |
+
 `cargo xtask dist` (xtask only, not shipped) writes the AppImage's SquashFS image with this crate
 from crates.io, under its own permissive licence (no source was copied):
 

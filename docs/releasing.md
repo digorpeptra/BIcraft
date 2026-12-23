@@ -40,7 +40,7 @@ What it does:
 |---|---|---|
 | Build | `cargo build --profile dist --locked -p bicraft-cli --bin bicraft-cli -p bicraft-desktop --bin bicraft --target x86_64-pc-windows-msvc`, C runtime linked statically (`-C target-feature=+crt-static` for that target only), icon and version resources required (`BICRAFT_REQUIRE_WINRES=1`) | the same two binaries for `x86_64-unknown-linux-gnu`, inside WSL Ubuntu: xtask runs `cargo xtask dist --only linux` there through the `xtask wsl` mechanism, with the Linux-side target dir `~/target/bicraft` (or `$BICRAFT_WSL_TARGET_DIR`, read on the Windows side; `~/` means the WSL home) |
 | Package | `bicraft-<version>-windows-x64.zip` | `bicraft-<version>-linux-x64.tar.gz` and `bicraft-<version>-x86_64.AppImage` (below) |
-| Smoke test | extracted with Windows' own `tar.exe` | extracted with `tar` in WSL; the AppImage run with `--appimage-extract-and-run` |
+| Smoke test | extracted with Windows' own `tar.exe` | extracted with `tar` in WSL; the AppImage run with `--appimage-extract-and-run`, its bundled libraries, and its window when `Xvfb` and Mesa are installed |
 
 On Linux, `cargo xtask dist` builds the Linux archive only (the Windows binaries need MSVC). On a
 Mac it builds the macOS archive of that Mac's architecture (`--only macos`: `aarch64-apple-darwin`
@@ -108,11 +108,14 @@ AppUserModelID `BIcraft.Desktop` of its Start menu shortcut.
 
 **Linux AppImage** (`bicraft-<version>-x86_64.AppImage`): the Linux archive's `bin/` and `share/`
 under `usr/` of an AppDir, without `install.sh`, with `AppRun` (`packaging/linux/AppRun`), the menu
-entry and the 256 px icon at its top (also as `.DirIcon`) and the AppImage runtime's licence in
-`usr/share/doc/bicraft/licenses/appimage-runtime/`; a gzip SquashFS image behind AppImage's type 2
+entry and the 256 px icon at its top (also as `.DirIcon`), the X11 and Wayland client libraries a
+minimal machine may lack under `usr/lib/bicraft/` with a second entry for the app (stored once), and
+the licences of the runtime and of those libraries in `usr/share/doc/bicraft/licenses/`; a gzip SquashFS image behind AppImage's type 2
 runtime (release `20251108`, downloaded once by `curl` into `<target-dir>/appimage/`, SHA-256
-checked). The same files give the same bytes. It is listed in `SHA256SUMS` and the runtime is a
-component of the bill of materials. How `AppRun` picks the program and the FUSE fallback:
+checked, as are the nine Ubuntu packages of the libraries). The same files give the same bytes. It is
+listed in `SHA256SUMS`; the runtime and each library are components of the bill of materials. The
+smoke test needs the system's libX11 (`libx11-6`) to load them, and for the window, skipped without
+`Xvfb`, also `xvfb`, `libx11-xcb1`, `libegl1` and `libgl1-mesa-dri`. How `AppRun` picks the program, the libraries and the FUSE fallback:
 [desktop.md](desktop.md#the-appimage).
 
 **macOS** (`bicraft-<version>-macos-arm64.tar.gz`, `bicraft-<version>-macos-x64.tar.gz`): the
