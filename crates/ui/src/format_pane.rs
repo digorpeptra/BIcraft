@@ -4280,9 +4280,8 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
 
 /// Opens the Build pane on its Format visual tab.
 pub fn open_format(app: &mut App) {
-    if !app.prefs.panes.build {
-        app.prefs.panes.build = true;
-        app.save_prefs();
+    if !crate::panes::shown(app, crate::panes::Pane::Build) {
+        crate::panes::open_pane(app, crate::panes::Pane::Build);
     }
     app.panes.format.tab = Tab::Format;
 }
@@ -4465,6 +4464,23 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
             .small()
             .color(t.text_dim),
         );
+        ui.add_space(4.0);
+    }
+    // what a click on a button, an image or a shape does
+    if !multi && crate::rich::takes_action(&vtype) && !crate::mobile::editing(app) {
+        let st = crate::ribbon::state(app, "visual.set_action");
+        let r = widgets::small_button(ui, Icon::Link, l.t("Action…", "Action…"), st.is_ok(), false)
+            .on_hover_text(match &st {
+                Ok(()) => l.t(
+                    "What a click on it does: a page, a bookmark, a web address",
+                    "Ce que fait un clic dessus : une page, un signet, une adresse web",
+                ),
+                Err(why) => why,
+            });
+        if r.clicked() {
+            let p = json!({"page": sel.page, "visual": sel.visual});
+            crate::ribbon::invoke(app, "visual.set_action", p);
+        }
         ui.add_space(4.0);
     }
     // Visual | General
@@ -4995,7 +5011,7 @@ fn card_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, open: bool) -> bool {
                         title
                     );
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, st.is_ok(), &a11y));
-                    if r.clicked() {
+                    if crate::panes::reason(r, l, &st).clicked() {
                         cx.acts.push(Act::Edit {
                             key: None,
                             shown: Value::Null,
@@ -5040,7 +5056,7 @@ fn series_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card) {
             .or_else(|| r.color.clone().map(Value::from))
             .unwrap_or_else(|| json!(r.def));
         let name = format!("{} {}", card.title(l), r.label);
-        ui.add_enabled_ui(st.is_ok(), |ui| {
+        let row = ui.add_enabled_ui(st.is_ok(), |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(clip(&r.label, 30)).small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5065,6 +5081,7 @@ fn series_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card) {
                 });
             });
         });
+        crate::panes::reason(row.response, l, &st);
     }
     cx.series = rows;
     if cx.series_cut {
@@ -5166,7 +5183,8 @@ fn levels_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(show).small().color(t.text_dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::switch(ui, on, enabled, &a11y_show).clicked() {
+                let r = widgets::switch(ui, on, enabled, &a11y_show);
+                if crate::panes::reason(r, l, &st).clicked() {
                     cx.commit(key.clone(), to, Ctl::Toggle, json!(!on));
                 }
             });
@@ -5193,6 +5211,7 @@ fn levels_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card) {
                 .desired_width(ui.available_width()),
         );
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, enabled, &a11y_label));
+        let resp = crate::panes::reason(resp, l, &st);
         let mut typed = None;
         if resp.lost_focus() {
             if ui.input(|x| x.key_pressed(Key::Escape)) {
@@ -5313,6 +5332,7 @@ fn styles_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, s: &Section, run: &[&Pro
                     name = format!("{name}, {}", mixed_word(l));
                 }
                 r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, st.is_ok(), on, &name));
+                let r = crate::panes::reason(r, l, &st);
                 if r.on_hover_text(l.t(prop.en, prop.fr)).clicked() {
                     cx.commit(key, prop.to, prop.ctl, json!(!on));
                 }

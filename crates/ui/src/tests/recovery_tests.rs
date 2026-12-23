@@ -188,6 +188,8 @@ fn autosave_is_offered_for_projects_and_explains_otherwise() {
         steps(&mut h, 4);
         h.get_by_label("Save automatically");
         h.get_by_label("Every");
+        h.get_by_label("After").scroll_to_me();
+        steps(&mut h, 3);
         h.get_by_label("After").click();
         steps(&mut h, 2);
         assert!(matches!(h.state().prefs.autosave, Autosave::Idle(_)), "{kind}");

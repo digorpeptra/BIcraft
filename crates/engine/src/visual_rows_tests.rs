@@ -709,7 +709,7 @@ fn the_results_kept_for_windows_stay_within_their_cap() {
     let mut w = Wholes::default();
     let small = |n: usize| {
         let d = json!({"status": "ok", "rows": [["x".repeat(n)]]});
-        std::sync::Arc::new(Held::of(d, Cut::Rows))
+        std::sync::Arc::new(Held::of(d, Cut::Rows, None))
     };
     for k in 0..(MAX_WHOLES as u64 + 3) {
         w.insert(k, small(10));
@@ -1559,7 +1559,9 @@ fn a_continuous_axis_reduced_while_evaluated_draws_the_points_reduced_once_writt
         assert!(spike, "{cat}: the spike is drawn");
         assert_eq!(new, old, "{cat}: the same points as the old way");
         // the result kept for the next windows holds the points drawn, not every row, either way:
-        // less than a table of the same fields, which keeps them all
+        // less than a table of the same fields, which keeps them all (written, as the chart's are,
+        // not as columns)
+        crate::preview::columns::set_columns_off(true);
         let made = run(
             &mut s,
             "visual.add",
@@ -1572,6 +1574,7 @@ fn a_continuous_axis_reduced_while_evaluated_draws_the_points_reduced_once_writt
             "visual.rows",
             json!({"page": "Main", "visual": made["visual"], "offset": 1000}),
         );
+        crate::preview::columns::set_columns_off(false);
         // (a row whose Y is blank is not in it)
         let rows = all["data"]["total_rows"].as_u64().unwrap_or(0);
         assert!(rows > 7_000, "{cat}: {rows} {}", all["data"]["status"]);

@@ -965,3 +965,18 @@ fn an_expression_at_the_address_of_a_former_one_is_read_for_itself() {
         assert_eq!(format!("{got:?}"), format!("{:?}", Some(want)), "{lhs} = {rhs}");
     }
 }
+
+/// The evaluator takes an operator as the parser writes it, whatever its letters in the query.
+#[test]
+fn operators_of_letters_are_read_in_any_case() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Operators"}));
+    for (test, want) in [
+        ("2 in {1, 2}", true),
+        ("3 In {1, 2}", false),
+        ("not 3 IN {1, 2}", true),
+    ] {
+        let v = evaluate(&mut s, &format!("EVALUATE ROW(\"v\", {test})"), false).unwrap();
+        assert_eq!(v["results"][0]["rows"][0]["[v]"], json!(want), "{test}: {v}");
+    }
+}

@@ -190,9 +190,16 @@ pub enum EmbedCall {
 pub enum Update {
     /// Work in progress (a status-bar message).
     Status(String),
+    /// The rows of this table are loading from their source, for the visuals (a status-bar message).
+    Loading(String),
     Snapshot(Loaded),
     /// An error to show; the last snapshot stays.
     Error(String),
+    /// The source lost its server and asks again in `wait_ms` milliseconds; the last snapshot
+    /// stays.
+    Offline {
+        wait_ms: u64,
+    },
     /// A server answered: the caller's access (`reader`, `editor`).
     Connected {
         access: String,
@@ -236,6 +243,10 @@ impl std::fmt::Debug for Loaded {
         f.debug_struct("Loaded").field("seq", &self.seq).finish()
     }
 }
+
+/// The snapshot format this window reads (`version`): a server's newer one still shows, without
+/// what the window does not know, and the title row says so.
+pub const SNAPSHOT_VERSION: u64 = 1;
 
 /// Wakes the window up (egui's `request_repaint`).
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -317,6 +328,16 @@ impl Link {
     pub fn send(&self, u: Update) {
         let _ = self.updates.send(u);
         (self.notify)();
+    }
+
+    /// Sends updates from the worker's other threads: what a file being opened has so far, or the
+    /// remote change feed saying when it tries its server again while the worker waits for requests.
+    pub fn updates(&self) -> impl Fn(Update) + Send + Sync + use<> {
+        let (updates, notify) = (self.updates.clone(), Arc::clone(&self.notify));
+        move |u| {
+            let _ = updates.send(u);
+            notify();
+        }
     }
 }
 

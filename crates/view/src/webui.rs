@@ -5,14 +5,23 @@
 //! The page ([`app_page`]) is a canvas, a loading line and `boot.js`, which loads the module
 //! wasm-bindgen generated (`bicraft_web.js`) and its WebAssembly (`bicraft_web_bg.wasm`). The
 //! tokens travel as the HTML page's do: in `<meta>` slots of the page, read by the app, never put
-//! in browser storage. The two generated files are embedded at build time when
+//! in browser storage. What most readers never use (the icon gallery, the templates' pictures, the
+//! interface's other languages) is under `parts/`, which the app asks for when it is used. The
+//! generated files are embedded at build time when
 //! `BICRAFT_WEBUI_DIR` is set (`build.rs`); without them [`available`] is false and the routes
 //! answer 404 with [`NOT_BUNDLED`].
+//!
+//! The app is the viewer: the address of the HTML page answers a redirect to it ([`opens_app`]),
+//! unless the viewer was started with `--ui html`, the address asks for the page (`?ui=html`, the
+//! link of a browser that cannot run the app) or this build has no app.
 
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
-use bicraft_http::{Status, write_response};
+use bicraft_http::{Status, respond_status, write_response};
+
+/// A file under `parts/`: its name, its bytes gzip-compressed, its entity tag, its length.
+type Part = (&'static str, &'static [u8], &'static str, usize);
 
 include!(concat!(env!("OUT_DIR"), "/webui.rs"));
 
@@ -74,12 +83,35 @@ pub const NOT_BUNDLED: &str = "This bicraft was built without the browser app. B
      `cargo xtask webui`, then build bicraft with BICRAFT_WEBUI_DIR set (docs/webui.md); the HTML \
      viewer is one level up.\n";
 
-/// The app's static files, as served under `app/`.
+/// The app's static files, as served under `app/`; its parts are under `app/parts/`.
 pub const FILES: [&str; 3] = ["boot.js", "bicraft_web.js", "bicraft_web_bg.wasm"];
 
 /// Whether this build embeds the app.
 pub fn available() -> bool {
     BUNDLED
+}
+
+/// The query of the viewer's address that asks for the HTML page.
+pub const HTML_QUERY: &str = "?ui=html";
+
+/// Whether the viewer's address opens the app rather than the HTML page: `html`, the viewer was
+/// started with `--ui html`; `asked`, the address's `ui` query.
+pub fn opens_app(html: bool, asked: Option<&str>) -> bool {
+    picks_app(BUNDLED, html, asked)
+}
+
+fn picks_app(bundled: bool, html: bool, asked: Option<&str>) -> bool {
+    bundled && !html && asked != Some("html")
+}
+
+/// Sends the browser from the HTML page's address to the app at `location`. Not a permanent
+/// redirect: the same address gives the HTML page to a viewer started with `--ui html`.
+pub fn write_to_app(stream: &mut impl Write, location: &str) {
+    respond_status(
+        stream,
+        Status::SeeOther,
+        &[("Location", location), ("Cache-Control", "no-store")],
+    );
 }
 
 /// The sizes of the embedded files: (JavaScript, WebAssembly) uncompressed, then both gzip-ed.
@@ -156,7 +188,7 @@ pub fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
     })
 }
 
-/// The file `name` of [`FILES`] (`None`: not one of them, or not in this build). A matching
+/// The file `name` of [`FILES`], or `parts/<name>` (`None`: not one of them, or not in this build). A matching
 /// `If-None-Match` answers 304; a client that does not accept gzip gets the file inflated.
 pub fn file(name: &str, accept_encoding: Option<&str>, if_none_match: Option<&str>) -> Option<Served> {
     if !BUNDLED {
@@ -174,7 +206,11 @@ pub fn file(name: &str, accept_encoding: Option<&str>, if_none_match: Option<&st
         }
         "bicraft_web.js" => ("text/javascript; charset=utf-8", JS_GZ, JS_ETAG, JS_LEN),
         "bicraft_web_bg.wasm" => ("application/wasm", WASM_GZ, WASM_ETAG, WASM_LEN),
-        _ => return None,
+        _ => {
+            let part = name.strip_prefix("parts/")?;
+            let (_, gz, etag, len) = PARTS.iter().find(|p| p.0 == part)?;
+            ("application/octet-stream", *gz, *etag, *len)
+        }
     };
     if if_none_match.is_some_and(|h| h.split(',').any(|t| t.trim() == etag || t.trim() == "*")) {
         return Some(Served {
@@ -357,6 +393,23 @@ mod tests {
     }
 
     #[test]
+    fn the_app_is_the_viewer_unless_the_page_is_asked_for() {
+        assert!(picks_app(true, false, None));
+        assert!(picks_app(true, false, Some("egui")));
+        assert!(!picks_app(true, false, Some("html")), "the fallback's link");
+        assert!(!picks_app(true, true, None), "--ui html");
+        assert!(!picks_app(false, false, None), "a build without the app");
+    }
+
+    /// The browser that cannot run the app is told so and sent to the page: by the loader, whose
+    /// link is the query the server reads.
+    #[test]
+    fn the_loader_leads_to_the_page_the_server_gives() {
+        assert!(BOOT.contains(&format!("../{HTML_QUERY}")));
+        assert!(!opens_app(false, HTML_QUERY.strip_prefix("?ui=")));
+    }
+
+    #[test]
     fn gzip_negotiation() {
         assert!(accepts_gzip(Some("gzip, deflate, br")));
         assert!(accepts_gzip(Some("br;q=1.0, GZIP;q=0.5")));
@@ -378,6 +431,14 @@ mod tests {
         let boot = file("boot.js", None, None).unwrap();
         assert_eq!(boot.status, Status::Ok);
         assert!(String::from_utf8_lossy(&boot.body).contains("bicraft_web_bg.wasm"));
+        for part in [bicraft_parts::ICONS, bicraft_parts::TEMPLATES] {
+            assert!(file(part, None, None).is_none(), "{part}: under parts/ only");
+            let raw = file(&format!("parts/{part}"), None, None).unwrap();
+            assert!(
+                !raw.gzip && raw.body.len() <= bicraft_parts::MAX_PART_BYTES,
+                "{part}"
+            );
+        }
         let gz = file("bicraft_web_bg.wasm", Some("gzip"), None).unwrap();
         assert!(gz.gzip && gz.body.starts_with(&[0x1f, 0x8b]));
         let raw = file("bicraft_web_bg.wasm", None, None).unwrap();

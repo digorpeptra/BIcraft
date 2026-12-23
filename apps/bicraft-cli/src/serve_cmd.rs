@@ -36,6 +36,7 @@ use bicraft_mcp::{
 };
 
 use super::{Failure, OK, USAGE_ERROR, usage, value};
+use crate::view_cmd::Ui;
 
 /// Where `serve` listens unless `--listen` says otherwise.
 const DEFAULT_LISTEN: &str = "127.0.0.1:7878";
@@ -114,6 +115,8 @@ pub(crate) struct ServeOptions {
     pub log_format: Option<LogFormat>,
     /// `--no-viewer`: no live viewer at `/w/<id>/view/`.
     pub no_viewer: bool,
+    /// `--ui html|egui`: the page the viewer's address opens (docs/webui.md).
+    pub ui: Ui,
     /// `--viewer-copies N`: read-only copies of saved files kept for readers (default 1).
     pub viewer_copies: Option<usize>,
     /// `--max-viewers N`: browser views kept per workspace (default 256).
@@ -184,6 +187,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
     let (mut max_body_bytes, mut queue) = (None, None);
     let (mut max_connections, mut max_connections_per_address) = (None, None);
     let (mut no_viewer, mut viewer_copies, mut max_viewers) = (false, None, None);
+    let mut ui = Ui::default();
     let mut max_concurrent_reads = None;
     let mut font_dirs = Vec::new();
     let (mut max_views_per_user, mut max_views, mut view_idle_secs) = (None, None, None);
@@ -239,6 +243,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
                 max_connections_per_address = Some(number(a, value(&mut it, a)?)?);
             }
             "--no-viewer" => no_viewer = true,
+            "--ui" => ui = Ui::parse(value(&mut it, a)?)?,
             "--viewer-control" => viewer_control = true,
             "--viewer-control-file" => viewer_control_file = Some(PathBuf::from(value(&mut it, a)?)),
             "--viewer-copies" => viewer_copies = Some(number(a, value(&mut it, a)?)?),
@@ -338,6 +343,9 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
     if viewer_control_file.is_some() && !viewer_control {
         return Err(usage("--viewer-control-file goes with --viewer-control"));
     }
+    if ui != Ui::Default && no_viewer {
+        return Err(usage("--ui chooses the viewer's page (drop --no-viewer)"));
+    }
     if viewer_control && no_viewer {
         return Err(usage("--viewer-control needs the viewer (drop --no-viewer)"));
     }
@@ -411,6 +419,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
         metrics_tls,
         log_format,
         no_viewer,
+        ui,
         viewer_copies,
         max_viewers,
         font_dirs,
@@ -833,6 +842,8 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     config.metrics_workspace_label = o.metrics_workspace_label;
     config.metrics_tls = o.metrics_tls;
     config.viewer = !o.no_viewer;
+    let (html, ui_note) = o.ui.html(bicraft_view::webui::available())?;
+    config.viewer_html = html;
     config.faces = crate::view_cmd::faces(o.font_dirs);
     if let Some(n) = o.viewer_copies {
         config.viewer_copies = n;
@@ -1033,9 +1044,12 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
             "start",
             &format!(
                 "bicraft serve: live viewer at {} (private views; readers see saved files; never writes the project)",
-                server.view_url("<workspace>")
+                server.view_page_url("<workspace>")
             ),
         );
+        if let Some(note) = ui_note {
+            say(format, "info", "start", &format!("bicraft serve: {note}"));
+        }
     }
     if let Some((file, token)) = &control_file {
         let base = o

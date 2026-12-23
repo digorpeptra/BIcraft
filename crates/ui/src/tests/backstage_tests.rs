@@ -11,13 +11,14 @@ use std::sync::Arc;
 use bicraft_engine::Session;
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::kittest::Queryable;
 use serde_json::{Value, json};
 
 use super::{fixed, frame, harness, loaded, shell_app, shop_snapshot};
 use crate::App;
 use crate::app::Tab;
 use crate::backstage::{Page, Task};
+use crate::i18n::Lang;
 use crate::prefs::Recent;
 use crate::shell::{Caps, Shell};
 use crate::source::{Driver, Link, Loaded, Origin, Request, Running, Update, WsFile};
@@ -276,44 +277,35 @@ fn export_runs_the_commands_and_shows_their_output() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The start screen says when the app runs portable, and why portable mode is off; nothing in
-/// the usual case.
+/// The start screen says why portable mode is off, and nothing about a portable copy that works.
 #[test]
-fn the_start_screen_says_where_settings_live() {
+fn the_start_screen_says_only_when_portable_mode_fails() {
     let root = PathBuf::from("stick").join("data");
-    for (placement, lang, word) in [
-        (
-            bicraft_env::Placement::Portable { root: root.clone() },
-            "en-US",
-            "Portable mode:",
-        ),
-        (
-            bicraft_env::Placement::Portable { root: root.clone() },
-            "fr-FR",
-            "Mode portable :",
-        ),
+    for (placement, said) in [
+        (bicraft_env::Placement::Portable { root: root.clone() }, false),
         (
             bicraft_env::Placement::PortableUnwritable { root: root.clone() },
-            "en-US",
-            "Portable mode is off",
+            true,
         ),
-        (bicraft_env::Placement::PerUser, "en-US", ""),
+        (bicraft_env::Placement::PerUser, false),
     ] {
         let mut shell = fixed(Caps::DESKTOP, None);
         shell.placement = placement.clone();
-        let mut h = harness(App::new(lang, shell), (1280.0, 900.0));
+        let mut h = harness(App::new("en-US", shell), (1280.0, 900.0));
         steps(&mut h, 4);
-        let shown = h.query_by_label_contains(&root.display().to_string()).map(|n| {
-            let a = n.accesskit_node();
-            a.label().or_else(|| a.value())
-        });
-        if word.is_empty() {
-            assert!(shown.is_none(), "{shown:?}");
-        } else {
-            let label = shown.flatten().unwrap_or_default();
-            assert!(label.starts_with(word), "{placement:?} {lang}: {label}");
-        }
+        let folder = root.display().to_string();
+        assert_eq!(
+            h.query_by_label_contains(&folder).is_some(),
+            said,
+            "{placement:?}"
+        );
     }
+    let line = |lang| {
+        let p = bicraft_env::Placement::Portable { root: root.clone() };
+        crate::backstage::placement_line(&p, lang).unwrap_or_default()
+    };
+    assert!(line(Lang::En).starts_with("Portable mode:"));
+    assert!(line(Lang::Fr).starts_with("Mode portable :"));
 }
 
 /// Recent: search by name or folder, remove one, pin one; 1,000 entries never panic.
@@ -761,7 +753,12 @@ fn the_servers_view_limits_show_in_the_tab_strip() {
 fn the_new_screens_draw_the_same_frames_in_both_shells() {
     let snap = shop_snapshot();
     for dark in [false, true] {
-        let mut desktop = shell_app(Caps::DESKTOP, &snap, "en-US");
+        // (Quit, the menu's last entry, is the desktop's only)
+        let caps = Caps {
+            quit: false,
+            ..Caps::DESKTOP
+        };
+        let mut desktop = shell_app(caps, &snap, "en-US");
         let mut browser = shell_app(Caps::BROWSER, &snap, "en-US");
         for page in [Page::Info, Page::Export] {
             for h in [&mut desktop, &mut browser] {
@@ -779,18 +776,16 @@ fn the_new_screens_draw_the_same_frames_in_both_shells() {
             assert!(a.1 == b.1, "{page:?}: the font atlases differ");
         }
     }
-    // two document tabs (a local file beside the first on the desktop, a workspace file's
-    // document view in the browser), then the tab strip's message of a refused tab
+    // two document tabs (a workspace file's document view in both: a local file's status bar has
+    // no connection to show), then the tab strip's message of a refused tab
     let mut desktop = shell_app(Caps::DESKTOP, &snap, "en-US");
     let mut browser = shell_app(Caps::BROWSER, &snap, "en-US");
-    desktop.state_mut().open_origin(Origin::Local {
-        path: PathBuf::from("two.pbip"),
-        lang: "en-US".into(),
-    });
-    browser.state_mut().open_origin(Origin::Workspace {
-        ws: "ws1".into(),
-        file: "two.pbip".into(),
-    });
+    for h in [&mut desktop, &mut browser] {
+        h.state_mut().open_origin(Origin::Workspace {
+            ws: "ws1".into(),
+            file: "two.pbip".into(),
+        });
+    }
     for note in [
         None,
         Some("too many open files: at most 8 per user on this server"),
@@ -798,7 +793,7 @@ fn the_new_screens_draw_the_same_frames_in_both_shells() {
         for h in [&mut desktop, &mut browser] {
             h.state_mut().backstage = None;
             h.state_mut().tab = Tab::Report;
-            h.state_mut().ribbon_tab = crate::registry::Tab::Report;
+            h.state_mut().ribbon_tab = crate::registry::Tab::Home;
             h.state_mut().strip_note = note.map(str::to_string);
             for _ in 0..200 {
                 h.step();
@@ -1078,7 +1073,7 @@ fn the_side_menu_is_wide_enough_for_its_longest_label() {
     let h = engine_app(1, (1280.0, 800.0));
     let ctx = h.ctx.clone();
     for l in [crate::i18n::Lang::En, crate::i18n::Lang::Fr] {
-        let all = crate::backstage::entries(true);
+        let all = crate::backstage::entries(true, true);
         let w = crate::backstage::nav_width(&ctx, &all, l);
         for nav in &all {
             let text = ctx.fonts_mut(|f| {
@@ -1127,6 +1122,25 @@ fn a_page_tab_sets_and_clears_the_landing_page() {
     let snap = h.state().loaded.clone().unwrap().snap;
     assert_eq!(snap["report"]["landing_page"], Value::Null);
     h.get_by_label("P2");
+}
+
+/// A file just opened is checked after its first page: until then the Info page says so, not that
+/// no problem was found, and the window is not idle.
+#[test]
+fn the_info_page_says_a_file_is_still_being_checked() {
+    let mut h = engine_app(1, (1280.0, 900.0));
+    h.state_mut().backstage = Some(crate::backstage::Backstage::new(Page::Info));
+    steps(&mut h, 4);
+    assert!(h.query_by_label_contains("No problem found").is_some());
+    let mut loaded = h.state().loaded.clone().unwrap();
+    let mut snap = (*loaded.snap).clone();
+    snap["validation"] = json!({"model": null, "report": null, "pending": true});
+    loaded.snap = std::sync::Arc::new(snap);
+    h.state_mut().loaded = Some(loaded);
+    steps(&mut h, 2);
+    assert!(h.query_by_label_contains("No problem found").is_none());
+    h.get_by_label("Checking…");
+    assert!(!crate::control::idle(h.state()));
 }
 
 /// About's Copy diagnostics on the Info page runs `about.diagnostics` and puts its text, with the

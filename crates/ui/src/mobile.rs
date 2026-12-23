@@ -86,10 +86,6 @@ pub const COMMANDS: &[&str] = &[
     "visual.mobile_remove_all",
 ];
 
-/// The View tab's group this view draws itself ([`view_group`]): the registry's buttons placed
-/// there are drawn by it, not by the ribbon's generic groups.
-pub const GROUP: &str = "Mobile layout";
-
 /// The view's state, kept by the window.
 #[derive(Default)]
 pub struct MobileUi {
@@ -272,75 +268,32 @@ pub fn bezel(ui: &Ui, rect: Rect) {
 
 // ----- the View ribbon -----
 
-/// The View tab's Mobile layout button and the Phone layout when narrow preference.
+/// The View tab's Mobile layout button and, in the mobile layout, the Phone layout when narrow
+/// preference.
 pub fn view_group(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
-    widgets::group(ui, |ui| {
-        let on = app.mobile.on;
-        let r = widgets::toggle_button(ui, Icon::Mobile, l.t("Mobile layout", "Disposition mobile"), true, on, true)
-            .on_hover_text(l.t(
-                "Lay out the page for phones: drag visuals from the Page visuals pane onto the phone canvas",
-                "Disposer la page pour les téléphones : glissez les visuels du volet Visuels de la page sur le canevas du téléphone",
-            ));
-        if r.clicked() {
-            toggle(app);
-        }
-        widgets::rows(ui, |ui| {
-            let narrow = app.prefs.mobile_narrow;
-            let r = widgets::toggle_button(
-                ui,
-                Icon::Mobile,
-                l.t("Phone layout when narrow", "Disposition mobile si étroit"),
-                true,
-                narrow,
-                false,
-            )
-            .on_hover_text(l.t(
-                "A page with a mobile layout is read on its phone canvas when the window is narrow",
-                "Une page dotée d'une disposition mobile se lit sur son canevas de téléphone quand la fenêtre est étroite",
-            ));
-            if r.clicked() {
-                app.prefs.mobile_narrow = !narrow;
-                app.save_prefs();
-            }
-            // Auto-create and Remove all (the registry's View › Mobile layout buttons) act on the
-            // phone canvas shown
-            for (id, tip) in [
-                (
-                    "visual.mobile_auto",
-                    l.t(
-                        "Lay out every shown visual of the page on the phone canvas (BIcraft's own rule)",
-                        "Disposer tous les visuels affichés de la page sur le canevas du téléphone (règle propre à BIcraft)",
-                    ),
-                ),
-                (
-                    "visual.mobile_remove_all",
-                    l.t(
-                        "Take every visual off the phone canvas (they stay on the page)",
-                        "Retirer tous les visuels du canevas du téléphone (ils restent sur la page)",
-                    ),
-                ),
-            ] {
-                let Some(c) = crate::registry::find(id) else { continue };
-                let (icon, label) = (c.icon(), c.text(l));
-                let state = if editing(app) {
-                    ribbon::state(app, id)
-                } else {
-                    Err(l
-                        .t("turn on View › Mobile layout first", "activez d'abord Affichage › Disposition mobile")
-                        .to_string())
-                };
-                let r = widgets::small_button(ui, icon, label, state.is_ok(), false);
-                let r = match &state {
-                    Ok(()) => r.on_hover_text(tip),
-                    Err(why) => r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why)),
-                };
-                if r.clicked() {
-                    run_page(app, id);
-                }
-            }
-        });
-    });
+    let on = app.mobile.on;
+    let label = l.t("Mobile layout", "Disposition mobile");
+    let r = widgets::toggle_button(ui, Icon::Mobile, label, true, on, true).on_hover_text(l.t(
+        "Lay out the page for phones: drag visuals from the Page visuals pane onto the phone canvas",
+        "Disposer la page pour les téléphones : glissez les visuels du volet Visuels de la page sur le canevas du téléphone",
+    ));
+    if r.clicked() {
+        toggle(app);
+    }
+    if !on {
+        return;
+    }
+    let narrow = app.prefs.mobile_narrow;
+    let label = l.t("Phone layout when narrow", "Disposition mobile si étroit");
+    let r = widgets::toggle_button(ui, Icon::Eye, label, true, narrow, true).on_hover_text(l.t(
+        "A page with a mobile layout is read on its phone canvas when the window is narrow",
+        "Une page dotée d'une disposition mobile se lit sur son canevas de téléphone quand la fenêtre est étroite",
+    ));
+    if r.clicked() {
+        app.prefs.mobile_narrow = !narrow;
+        app.save_prefs();
+    }
 }
 
 /// Runs `id` (`visual.mobile_auto` or `visual.mobile_remove_all`) on the page shown, one undo

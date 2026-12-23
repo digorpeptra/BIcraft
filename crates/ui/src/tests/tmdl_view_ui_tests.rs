@@ -173,7 +173,7 @@ fn apply_replaces_a_measure_in_one_step_and_says_done() {
     // one undo takes it all back
     h.state_mut().ribbon_tab = crate::registry::Tab::Home;
     steps(&mut h, 3);
-    click(&mut h, "Undo");
+    click(&mut h, "Undo (Ctrl+Z)");
     steps(&mut h, 4);
     assert_eq!(measure(&h, "Total").as_deref(), Some("SUM(Sales[Amount])"));
     assert_eq!(measure(&h, "Half"), None);
@@ -550,8 +550,6 @@ fn preview_shows_the_changes_before_apply() {
 #[test]
 fn script_tabs_are_handed_to_the_session() {
     let mut h = view("en-US", session);
-    // the Model ribbon's TMDL group shows while the view is
-    h.get_by_label("Preview TMDL script");
     set_text(&mut h, "createOrReplace\n");
     assert!(
         wait_for(&mut h, 300, |a| a.loaded.as_ref().is_some_and(

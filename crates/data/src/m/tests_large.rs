@@ -63,6 +63,35 @@ fn parquet_file(dir: &TempDir) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// Numbers and dates that repeat, written as dictionaries: a whole number, a double, a decimal and two
+/// dates, one of them in the year 50, before the first the engine holds.
+fn repeated_parquet_file(dir: &TempDir) -> String {
+    let dictionary = |c: PqColumn| c.encoding(PqEncoding::Dictionary);
+    let day = |c: PqColumn| dictionary(c).logical(Logical::Date);
+    let some = |i: usize, every: usize| !i.is_multiple_of(every);
+    let shops = (0..ROWS as i64).map(|i| Some(i * 7 % 20)).collect();
+    let rates = (0..ROWS).map(|i| some(i, 9).then_some((i % 13) as f64 / 8.0));
+    let prices = (0..ROWS).map(|i| some(i, 7).then_some((i % 17) as i64 * 125));
+    let days = (0..ROWS).map(|i| some(i, 11).then_some((i % 30) as i32));
+    let old = (0..ROWS).map(|i| Some(if i % 2 == 0 { 0 } else { -701_280 }));
+    let bytes = PqFile::new()
+        .group_rows(1000)
+        .column(dictionary(PqColumn::int64("Shop", shops)).required())
+        .column(dictionary(PqColumn::double("Rate", rates.collect())))
+        .column(
+            dictionary(PqColumn::int64("Price", prices.collect())).logical(Logical::Decimal {
+                scale: 2,
+                precision: 12,
+            }),
+        )
+        .column(day(PqColumn::int32("Day", days.collect())))
+        .column(day(PqColumn::int32("Old", old.collect())))
+        .to_bytes();
+    let path = dir.join("repeated.parquet");
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().replace('\\', "/")
+}
+
 /// File access under `dir`, with a byte cap far under the files' sizes.
 fn small_caps(dir: &TempDir) -> SourceOptions {
     SourceOptions {
@@ -448,15 +477,23 @@ fn a_failing_row_group_stops_a_parallel_parquet_load() {
 
 /// The packed chunks (`load_m_chunks`, G136) hold the rows the cell chunks hold, chunk by
 /// chunk: a dictionary text as its distinct values and codes, whole numbers, doubles, currency
-/// and dates as numbers, blanks at their rows, the M date types kept; a column a type step
-/// converts stays cells. End to end they are the evaluator's table (`Table.Buffer`).
+/// and dates as numbers, or as distinct values and codes too where the file has a small dictionary of
+/// them, blanks at their rows, the M date types kept; a column a type step converts stays cells. End to
+/// end they are the evaluator's table (`Table.Buffer`).
 #[test]
 fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
     let dir = TempDir::new("large-parquet-packed");
     let opts = small_caps(&dir);
     let plain = parquet_file(&dir);
     let big = big_parquet_file(&dir);
+    let repeated = repeated_parquet_file(&dir);
     let cases = [
+        format!("let Source = Parquet.Document(File.Contents(\"{repeated}\")) in Source"),
+        format!(
+            "let Source = Parquet.Document(File.Contents(\"{repeated}\")), Typed = \
+             Table.TransformColumnTypes(Source, {{{{\"Shop\", type text}}, {{\"Rate\", Currency.Type}}, \
+             {{\"Price\", Currency.Type}}}}) in Typed"
+        ),
         format!("let Source = Parquet.Document(File.Contents(\"{plain}\")) in Source"),
         format!(
             "let Source = Parquet.Document(File.Contents(\"{plain}\")), Typed = \
@@ -468,6 +505,7 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
         ),
     ];
     let mut kinds = std::collections::BTreeSet::new();
+    let mut coded = std::collections::BTreeSet::new();
     for q in &cases {
         let mut cells: Vec<TableData> = Vec::new();
         let mut sink = |t: TableData| -> Result<(), Error> {
@@ -493,6 +531,9 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
         for (p, c) in packed.into_iter().zip(&cells) {
             for (i, col) in p.columns().iter().enumerate() {
                 assert_eq!(p.date_kind(i), c.date_kind(i), "{}", col.name);
+                if matches!(col.values, crate::Values::Coded(_)) {
+                    coded.insert(col.name.clone());
+                }
                 kinds.insert(match &col.values {
                     crate::Values::Cells(_) => "cells",
                     crate::Values::Coded(_) => "coded",
@@ -521,5 +562,9 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
     assert_eq!(
         kinds.into_iter().collect::<Vec<_>>(),
         ["cells", "coded", "datetime", "decimal", "int", "real"]
+    );
+    assert_eq!(
+        coded.into_iter().collect::<Vec<_>>(),
+        ["Day", "Name", "Price", "Rate", "Shop"]
     );
 }

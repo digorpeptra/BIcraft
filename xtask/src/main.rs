@@ -28,6 +28,7 @@ mod heavy;
 mod lang;
 mod layers;
 mod load;
+mod open_bench;
 mod oracles;
 mod parity;
 mod pkg_oracle;
@@ -128,6 +129,10 @@ commands:
   csv-bench --csv FILE [--reader m|csv] [--runs N]
                   time and peak memory of the CSV ingestion over the engine bench's Ventes.csv
                   (re-runs xtask in release with --features bench; docs/benchmarks.md)
+  open-bench all|report --work DIR [--rows 1000000,10000000] [--runs 5]
+                  BIcraft against DuckDB, Polars, DataFusion, pandas and PBIXRay on the engine
+                  bench's data: loads, queries, a table read from a .pbix, peak memory (Linux;
+                  oracles/open-bench/RESULTS.md)
   concurrency-bench --bin BICRAFT --data FILE.pbix [--base-bin B] [--parallel N] [--rounds R]
                   N identical queries at once on one workspace of `bicraft-cli serve`, reads
                   serialized against side by side, answers compared (docs/benchmarks.md)
@@ -217,6 +222,7 @@ fn main() -> ExitCode {
         Some("docs") => docs_check::cmd(),
         Some("dax-corpus") => oracles::cmd_dax_corpus(args.get(1..).unwrap_or(&[])),
         Some("metadata-edit") => oracles::cmd_metadata_edit(args.get(1..).unwrap_or(&[])),
+        Some("open-bench") => open_bench::cmd(args.get(1..).unwrap_or(&[])),
         Some("oracle-gen") if args.get(1).is_some_and(|a| a == "uilang") => {
             uilang::cmd(args.get(2..).unwrap_or(&[]))
         }

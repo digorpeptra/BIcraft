@@ -2,7 +2,8 @@
 //! `cargo xtask webui check`, the wasm32 check that `cargo xtask ci` runs.
 //!
 //! The bundle is the wasm-bindgen output of `bicraft-web` for wasm32-unknown-unknown:
-//! `bicraft_web.js` (the module glue) and `bicraft_web_bg.wasm`. Building bicraft with
+//! `bicraft_web.js` (the module glue) and `bicraft_web_bg.wasm`, and under `parts/` what the app
+//! asks its server for when it is used, as the build scripts of [`PARTS`] wrote it. Building bicraft with
 //! `BICRAFT_WEBUI_DIR` set to the output folder embeds it (`crates/view/build.rs`).
 //!
 //! Tools, Rust only: the `wasm32-unknown-unknown` target (`rustup target add`) and the
@@ -19,6 +20,15 @@ use crate::{cargo, root, run};
 
 /// Size budget of the bundle, gzip-compressed (what a browser downloads once, then revalidates).
 pub const BUDGET_GZIP_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The parts the app leaves out of its first download: the crate whose build script writes them,
+/// the start of their file names and, for a single file, the name it is asked for by
+/// (`bicraft_parts`).
+const PARTS: [(&str, &str, Option<&str>); 3] = [
+    ("bicraft-lucide", "lucide.bin", Some("icons.bin")),
+    ("bicraft-templates", "index.bin", Some("templates.bin")),
+    ("bicraft-ui", "lang-", None),
+];
 
 const TARGET: &str = "wasm32-unknown-unknown";
 const PROFILE: &str = "webui";
@@ -146,7 +156,7 @@ fn build(args: &[String]) -> Result<(), String> {
     }
     let out = bundle(out, opt)?;
     println!(
-        "\nTo embed it, build bicraft with\n  BICRAFT_WEBUI_DIR={}\n(then `bicraft-cli view FILE --ui egui`, or /w/<id>/view/app/ on `bicraft-cli serve`)",
+        "\nTo embed it, build bicraft with\n  BICRAFT_WEBUI_DIR={}\n(then `bicraft-cli view FILE`, or /w/<id>/view/app/ on `bicraft-cli serve`)",
         out.display()
     );
     Ok(())
@@ -174,11 +184,18 @@ pub fn bundle(out: Option<PathBuf>, opt: bool) -> Result<PathBuf, String> {
         TARGET,
         "--profile",
         PROFILE,
+        "--message-format=json-render-diagnostics",
     ]);
-    run(
-        c,
-        &format!("cargo build -p bicraft-web --target {TARGET} --profile {PROFILE}"),
-    )?;
+    let what = format!("cargo build -p bicraft-web --target {TARGET} --profile {PROFILE}");
+    eprintln!("$ {what}");
+    let built = c
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| format!("{what}: {e}"))?;
+    if !built.status.success() {
+        return Err(format!("{what} failed: {}", built.status));
+    }
+    let messages = String::from_utf8_lossy(&built.stdout).into_owned();
     let wasm = target_dir().join(TARGET).join(PROFILE).join("bicraft-web.wasm");
     if !wasm.is_file() {
         return Err(format!("{}: not built", wasm.display()));
@@ -198,6 +215,7 @@ pub fn bundle(out: Option<PathBuf>, opt: bool) -> Result<PathBuf, String> {
     .arg(&out)
     .arg(&wasm);
     run(c, "wasm-bindgen --target web")?;
+    write_parts(&messages, &out.join("parts"))?;
     let bg = out.join("bicraft_web_bg.wasm");
     if opt {
         let mut c = Command::new("wasm-opt");
@@ -215,6 +233,50 @@ pub fn bundle(out: Option<PathBuf>, opt: bool) -> Result<PathBuf, String> {
     }
     report(&out)?;
     Ok(out)
+}
+
+/// Where the build script of crate `name` wrote, among cargo's JSON messages.
+fn out_dir(messages: &str, name: &str) -> Option<PathBuf> {
+    messages
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|m| m["reason"] == "build-script-executed")
+        // `path+file:///…/crates/lucide#bicraft-lucide@0.12.0`
+        .find(|m| {
+            m["package_id"].as_str().is_some_and(|id| {
+                let id = id.rsplit('#').next().unwrap_or_default();
+                id.split('@').next() == Some(name)
+            })
+        })
+        .and_then(|m| m["out_dir"].as_str().map(PathBuf::from))
+}
+
+/// Writes the files of [`PARTS`] into `to`.
+fn write_parts(messages: &str, to: &Path) -> Result<(), String> {
+    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    std::fs::create_dir_all(to).map_err(|e| err(to, e))?;
+    for (krate, start, name) in PARTS {
+        let from = out_dir(messages, krate).ok_or_else(|| format!("{krate}: no build script output"))?;
+        let mut found = false;
+        for e in std::fs::read_dir(&from).map_err(|e| err(&from, e))? {
+            let path = e.map_err(|e| err(&from, e))?.path();
+            let file = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            // a language without a phrase yet is not offered
+            if !file.starts_with(start) || path.metadata().is_ok_and(|m| m.len() == 0) {
+                continue;
+            }
+            std::fs::copy(&path, to.join(name.unwrap_or(&file))).map_err(|e| err(&path, e))?;
+            found = true;
+        }
+        if !found {
+            return Err(format!("{}: no {start}*", from.display()));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the binary `bin` embeds the browser app (`bicraft-cli build-info`).
@@ -250,6 +312,22 @@ fn report(out: &Path) -> Result<(), String> {
         mb(BUDGET_GZIP_BYTES),
         if gz > BUDGET_GZIP_BYTES { ": OVER" } else { "" }
     );
+    println!("  loaded when used:");
+    let parts = out.join("parts");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&parts)
+        .map_err(|e| format!("{}: {e}", parts.display()))?
+        .filter_map(|e| Some(e.ok()?.path()))
+        .collect();
+    files.sort();
+    for f in files {
+        let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        println!(
+            "  {:<22} {:>10}   gzip {:>10}",
+            f.file_name().unwrap_or_default().to_string_lossy(),
+            mb(bytes.len() as u64),
+            mb(gzip_len(&bytes))
+        );
+    }
     Ok(())
 }
 

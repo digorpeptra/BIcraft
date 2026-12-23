@@ -108,3 +108,29 @@ fn a_template_asks_before_replacing_unsaved_changes() {
     let pages: Vec<String> = h.state().page_names().into_iter().map(|p| p.1).collect();
     assert_eq!(pages, retail.pages);
 }
+
+/// The start screen reads the pictures of the cards in view only: the others wait to be scrolled
+/// to, though each already has its place and its name.
+#[test]
+fn a_cards_picture_is_read_once_in_view() {
+    let app = App::new("en-US", engine_shell(Caps::DESKTOP, || report_session(1)));
+    let mut h = harness(app, (1280.0, 700.0));
+    steps(&mut h, 3);
+    let pictures = |h: &Harness<'_, App>| {
+        let textures = h.ctx.tex_manager();
+        let textures = textures.read();
+        let cards = textures.allocated();
+        cards
+            .filter(|(_, t)| t.name.starts_with("bicraft-template-"))
+            .count()
+    };
+    let all = english();
+    assert!(all.iter().all(|t| shows(&h, t)));
+    let first = pictures(&h);
+    assert!(first < all.len(), "{first}");
+    let last = all.last().unwrap();
+    h.get_by_label_contains(&format!("{}. ", last.name))
+        .scroll_to_me();
+    steps(&mut h, 20);
+    assert!(pictures(&h) > first);
+}

@@ -35,38 +35,51 @@ bicraft Sales.pbix --renderer gl             # draw the window with OpenGL (also
 The window follows DeckCraft's design system with BIcraft's amber accent ([design.md](design.md)):
 a title row, a tab row over a ribbon card, the view rail at the left edge, the page on its canvas with the
 page tabs, a status bar.
-Light by default; dark from the title row's moon (or Home > Dark), kept in the settings.
+Light by default; dark from the title row's moon, high contrast from the arrow beside it, kept in the settings.
 
-- **Title row**: the BIcraft mark and Reload (re-reads the file; F5 too when the file is neither a
-  PBIP project nor a PBIX, else F5 is the model's Refresh); in the middle the file and its pills: the
-  format (`PBIX`, `PBIP`…), `rev N`, and `model` / `report` with an amber dot when they have
-  unsaved edits; at the right the search button (the command palette) and the light/dark toggle.
+- **Title row** (`crates/ui/src/title_row.rs`): the BIcraft mark, then Save (with an amber dot, and
+  "unsaved changes" in its name, while there are any), Undo (its arrow has History) and Redo; in
+  the middle the file and its pills: the format (`PBIX`, `PBIP`…), and "Unsaved changes" with
+  an amber dot (its tooltip names the model, the report and Power Query) or "Saved"; at the right the light/dark toggle (its
+  arrow has Light, Dark and High contrast), Settings, which opens the options, and the search button
+  (the command palette). The reading views have neither Save, Undo, Redo nor Settings. "Reload the
+  file", which re-reads it, is in File › Info and on F5 when the file is neither a PBIP project nor
+  a PBIX (else F5 is the model's Refresh).
 - **View rail** (`crates/ui/src/view_rail.rs`, 2026-12-02): a narrow `chrome` strip at the
   window's left edge, under the ribbon and beside the formula bar, the canvas and the page tabs,
-  with one icon button per view, top to bottom: Report, Data, Model, DAX query, TMDL and
-  Validation. The view shown has a `selected` fill and an accent bar on its left edge, so it does
+  with one icon button per view, top to bottom: Report, Data, Model, DAX query and TMDL (the
+  Validation view became the [Problems pane](#problems-pane-g209-2026-12-21), 2026-12-23). The view shown has a `selected` fill and an accent bar on its left edge, so it does
   not rest on colour alone; each button has its tooltip and an accessible name (`Model view`,
   `Vue modèle`) with its selected state. Ctrl+F6 reaches the rail after the ribbon; Tab
   moves along it and Enter or Space shows the view. The rail is the way to switch views:
   the status bar no longer has view buttons, and the ribbon's **Modeling** tab (the former Model
   tab, its commands unchanged) no longer switches to the Model view, so its commands (Manage
-  relationships, New parameter, View as…) are there in every view. The Report, Insert and Design
+  relationships, New parameter, View as…) are there in every view. The Insert and Design
   tabs still show the Report view, as their groups act on it; the Data view has no ribbon tab of
   its own (G127): the rail shows it, with Home and its contextual Table tab. The control
   channel's `ui.set {"view": …}` switches views by name as before.
 - **The ribbon is the command registry** (ROADMAP M11, [commands-ui.md](commands-ui.md)): the tab
-  row has File, Home, Insert, Report, Modeling, Design, Analyze, View and Optimize, then the
+  row has File, Home, Insert, Modeling, Design, Analyze, View and Optimize, then the
   contextual **Visual** (a visual selected on the canvas), **Table** (a table or column selected in
   the Model view, a table shown in the Data view) and **Measure** (a measure selected) tabs. Every
-  engine command the registry places on a tab is a
-  button of its group there, with its label in English or French, its code-drawn icon and a
-  tooltip (what it does, its shortcut, its id); a command the session cannot run now is greyed and
+  engine command the registry places on a tab is a button of its group there or an item of one of
+  the group's menus (`crates/ui/src/ribbon_layout.rs` says which, and in what order), with its
+  label in the app's language, its code-drawn icon and a
+  tooltip (one sentence saying what it does, then its shortcut; its id too with Options ›
+  Diagnostics › "Show command ids and revision numbers", which also adds `rev N` to the title row
+  and shows ids in the status bar); each group has its name under it. A command whose
+  work a pane or a dialog does opens that pane or dialog, not a form. A tab wider than the window
+  keeps its last groups behind an arrow; a command the session cannot run now is greyed and
   its tooltip says why (the snapshot's `commands.disabled`, the reasons `Session::command_enabled`
   gives, plus the reader role on a server). A click runs the command on the document's source;
   one that needs values opens its parameters form with what the selection gives (the page shown,
   the visual, the table, column or measure); a read command shows its answer in a window: a
   grid for lists of records (a click on a header sorts, Copy as TSV), a key/value tree for
-  objects, a JSON toggle with Copy JSON, Close. The registry's shortcuts work outside text fields, dialogs, the palette and forms:
+  objects, a JSON toggle with Copy JSON, Close. Model properties
+  and Interaction settings open Options at their page, Theme colors and Text classes open Customize
+  theme at theirs, Change sources its form; New visual adds a stacked column chart where the page is
+  free and selects it; Remove unused lists the unused objects with a box each before it removes
+  any. No key acts on what is behind an open dialog. The registry's shortcuts work outside text fields, dialogs, the palette and forms:
   Ctrl+M New page, Ctrl+Z / Ctrl+Y Undo / Redo, Ctrl+N New model, Ctrl+Shift+S Save as, Delete
   the selected visual (not while a control has the focus), F5 Refresh on a PBIP project or a PBIX (else
   Reload); a table's right-click "Refresh data" (Data pane, model diagram) refreshes that table
@@ -76,9 +89,9 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   Export results on its Home tab, Column profile and Query dependencies on View, Diagnose step and
   View native query on its **Tools** tab (and a step's menu), Format next to the formula and in the
   Advanced editor, New query, rename, groups, Move to group and Enable load in the queries list
-  and its menu. Transform data, Data source settings, Change sources and Refresh stay on Home ›
-  Queries; the arrow next to Transform data opens its menu (Transform data, Data source settings,
-  **Edit parameters**: a dialog of the model's parameters, each box labelled with its name, a list
+  and its menu. Transform data and Refresh are on Home ›
+  Queries, each with a menu: Refresh's has Refresh schema, Transform data's has Data source
+  settings, Change sources and **Edit parameters** (a dialog of the model's parameters, each box labelled with its name, a list
   of allowed values or true/false as a drop-down; OK runs `parameter.set` with the values changed,
   one undo step, and a refusal stays in the dialog). The **Design** tab holds the themes and the page format (size, background, wallpaper).
   New, Edit and Delete partition are on a table's menu (Data pane, model diagram; BIcraft's own,
@@ -95,17 +108,31 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   columns, measures, hierarchies, partitions, calculation groups and items, queries, roles,
   cultures, report measures, relationships, pages, visuals, environment profiles), dropdowns,
   checkboxes showing the command's default, checked numbers, DAX and M editors, colour buttons, the Open, Save and folder
-  dialogs for paths; `*` marks what is required, Run checks first, and the command's answer or
+  dialogs for paths; `*` marks what is required, the form's button (named by its verb: Add, Create, Delete, Apply…)
+  checks first, and the command's answer or
   error shows in the form. The ribbon's and menus' buttons open the same form when values are
   missing ([webui.md](webui.md), "Command palette and parameters forms").
-- **Home**: Open (Ctrl+O; `.pbix .pbit .pbip .bim`, native dialog), Connect to server, Reload,
-  Recent files, Recent servers, Quit; Light, Dark and High contrast (the app's theme; the report
-  pages follow into and out of high contrast); then Open in Desktop, Get data, New measure,
-  Refresh, Undo, Redo and History. A file dropped on the window opens it.
-- **Data** (stored data, queries, partitions, sources, environments), **Analyze** (Show
-  validation, then storage, DAX, Validate, usage, performance and tests, with the validation
-  counts) and **View** (visual text language, translations, as-of date, themes) hold the rest of
-  the registry's ribbon commands.
+- **Home**: Clipboard (Paste, Cut, Copy, Format painter), Data (Get data with Import table in its
+  menu, Enter data), Queries (Transform data, Refresh), Insert (New visual, Text box), Calculations
+  (New measure, Quick measure) and Share (Open in Desktop). Opening, recent files, servers and Quit
+  are in File; Ctrl+O opens a file (`.pbix .pbit .pbip .bim`, native dialog), and so does dropping
+  it on the window.
+- **Insert**: Pages (New page, or New report on a model without one), Visuals (New visual; More
+  visuals: import, manage, remove a custom visual), Elements, Sparklines and Visual projects
+  (create, compile and package a visual).
+- **Modeling**: Relationships (Manage relationships, whose dialog adds and edits them), Calculations
+  (New measure, whose menu has Measures from a template and Find and replace in DAX; Quick measure,
+  New column, New table with the refresh info table in its menu, New calculation group), Calendars
+  (Mark as date table, New date table), Parameters, Security (Manage roles, View as), Report
+  measures (only on a report without its own model), then Translations and Value styles as menus.
+- **Analyze**: Validate (Check, which opens the Problems pane; Best practices, Repair report), usage,
+  storage, tests and BIcraft deployment.
+- **View**: page view, mobile layout, Page options, **Show panes** (Filters, Bookmarks, Selection,
+  Performance analyzer and Sync slicers, pressed while the pane is open), high contrast for the
+  pages, the reading views, and the Language and Preview menus.
+- **Visual**: Type (the Visualizations pane), Format and Analytics (their panes), Show (as a table,
+  the records), the drill actions the visual has, Data groups. **Measure**: the measure's name,
+  home table, format and decimals as controls.
 - **Optimize** (G60, `crates/ui/src/optimize_ui.rs`): Pause visuals (a toggle) and Refresh all
   visuals, Optimization presets (Query reduction, Interactivity, Customize… opening File ›
   Options and settings › Query reduction), Apply all slicers (`report.add_apply_all_slicers`:
@@ -164,7 +191,7 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   unsaved edits, × (or a middle click) to close, `+` for the File view, Ctrl+Tab and
   Ctrl+Shift+Tab to switch; opening a file already open switches to its tab. Background files keep
   their source (watching the file) and their view state.
-- **Report** (tab and ribbon): Previous and Next page. The page is scaled by its View › **Page
+- **Report view**: Previous and Next page are in the status bar, beside `Page 2 of 7`. The page is scaled by its View › **Page
   view** (`page.set_display_option`, saved with the page): Fit to page (the whole page in the
   window), Fit to width (the page as wide as the window, scrolling down) or Actual size (100 %:
   one report pixel per point, scrolled both ways; the sharpest text when a large page is shown on
@@ -359,7 +386,7 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   with the expression and, when the name part changed, the new name (one undo step; the report
   follows the rename), `column.set` for a calculated column, `partition.set` for a calculated table
   (its new expression re-derives the columns, and a new name goes in the same command: one undo
-  step); **New measure** (Home, the Data pane's menu)
+  step); **New measure** (Home, Modeling, the Data pane's menu)
   opens the bar with `Measure = ` in the selected or first table and commits with `measure.add`.
   Ctrl+Z after a commit is the engine's undo: the bar shows the previous expression again. While
   you type, **autocomplete** lists DAX functions (the engine's list, `dax.functions`), keywords
@@ -452,8 +479,8 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   to reorder (`page.move`). Keyboard: Tab to a tab, Enter or Space shows it, F2 renames, Delete
   deletes, Alt+Shift+← / → moves.
 - **Model** (the view rail's Model button): the viewer's model diagram, painted with egui (see "The
-  model diagram" below); the Modeling tab of the ribbon has, in this view, Fit to window, Zoom in,
-  Zoom out and Actual size, then the model's commands.
+  model diagram" below); the status bar has, in this view, Fit to window, Zoom in,
+  Zoom out and Actual size.
 - **Data view** (the view rail's Data button; Desktop's table view,
   `crates/ui/src/data_view.rs`): a table's rows in a virtualized grid, the same in both shells.
   The **Data** pane at the right lists the tables (a click shows its rows, its columns under it
@@ -492,21 +519,20 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   rows read (view state, no request); when the answer was cut, they read the source's first
   rows in that order instead (`sort`, the whole query or all the records sorted), as the menu
   says.
-- **Validation** (Analyze > Show validation, the view rail's Validation button, Info's Check the file):
-  a card for the model (`✓ valid`, or `✕ N invalid objects` with their
-  diagnostics) and one for the report (errors and warnings, `⚠` / `✖` per issue), from the
-  snapshot's `validation` (the same data the viewer's panel shows).
+- **Validation** is in the [Problems pane](#problems-pane-g209-2026-12-21): Info's Check the file, `ui.set {"view": "validation"}` and a window left on the old
+  view open it.
 - Clicking the active tab (or double-clicking a tab) collapses the ribbon; the state and the tab
   shown are kept in the settings.
-- **Status bar**: the page (`Page 2 of 7`), the progress, the last command (`✓ id` / `✕ id`, as
-  the viewer's), the connection (`live`, `connecting`, `offline`), on a server your role (reader or
-  editor); in the Data view, the table and its row count.
-- The OS title bar reads what the viewer's tab reads: `<file> · rev N`, with `● ` in front when
+- **Status bar**: the page (`Page 2 of 7`) with Previous and Next page, the progress, the last action in words for 6 s
+  (`✓ Page added`, `✕ Failed: New measure`; with the developer option `✓ id` / `✕ id`, kept), on
+  a server the connection (`live`, `connecting`, `offline`: the source's own
+  failures, not a refused command; a local file shows none) and your role (reader or editor); in the Data view, the table and its row count.
+- The OS title bar reads `<file>` (`<file> · rev N` with the developer option), with `● ` in front when
   the model or the report has unsaved edits (`<workspace> · <host>` for a server until its first
   snapshot). Errors (a file that cannot be read, a report that cannot be read, a server that
   refuses: `✕ reason` for a refused click) show in a red bar above the page; the window keeps
-  working. A model-only file (`.bim`) is no error: the Report tab says "No report in this file"
-  and the Model and Validation tabs show the model.
+  working. A model-only file (`.bim`) is no error: the Report view says "No report in this file"
+  and the Model view shows the model.
 - **Fonts**: the app's text is Selawik (regular, semibold, bold, light: the OFL faces
   `bicraft-render` bundles, metric-compatible with Segoe UI), headings and card headers in
   semibold, DAX and badges in Hack; the symbols (`✓`, `✕`, `⚠`, `●`, `▶`…) from a bundled subset
@@ -553,8 +579,8 @@ cache).
 
 **Portable mode.** A file named `portable` (any content, empty is fine) in the folder of the
 running program turns it on: the three folders go under `data` in that folder, on every system.
-The Windows release has a `-portable.zip` archive with that file. The start screen (File > Home)
-says "Portable mode: settings, state and cache are kept in …", and `bicraft-cli folders` prints
+The Windows release has a `-portable.zip` archive with that file. Options › Global ›
+Save and recover says where the folder is while a file is open, and `bicraft-cli folders` prints
 the folders in use as JSON (`portable`, `placement`, `data_root`, `note`, `config`, `state`,
 `cache`, `recovery`). When `data` cannot be created or written (a read-only medium), the
 programs use the folders of the table above, write one line on stderr and show "Portable mode
@@ -567,6 +593,13 @@ the user's own `sign-ins` folder elsewhere, also in portable mode, because a rem
 not keep owner-only permissions and tokens should not travel. `--register` (Start menu entry
 and Open with) still writes to the user's profile and registry; a portable copy simply does not
 use it. Temporary files go to the system's temporary folder.
+
+### Empty states
+
+A model with no tables says "The model has no tables yet" with **Get data** and **Enter data** on the
+report page, in the Data view and in the Model view (the Data pane says the same sentence). A page
+with nothing on it, in a model with tables, says to pick a visual or drag a field onto it, when the
+session can add visuals and outside the reading views (`crates/ui/src/empty_state.rs`).
 
 ## Keyboard navigation and screen readers (2026-11-20)
 
@@ -592,7 +625,7 @@ of the buttons a key tip presses, as their click does.
   the UI's language, in the registry's order, initials first, then the text's other letters, then
   A–Z and 0–9; one character per button while a tab has 36 or fewer, else two for all, so no code
   collides with or starts another within a level, and a code changes only when the registry or
-  the language does. The view's own buttons (zoom, Show validation) have no command and no
+  the language does. The view's own buttons (zoom) have no command and no
   letter. While the tips show, the keys they take reach nothing else.
 - **Shift+?** (`crates/ui/src/shortcuts_list.rs`, a `?` typed outside a text field) opens
   Keyboard shortcuts: every shortcut the registry declares (the browser's chord in a browser),
@@ -810,7 +843,7 @@ engine command, so Undo takes it back and the page re-renders; a reader's button
   tooltip (`visual.set_action`). For a button, **Button style** edits a state (default, on hover,
   on press, disabled): text, font colour, fill, fill transparency (`visual.format {objects,
   state}`).
-- **Page format** (Report › Pages; the page shown): canvas background and wallpaper (colour,
+- **Page format** (Design › Customize page; the page shown): canvas background and wallpaper (colour,
   transparency, image with its fit), canvas size (16:9, 4:3, Letter, Tooltip, Custom with width
   and height) and vertical alignment (top, middle); Apply sends one `page.format` with what
   changed. A page set to Top is drawn at the top of the Report view in Fit page.
@@ -1258,6 +1291,11 @@ Close & Apply (`query.apply`, one undo step); closing with changes asks first, a
 Advanced editor's Cancel when its text was changed (Discard / Keep editing; BIcraft's own
 design, as is the drag and drop below).
 
+- **Layout.** The tab row and the ribbon's card are the main window's: one height whatever the
+  tab, an arrow at each edge while the ribbon is wider than the window. The formula bar shows two
+  lines, six once its chevron expands it, then scrolls. The forms, questions and messages under it
+  scroll too, so a text of any length leaves the panes in the window. The preview follows the
+  Data view's grid: lines between cells, numbers on the right.
 - **Expand column** reads the column's nested columns from the data (`query.expand_columns`)
   and lists them with check boxes, all ticked, "(Select all columns)" first and "Use original
   column name as prefix"; when the column has more values than were read, "The list may be
@@ -1370,7 +1408,11 @@ a menu), and Close at the bottom right.
 **BIcraft's page and dialog** (`crates/ui/src/options_page.rs`, `options_dialog.rs`). The File
 view's Options and settings page has the same two entries; either closes the File view and opens
 its dialog over the document (Optimize › Optimization presets › Customize… opens Options at
-Current file › Query reduction). The Options dialog, at most 980 × 800 and smaller in a smaller
+Current file › Query reduction). With a file, Options and the title row's Settings button open it
+on Current file › Data load, the page with the most settings. With no file the File view has the
+page too and the Settings button works: the dialog shows over the File view with the GLOBAL pages
+only (the search too), on Global › Regional settings, and Data source settings says why it cannot
+run. The Options dialog, at most 980 × 800 and smaller in a smaller
 window (the whole page list shows without scrolling once the window is about 870 points high),
 follows Desktop's arrangement: the title and a close button, the page list under GLOBAL and CURRENT
 FILE (a row of the shown page filled in `selected` with a 3 px `accent` bar and its name in
@@ -1384,8 +1426,9 @@ value changed (`model.set`, `report.settings`, `report.query_reduction`, `source
 saves the window preferences (type detection for Get data, Save automatically); a change taken
 back is no change. Cancel, the close button and Escape drop everything. Each page reads its values
 back from the snapshot (`model.*`, `report.settings`, `report.export_data_mode`), so it always
-shows the file's state. Desktop's options BIcraft does not apply stay on their page as a note (an
-information icon, the option's name and "Not applied by BIcraft:" with the reason), never as a
+shows the file's state. Desktop's options BIcraft does not apply stay on their page, under one
+closed line after the settings ("3 options BIcraft does not apply"; the search opens it), as notes
+(an information icon, the option's name and "Not applied by BIcraft:" with the reason), never as a
 control that does nothing: the global Power Query editor, DirectQuery, R, Python, Security,
 Updates, Usage data, Diagnostics, Preview features and AI assistant pages hold only notes. Page by
 page: Global › Data load has type detection (a window preference Get data sends as
@@ -1649,19 +1692,26 @@ out: the filters BIcraft does not apply, conditions mixing columns and measures.
 ## Problems pane (G209, 2026-12-21)
 
 The status bar's Problems button (its text the count of errors, warnings and info, or
-*Problems* before the first check) opens or closes a pane left of the other panes. While it is
-open, the pane runs `model.analyze` on the document after each edit: when a new snapshot revision
-has stayed for 0.8 s (a burst of edits runs it once), it sends the command to the document's
+*Problems* before the first check) opens or closes a pane, in every view (the rightmost in the
+Report view's set, narrower in the others so the Model view's diagram keeps room). While it is
+open, the pane checks the document after each edit: when a new snapshot revision has stayed for
+0.8 s (a burst of edits runs it once), it sends `model.analyze`, `model.validate` and
+`report.validate` (the ones the document has: a model only, or a report only) to the document's
 source, which answers on its own worker (the desktop's thread, the browser's event loop, the
-server), so the window never waits for it; a spinner and *Checking…* show while it runs. It runs
-BIcraft's rules (the model, Power Query and report rules, docs/mcp.md "Best-practice analysis");
-*Include best-practice rules* adds the embedded best-practice rules (`default_rules`).
+server), so the window never waits for them; a spinner and *Checking…* show while they run.
+`model.analyze` runs BIcraft's rules (the model, Power Query and report rules, docs/mcp.md
+"Best-practice analysis"; *Include best-practice rules* adds the embedded ones, `default_rules`);
+the two validations add DAX and M diagnostics, relationships Power BI refuses, visuals' date
+formats, the report's issues and schema issues and their note (`problem_rows.rs`; a validation a
+rule already states for the same object is listed once).
 
 - The findings are listed errors first, then warnings and info, each a button whose name starts
   with its severity in words and an icon (✖ Error, ⚠ Warning, ℹ Info: never colour alone), then
-  its message and where it is. A click (or Enter on the focused row, reached by Tab) selects its
-  object: a visual (its page shown, the visual selected, as Best practices' Go to) or a page; a
-  table, column, measure or relationship in the Model view; a query in the Power Query editor.
+  its message and where it is (visuals by their title or type, their id in the developer
+  setting's tooltip). A click (or Enter on the focused row, reached by Tab) leads to its object: a
+  visual (its page shown, the visual selected, as Best practices' Go to) or a page; a table,
+  column, measure or relationship in the Model view; a query in the Power Query editor; else the
+  Report or Model view.
 - The counts are announced as a polite live region when they change. Strings are in English and
   French; colours are the theme's tokens.
 - The checks run only while the pane is open; the status bar keeps the counts of the last run.
@@ -1983,7 +2033,9 @@ of the fonts egui embeds.
 
 Graphics: on Windows the app asks wgpu for DirectX 12 with the FXC shader compiler that ships
 with Windows (some OpenGL drivers and a stray `dxcompiler.dll` fail before the first frame);
-`WGPU_BACKEND` and `WGPU_DX12_COMPILER` override it.
+`WGPU_BACKEND` and `WGPU_DX12_COMPILER` override it. The card is the one wgpu would choose (a
+separate card before the processor's own, unless `WGPU_POWER_PREF=low`), opened on a thread of its
+own while the window is made (`apps/bicraft-desktop/src/graphics.rs`).
 
 The window has a second renderer, eframe's OpenGL one (`glow`), for the GPUs wgpu cannot use
 (G133: an Intel HD Graphics 5000 Mac on macOS 11, where wgpu's Metal device was lost at start).
@@ -1993,9 +2045,10 @@ device, no surface), the app runs itself again once with the same arguments and 
 prints one line saying so with wgpu's error, and ends with that run's exit code; if OpenGL fails
 too, the second run's error and wgpu's are both printed and the exit code is 1. The restart is a
 new process (winit makes one event loop per process), and it cannot loop: the OpenGL run never
-restarts. The app, its file or server, the recovery journal and the control channel are made once
-the window and its renderer are there, so the failed start has opened nothing and bound no port,
-and `--control` and `--control-file` work in the second run as in the first (its token file
+restarts. The file, or the server's report, is opened on its own thread while the window and its
+renderer are made ([ui-perf.md](ui-perf.md#starting-the-app)); a failed start stops it, and it had
+only been read: the recovery journal is made at the first edit. The control channel is made once
+the window is there, so the failed start has bound no port, and `--control` and `--control-file` work in the second run as in the first (its token file
 names the second run's `pid`). An error once the app runs ends it as before.
 
 **UI tests** run without a GPU (egui_kittest, the window's logic and accessibility tree): open a
@@ -2019,11 +2072,7 @@ and is not part of `cargo xtask ci`: `cargo xtask heavy` runs it when wgpu finds
 
 ## Limits
 
-- Reader only: no editing, no saving, no "Open in Power BI Desktop" button yet.
-- The same app runs in the browser (`bicraft-cli view --ui egui`, `/w/<id>/view/app/` on a server): [webui.md](webui.md).
-- What the viewer does not do, the app does not either ([gaps.md](gaps.md) G29): drill down,
-  drill through, bookmarks, report-page tooltips, point selection in matrices, scatter,
-  waterfall and ribbon charts.
-- Tooltips are the viewer's (rows of the point), not report-page tooltips.
+- The same app runs in the browser (`bicraft-cli view`, `/w/<id>/view/app/` on a server), without
+  the commands that need a local file: [webui.md](webui.md).
 - No OIDC login flow in the app: bring a token.
 - Linux: no `--register`, no binary in the release archive.

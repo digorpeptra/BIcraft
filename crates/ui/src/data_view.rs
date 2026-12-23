@@ -1202,6 +1202,16 @@ fn grid_ui(app: &mut App, ui: &mut Ui) {
         // the first table is picked by the next `ensure`
         ensure(app, 0..1);
         if app.cmd.data.table.is_none() {
+            if app
+                .loaded
+                .as_ref()
+                .and_then(|x| x.snap.get("model"))
+                .is_some_and(crate::empty_state::no_tables)
+            {
+                let top = (ui.available_height() / 3.0).clamp(0.0, 240.0);
+                crate::empty_state::show(app, ui, top);
+                return;
+            }
             crate::app::empty(
                 ui,
                 l.t("No table", "Aucune table"),
@@ -1954,7 +1964,7 @@ const DATA_TYPES: &[(&str, &str, &str)] = &[
     ("boolean", "True/false", "Vrai/faux"),
 ];
 
-const FORMATS: &[(&str, &str, &str)] = &[
+pub(crate) const FORMATS: &[(&str, &str, &str)] = &[
     ("", "General", "Général"),
     ("0", "Whole number (0)", "Nombre entier (0)"),
     ("#,0", "Thousands (#,0)", "Milliers (#,0)"),
@@ -2002,7 +2012,7 @@ fn label_of<'a>(list: &[(&str, &'a str, &'a str)], code: &'a str, l: Lang) -> &'
 
 /// A picker of the Column tools: its label, the current choice, the choices; returns the code
 /// picked.
-fn picker(
+pub(crate) fn picker(
     ui: &mut Ui,
     id: &str,
     label: &str,
@@ -2034,8 +2044,7 @@ fn picker(
 }
 
 /// The selected column's tools on the Table tab (Desktop's Column tools): name, data type,
-/// format, summarization, data category, sort by column (each a `column.set`), New column and
-/// New measure (the formula bar).
+/// format, summarization, data category, sort by column (each a `column.set`).
 pub fn column_tools(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     let (Some(table), Some(column)) = (app.cmd.data.table.clone(), app.cmd.data.column.clone()) else {
@@ -2047,8 +2056,9 @@ pub fn column_tools(app: &mut App, ui: &mut Ui) {
     let can = ribbon::state(app, "column.set");
     let enabled = can.is_ok();
     let mut set: Option<(&'static str, Value)> = None;
-    widgets::group(ui, |ui| {
+    widgets::group(ui, l, crate::registry::group_text("Structure", l), |ui| {
         widgets::rows(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             ui.horizontal(|ui| {
                 ui.label(RichText::new(l.t("Name", "Nom")).font(theme::font(11.5)));
                 let edit = app
@@ -2090,8 +2100,9 @@ pub fn column_tools(app: &mut App, ui: &mut Ui) {
             }
         });
     });
-    widgets::group(ui, |ui| {
+    widgets::group(ui, l, crate::registry::group_text("Format", l), |ui| {
         widgets::rows(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             let fmt = col.format_string.clone().unwrap_or_default();
             if let Some(f) = picker(ui, "format", l.t("Format", "Format"), &fmt, FORMATS, enabled, l) {
                 set = Some(("format_string", if f.is_empty() { Value::Null } else { json!(f) }));
@@ -2110,8 +2121,9 @@ pub fn column_tools(app: &mut App, ui: &mut Ui) {
             }
         });
     });
-    widgets::group(ui, |ui| {
+    widgets::group(ui, l, crate::registry::group_text("Properties", l), |ui| {
         widgets::rows(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             let cat = col.data_category.clone().unwrap_or_default();
             if let Some(c) = picker(
                 ui,
@@ -2162,23 +2174,6 @@ pub fn column_tools(app: &mut App, ui: &mut Ui) {
                 ));
             }
         });
-    });
-    widgets::group(ui, |ui| {
-        let add_m = ribbon::state(app, "measure.add");
-        if widgets::big_button(
-            ui,
-            Icon::Measure,
-            l.t("New measure", "Nouvelle mesure"),
-            add_m.is_ok(),
-        )
-        .on_hover_text(l.t(
-            "A measure, written in the formula bar",
-            "Une mesure, écrite dans la barre de formule",
-        ))
-        .clicked()
-        {
-            crate::formula::new_measure(app, Some(table.clone()));
-        }
     });
     if let Some((key, value)) = set {
         let mut p = json!({"table": table, "name": column});

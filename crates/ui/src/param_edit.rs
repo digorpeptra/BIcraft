@@ -226,7 +226,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(460.0);
-            go = body(ui, &mut d, l, &mut close);
+            widgets::dialog_body(ui, "bicraft-param-edit-list", |ui| body(ui, &mut d, l));
+            go = footer(ui, &mut d, l, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -238,11 +239,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) -> Option<Call> {
+fn body(ui: &mut Ui, d: &mut Dialog, l: Lang) {
     let t = Tokens::get(ui.ctx());
     let Some(rows) = d.rows.as_mut() else {
         ui.label(l.t("Reading the parameters…", "Lecture des paramètres…"));
-        return None;
+        return;
     };
     if rows.is_empty() && d.error.is_none() {
         ui.label(l.t(
@@ -250,83 +251,87 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) -> Option<Call> 
             "Le modèle n'a pas de paramètre. Gérer les paramètres dans Transformer les données en ajoute un.",
         ));
     }
-    egui::ScrollArea::vertical()
-        .id_salt("bicraft-param-edit-list")
-        .max_height(360.0)
-        .show(ui, |ui| {
-            for (i, r) in rows.iter_mut().enumerate() {
-                ui.label(RichText::new(&r.name).strong());
-                let mut detail = r.ty.clone();
-                if let Some(desc) = &r.description {
-                    detail.push_str(" · ");
-                    detail.push_str(&clip(desc, 120));
-                }
-                if !r.editable {
-                    detail.push_str(l.t(
-                        " · this type is edited in Transform data",
-                        " · ce type se modifie dans Transformer les données",
-                    ));
-                }
-                ui.label(RichText::new(detail).color(t.text_dim).small());
-                let name = r.name.clone();
-                let choices: Option<Vec<String>> = match (&r.allowed, r.ty.eq_ignore_ascii_case("logical")) {
-                    (Some(a), _) => Some(a.iter().map(shown).collect()),
-                    (None, true) => Some(vec!["true".into(), "false".into()]),
-                    (None, false) => None,
-                };
-                match choices {
-                    Some(list) if r.editable => {
-                        let resp = egui::ComboBox::from_id_salt(("bicraft-param-edit-choice", i))
-                            .selected_text(clip(&r.text, 60))
-                            .width(300.0)
-                            .show_ui(ui, |ui| {
-                                for c in &list {
-                                    ui.selectable_value(&mut r.text, c.clone(), clip(c, 60));
-                                }
-                            });
-                        resp.response
-                            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &name));
-                    }
-                    _ => {
-                        let resp = ui.add_enabled(
-                            r.editable,
-                            egui::TextEdit::singleline(&mut r.text)
-                                .char_limit(4000)
-                                .desired_width(300.0),
-                        );
-                        let editable = r.editable;
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::TextInput, editable, &name)
-                        });
-                    }
-                }
-                ui.add_space(6.0);
+    for (i, r) in rows.iter_mut().enumerate() {
+        ui.label(RichText::new(&r.name).strong());
+        let mut detail = r.ty.clone();
+        if let Some(desc) = &r.description {
+            detail.push_str(" · ");
+            detail.push_str(&clip(desc, 120));
+        }
+        if !r.editable {
+            detail.push_str(l.t(
+                " · this type is edited in Transform data",
+                " · ce type se modifie dans Transformer les données",
+            ));
+        }
+        ui.label(RichText::new(detail).color(t.text_dim).small());
+        let name = r.name.clone();
+        let choices: Option<Vec<String>> = match (&r.allowed, r.ty.eq_ignore_ascii_case("logical")) {
+            (Some(a), _) => Some(a.iter().map(shown).collect()),
+            (None, true) => Some(vec!["true".into(), "false".into()]),
+            (None, false) => None,
+        };
+        match choices {
+            Some(list) if r.editable => {
+                let resp = egui::ComboBox::from_id_salt(("bicraft-param-edit-choice", i))
+                    .selected_text(clip(&r.text, 60))
+                    .width(300.0)
+                    .show_ui(ui, |ui| {
+                        for c in &list {
+                            ui.selectable_value(&mut r.text, c.clone(), clip(c, 60));
+                        }
+                    });
+                resp.response
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &name));
             }
-        });
+            _ => {
+                let resp = ui.add_enabled(
+                    r.editable,
+                    egui::TextEdit::singleline(&mut r.text)
+                        .char_limit(4000)
+                        .desired_width(300.0),
+                );
+                let editable = r.editable;
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, editable, &name));
+            }
+        }
+        ui.add_space(6.0);
+    }
+}
+
+/// The value's problem or the command's error, then OK and Cancel; only Close when there is no
+/// parameter to change. The call of an OK.
+fn footer(ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) -> Option<Call> {
+    let t = Tokens::get(ui.ctx());
     let planned = call(d, l);
     if let Some(e) = d.error.as_ref().or(planned.as_ref().err()) {
         ui.label(RichText::new(format!("⚠ {}", clip(e, 600))).color(t.warn));
     }
-    ui.add_space(8.0);
-    let mut go = None;
-    ui.horizontal(|ui| {
-        let ok = planned.is_ok();
-        let why = l.t("Correct the value first", "Corrigez d'abord la valeur");
-        if widgets::primary(ui, l.t("OK", "OK"), ok, why).clicked() && ok {
-            match planned {
-                Ok(Some(c)) => {
-                    d.error = None;
-                    go = Some(c);
-                }
-                // nothing changed: OK closes
-                Ok(None) => *close = true,
-                Err(_) => {}
-            }
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
+    let listed = d.rows.as_ref().is_some_and(|r| !r.is_empty());
+    let primary = listed.then(|| widgets::Primary {
+        label: l.t("OK", "OK"),
+        enabled: planned.is_ok(),
+        why: l.t("Correct the value first", "Corrigez d'abord la valeur"),
     });
+    let cancel = if listed {
+        l.t("Cancel", "Annuler")
+    } else {
+        l.t("Close", "Fermer")
+    };
+    let footer = widgets::dialog_footer(ui, primary, cancel, |_| {});
+    let mut go = None;
+    if footer.ok() {
+        match planned {
+            Ok(Some(c)) => {
+                d.error = None;
+                go = Some(c);
+            }
+            // nothing changed: OK closes
+            Ok(None) => *close = true,
+            Err(_) => {}
+        }
+    }
+    *close |= footer.cancel.clicked();
     go
 }
 

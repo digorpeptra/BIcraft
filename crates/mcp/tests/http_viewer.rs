@@ -189,7 +189,7 @@ fn meta(html: &str, name: &str) -> String {
 }
 
 fn page(addr: SocketAddr, auth: &str) -> Page {
-    let r = request(addr, "GET", "/w/a/view/", auth, b"");
+    let r = request(addr, "GET", "/w/a/view/?ui=html", auth, b"");
     assert_eq!(r.status, 200, "{}", r.text());
     assert!(r.header("content-security-policy").is_some());
     let html = r.text();
@@ -676,7 +676,7 @@ fn browser_login_with_a_one_time_url() {
     let server = start(&dir, config(&t));
     let a = server.addr();
     // without credentials: 401; a login needs a bearer credential
-    assert_eq!(request(a, "GET", "/w/a/view/", "", b"").status, 401);
+    assert_eq!(request(a, "GET", "/w/a/view/?ui=html", "", b"").status, 401);
     assert_eq!(request(a, "POST", "/w/a/view/login", "", b"").status, 401);
     let r = request(a, "POST", "/w/a/view/login", &bearer(&t.reader), b"");
     assert_eq!(r.status, 200, "{}", r.text());
@@ -722,12 +722,12 @@ fn browser_login_with_a_one_time_url() {
         .status,
         401
     );
-    assert_eq!(request(a, "GET", "/w/b/view/", &cookie, b"").status, 401);
+    assert_eq!(request(a, "GET", "/w/b/view/?ui=html", &cookie, b"").status, 401);
     // a forged or malformed cookie
     let forged = format!("Cookie: bicraft_view={}\r\n", "a".repeat(64));
-    assert_eq!(request(a, "GET", "/w/a/view/", &forged, b"").status, 401);
+    assert_eq!(request(a, "GET", "/w/a/view/?ui=html", &forged, b"").status, 401);
     assert_eq!(
-        request(a, "GET", "/w/a/view/", "Cookie: bicraft_view=x\r\n", b"").status,
+        request(a, "GET", "/w/a/view/?ui=html", "Cookie: bicraft_view=x\r\n", b"").status,
         401
     );
     // a stale or foreign code
@@ -841,7 +841,7 @@ fn trusted_header_and_no_authentication() {
     }
     // someone without a grant: 404 like a missing workspace
     assert_eq!(
-        request(a, "GET", "/w/a/view/", "X-Forwarded-User: bob\r\n", b"").status,
+        request(a, "GET", "/w/a/view/?ui=html", "X-Forwarded-User: bob\r\n", b"").status,
         404
     );
     drop(server);
@@ -856,7 +856,7 @@ fn trusted_header_and_no_authentication() {
     assert_eq!(request(a, "POST", "/w/a/view/login", "", b"").status, 404);
     // unknown routes and workspaces
     assert_eq!(request(a, "GET", "/w/a/view/nope", "", b"").status, 404);
-    assert_eq!(request(a, "GET", "/w/zz/view/", "", b"").status, 404);
+    assert_eq!(request(a, "GET", "/w/zz/view/?ui=html", "", b"").status, 404);
 }
 
 #[test]
@@ -936,7 +936,10 @@ fn the_viewer_can_be_turned_off() {
             ..HttpConfig::default()
         },
     );
-    assert_eq!(request(server.addr(), "GET", "/w/a/view/", "", b"").status, 404);
+    assert_eq!(
+        request(server.addr(), "GET", "/w/a/view/?ui=html", "", b"").status,
+        404
+    );
 }
 
 /// `POST …/view/api/session`: a native client's view (bicraft-desktop), with the same checks as
@@ -1048,8 +1051,27 @@ fn the_browser_app_gets_its_own_view() {
             request(a, "GET", "/w/a/view/app/bicraft_web_bg.wasm", &rd, b"").status,
             404
         );
+        // the HTML page is the viewer
+        assert_eq!(request(a, "GET", "/w/a/view/", &rd, b"").status, 200);
+        assert_eq!(server.view_page_url("a"), server.view_url("a"));
         return;
     }
+    // the app is the viewer: the address leads to it, once the caller is known
+    assert_eq!(server.view_page_url("a"), format!("{}app/", server.view_url("a")));
+    assert_eq!(request(a, "GET", "/w/a/view/", "", b"").status, 401);
+    let to = request(a, "GET", "/w/a/view/", &rd, b"");
+    assert_eq!(to.status, 303);
+    assert_eq!(to.header("location").as_deref(), Some("/w/a/view/app/"));
+    let html = workspace("viewer-html");
+    let mut old = config(&t);
+    old.viewer_html = true;
+    let old = start(&html, old);
+    assert_eq!(
+        request(old.addr(), "GET", "/w/a/view/", &rd, b"").status,
+        200,
+        "--ui html"
+    );
+    drop(old);
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(
         r.header("content-security-policy").as_deref(),
@@ -1661,13 +1683,13 @@ fn logout_ends_the_browser_login() {
         "{clear}"
     );
     // the login is over on the server too: the old cookie no longer opens anything
-    assert_eq!(request(a, "GET", "/w/a/view/", &cookie, b"").status, 401);
+    assert_eq!(request(a, "GET", "/w/a/view/?ui=html", &cookie, b"").status, 401);
     assert_eq!(
         request(a, "GET", "/w/a/files/model.bim", &cookie, b"").status,
         401
     );
     // another browser's login stays
-    assert_eq!(request(a, "GET", "/w/a/view/", &other, b"").status, 200);
+    assert_eq!(request(a, "GET", "/w/a/view/?ui=html", &other, b"").status, 200);
     // signed in another way (a bearer token): nothing of the server's to end
     let rd = bearer(&t.reader);
     let p = page(a, &rd);
@@ -1676,7 +1698,7 @@ fn logout_ends_the_browser_login() {
     let p = page(a, &other);
     let r = logout(a, &other, &p, br#"{"all": true}"#);
     assert_eq!(r.status, 403, "{}", r.text());
-    assert_eq!(request(a, "GET", "/w/a/view/", &other, b"").status, 200);
+    assert_eq!(request(a, "GET", "/w/a/view/?ui=html", &other, b"").status, 200);
 }
 
 #[test]
@@ -1703,7 +1725,7 @@ fn an_owner_ends_every_login_of_the_workspace() {
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(r.json()["ended"], 2);
     for cookie in [&one, &two] {
-        assert_eq!(request(a, "GET", "/w/a/view/", cookie, b"").status, 401);
+        assert_eq!(request(a, "GET", "/w/a/view/?ui=html", cookie, b"").status, 401);
     }
     assert_eq!(
         request(a, "POST", "/w/a/view/login", &rd, b"").status,
@@ -1745,11 +1767,11 @@ fn logins_are_kept_across_a_restart_only_when_asked() {
     // the next run takes the login back; the ended one stays ended
     let server = start(&dir, kept());
     assert_eq!(
-        request(server.addr(), "GET", "/w/a/view/", &cookie, b"").status,
+        request(server.addr(), "GET", "/w/a/view/?ui=html", &cookie, b"").status,
         200
     );
     assert_eq!(
-        request(server.addr(), "GET", "/w/a/view/", &ended, b"").status,
+        request(server.addr(), "GET", "/w/a/view/?ui=html", &ended, b"").status,
         401
     );
     drop(server);
@@ -1763,14 +1785,14 @@ fn logins_are_kept_across_a_restart_only_when_asked() {
         },
     );
     assert_eq!(
-        request(server.addr(), "GET", "/w/a/view/", &cookie, b"").status,
+        request(server.addr(), "GET", "/w/a/view/?ui=html", &cookie, b"").status,
         401
     );
     drop(server);
     // without the setting, a restart logs everyone out (the default)
     let server = start(&dir, config(&t));
     assert_eq!(
-        request(server.addr(), "GET", "/w/a/view/", &cookie, b"").status,
+        request(server.addr(), "GET", "/w/a/view/?ui=html", &cookie, b"").status,
         401
     );
     drop(server);
@@ -1778,7 +1800,7 @@ fn logins_are_kept_across_a_restart_only_when_asked() {
     std::fs::write(&file, "not json").unwrap();
     let server = start(&dir, kept());
     assert_eq!(
-        request(server.addr(), "GET", "/w/a/view/", &cookie, b"").status,
+        request(server.addr(), "GET", "/w/a/view/?ui=html", &cookie, b"").status,
         401
     );
 }
@@ -1857,17 +1879,25 @@ fn a_login_ends_with_the_api_token_it_came_from() {
     let a = server.addr();
     let rd = login_cookie(a, &bearer(&t.reader));
     let rd2 = login_cookie(a, &bearer(&t.reader2));
-    assert_eq!(request(a, "GET", "/w/a/view/", &rd, b"").status, 200);
+    assert_eq!(request(a, "GET", "/w/a/view/?ui=html", &rd, b"").status, 200);
     // `rd` leaked: it is rotated (same name, a new secret), and `rd2` is removed
     let fresh = tokens::generate().unwrap();
     write(&[("rd", &fresh)]);
     assert_eq!(auth.reload_tokens().unwrap(), Some(1));
-    assert_eq!(request(a, "GET", "/w/a/view/", &rd, b"").status, 401, "rotated");
+    assert_eq!(
+        request(a, "GET", "/w/a/view/?ui=html", &rd, b"").status,
+        401,
+        "rotated"
+    );
     assert_eq!(request(a, "GET", "/w/a/files/model.bim", &rd, b"").status, 401);
-    assert_eq!(request(a, "GET", "/w/a/view/", &rd2, b"").status, 401, "removed");
+    assert_eq!(
+        request(a, "GET", "/w/a/view/?ui=html", &rd2, b"").status,
+        401,
+        "removed"
+    );
     // the new secret logs in again
     let again = login_cookie(a, &bearer(&fresh));
-    assert_eq!(request(a, "GET", "/w/a/view/", &again, b"").status, 200);
+    assert_eq!(request(a, "GET", "/w/a/view/?ui=html", &again, b"").status, 200);
 }
 
 /// Viewer reads waiting for the workspace's session are not tool calls: they must not take the
@@ -2316,7 +2346,7 @@ fn custom_data_of_a_grant_filters_its_readers() {
     let init = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
     let json_type = format!("{rb}Content-Type: application/json\r\n");
     for r in [
-        request(a, "GET", "/w/a/view/", &rb, b""),
+        request(a, "GET", "/w/a/view/?ui=html", &rb, b""),
         session(a, &rb),
         request(a, "POST", "/w/a/mcp", &json_type, init.as_bytes()),
     ] {
@@ -2478,7 +2508,10 @@ fn a_gateways_scope_holds_a_reader_and_an_open_view_follows_it() {
     // from any address but the gateway's, the headers are refused; no scope read, none advertised
     let other = workspace("viewer-gateway-scope-peer");
     let far = gateway_pod(&other, &t, "10.0.0.7");
-    assert_eq!(request(far.addr(), "GET", "/w/a/view/", &east, b"").status, 400);
+    assert_eq!(
+        request(far.addr(), "GET", "/w/a/view/?ui=html", &east, b"").status,
+        400
+    );
     let plain = workspace("viewer-gateway-scope-plain");
     let plain = start(&plain, config(&t));
     let ready = request(plain.addr(), "GET", "/readyz", "", b"");

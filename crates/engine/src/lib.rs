@@ -699,6 +699,8 @@ pub struct Session {
     server: Option<sandbox::ServerConfig>,
     /// Raised from another thread to stop the running evaluation ([`Session::set_cancel`]).
     cancel: Option<Arc<AtomicBool>>,
+    /// Told which table is loading ([`Session::set_loading`]).
+    loading: Option<Loading>,
     /// The query steps' tables the previews keep for the next ones (`query_preview.rs`, G221).
     pub(crate) kept_steps: query_preview::KeptSteps,
     /// The DAX query view's tabs of the open file (`dax_queries.rs`).
@@ -970,6 +972,15 @@ pub fn list_commands(filter: Option<&str>) -> Vec<CommandInfo> {
         .collect()
 }
 
+/// Who is told the name of a table whose rows start loading ([`Session::set_loading`]).
+struct Loading(Box<dyn Fn(&str) + Send + Sync>);
+
+impl std::fmt::Debug for Loading {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Loading")
+    }
+}
+
 /// The error text of a DAX evaluation stopped by [`Session::set_cancel`]'s flag.
 pub const CANCELLED: &str = "cancelled by the client";
 
@@ -985,6 +996,20 @@ impl Session {
     /// the client closes the request's response stream.
     pub fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.cancel = flag;
+    }
+
+    /// `told` gets a table's name just before a visual's query loads its rows from their source
+    /// (its Power Query query runs, for a file that keeps no data), so that a front end says what
+    /// the reader waits for. Called from the threads that evaluate the visuals.
+    pub fn set_loading(&mut self, told: impl Fn(&str) + Send + Sync + 'static) {
+        self.loading = Some(Loading(Box::new(told)));
+    }
+
+    /// The rows of `table` are about to be loaded ([`Session::set_loading`]).
+    pub(crate) fn tell_loading(&self, table: &str) {
+        if let Some(Loading(told)) = &self.loading {
+            told(table);
+        }
     }
 
     /// [`Session::execute`] with `cancel` as this run's own cancel flag, beside the session's

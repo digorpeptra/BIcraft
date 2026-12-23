@@ -189,7 +189,8 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, -40.0))
         .show(ctx, |ui| {
-            ui.set_max_width(440.0);
+            ui.set_width(440.0);
+            widgets::dialog_body(ui, "bicraft-recovery-body", |ui| {
             ui.label(crate::tr!(l, "BIcraft kept edits to “{label}” that were not saved (the app or the tab closed before a save).", "BIcraft a gardé des modifications de “{label}” qui n'ont pas été enregistrées (l'application ou l'onglet s'est fermé avant un enregistrement).", label = clip(&label, 80)));
             ui.add_space(4.0);
             ui.label(RichText::new(offer_detail(l, &offer)).color(t.text_dim));
@@ -202,37 +203,24 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(6.0);
                 ui.label(RichText::new(format!("⚠ {note}")).color(t.text_dim));
             }
-            ui.add_space(10.0);
-            let w = ui.available_width();
-            ui.allocate_ui_with_layout(
-                Vec2::new(w, 28.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    let why = if reader {
-                        l.t("read-only access", "accès en lecture seule")
-                    } else {
-                        l.t("cannot be replayed", "ne peut pas être rejoué")
-                    };
-                    if widgets::primary(ui, l.t("Recover", "Récupérer"), recoverable, why).clicked() {
-                        recover = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            !reader,
-                            egui::Button::new(l.t("Discard", "Abandonner")).min_size(Vec2::new(72.0, 24.0)),
-                        )
-                        .clicked()
-                    {
-                        discard = true;
-                    }
-                    if ui
-                        .add(egui::Button::new(l.t("Later", "Plus tard")).min_size(Vec2::new(72.0, 24.0)))
-                        .clicked()
-                    {
-                        later = true;
-                    }
+            });
+            let primary = widgets::Primary {
+                label: l.t("Recover", "Récupérer"),
+                enabled: recoverable,
+                why: if reader {
+                    l.t("read-only access", "accès en lecture seule")
+                } else {
+                    l.t("cannot be replayed", "ne peut pas être rejoué")
                 },
-            );
+            };
+            let footer = widgets::dialog_footer(ui, Some(primary), l.t("Later", "Plus tard"), |ui| {
+                discard = ui
+                    .add_enabled(!reader, egui::Button::new(l.t("Discard", "Abandonner")))
+                    .on_disabled_hover_text(l.t("read-only access", "accès en lecture seule"))
+                    .clicked();
+            });
+            recover = footer.ok();
+            later |= footer.cancel.clicked();
         });
     if recover {
         app.recovery.seen.insert(id.clone());

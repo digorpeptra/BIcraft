@@ -621,7 +621,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_width(720.0);
-                manage_body(
+                widgets::dialog_body(ui, "bicraft-manage-relationships-body", |ui| {
+                    manage_body(ui, &mut m, l, &mut calls, &mut edit_row)
+                });
+                manage_footer(
                     ui,
                     &mut m,
                     l,
@@ -665,7 +668,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_width(720.0);
-                ok = editor_body(ui, &mut e, &all, l, &mut close);
+                widgets::dialog_body(ui, "bicraft-edit-relationship-body", |ui| {
+                    editor_body(ui, &mut e, &all, l)
+                });
+                ok = editor_footer(ui, &e, l, &mut close);
             });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             close = true;
@@ -713,16 +719,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn manage_body(
     ui: &mut Ui,
     m: &mut Manage,
     l: Lang,
     calls: &mut Vec<(Call, Step)>,
-    new: &mut bool,
-    autodetect: &mut bool,
     edit_row: &mut Option<Row>,
-    close: &mut bool,
 ) {
     let t = Tokens::get(ui.ctx());
     let Some(rows) = m.rows.clone() else {
@@ -804,10 +806,26 @@ fn manage_body(
     if let Some(e) = &m.error {
         ui.label(RichText::new(format!("⚠ {e}")).color(t.warn));
     }
-    ui.add_space(8.0);
-    let selected = m.sel.and_then(|i| rows.get(i)).cloned();
-    let why = l.t("Select a relationship first", "Sélectionnez d'abord une relation");
-    ui.horizontal(|ui| {
+}
+
+/// New, Autodetect, Edit and Delete at the left, Close at the right.
+#[allow(clippy::too_many_arguments)]
+fn manage_footer(
+    ui: &mut Ui,
+    m: &mut Manage,
+    l: Lang,
+    calls: &mut Vec<(Call, Step)>,
+    new: &mut bool,
+    autodetect: &mut bool,
+    edit_row: &mut Option<Row>,
+    close: &mut bool,
+) {
+    let footer = widgets::dialog_footer(ui, None, l.t("Close", "Fermer"), |ui| {
+        let Some(rows) = &m.rows else {
+            return;
+        };
+        let selected = m.sel.and_then(|i| rows.get(i)).cloned();
+        let why = l.t("Select a relationship first", "Sélectionnez d'abord une relation");
         if ui.button(l.t("New…", "Nouvelle…")).clicked() {
             *new = true;
         }
@@ -836,12 +854,8 @@ fn manage_body(
                 Step::Change,
             ));
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::primary(ui, l.t("Close", "Fermer"), true, "").clicked() {
-                *close = true;
-            }
-        });
     });
+    *close |= footer.cancel.clicked();
 }
 
 /// A labelled combo box of choices; returns the index picked.
@@ -871,13 +885,7 @@ fn combo(
     picked
 }
 
-fn editor_body(
-    ui: &mut Ui,
-    e: &mut Editor,
-    all: &[(String, Vec<String>, bool)],
-    l: Lang,
-    close: &mut bool,
-) -> Option<Call> {
+fn editor_body(ui: &mut Ui, e: &mut Editor, all: &[(String, Vec<String>, bool)], l: Lang) {
     let t = Tokens::get(ui.ctx());
     ui.label(
         RichText::new(l.t(
@@ -1063,27 +1071,27 @@ fn editor_body(
     if let Some(err) = &e.error {
         ui.label(RichText::new(format!("✕ {err}")).color(t.err_text));
     }
-    ui.add_space(8.0);
-    let mut go = None;
-    ui.horizontal(|ui| {
-        let valid = e.verdict.as_ref().is_some_and(|v| v.errors.is_empty());
-        let call = e.call(false).filter(|_| valid);
-        let why = if ready {
+}
+
+/// OK (greyed until the relationship is valid) and Cancel; the call of an OK.
+fn editor_footer(ui: &mut Ui, e: &Editor, l: Lang, close: &mut bool) -> Option<Call> {
+    let valid = e.verdict.as_ref().is_some_and(|v| v.errors.is_empty());
+    let call = e.call(false).filter(|_| valid);
+    let primary = widgets::Primary {
+        label: l.t("OK", "OK"),
+        enabled: call.is_some(),
+        why: if e.ends().is_some() {
             l.t("Fix the errors first", "Corrigez d'abord les erreurs")
         } else {
             l.t(
                 "Select a column in each table",
                 "Sélectionnez une colonne dans chaque table",
             )
-        };
-        if widgets::primary(ui, l.t("OK", "OK"), call.is_some(), why).clicked() && call.is_some() {
-            go = call;
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
-    });
-    go
+        },
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+    *close |= footer.cancel.clicked();
+    call.filter(|_| footer.ok())
 }
 
 /// A table's preview: the header's buttons pick the column. Returns whether the column changed.

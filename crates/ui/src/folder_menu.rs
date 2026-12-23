@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::i18n::Lang;
 use crate::model_view::{Item, Sel};
+use crate::widgets;
 
 /// Most objects the New folder dialog lists.
 const MAX_LISTED: usize = 2_000;
@@ -314,98 +315,98 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(360.0);
-            let label = l.t("Folder name", "Nom du dossier");
-            let lr = ui.label(label);
-            let r = ui
-                .add(
-                    egui::TextEdit::singleline(&mut d.name)
-                        .char_limit(256)
-                        .desired_width(340.0),
-                )
-                .labelled_by(lr.id);
-            if std::mem::take(&mut d.focus) {
-                r.request_focus();
-            }
-            let parent: Vec<&str> = crate::panes::folder_parts(Some(&d.path))
-                .split_last()
-                .map(|(_, p)| p.to_vec())
-                .unwrap_or_default();
-            let problem = match clean_name(&d.name, l) {
-                Err(why) => Some(why),
-                Ok(_) if !d.rename && d.picked.is_empty() => Some(
-                    l.t(
-                        "Tick at least one field: a display folder exists only through the fields in it.",
-                        "Cochez au moins un champ : un dossier d'affichage n'existe que par ses champs.",
+            let (problem, r) = widgets::dialog_body(ui, "bicraft-folder-body", |ui| {
+                let label = l.t("Folder name", "Nom du dossier");
+                let lr = ui.label(label);
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut d.name)
+                            .char_limit(256)
+                            .desired_width(340.0),
                     )
-                    .to_string(),
-                ),
-                Ok(_) => state.clone().err(),
-            };
-            if !d.rename {
-                ui.add_space(6.0);
-                ui.label(l.t("Fields to put in it", "Champs à y placer"));
-                egui::ScrollArea::vertical()
-                    .id_salt("bicraft-folder-fields")
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        for ((kind, name), folder) in objects(&tv) {
-                            let mut on = d.picked.contains(&(kind, name.clone()));
-                            let text = if folder.is_empty() {
-                                name.clone()
-                            } else {
-                                format!("{name} ({folder})")
-                            };
-                            if ui.checkbox(&mut on, text).changed() {
-                                if on {
-                                    d.picked.insert((kind, name));
+                    .labelled_by(lr.id);
+                if std::mem::take(&mut d.focus) {
+                    r.request_focus();
+                }
+                let problem = match clean_name(&d.name, l) {
+                    Err(why) => Some(why),
+                    Ok(_) if !d.rename && d.picked.is_empty() => Some(
+                        l.t(
+                            "Tick at least one field: a display folder exists only through the fields in it.",
+                            "Cochez au moins un champ : un dossier d'affichage n'existe que par ses champs.",
+                        )
+                        .to_string(),
+                    ),
+                    Ok(_) => state.clone().err(),
+                };
+                if !d.rename {
+                    ui.add_space(6.0);
+                    ui.label(l.t("Fields to put in it", "Champs à y placer"));
+                    egui::ScrollArea::vertical()
+                        .id_salt("bicraft-folder-fields")
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for ((kind, name), folder) in objects(&tv) {
+                                let mut on = d.picked.contains(&(kind, name.clone()));
+                                let text = if folder.is_empty() {
+                                    name.clone()
                                 } else {
-                                    d.picked.remove(&(kind, name));
+                                    format!("{name} ({folder})")
+                                };
+                                if ui.checkbox(&mut on, text).changed() {
+                                    if on {
+                                        d.picked.insert((kind, name));
+                                    } else {
+                                        d.picked.remove(&(kind, name));
+                                    }
                                 }
                             }
-                        }
-                    });
-            }
-            if let Some(why) = &problem {
-                ui.label(egui::RichText::new(why).color(crate::theme::Tokens::get(ui.ctx()).text_dim));
-            }
-            ui.horizontal(|ui| {
-                let ok = if d.rename {
+                        });
+                }
+                if let Some(why) = &problem {
+                    ui.label(egui::RichText::new(why).color(crate::theme::Tokens::get(ui.ctx()).text_dim));
+                }
+                (problem, r)
+            });
+            let ok = widgets::Primary {
+                label: if d.rename {
                     l.t("Rename", "Renommer")
                 } else {
                     l.t("Create", "Créer")
-                };
-                let mut b = ui.add_enabled(problem.is_none(), egui::Button::new(ok));
-                if let Some(why) = &problem {
-                    b = b.on_disabled_hover_text(why);
-                }
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (b.clicked() || enter)
-                    && problem.is_none()
-                    && let Ok(name) = clean_name(&d.name, l)
-                {
-                    send = Some(if d.rename {
-                        crate::panes::refolder(&tv, &d.path, |rest| {
-                            parent
-                                .iter()
-                                .copied()
-                                .chain(std::iter::once(name.as_str()))
-                                .chain(rest.iter().copied())
-                                .collect::<Vec<_>>()
-                                .join("\\")
-                        })
-                    } else {
-                        let folder = crate::panes::folder_parts(Some(&d.path))
-                            .into_iter()
+                },
+                enabled: problem.is_none(),
+                why: problem.as_deref().unwrap_or_default(),
+            };
+            let footer = widgets::dialog_footer(ui, Some(ok), l.t("Cancel", "Annuler"), |_| {});
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (footer.ok() || enter)
+                && problem.is_none()
+                && let Ok(name) = clean_name(&d.name, l)
+            {
+                let parent: Vec<&str> = crate::panes::folder_parts(Some(&d.path))
+                    .split_last()
+                    .map(|(_, p)| p.to_vec())
+                    .unwrap_or_default();
+                send = Some(if d.rename {
+                    crate::panes::refolder(&tv, &d.path, |rest| {
+                        parent
+                            .iter()
+                            .copied()
                             .chain(std::iter::once(name.as_str()))
+                            .chain(rest.iter().copied())
                             .collect::<Vec<_>>()
-                            .join("\\");
-                        vec![(crate::panes::UNHIDE, move_call(&d.table, &d.picked, &folder))]
-                    });
-                }
-                if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                    close = true;
-                }
-            });
+                            .join("\\")
+                    })
+                } else {
+                    let folder = crate::panes::folder_parts(Some(&d.path))
+                        .into_iter()
+                        .chain(std::iter::once(name.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\\");
+                    vec![(crate::panes::UNHIDE, move_call(&d.table, &d.picked, &folder))]
+                });
+            }
+            close |= footer.cancel.clicked();
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;

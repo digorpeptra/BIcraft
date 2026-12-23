@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 use crate::Session;
 use crate::packed_rows::Packed;
 use crate::params::allow;
+use crate::preview::columns::ColumnRows;
 
 /// Most rows one window holds (the snapshot's rows of a visual).
 pub(crate) const MAX_WINDOW: usize = 1_000;
@@ -376,11 +377,50 @@ pub(crate) enum Cut<'a> {
 pub(crate) struct Held {
     /// The result but its packed rows (`rows`, `highlights`, a matrix's subtotal rows).
     rest: Value,
-    rows: Packed,
+    rows: Rows,
     highlights: Option<Packed>,
     /// A matrix's subtotal rows, by entry of `subtotals`.
     levels: Vec<Option<Packed>>,
     layout: Layout,
+}
+
+/// A whole result's rows: packed, or as columns (G247).
+#[derive(Debug)]
+enum Rows {
+    Packed(Packed),
+    Columns(ColumnRows),
+}
+
+impl Rows {
+    fn len(&self) -> usize {
+        match self {
+            Rows::Packed(p) => p.len(),
+            Rows::Columns(c) => c.len(),
+        }
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            Rows::Packed(p) => p.size(),
+            Rows::Columns(c) => c.size(),
+        }
+    }
+
+    /// The first cell of row `i`.
+    fn first(&self, i: usize) -> Option<Value> {
+        match self {
+            Rows::Packed(p) => p.first(i),
+            Rows::Columns(c) => c.first(i),
+        }
+    }
+
+    /// The rows `at`, in that order (null for a row not held).
+    fn pick(&self, at: &[usize]) -> Value {
+        match self {
+            Rows::Packed(p) => p.pick(at),
+            Rows::Columns(c) => c.pick(at),
+        }
+    }
 }
 
 /// Where a whole result's windows lie in its rows.
@@ -413,8 +453,9 @@ fn taken(d: &mut Value, key: &str) -> Option<Vec<Value>> {
 }
 
 impl Held {
-    /// Whole result `d` (one whose `status` is `ok`), laid out for windows of kind `cut`.
-    pub(crate) fn of(mut d: Value, cut: Cut<'_>) -> Held {
+    /// Whole result `d` (one whose `status` is `ok`), laid out for windows of kind `cut`; its rows
+    /// are `columns` when it was evaluated so.
+    pub(crate) fn of(mut d: Value, cut: Cut<'_>, columns: Option<ColumnRows>) -> Held {
         let layout = match cut {
             Cut::Rows => Layout::Rows,
             Cut::Matrix(table) => match Body::of(&d, table) {
@@ -426,7 +467,8 @@ impl Held {
         if matches!(layout, Layout::Refused(_)) {
             d = Value::Null;
         }
-        let rows = Packed::of(taken(&mut d, "rows").unwrap_or_default());
+        let rows = taken(&mut d, "rows").unwrap_or_default();
+        let rows = columns.map_or_else(|| Rows::Packed(Packed::of(rows)), Rows::Columns);
         let highlights = taken(&mut d, "highlights").map(Packed::of);
         let levels = match (&layout, d.get_mut("subtotals").and_then(Value::as_array_mut)) {
             (Layout::Body(_), Some(levels)) => levels
@@ -464,12 +506,12 @@ impl Held {
             Layout::Range(r) => r.series.iter().flatten().map(bytes).sum(),
             Layout::Refused(why) => bytes(why),
         };
-        [&self.rows]
-            .into_iter()
-            .chain(&self.highlights)
+        self.highlights
+            .iter()
             .chain(self.levels.iter().flatten())
             .map(Packed::size)
-            .fold(bytes(&self.rest).saturating_add(layout), usize::saturating_add)
+            .chain([self.rows.size(), layout])
+            .fold(bytes(&self.rest), usize::saturating_add)
     }
 
     /// The window `offset` to `offset + limit` of the result, in the unit it is cut by; `exact`

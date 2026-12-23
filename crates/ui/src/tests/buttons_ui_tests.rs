@@ -241,12 +241,9 @@ fn the_action_editor_writes_a_conditional_destination_the_reader_follows() {
     let at = on_canvas(h.state(), &bt);
     click(&mut h, at);
     until(&mut h, "the button selected", |a| a.cmd.visual.is_some());
-    h.get_all_by_label("Format")
-        .min_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
-        .unwrap()
-        .click();
+    crate::ribbon::invoke(h.state_mut(), "visual.format", json!({}));
     steps(&mut h, 3);
-    h.get_by_label("Action").click();
+    h.get_by_label("Action…").click();
     steps(&mut h, 3);
     {
         let f = h.state_mut().cmd.rich.action.as_mut().unwrap();
@@ -261,9 +258,14 @@ fn the_action_editor_writes_a_conditional_destination_the_reader_follows() {
     steps(&mut h, 2);
     h.get_by_label("Apply action").click();
     until(&mut h, "the action", |a| {
-        a.sent.last().is_some_and(|c| c.id == "visual.set_action") && a.calls_pending() == 0
+        a.sent.iter().any(|c| c.id == "visual.set_action") && a.calls_pending() == 0
     });
-    let p = h.state().sent.last().unwrap().params.clone();
+    let sent = h.state().sent.iter().rev();
+    let p = sent
+        .filter(|c| c.id == "visual.set_action")
+        .map(|c| c.params.clone())
+        .next()
+        .unwrap();
     assert_eq!(p["type"], "page_navigation", "{p}");
     assert_eq!(p["destination_field"], "[Where]", "{p}");
     assert!(p.get("destination").is_none(), "{p}");

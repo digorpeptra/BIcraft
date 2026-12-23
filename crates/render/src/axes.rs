@@ -6,6 +6,7 @@
 
 use serde_json::Value;
 
+use crate::bidi;
 use crate::canvas::{Anchor, Canvas, Dash, Rgb};
 use crate::charts::{Ticks, fit, tw, tx, tx_rot};
 use crate::data::{Axis, Ctx, Fmt, Series, clampf, fin, get, sk};
@@ -627,7 +628,9 @@ pub(crate) struct CatLabels {
     pub px: f32,
 }
 
-fn words_wrap(ctx: &Ctx<'_>, s: &str, w: f32, px: f32) -> Option<Vec<String>> {
+/// `s` in lines of whole words at most `w` wide; `None` when a word is wider.
+pub(crate) fn words_wrap(ctx: &Ctx<'_>, s: &str, w: f32, px: f32) -> Option<Vec<String>> {
+    let direction = bidi::paragraph(s);
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
     for word in s.split_whitespace().take(40) {
@@ -642,12 +645,12 @@ fn words_wrap(ctx: &Ctx<'_>, s: &str, w: f32, px: f32) -> Option<Vec<String>> {
         if tw(ctx, &cand, px) <= w || cur.is_empty() {
             cur = cand;
         } else {
-            lines.push(std::mem::take(&mut cur));
+            lines.push(bidi::line_of(direction, std::mem::take(&mut cur)));
             cur = word.to_string();
         }
     }
     if !cur.is_empty() {
-        lines.push(cur);
+        lines.push(bidi::line_of(direction, cur));
     }
     Some(lines)
 }

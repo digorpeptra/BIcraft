@@ -354,6 +354,35 @@ fn measure_bound_text_and_button_values_are_inserted() {
     assert!(st.iter().all(|(_, s, _)| s == "drawn"), "{st:?}");
 }
 
+/// A text box has no field: a value the time budget left out still waits for a later snapshot,
+/// which computes it.
+#[test]
+fn a_bound_text_left_out_by_the_time_budget_comes_later() {
+    let mut s = model();
+    let selector = json!({"id": "P"});
+    let value =
+        json!({"propertyIdentifier": {"objectName": "values", "propertyName": "expr"}, "selector": selector});
+    add_raw(
+        &mut s,
+        "tb",
+        "textbox",
+        json!({
+            "general": [{"properties": {"paragraphs": [{"textRuns": [{"value": value}]}]}}],
+            "values": [{"properties": {"expr": measure("Period")}, "selector": selector}]
+        }),
+    );
+    let first = s.snapshot_with(&bicraft_engine::SnapshotLimits {
+        data_budget_ms: 0,
+        ..Default::default()
+    });
+    assert_eq!(bicraft_engine::watch::visuals_waiting(&first).1, 1);
+    assert!(bicraft_engine::watch::data_pending(&first));
+    let later = s.snapshot();
+    assert!(!bicraft_engine::watch::data_pending(&later));
+    let text = &visual(&s, "tb")["text"]["paragraphs"][0]["runs"][0]["text"];
+    assert_eq!(text, "January 2024");
+}
+
 #[test]
 fn unevaluated_bound_values_and_formatting_are_preview_not_drawn() {
     let mut s = model();

@@ -10,7 +10,6 @@ fn tab(t: ETab) -> &'static str {
         ETab::File => "Tab::File",
         ETab::Home => "Tab::Home",
         ETab::Insert => "Tab::Insert",
-        ETab::Report => "Tab::Report",
         ETab::Model => "Tab::Model",
         ETab::Design => "Tab::Design",
         ETab::Analyze => "Tab::Analyze",
@@ -54,6 +53,7 @@ fn generated() -> String {
     for c in bicraft_engine::COMMANDS {
         let at = match c.place.at {
             EAt::Ribbon { tab: t, group } => format!("At::Ribbon {{ tab: {}, group: {group:?} }}", tab(t)),
+            EAt::TitleRow => "At::TitleRow".to_string(),
             EAt::Menu(m) => format!(
                 "At::Menu(Menu::{})",
                 match m {
@@ -63,6 +63,7 @@ fn generated() -> String {
                     EMenu::QueryEditor => "QueryEditor",
                 }
             ),
+            EAt::Pane(p) => format!("At::Pane({p:?})"),
             EAt::Palette => "At::Palette".to_string(),
         };
         let effect = match c.server.effect {
@@ -149,7 +150,7 @@ fn every_command_has_french_text_and_an_icon() {
             c.id,
             c.icon
         );
-        if let At::Ribbon { group, .. } = c.at {
+        if let At::Ribbon { group, .. } | At::Pane(group) = c.at {
             assert!(group_fr(group).is_some(), "group {group} has no French caption");
         }
     }
@@ -235,7 +236,8 @@ fn needs_values_reads_the_required_parameters() {
     assert!(!c.needs_values(&json!({"page": "p", "visual": "v"})));
     assert!(!find("edit.undo").unwrap().needs_values(&json!({})));
     let groups = ribbon_groups(Tab::Home);
-    assert!(groups.iter().any(|(g, _)| *g == "Undo"));
+    assert!(groups.iter().any(|(g, _)| *g == "Queries"));
+    assert_eq!(find("edit.undo").unwrap().at, At::TitleRow);
     assert_eq!(menu_commands(Menu::Page).len(), 6);
 }
 
@@ -266,7 +268,7 @@ fn reasons_and_places_in_french() {
         "indisponible sur un serveur : it writes files"
     );
     assert_eq!(reason_text("something else", Lang::Fr), "something else");
-    let rel = find("relationship.add").unwrap();
+    let rel = find("relationship.list").unwrap();
     assert_eq!(rel.place_path(Lang::En), "Modeling › Relationships");
     assert_eq!(rel.place_path(Lang::Fr), "Modélisation › Relations");
     assert_eq!(

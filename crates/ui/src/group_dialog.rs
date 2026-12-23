@@ -339,7 +339,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(600.0);
-            body(app, ui, &mut d, l, &mut close);
+            widgets::dialog_body(ui, "bicraft-groups-body", |ui| body(app, ui, &mut d, l));
+            footer(app, ui, &mut d, l, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -361,7 +362,27 @@ fn labelled(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui, egui::Id)) {
     });
 }
 
-fn body(app: &mut App, ui: &mut Ui, d: &mut GroupDialog, l: Lang, close: &mut bool) {
+/// OK (the groups as typed) and Cancel.
+fn footer(app: &mut App, ui: &mut Ui, d: &mut GroupDialog, l: Lang, close: &mut bool) {
+    let ok = widgets::Primary {
+        label: l.t("OK", "OK"),
+        enabled: true,
+        why: "",
+    };
+    let footer = widgets::dialog_footer(ui, Some(ok), l.t("Cancel", "Annuler"), |_| {});
+    if footer.ok() {
+        match call(d, l) {
+            Ok(c) => {
+                app.run(c, Then::Nothing);
+                *close = true;
+            }
+            Err(e) => d.problem = Some(e),
+        }
+    }
+    *close |= footer.cancel.clicked();
+}
+
+fn body(app: &mut App, ui: &mut Ui, d: &mut GroupDialog, l: Lang) {
     let t = Tokens::of(app.prefs.theme);
     labelled(ui, l.t("Name", "Nom"), |ui, id| {
         ui.add(
@@ -400,21 +421,6 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut GroupDialog, l: Lang, close: &mut bo
     if let Some(p) = &d.problem {
         ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
     }
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, l.t("OK", "OK"), true, "").clicked() {
-            match call(d, l) {
-                Ok(c) => {
-                    app.run(c, Then::Nothing);
-                    *close = true;
-                }
-                Err(e) => d.problem = Some(e),
-            }
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
-    });
 }
 
 /// A framed, scrolled list of `height`.

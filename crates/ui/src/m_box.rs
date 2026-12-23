@@ -60,7 +60,8 @@ pub fn kind_word(k: ItemKind, l: Lang) -> &'static str {
 }
 
 /// The editor, `w` wide and at least `rows` lines high, labelled `label` for the
-/// accessibility tree. Returns the text edit's response.
+/// accessibility tree. `framed` draws the field's own frame: a caller that scrolls the text in a
+/// box of its own draws the frame around it. Returns the text edit's response.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
@@ -72,6 +73,7 @@ pub fn show(
     rows: usize,
     w: f32,
     enabled: bool,
+    framed: bool,
     l: Lang,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
@@ -111,13 +113,18 @@ pub fn show(
     }
     let out = ui
         .add_enabled_ui(enabled, |ui| {
-            egui::TextEdit::multiline(text)
+            let edit = egui::TextEdit::multiline(text)
                 .id(id)
                 .code_editor()
                 .desired_rows(rows.max(1))
                 .desired_width(w)
-                .char_limit(1 << 20)
-                .show(ui)
+                .char_limit(1 << 20);
+            let edit = if framed {
+                edit
+            } else {
+                edit.frame(egui::Frame::NONE)
+            };
+            edit.show(ui)
         })
         .inner;
     let resp = out.response.response.clone();

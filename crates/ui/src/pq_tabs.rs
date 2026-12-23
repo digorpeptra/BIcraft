@@ -400,9 +400,8 @@ pub fn transform_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>
         ui.ctx().os(),
     );
     ui.horizontal(|ui| {
-        ui.set_height(widgets::RIBBON_H);
         // Table
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Table", l), |ui| {
             widgets::rows(ui, |ui| {
                 if widgets::small_button(ui, Icon::Move, l.t("Transpose", "Transposer"), ready, false)
                     .on_hover_text(l.t(
@@ -446,7 +445,7 @@ pub fn transform_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>
             });
         });
         // Any column
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("Any column", l), |ui| {
             widgets::rows(ui, |ui| {
                 menu(
                     ui,
@@ -537,7 +536,7 @@ fn text_number_date(
     (col_ok, pick1, pick2): (bool, &str, &str),
 ) {
     let two = col_ok && e.columns.len() >= 2;
-    widgets::group(ui, |ui| {
+    widgets::group(ui, l, crate::registry::group_text("Text", l), |ui| {
         widgets::rows(ui, |ui| {
             menu(
                 ui,
@@ -579,6 +578,9 @@ fn text_number_date(
                     }
                 },
             );
+        });
+        // three to a column, as the main ribbon: a fourth would make this tab the taller one
+        widgets::rows(ui, |ui| {
             if widgets::small_button(
                 ui,
                 Icon::Link,
@@ -614,7 +616,7 @@ fn text_number_date(
             }
         });
     });
-    widgets::group(ui, |ui| {
+    widgets::group(ui, l, crate::registry::group_text("Number", l), |ui| {
         widgets::rows(ui, |ui| {
             menu(
                 ui,
@@ -657,7 +659,7 @@ fn text_number_date(
         "Click one column header only: the query becomes that column's statistic.",
         "Cliquez sur un seul en-tête de colonne : la requête devient la statistique de cette colonne.",
     );
-    widgets::group(ui, |ui| {
+    widgets::group(ui, l, crate::registry::group_text("Statistics", l), |ui| {
         widgets::rows(ui, |ui| {
             menu(
                 ui,
@@ -705,7 +707,7 @@ fn text_number_date(
             );
         });
     });
-    widgets::group(ui, |ui| {
+    widgets::group(ui, l, crate::registry::group_text("Date and time", l), |ui| {
         widgets::rows(ui, |ui| {
             menu(
                 ui,
@@ -758,9 +760,8 @@ pub fn add_column_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct
     );
     let first = e.columns.first().cloned().unwrap_or_default();
     ui.horizontal(|ui| {
-        ui.set_height(widgets::RIBBON_H);
         // General
-        widgets::group(ui, |ui| {
+        widgets::group(ui, l, crate::registry::group_text("General", l), |ui| {
             if widgets::big_button(
                 ui,
                 Icon::Calculator,

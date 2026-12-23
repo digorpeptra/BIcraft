@@ -3029,15 +3029,25 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
 - **Evidence.** Finding 6 and 9 of the [engine review of December 2026](design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
 - **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
 - **Done (2026-12-22).** Composite measures are computed over all the cells of a grouping at once (`preview_eval_cells.rs`), in queries and visuals, up to 5,000,000 combinations when every value can be (by customer with last year's: 1.1–3.1 s, over 40 s before; the canvas shows what it refused). Tables, multi-row cards and one-field slicers past 2,000,000 groups show their first rows through the export's path and scroll to row 1,000,000.
-- **Left.** Cell by cell still: `RANKX`, iterators over `VALUES` of composites, table functions that read every cell, `SELECTEDVALUE` and `HASONEVALUE` on the only grouping column, `TOPN` and `ADDCOLUMNS` over composites, DirectQuery models and aggregation-table hits. Large tables still refused: measure filters, "Show value as", visual calculations, conditional formatting of cells, items with no data, measures only the general evaluator computes, windows past row 1,000,000, a sort by a value past 8,000,000 groups. A table by 2,000,000 customers is too large to keep, so each window is evaluated again (3.6–13.1 s).
+- **Done (2026-12-23).** `RANKX` over `ALL` of a table or of columns, and `HASONEVALUE` and `SELECTEDVALUE` of a grouping column, are among the values computed over all the cells ([storage-engine.md](storage-engine.md#composite-measures-preview_eval_cellsrs-2026-12-22-g238)).
+- **Left.** Cell by cell still: `RANKX` over other tables, iterators over `VALUES` of composites, table functions that read every cell, `SELECTEDVALUE` and `HASONEVALUE` of another column of the grouping's table (a product's category), `TOPN` and `ADDCOLUMNS` over composites, DirectQuery models and aggregation-table hits. Large tables still refused: measure filters, "Show value as", visual calculations, conditional formatting of cells, items with no data, measures only the general evaluator computes, windows past row 1,000,000, a sort by a value past 8,000,000 groups. A table by 2,000,000 customers is too large to keep, so each window is evaluated again (3.6–13.1 s).
 - **Effort.** M.
 
 ### G239. A filter over the fact table (2026-12-22)
 
-- **Gap.** `FILTER` over the fact table as a filter argument becomes a list of rows, hashed for each cell (1.9–6.1 s where the column form takes 0.04–0.10 s).
+- **Gap.** `FILTER` over the fact table as a filter argument became a list of rows, hashed for each cell (1.9–6.1 s where the column form takes 0.04–0.10 s).
 - **Evidence.** Finding 7 of the [engine review of December 2026](design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
-- **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
-- **Effort.** M.
+- **Done (2026-12-23).** The filter keeps the filters that select the rows instead of the rows
+  (`crates/engine/src/preview_eval_factrows.rs`; [storage-engine.md](storage-engine.md#filters-over-the-fact-table-preview_eval_factrowsrs-2026-12-23-g239)):
+  by month over 10 M rows, 8.5–9.0 s → 0.04–0.06 s, same answers
+  ([benchmarks.md](benchmarks.md#filters-over-the-fact-table-2026-12-23)).
+- **Left.** These still make a list of rows for each cell: a measure or `CALCULATE` in the condition;
+  a condition over several columns with a value of the filter context (`Sales[Amount] > MAX(…) &&`
+  alone is one column, and is done; `Sales[Amount] * Sales[Qty] > MAX(…)` is not); a table variable
+  evaluated before its use (`VAR f = FILTER(Sales, …) RETURN CALCULATE([M], f)`); a table at the one
+  side of a relationship (order headers with lines). A condition with `||` over two columns takes
+  0.6–0.9 s: its mask is made for 10 M rows, on one thread.
+- **Effort.** S to M each.
 
 ### G256. Right-to-left reports (2026-12-22)
 
@@ -7962,9 +7972,14 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   query. Tests: `param_edit_ui_tests.rs` (the menu, the dialog's labelled boxes, OK and the model
   following, a wrong number keeping OK greyed, French, the palette),
   `the_data_pane_menus_delete_add_columns_and_mark_date_tables`, `param_values` engine tests.
-- **Left.** The Data pane's measure and calculated table menus compared item by item with a
+- **Done (2026-12-23).** The placement table of
+  [design-ui-audit-2026-12.md](design-ui-audit-2026-12.md#2-where-the-buttons-are): Save, Undo,
+  Redo and Settings in the title row, Home and Modeling in Desktop's order, View › Show panes, the
+  commands a pane does in that pane (a new place, `pane`), no Report tab, a name under each group.
+  Tests in `ribbon_tests.rs`.
+- **Left.** Mark as date table opens its parameters form, for want of a dialog. The Data pane's measure and calculated table menus compared item by item with a
   Desktop 2.160 session (the inventory did not list what they lack); Unhide all and Add to
-  filters are not on those menus (each object's Hide / Unhide, and Report › Filters, reach the
+  filters are not on those menus (each object's Hide / Unhide, and the Filters pane, reach the
   same commands).
 - **Effort.** S (a Desktop session).
 
@@ -8116,7 +8131,7 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     default app menu), the file dialogs, drag and drop, HiDPI and the control channel are
     unverified.
   - Not signed with an Apple Developer ID nor notarized (no Apple developer account): Gatekeeper
-    blocks the first run until the user allows it (README "Downloads").
+    blocks the first run until the user allows it ([install.md](install.md)).
   - No `.app` bundle, icon, file associations or Homebrew formula: the desktop app starts from a
     terminal.
   - Nobody has looked at the macOS labels (`⇧⌘P`) on a Mac.
@@ -9868,19 +9883,6 @@ show one category more before it scrolls.
 - **Where.** `crates/data/src/m/eval/reuse.rs` (`Kept`, `keep_table`, `keep_steps`).
 - **Effort.** S.
 
-### G247. The first window of a large visual's rows (2026-12-22)
-
-Left by G246 (#35). A table or a list slicer of 1,000,000 rows waits about 1.7 s for the first rows
-read past the snapshot's ([ui-perf.md](ui-perf.md#large-visuals-after-g246-2026-12-22); about 4 s on
-a busy machine): the visual's whole result is evaluated then, once, and every later window is cut
-from it. A matrix and a chart evaluate theirs when their page
-opens. The time is spent in that evaluation (`preview.rs` `compute`; measured from outside only).
-
-- **Want.** The first window in under a second: a table's rows read from the column store without
-  every row written as values, or the window asked for evaluated alone while the whole result is
-  prepared behind it.
-- **Where.** `crates/engine/src/preview.rs` (`visual_window`, `compute`), the evaluator's files.
-- **Effort.** M.
 ### G248. Power Query steps evaluated row by row (2026-12-22)
 
 - **Gap.** The M evaluator passed every row through every step one by one, each cell an M value:
@@ -10037,18 +10039,18 @@ left.
 
 ### G259. The browser app is larger than its budget (2026-12-22)
 
-- **Gap.** The browser downloads 9.60 MB in gzip (28.46 MB) before the first page, over the 8 MB budget of [webui.md](webui.md#size); 9.26 MB in v0.11.1, 3.95 MB on 2026-10-29. Later loads revalidate and download nothing.
-- **Evidence.** `cargo xtask webui` of 2026-12-22, without wasm-opt.
-- **Want.** What each part weighs (templates, fonts, map data, languages, the icon gallery, code), then the parts most readers never use loaded when asked for, and wasm-opt tried; the embed page and the viewer first.
+- **Gap.** The browser downloaded 9.60 MB in gzip (28.46 MB) before the first page, over the 8 MB budget of [webui.md](webui.md#size); 9.26 MB in v0.11.1, 3.95 MB on 2026-10-29. Later loads revalidate and download nothing.
+- **Done (2026-12-23).** 7.17 MB in gzip (20.87 MB). What each part weighs is in [webui.md](webui.md#what-each-part-weighs). The icon gallery, the templates' names and pictures and the interface's languages are loaded from the server when they are used (`crates/parts`, `crates/ui/src/parts.rs`), with a message and "Try again" when it cannot answer; of the fonts egui brings only Hack is left, the server sends the glyphs of the others (`FaceServer::with_last`); `bicraft-ui` is compiled for size. 7.30 MB (21.19 MB) later the same day, with the app as the viewer.
+- **Left.** The new bundle opened in Firefox without a window, in English and in German, and its three views answered through the control channel; nobody looked at it, nor opened the two galleries in it. `wasm-opt` was not tried (not installed). The next largest parts most readers never use are the four Carlito faces (0.33 MB) and the 1:50m map (0.22 MB): the renderer reads them while it draws, so a page would have to be drawn again once they are here.
 - **Where.** `apps/bicraft-web`, `crates/view/src/webui.rs`, `xtask/src/webui.rs`.
-- **Effort.** M.
+- **Effort.** S.
 
 ### G254. Text written from right to left is not reordered (2026-12-22)
 
 Found while giving Hebrew and Arabic text a face (G43). The page renderer and egui shape each run of
 one face with harfrust (letters join, a run is laid from right to left), then lay the runs of a
-line from left to right; neither applies the Unicode bidirectional algorithm. Observed 2026-12-22 on Windows with Segoe
-UI, in the order of the glyphs from left to right:
+line from left to right. Observed 2026-12-22 on Windows with Segoe UI, before the first lot, in the order
+of the glyphs from left to right:
 
 | Text (logical order) | Expected | Report page | The app's own text |
 |---|---|---|---|
@@ -10056,16 +10058,143 @@ UI, in the order of the glyphs from left to right:
 | a Hebrew or Arabic word, then `2026` | the number at the left | the number at the right | the number at the right |
 | `Sales`, a Hebrew word, `2026` | `Sales`, the number, the word | `Sales`, the word, the number | `Sales`, the word, the number |
 
-Letters join in Arabic and vowel signs take their place in Hindi and Thai, in both.
-The app says once in its status line that such text can be in the wrong order; `bicraft-cli render`
-and the exports do not say it.
+- **Done (2026-12-22).** Pages, images and PDF, and the app's labels, buttons, lists, menus and tooltips
+  draw the expected order of the three rows, with brackets turned, numbers and Latin words kept, and
+  wrapping and ellipsis cutting the text as it is read, by the Unicode bidirectional algorithm
+  (`unicode-bidi` 0.3.18; `crates/render/src/bidi.rs`, `crates/ui/src/bidi.rs`;
+  [render.md](render.md#text-written-from-right-to-left-2026-12-22),
+  [webui.md](webui.md#text-written-from-right-to-left-2026-12-22)). The status line's warning is gone.
+- **Left.**
+  - Text boxes: egui 0.38.1 places the caret and the selection by counting one glyph a character, and gives a
+    word written from right to left more glyphs than it has characters, so a caret beside such a word is
+    already misplaced and reordering what is drawn would part it further. They keep egui's order. It
+    needs the algorithm in egui, or a text box of BIcraft's own.
+  - A label being selected with the pointer shows egui's order until the selection ends.
+  - In a PDF such text is drawn in visual order without an `ActualText`: what a reader copies or
+    reads aloud depends on the reader. Not checked.
+  - Alignment, and a window or a report laid out from right to left, are G257 and G256.
+- **Effort.** M for the text boxes.
 
-- **Want.** The line's runs in visual order before shaping, in the page renderer first
-  (`shape_line` in `crates/render/src/fonts.rs`), then in the app's own text, which needs it in
-  egui or a galley of BIcraft's own. Alignment in a right-to-left report is not part of it.
-- **What a crate brings, measured 2026-12-22.** `unicode-bidi` 0.3.18 (MIT OR Apache-2.0, no
-  dependency, not in the tree) gives the visual runs of a line, one call per line: 65 KB more in
-  a release wasm module built for size (26 KB compressed), and 2 to 4 µs a line on the development
-  laptop, a cost a line with no right-to-left character need not pay. For `מכירות 2026 (EUR)` it
-  gives the number to the left of the word, as a browser draws it.
-- **Effort.** S for the pages, M for the app's own text.
+### G261. Loads that still hold one cell per value (2026-12-23)
+
+Found while making CSV and Parquet files load faster: the cost there was one `CellValue` of 24 bytes per
+value and one text per row, not the reading. The same pattern remains in the sibling readers.
+
+- **Gap.**
+  - JSON (`crates/data/src/m/fastjson.rs`) and Excel (`fastexcel.rs`) convert each field into a
+    `Vec<CellValue>`, on one thread but for the inflating of a worksheet.
+  - Rows of a connector that does not decode into columns (`fastremote.rs`) do the same; those that do
+    (`wire.rs`) already hand over packed columns.
+  - `table.import {csv}` (`read_csv`, `crates/data/src/csv_fast.rs`) holds the whole text and a cell per field.
+  - DuckDB and SQLite files (`crates/data/src/m/lib/duckdb.rs`, `lib/odbc.rs`) make an M value per
+    cell, then a cell of it.
+- **Want.** Columns filled as `crates/data/src/m/csvrows.rs` fills them (one machine number per row,
+  texts as their distinct values and codes), with its in-place forms of numbers and dates where the source
+  is text, and the same values, errors and limits. Each reader measured before it is changed.
+- **Where.** The files above; `Column` in `csvrows.rs`, `Values` in `crates/data/src/chunk.rs`.
+- **Effort.** M for each reader.
+
+### G262. A large import waits for its widest column (2026-12-23)
+
+Found once loading CSV and Parquet files no longer took most of an import.
+
+- **Gap.** Building a PBIX from CSV files of 10 M rows takes 6.0–6.5 s on 4 threads
+  ([benchmarks.md](benchmarks.md#a-csv-file-into-a-pbix-2026-12-23)); loading is about 1.2 s of it. Measured
+  2026-12-23 on Linux, same rows:
+  - `encode_ahead` (`crates/pbix/src/structural.rs`) takes the columns by groups of as many as hold in
+    512 MiB, 3 at 10 M rows, and waits for each group's slowest: a column of 999,961 distinct whole
+    numbers takes 0.7 s to encode, one of 11 takes 0.08 s.
+  - Compressing the data model (124 MB) takes 0.9 s and checking it 0.2 s, after all the columns.
+  - The saved file is then read back whole (0.8 s with writing it).
+- **Want.** The next column started as soon as one ends, the largest first, within the same memory; each part
+  measured before it is changed. The files stay the same byte for byte.
+- **Where.** `encode_ahead`; `crates/vertipaq/src/encode/`; `crates/xpress9`.
+- **Effort.** S for the order of the columns, M for the rest.
+
+### G263. What the first answer from a large file still waits for (2026-12-23)
+
+Found while making `file.open` keep the data compressed ([storage-engine.md](storage-engine.md#only-the-blocks-a-query-reads-2026-12-23)).
+
+- **Gap.** A filtered sum over 10 M rows, from the file to the answer, on 4 cores of the Windows laptop
+  ([benchmarks.md](benchmarks.md#from-a-file-to-the-first-answer-2026-12-23)). Measured by step while other
+  sessions built (indicative):
+  - The whole `DataModel` part is read from the package and its CRC-32 taken (24–32 ms), though the query
+    needs a quarter of its blocks, then copied to be kept by the store (7–9 ms), which also makes the peak
+    memory 37 MB higher than before.
+  - The blocks of the directory and of the metadata: about 20 ms.
+  - A query's columns are decoded one after the other, and each column's bytes copied twice, out of its
+    blocks then into its packed words.
+- **Want.** The blocks read from the package file when needed, as under a memory budget, with the CRC still
+  checked before a save copies the part and an error, never other bytes, when the file changed; the
+  columns of a query decoded together; one copy of their bytes.
+- **Where.** `open_ranged` in `crates/engine/src/preview.rs`, `VertipaqStore::from_ranges` and
+  `column_packed` in `preview_store.rs`, `RangedDataModel` in `crates/xpress9/src/dec_ranges.rs`,
+  `crates/opc/src/parread.rs`.
+- **Effort.** M.
+
+### G267. A frame can wait for the allocator on Linux (2026-12-23)
+
+Found while looking for what made one frame of the speed test take 35 ms.
+
+- **Gap.** On Linux, while a large column chart waits for its rows, one frame can take 30–68 ms instead
+  of 1–4 ms ([ui-perf.md](ui-perf.md#measured-on-2026-12-23-frames-since-0120)): 2 runs of 5 with 0.12.0, 4 of 5
+  with main after it. Too few runs to say that it became more frequent. Not seen on Windows.
+- **Known.** In such a frame of 44.9 ms the window's thread used 3.3 ms of processor time, never waited
+  for a processor and was in `futex` for the rest, at the end of egui's pass. In another run a wait of
+  8.7 ms was on the lock of one of glibc's arenas (its address, 0x30 into a 64 MB heap) while the render
+  thread ran. That the long waits are on the same lock is inferred, not seen. With
+  `glibc.malloc.mxfast=0` or a raised `trim_threshold` the column chart's slowest frame stayed under 10 ms,
+  in two runs of each: a hint, not a proof.
+- **Want.** The window's thread not to share an arena's lock with the threads that free pages and rows.
+  To try: large results dropped on the thread that made them; another allocator (a new dependency, the
+  maintainers' decision).
+- **Where.** `crates/ui/src/pages.rs`, `crates/ui/src/source.rs`, `apps/bicraft-desktop`.
+- **Also left.** Other dialogs copy their state each frame as the Power Query editor did (Get data, Enter
+  data, translations and others); not measured.
+- **Effort.** S to M.
+
+### G270. A project's tables are loaded again in every session (2026-12-23)
+
+Found while timing the opening of files ([ui-perf.md](ui-perf.md#starting-the-app)).
+
+- **Gap.** A PBIP project with no `cache.abf` and no `.pbi/bicraft-data.bin` gets its rows by running its
+  Power Query queries: with 1 M rows made by M, 8.4 s from the double click to the first page with data, nearly
+  all of it the query. The window shows the pages at once and says which table is loading, but the
+  next session loads the same rows again. Only `model.refresh` keeps them, in the project's folder, because
+  the person asked for it.
+- **Want.** The rows a session loaded read back by the next one while the query, its parameters and its
+  sources are the same, with the same answers and errors, and no secret on disk.
+- **Why not done with the rest.** The aggregation cache keeps data only when it has an identity
+  ([storage-engine.md](storage-engine.md#kept-between-sessions-cratesenginesrcpreview_eval_aggs_diskrs-2026-12-01)):
+  a table loaded from its partition has none, and is never kept. A query over files could be known
+  by their paths, sizes and times; one over a database or the web cannot be known unchanged without
+  asking it, and its rows would be on disk without the person having asked. What identifies a query's result,
+  where its rows go and who may read them has to be decided first.
+- **Where.** `Ctx::literal` in `crates/engine/src/preview.rs`, `preview_eval_aggs_disk.rs`,
+  `crates/data/src/store.rs`.
+- **Effort.** M once decided.
+
+### G271. The window is there later than 200 ms (2026-12-23)
+
+Found while timing the start of the app ([ui-perf.md](ui-perf.md#starting-the-app)).
+
+- **Gap.** The start screen is drawn about half a second after the double click on Windows, against an aim of
+  200 ms. Most of it is outside BIcraft's code, measured with a program that only opens a window:
+  listing the graphics cards (each one's driver starts) 160–210 ms, opening the card 35–85 ms, compiling egui's two
+  shaders 67–95 ms, the window and its first drawing 60–75 ms. They follow one another; the listing is
+  done ahead since 2026-12-23. OpenGL started 130 ms sooner than Direct3D 12 before that, Vulkan no sooner;
+  none reaches the aim.
+- **Also.**
+  - BIcraft's first frame takes about 55 ms longer to reach the screen than an empty one, not explained.
+  - The viewer and the server (`crates/view`) still compute every page and check the file before they
+    send the first one: `SnapshotLimits::shown_page_only` and `validate` are there for them too.
+  - A page is drawn again when only the checks or another page's data came.
+  - In a window already open, a small report's page has its data 150–190 ms after its opening, against an
+    aim of 100: its first chart 22–35 ms, its texts bound to measures 40 ms, evaluated one after the
+    other, and its picture 40 ms.
+- **Want.** Something of the app on screen within 100 ms. Two ways: a first picture drawn by the processor in
+  the window before the graphics card is ready (at about 75 ms in the same measures; it needs a crate that
+  puts pixels in a window, its own event loop around eframe's, and a decision on what it shows), or egui's
+  shaders kept compiled between two starts, when wgpu offers it for Direct3D 12.
+- **Where.** `apps/bicraft-desktop/src/graphics.rs` and `main.rs`; `crates/view`.
+- **Effort.** M for the first picture.

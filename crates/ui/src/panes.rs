@@ -35,7 +35,7 @@ use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::keyboard;
-use crate::prefs::PANE_WIDTHS;
+use crate::prefs::{FILTERS_FROM_WIDTH, PANE_WIDTHS};
 use crate::ribbon::{self, VisualSel};
 use crate::theme::{self, Tokens};
 use crate::widgets;
@@ -46,6 +46,10 @@ const ROW_H: f32 = 22.0;
 const INDENT: f32 = 14.0;
 /// Width of a collapsed pane.
 const STRIP_W: f32 = 30.0;
+/// The least share of the room between the view rail and the panes' rail the page keeps, whatever
+/// the panes open: about 40 %, a little under, so that the three panes open by default still fit
+/// beside it in a window 1280 wide.
+const PAGE_SHARE: f32 = 0.385;
 /// Most fields the field list draws per table (the snapshot caps them too).
 const MAX_ITEMS: usize = 2000;
 /// Longest name drawn (characters).
@@ -119,7 +123,32 @@ pub struct PanesUi {
     pub format: crate::format_pane::FormatUi,
     /// The Data pane's field trees and what the search keeps of them ([`DataTrees`]).
     trees: DataTrees,
+    /// The panes open, the last one asked for first: the first ones keep their place when the
+    /// window is too narrow for all ([`fit`]).
+    recent: Vec<Pane>,
+    /// The panes open that wait on the rail for a wider window.
+    folded: Vec<Pane>,
+    /// The width the panes shown leave free before the page reaches its least share (negative:
+    /// the one pane shown is wider than its place).
+    spare: f32,
+    /// The widths of the Performance analyzer and of the Problems pane when last drawn (the
+    /// preferences keep the other panes').
+    perf_width: Option<f32>,
+    problems_width: Option<f32>,
+    /// The reader opened the Filters pane on a page without a filter ([`pane_open`]).
+    pub filters_asked: bool,
+    /// The window is narrower than [`FILTERS_FROM_WIDTH`] ([`pane_open`]).
+    narrow: bool,
+    /// The window is narrower than [`BESIDE_FROM_WIDTH`]: the reading views' panes go over the page.
+    small: bool,
+    /// The pane a reader opened over the page of a small window ([`over_page`]): the window's own
+    /// state, not a preference.
+    over: Option<Pane>,
 }
+
+/// The narrowest window whose reading views have a pane beside the page; in a narrower one (a
+/// phone, a small frame) the page keeps the whole width and a pane goes over it.
+const BESIDE_FROM_WIDTH: f32 = 860.0;
 
 /// The Data pane's field trees, built once per snapshot (and per hidden-objects toggle), and
 /// what the search keeps of them, worked out once per search text: a keystroke filters the trees
@@ -741,28 +770,31 @@ fn dragging(ctx: &egui::Context) -> Option<Drag> {
 /// canvas.
 pub fn show(app: &mut App, ui: &mut Ui) {
     let t = Tokens::of(app.prefs.theme);
-    let frame = egui::Frame::NONE
-        .fill(t.card)
-        .stroke(Stroke::new(1.0, t.card_border))
-        .inner_margin(egui::Margin::same(10));
+    let frame = pane_frame(&t);
     let strip = egui::Frame::NONE
         .fill(t.chrome)
         .inner_margin(egui::Margin::symmetric(3, 8));
-    let range = *PANE_WIDTHS.start()..=*PANE_WIDTHS.end();
     let l = app.lang;
-    // The right rail: one icon per closed pane, at the window's edge (a click opens it). One
+    let window = ui.ctx().content_rect().width();
+    app.panes.narrow = window < FILTERS_FROM_WIDTH;
+    app.panes.small = window < BESIDE_FROM_WIDTH;
+    if over_page(app) {
+        pane_over(app, ui, frame);
+        return;
+    }
+    app.panes.over = None;
+    fit(app, ui.available_width());
+    // The right rail: one icon per closed pane, at the window's edge (a click opens it), and per
+    // open pane the window has no room for (a click shows it in the place of another). One
     // rail keeps the canvas wide whatever the number of panes closed, as Desktop's right rail.
-    if RAIL
-        .iter()
-        .any(|(pane, _)| !pane_open(app, *pane) && offered(app, *pane))
-    {
+    if RAIL.iter().any(|(pane, _)| on_rail(app, *pane)) {
         let r = egui::Panel::right("bicraft-panes-rail")
             .exact_size(STRIP_W)
             .resizable(false)
             .frame(strip)
             .show(ui, |ui| {
                 for (pane, icon) in RAIL {
-                    if pane_open(app, pane) || !offered(app, pane) {
+                    if !on_rail(app, pane) {
                         continue;
                     }
                     let tip = rail_tip(l, pane);
@@ -774,44 +806,32 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         keyboard::section(app, ui, keyboard::Section::Pane, r.response.rect);
     }
     // Selection (rightmost of the panes, as in Desktop)
-    if app.prefs.panes.selection && offered(app, Pane::Selection) {
-        let r = egui::Panel::right("bicraft-selection-pane")
-            .resizable(true)
-            .default_size(app.prefs.panes.selection_width)
-            .size_range(range.clone())
+    if shown(app, Pane::Selection) {
+        let r = panel(app, Pane::Selection, "bicraft-selection-pane")
             .frame(frame)
             .show(ui, |ui| crate::selection_pane::show(app, ui));
         keep_width(app, ui, r.response.rect.width(), Pane::Selection);
         keyboard::section(app, ui, keyboard::Section::Selection, r.response.rect);
     }
     // Bookmarks (left of the Selection pane)
-    if app.prefs.panes.bookmarks && offered(app, Pane::Bookmarks) {
-        let r = egui::Panel::right("bicraft-bookmarks-pane")
-            .resizable(true)
-            .default_size(app.prefs.panes.bookmarks_width)
-            .size_range(range.clone())
+    if shown(app, Pane::Bookmarks) {
+        let r = panel(app, Pane::Bookmarks, "bicraft-bookmarks-pane")
             .frame(frame)
             .show(ui, |ui| crate::bookmarks_pane::show(app, ui));
         keep_width(app, ui, r.response.rect.width(), Pane::Bookmarks);
         keyboard::pane(app, ui, keyboard::Region::Bookmarks, r.response.rect);
     }
     // Sync slicers (left of the Bookmarks pane)
-    if app.prefs.panes.sync && offered(app, Pane::Sync) {
-        let r = egui::Panel::right("bicraft-sync-pane")
-            .resizable(true)
-            .default_size(app.prefs.panes.sync_width)
-            .size_range(range.clone())
+    if shown(app, Pane::Sync) {
+        let r = panel(app, Pane::Sync, "bicraft-sync-pane")
             .frame(frame)
             .show(ui, |ui| crate::sync_pane::show(app, ui));
         keep_width(app, ui, r.response.rect.width(), Pane::Sync);
         keyboard::pane(app, ui, keyboard::Region::Sync, r.response.rect);
     }
     // Data (the Page visuals pane while the mobile layout is edited, crate::mobile)
-    if app.prefs.panes.data && offered(app, Pane::Data) {
-        let r = egui::Panel::right("bicraft-data-pane")
-            .resizable(true)
-            .default_size(app.prefs.panes.data_width)
-            .size_range(range.clone())
+    if shown(app, Pane::Data) {
+        let r = panel(app, Pane::Data, "bicraft-data-pane")
             .frame(frame)
             .show(ui, |ui| {
                 if crate::mobile::editing(app) {
@@ -824,22 +844,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         keyboard::pane(app, ui, keyboard::Region::Data, r.response.rect);
     }
     // Build
-    if app.prefs.panes.build && offered(app, Pane::Build) {
-        let r = egui::Panel::right("bicraft-build-pane")
-            .resizable(true)
-            .default_size(app.prefs.panes.build_width)
-            .size_range(range)
+    if shown(app, Pane::Build) {
+        let r = panel(app, Pane::Build, "bicraft-build-pane")
             .frame(frame)
             .show(ui, |ui| build_pane(app, ui));
         keep_width(app, ui, r.response.rect.width(), Pane::Build);
         keyboard::pane(app, ui, keyboard::Region::Build, r.response.rect);
     }
     // Filters (left of Build, as in Desktop)
-    if app.prefs.panes.filters && offered(app, Pane::Filters) {
-        let r = egui::Panel::right("bicraft-filters-pane")
-            .resizable(true)
-            .default_size(app.prefs.panes.filters_width)
-            .size_range(*PANE_WIDTHS.start()..=*PANE_WIDTHS.end())
+    if shown(app, Pane::Filters) {
+        let r = panel(app, Pane::Filters, "bicraft-filters-pane")
             .frame(crate::filter_pane_ui::frame(app, frame))
             .show(ui, |ui| crate::filters_pane::pane(app, ui));
         crate::filter_pane_ui::paint_border(app, ui, r.response.rect);
@@ -848,31 +862,236 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     // the Performance analyzer, when it is open (left of the others; not in the reading views)
     if !app.chrome.reading() {
-        crate::perf_pane::show(app, ui, frame);
+        let widest = widest(app, Pane::Perf);
+        let w = crate::perf_pane::show(app, ui, frame, widest);
+        app.panes.perf_width = w.or(app.panes.perf_width);
         // the Problems pane, when it is open (left of the Performance analyzer)
-        crate::problems_pane::show(app, ui, frame);
+        let widest = self::widest(app, Pane::Problems);
+        let w = crate::problems_pane::show(app, ui, frame, widest, "bicraft-problems-pane");
+        app.panes.problems_width = w.or(app.panes.problems_width);
+    }
+}
+
+/// Whether the panes go over the page, one at a time and only when asked for: a reading view in a
+/// small window.
+pub(crate) fn over_page(app: &App) -> bool {
+    app.chrome.reading() && app.panes.small
+}
+
+/// The pane a reader opened over the page, at its right edge; Escape closes it, as its title's
+/// button and the toolbar's do.
+fn pane_over(app: &mut App, ui: &mut Ui, frame: egui::Frame) {
+    let Some(pane) = app.panes.over.filter(|p| offered(app, *p)) else {
+        return;
+    };
+    let ctx = ui.ctx().clone();
+    if !ctx.egui_wants_keyboard_input()
+        && app.popup.is_none()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        close_pane(app, pane);
+        return;
+    }
+    let room = ui.available_rect_before_wrap();
+    // a strip of the page stays in sight beside it
+    let w = pane_width(app, pane).min(room.width() - STRIP_W);
+    let rect = egui::Rect::from_min_max(egui::pos2(room.max.x - w, room.min.y), room.max);
+    if !rect.is_positive() {
+        return;
+    }
+    egui::Area::new(egui::Id::unique("bicraft-pane-over"))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .constrain(false)
+        .show(&ctx, |ui| {
+            // the page under it takes no click
+            ui.allocate_rect(rect, egui::Sense::hover());
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            let panel = egui::Panel::right("bicraft-pane-over")
+                .resizable(false)
+                .exact_size(w);
+            if pane == Pane::Filters {
+                panel
+                    .frame(crate::filter_pane_ui::frame(app, frame))
+                    .show(&mut ui, |ui| crate::filters_pane::pane(app, ui));
+                crate::filter_pane_ui::paint_border(app, &ui, rect);
+                keyboard::pane(app, &ui, keyboard::Region::Filters, rect);
+            } else {
+                panel
+                    .frame(frame)
+                    .show(&mut ui, |ui| crate::bookmarks_pane::show(app, ui));
+                keyboard::pane(app, &ui, keyboard::Region::Bookmarks, rect);
+            }
+        });
+}
+
+/// Closes the Filters or the Bookmarks pane, and keeps the change (not a small window's pane over
+/// the page, which opens only when asked for).
+pub(crate) fn close_pane(app: &mut App, pane: Pane) {
+    if over_page(app) {
+        app.panes.over = None;
+        return;
+    }
+    match pane {
+        Pane::Filters => app.prefs.panes.choose_filters(false),
+        Pane::Bookmarks => app.prefs.panes.bookmarks = false,
+        _ => return,
+    }
+    app.save_prefs();
+}
+
+fn pane_frame(t: &Tokens) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(t.card)
+        .stroke(Stroke::new(1.0, t.card_border))
+        .inner_margin(egui::Margin::same(10))
+}
+
+/// The Problems pane outside the Report view: the status bar has its button in every view, so
+/// every view has the pane. Called before the main view, where [`show`] is not.
+pub(crate) fn show_problems(app: &mut App, ui: &mut Ui) {
+    if !app.has_doc() {
+        return;
+    }
+    // nothing waits on the rail here: [`fit`] shares the room again back in the Report view
+    app.panes.folded.clear();
+    let frame = pane_frame(&Tokens::of(app.prefs.theme));
+    // the Model view has panes of its own: a quarter of the window leaves its diagram room
+    let widest = (ui.available_width() * 0.25).clamp(*PANE_WIDTHS.start(), *PANE_WIDTHS.end());
+    // a name of its own, so the width it has in the Report view comes back there
+    crate::problems_pane::show(app, ui, frame, widest, "bicraft-problems-pane-alone");
+}
+
+/// The panes in the order they keep their place when several opened at once (the window's first
+/// frame): those closed until asked for, then Build and Data; the Filters pane folds first.
+const PLACES: [Pane; 8] = [
+    Pane::Problems,
+    Pane::Perf,
+    Pane::Selection,
+    Pane::Bookmarks,
+    Pane::Sync,
+    Pane::Build,
+    Pane::Data,
+    Pane::Filters,
+];
+
+/// Shares the room `width` (what the view rail leaves) between the page and the panes open: the
+/// panes last asked for keep their width while the page keeps its share ([`PAGE_SHARE`]), the
+/// others wait on the rail. Nothing is written to the preferences: a wider window shows them all
+/// again.
+fn fit(app: &mut App, width: f32) {
+    let mut recent: Vec<Pane> = PLACES
+        .into_iter()
+        .filter(|p| pane_open(app, *p) && !app.panes.recent.contains(p))
+        .collect();
+    recent.extend(app.panes.recent.iter().copied().filter(|p| pane_open(app, *p)));
+    let mut spare = (width - STRIP_W).max(0.0) * (1.0 - PAGE_SHARE);
+    let mut folded = Vec::new();
+    let mut first = true;
+    for p in recent.iter().copied().filter(|p| offered(app, *p)) {
+        let w = pane_width(app, p);
+        if first || w <= spare {
+            spare -= w;
+        } else {
+            folded.push(p);
+        }
+        first = false;
+    }
+    app.panes.recent = recent;
+    app.panes.folded = folded;
+    app.panes.spare = spare;
+}
+
+/// Whether `pane` is drawn: open, offered, and with room for it.
+pub(crate) fn shown(app: &App, pane: Pane) -> bool {
+    if over_page(app) {
+        return app.panes.over == Some(pane) && offered(app, pane);
+    }
+    pane_open(app, pane) && offered(app, pane) && !folded(app, pane)
+}
+
+/// Whether `pane` is open and waits on the rail for a wider window.
+pub(crate) fn folded(app: &App, pane: Pane) -> bool {
+    app.tab == crate::app::Tab::Report && app.panes.folded.contains(&pane)
+}
+
+/// Whether the rail has `pane`'s icon. The Performance analyzer and the Problems pane open from
+/// the ribbon and the status bar: theirs is there only while they are folded.
+fn on_rail(app: &App, pane: Pane) -> bool {
+    match pane {
+        Pane::Perf | Pane::Problems => offered(app, pane) && folded(app, pane),
+        _ => offered(app, pane) && !shown(app, pane),
+    }
+}
+
+/// The width `pane` was given.
+fn pane_width(app: &App, pane: Pane) -> f32 {
+    let p = &app.prefs.panes;
+    match pane {
+        Pane::Data => p.data_width,
+        Pane::Build => p.build_width,
+        Pane::Filters => p.filters_width,
+        Pane::Selection => p.selection_width,
+        Pane::Bookmarks => p.bookmarks_width,
+        Pane::Sync => p.sync_width,
+        Pane::Perf => app.panes.perf_width.unwrap_or(crate::perf_pane::WIDTH),
+        Pane::Problems => app.panes.problems_width.unwrap_or(crate::problems_pane::WIDTH),
+    }
+}
+
+/// The widest `pane` may be drawn or dragged: its width and what the page can spare.
+fn widest(app: &App, pane: Pane) -> f32 {
+    (pane_width(app, pane) + app.panes.spare)
+        .min(*PANE_WIDTHS.end())
+        .max(*PANE_WIDTHS.start())
+}
+
+/// The egui panel of `pane`. A pane wider than its place is drawn narrower under a name of its
+/// own, so the width the person gave it comes back with the room.
+fn panel(app: &App, pane: Pane, name: &'static str) -> egui::Panel {
+    let (w, max) = (pane_width(app, pane), widest(app, pane));
+    if w > max {
+        egui::Panel::right((name, "narrow"))
+            .resizable(false)
+            .exact_size(max)
+    } else {
+        egui::Panel::right(name)
+            .resizable(true)
+            .default_size(w)
+            .size_range(*PANE_WIDTHS.start()..=max)
     }
 }
 
 /// The right rail's icons, in the order listed: each opens its pane.
-const RAIL: [(Pane, Icon); 6] = [
+const RAIL: [(Pane, Icon); 8] = [
     (Pane::Selection, Icon::Layers),
     (Pane::Bookmarks, Icon::Pin),
     (Pane::Sync, Icon::Link),
     (Pane::Data, Icon::Table),
     (Pane::Build, Icon::Chart),
     (Pane::Filters, Icon::Filter),
+    (Pane::Perf, Icon::Play),
+    (Pane::Problems, Icon::Warning),
 ];
 
-/// Whether `pane` is open.
+/// Whether `pane` is open. The Filters pane starts closed in a narrow window until the person
+/// opens it; in the reading views, on a page without a filter until the reader asks for it.
 fn pane_open(app: &App, pane: Pane) -> bool {
     match pane {
         Pane::Data => app.prefs.panes.data,
         Pane::Build => app.prefs.panes.build,
-        Pane::Filters => app.prefs.panes.filters,
+        Pane::Filters => {
+            app.prefs.panes.filters
+                && (app.prefs.panes.filters_chosen || !app.panes.narrow)
+                && (!app.chrome.reading()
+                    || app.panes.filters_asked
+                    || crate::filters_pane::page_has_filters(app))
+        }
         Pane::Selection => app.prefs.panes.selection,
         Pane::Bookmarks => app.prefs.panes.bookmarks,
         Pane::Sync => app.prefs.panes.sync,
+        Pane::Perf => app.cmd.perf.open,
+        Pane::Problems => app.cmd.problems.open,
     }
 }
 
@@ -883,7 +1102,9 @@ fn offered(app: &App, pane: Pane) -> bool {
     match pane {
         Pane::Filters => !crate::filters_pane::hidden_from_reader(app),
         Pane::Bookmarks => true,
-        Pane::Selection | Pane::Sync | Pane::Data | Pane::Build => !app.chrome.reading(),
+        Pane::Selection | Pane::Sync | Pane::Data | Pane::Build | Pane::Perf | Pane::Problems => {
+            !app.chrome.reading()
+        }
     }
 }
 
@@ -892,17 +1113,92 @@ pub fn filters_offered(app: &App) -> bool {
     offered(app, Pane::Filters)
 }
 
-/// Opens `pane` from the rail, and keeps the change.
-fn open_pane(app: &mut App, pane: Pane) {
+/// Opens `pane` (or shows it again, when the window had no room for it), and keeps the change.
+pub(crate) fn open_pane(app: &mut App, pane: Pane) {
+    if over_page(app) {
+        app.panes.over = Some(pane);
+        return;
+    }
+    raise(app, pane);
     match pane {
         Pane::Data => app.prefs.panes.data = true,
         Pane::Build => app.prefs.panes.build = true,
-        Pane::Filters => app.prefs.panes.filters = true,
+        Pane::Filters => {
+            app.prefs.panes.choose_filters(true);
+            app.panes.filters_asked = true;
+        }
         Pane::Selection => app.prefs.panes.selection = true,
         Pane::Bookmarks => app.prefs.panes.bookmarks = true,
         Pane::Sync => app.prefs.panes.sync = true,
+        Pane::Perf => app.cmd.perf.open = true,
+        Pane::Problems => app.cmd.problems.open = true,
     }
     app.save_prefs();
+}
+
+/// Opens `pane` in the Report view, or closes it when it is shown, and keeps the change.
+pub(crate) fn toggle(app: &mut App, pane: Pane) {
+    if app.tab != crate::app::Tab::Report {
+        app.show_tab(crate::app::Tab::Report);
+        open_pane(app, pane);
+    } else if !shown(app, pane) {
+        open_pane(app, pane);
+    } else {
+        match pane {
+            Pane::Data => app.prefs.panes.data = false,
+            Pane::Build => app.prefs.panes.build = false,
+            Pane::Filters => app.prefs.panes.filters = false,
+            Pane::Selection => app.prefs.panes.selection = false,
+            Pane::Bookmarks => app.prefs.panes.bookmarks = false,
+            Pane::Sync => app.prefs.panes.sync = false,
+            Pane::Perf => app.cmd.perf.open = false,
+            Pane::Problems => app.cmd.problems.open = false,
+        }
+        app.save_prefs();
+        return;
+    }
+    if pane == Pane::Perf {
+        crate::perf_pane::fetch(app);
+    }
+}
+
+/// View › Show panes: the five panes a report's author opens and closes.
+pub(crate) fn toggles(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let report = app.tab == crate::app::Tab::Report;
+    let panes = [
+        (Pane::Filters, Icon::Filter, l.t("Filters", "Filtres")),
+        (Pane::Bookmarks, Icon::Pin, l.t("Bookmarks", "Signets")),
+        (Pane::Selection, Icon::Layers, l.t("Selection", "Sélection")),
+        (
+            Pane::Perf,
+            Icon::Play,
+            l.t("Performance analyzer", "Analyseur de performances"),
+        ),
+        (
+            Pane::Sync,
+            Icon::Link,
+            l.t("Sync slicers", "Synchroniser les segments"),
+        ),
+    ];
+    for column in panes.chunks(3) {
+        widgets::rows(ui, |ui| {
+            for (pane, icon, label) in column {
+                let on = report && shown(app, *pane);
+                let r = widgets::small_button(ui, *icon, label, offered(app, *pane), on)
+                    .on_hover_text(l.t("Show or hide the pane", "Afficher ou masquer le volet"));
+                if r.clicked() {
+                    toggle(app, *pane);
+                }
+            }
+        });
+    }
+}
+
+/// Gives `pane` its place before the other panes open.
+pub(crate) fn raise(app: &mut App, pane: Pane) {
+    app.panes.recent.retain(|p| *p != pane);
+    app.panes.recent.insert(0, pane);
 }
 
 /// The rail icon's tip: the pane it opens.
@@ -917,23 +1213,31 @@ fn rail_tip(l: crate::i18n::Lang, pane: Pane) -> &'static str {
         Pane::Data => l.t("Open the Data pane", "Ouvrir le volet Données"),
         Pane::Build => l.t("Open the Visualizations pane", "Ouvrir le volet Visualisations"),
         Pane::Filters => l.t("Open the Filters pane", "Ouvrir le volet Filtres"),
+        Pane::Perf => l.t(
+            "Open the Performance analyzer",
+            "Ouvrir l'Analyseur de performances",
+        ),
+        Pane::Problems => l.t("Open the Problems pane", "Ouvrir le volet Problèmes"),
     }
 }
 
 /// The right panes.
-#[derive(Clone, Copy)]
-enum Pane {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pane {
     Data,
     Build,
     Filters,
     Selection,
     Bookmarks,
     Sync,
+    Perf,
+    Problems,
 }
 
-/// Keeps a pane's width in the prefs once the person stops resizing it.
+/// Keeps a pane's width in the prefs once the person stops resizing it (not the width of a pane
+/// drawn narrower for want of room).
 fn keep_width(app: &mut App, ui: &Ui, w: f32, pane: Pane) {
-    if !w.is_finite() || ui.input(|i| i.pointer.any_down()) {
+    if !w.is_finite() || app.panes.spare < 0.0 || ui.input(|i| i.pointer.any_down()) {
         return;
     }
     let w = w.clamp(*PANE_WIDTHS.start(), *PANE_WIDTHS.end()).round();
@@ -944,6 +1248,8 @@ fn keep_width(app: &mut App, ui: &Ui, w: f32, pane: Pane) {
         Pane::Selection => &mut app.prefs.panes.selection_width,
         Pane::Bookmarks => &mut app.prefs.panes.bookmarks_width,
         Pane::Sync => &mut app.prefs.panes.sync_width,
+        // theirs is not kept
+        Pane::Perf | Pane::Problems => return,
     };
     if (*kept - w).abs() >= 1.0 {
         *kept = w;
@@ -1287,7 +1593,7 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
     let all_tables = arr(snap.pointer("/model/tables"));
     if app.panes.trees.tables.is_empty() {
         ui.label(
-            egui::RichText::new(l.t("The model has no tables.", "Le modèle n'a pas de table."))
+            egui::RichText::new(l.t("The model has no tables yet", "Le modèle n'a pas encore de table"))
                 .color(t.text_dim),
         );
         return;
@@ -1342,7 +1648,7 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
                 let expanded = open.contains(&key) || !q.is_empty();
                 let r = tree_row(ui, 0, Icon::Table, &table, expanded, hidden, true, false);
                 if r.clicked() || keyboard::tree_toggle(ui, &r, expanded) {
-                    toggle(open, &key);
+                    toggle_open(open, &key);
                 }
                 crate::keyboard::context_menu(&r, |ui| {
                     let kind = TableKind {
@@ -1402,7 +1708,7 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
     }
 }
 
-fn toggle(open: &mut BTreeSet<String>, key: &str) {
+fn toggle_open(open: &mut BTreeSet<String>, key: &str) {
     if !open.remove(key) {
         open.insert(key.to_string());
     }
@@ -1503,7 +1809,7 @@ fn nodes_ui(
                 } else {
                     let r = tree_row(ui, depth, Icon::Folder, name, expanded, false, false, false);
                     if r.clicked() || keyboard::tree_toggle(ui, &r, expanded) {
-                        toggle(open, &key);
+                        toggle_open(open, &key);
                     }
                     crate::keyboard::context_menu(&r, |ui| folder_menu(ui, tcx, &path, acts));
                 }
@@ -1526,7 +1832,7 @@ fn nodes_ui(
                     cx.bind.is_ok(),
                 );
                 if r.clicked() || keyboard::tree_toggle(ui, &r, expanded) {
-                    toggle(open, &key);
+                    toggle_open(open, &key);
                 }
                 if r.drag_started() && cx.bind.is_ok() {
                     DragAndDrop::set_payload(
@@ -2225,6 +2531,8 @@ fn group_note(app: &mut App, ui: &mut Ui, sel: &VisualSel) {
     let name = l.t("Select its visuals", "Sélectionner ses visuels");
     let r = ui.add_enabled(!members.is_empty(), egui::Button::new(name));
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !members.is_empty(), name));
+    let empty = l.t("the group has no visual", "le groupe n'a aucun visuel");
+    let r = reason(r, l, &need(Ok(()), !members.is_empty(), empty));
     if r.clicked() {
         crate::canvas::select(app, &sel.page, &members);
         app.status = crate::trn!(
@@ -2437,12 +2745,112 @@ const COMMON_TYPES: &[(&str, &str, &str)] = &[
     ("kpi", "KPI", "Indicateur clé"),
 ];
 
-/// A visual type's name in the picker (`None`: not one of [`COMMON_TYPES`]).
+/// The other built-in visual types, by name (EN, FR): the gallery lists them after
+/// [`COMMON_TYPES`]; the panes and dialogs that name a visual use both.
+const OTHER_TYPES: &[(&str, &str, &str)] = &[
+    ("actionButton", "Button", "Bouton"),
+    ("advancedSlicerVisual", "Button slicer", "Sélecteur à boutons"),
+    ("aiNarratives", "Narrative", "Texte narratif"),
+    ("azureMap", "Azure map", "Carte Azure"),
+    ("basicShape", "Shape", "Forme"),
+    ("bookmarkNavigator", "Bookmark navigator", "Navigateur de signets"),
+    ("cardVisual", "Card (new)", "Carte (nouvelle)"),
+    (
+        "decompositionTreeVisual",
+        "Decomposition tree",
+        "Arbre de décomposition",
+    ),
+    ("filledMap", "Filled map", "Carte choroplèthe"),
+    ("ganttChart", "Gantt chart", "Diagramme de Gantt"),
+    (
+        "hundredPercentStackedAreaChart",
+        "100% stacked area chart",
+        "Aires empilées 100 %",
+    ),
+    (
+        "hundredPercentStackedBarChart",
+        "100% stacked bar chart",
+        "Barres empilées 100 %",
+    ),
+    (
+        "hundredPercentStackedColumnChart",
+        "100% stacked column chart",
+        "Colonnes empilées 100 %",
+    ),
+    ("image", "Image", "Image"),
+    ("keyDriversVisual", "Key influencers", "Influenceurs clés"),
+    ("listSlicer", "List slicer", "Sélecteur en liste"),
+    ("map", "Map", "Carte géographique"),
+    ("pageNavigator", "Page navigator", "Navigateur de pages"),
+    ("pythonVisual", "Python visual", "Visuel Python"),
+    ("qnaVisual", "Questions and answers", "Questions et réponses"),
+    ("rdlVisual", "Paginated report", "Rapport paginé"),
+    ("ribbonChart", "Ribbon chart", "Graphique à rubans"),
+    ("scorecard", "Metrics", "Métriques"),
+    ("scriptVisual", "R visual", "Visuel R"),
+    ("shape", "Shape", "Forme"),
+    ("shapeMap", "Shape map", "Carte de formes"),
+    ("stackedAreaChart", "Stacked area chart", "Aires empilées"),
+    ("textSlicer", "Text slicer", "Sélecteur de texte"),
+    ("textbox", "Text box", "Zone de texte"),
+];
+
+/// A built-in visual type's name (`None`: a custom visual's, or unknown).
 pub fn type_label(name: &str, l: Lang) -> Option<&'static str> {
     COMMON_TYPES
         .iter()
+        .chain(OTHER_TYPES)
         .find(|(n, _, _)| *n == name)
         .map(|(_, en, fr)| l.t(en, fr))
+}
+
+/// What the panes and dialogs call visual `v` of the snapshot: its title, else its type's name,
+/// with the field a slicer filters ("Slicer: Region") so that two of them are told apart. Never
+/// the name the file gives a type.
+pub fn visual_label(app: &App, v: &Value) -> String {
+    let l = app.lang;
+    if let Some(t) = s(v, "title").filter(|t| !t.trim().is_empty()) {
+        return t;
+    }
+    let Some(ty) = s(v, "type") else {
+        return l.t("Group", "Groupe").to_string();
+    };
+    let name = type_label(&ty, l)
+        .map(str::to_string)
+        .or_else(|| {
+            crate::custom_visuals::gallery_entries(app)
+                .into_iter()
+                .find(|e| e.visual_type.eq_ignore_ascii_case(&ty))
+                .map(|e| e.label)
+        })
+        .unwrap_or_else(|| l.t("Custom visual", "Visuel personnalisé").to_string());
+    match items_of(v).into_iter().next() {
+        Some(f) if ty.to_lowercase().ends_with("slicer") || ty == "advancedSlicerVisual" => {
+            crate::tr!(l, "{name}: {field}", "{name} : {field}", name, field = f.label)
+        }
+        _ => name,
+    }
+}
+
+/// `r` with why its control is greyed as tooltip, when `st` says so (a control drawn greyed or
+/// disabled).
+pub(crate) fn reason(r: egui::Response, l: Lang, st: &Result<(), String>) -> egui::Response {
+    match st {
+        Ok(()) => r,
+        Err(why) => {
+            let tip = crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why);
+            if r.enabled() {
+                r.on_hover_text(tip)
+            } else {
+                r.on_disabled_hover_text(tip)
+            }
+        }
+    }
+}
+
+/// `st`, or `why` when the command can run but `ok` does not hold.
+pub(crate) fn need(st: Result<(), String>, ok: bool, why: &str) -> Result<(), String> {
+    st.and_then(|()| if ok { Ok(()) } else { Err(why.to_string()) })
 }
 
 /// The built-in types that take fields, in the gallery's order: the common ones in
@@ -2686,9 +3094,9 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
     }
 }
 
-/// Adds a visual of type `ty` picked in the gallery with nothing selected: at the first free spot
+/// Adds a visual of type `ty` (picked in the gallery with nothing selected, or New visual's): at the first free spot
 /// of the page shown, then selects it.
-fn add_visual(app: &mut App, ty: &str) {
+pub(crate) fn add_visual(app: &mut App, ty: &str) {
     if let Err(why) = ribbon::state(app, "visual.add") {
         app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
@@ -3137,10 +3545,11 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
         if column {
             let numeric = numeric_column(w.model, it.table.as_deref(), it.name.as_deref());
             let current = aggregation_text(it.function.as_deref(), l);
-            let enabled = w.agg.is_ok() && w.edit.is_ok();
+            let st = w.edit.clone().and_then(|()| w.agg.clone());
+            let enabled = st.is_ok();
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(agg_rect));
             child.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            child.add_enabled_ui(enabled, |ui| {
+            let r = child.add_enabled_ui(enabled, |ui| {
                 let mb = ui.menu_button(egui::RichText::new(clip(current, 18)).size(11.0), |ui| {
                     ui.set_min_width(170.0);
                     for (code, en, fr, numbers) in AGGREGATIONS {
@@ -3153,11 +3562,12 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                             .unwrap_or("none")
                             .eq_ignore_ascii_case(code);
                         let ok = !*numbers || numeric;
-                        if ui
-                            .add_enabled(ok, egui::Button::selectable(on, l.t(en, fr)))
-                            .clicked()
-                            && !on
-                        {
+                        let r = ui.add_enabled(ok, egui::Button::selectable(on, l.t(en, fr)));
+                        let why = l.t(
+                            "the column holds no numbers",
+                            "la colonne ne contient pas de nombres",
+                        );
+                        if reason(r, l, &need(Ok(()), ok, why)).clicked() && !on {
                             let mut p = json!({"page": w.sel.page, "visual": w.sel.visual, "role": it.role,
                                                "aggregation": code});
                             target(&mut p);
@@ -3169,6 +3579,7 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                 mb.response
                     .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, &label));
             });
+            reason(r.response, l, &st);
         }
     }
     // the empty slot / the end of the well
@@ -3250,17 +3661,15 @@ fn move_items(ui: &mut Ui, l: Lang, index: usize, len: usize) -> Option<usize> {
     let up = index.checked_sub(1);
     let down = index.checked_add(1).filter(|d| *d < len);
     let mut to = None;
-    if ui
-        .add_enabled(up.is_some(), egui::Button::new(l.t("Move up", "Monter")))
-        .clicked()
-    {
+    let r = ui.add_enabled(up.is_some(), egui::Button::new(l.t("Move up", "Monter")));
+    let why = l.t("already the first field", "déjà le premier champ");
+    if reason(r, l, &need(Ok(()), up.is_some(), why)).clicked() {
         to = up;
         ui.close();
     }
-    if ui
-        .add_enabled(down.is_some(), egui::Button::new(l.t("Move down", "Descendre")))
-        .clicked()
-    {
+    let r = ui.add_enabled(down.is_some(), egui::Button::new(l.t("Move down", "Descendre")));
+    let why = l.t("already the last field", "déjà le dernier champ");
+    if reason(r, l, &need(Ok(()), down.is_some(), why)).clicked() {
         to = down;
         ui.close();
     }

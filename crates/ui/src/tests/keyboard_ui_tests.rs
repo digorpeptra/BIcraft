@@ -533,8 +533,7 @@ fn shift_question_mark_lists_the_shortcuts() {
         );
         h.get_by_label(title);
         h.get_by_label("Ctrl+Z");
-        // the row's text (the ribbon's Undo button has it too)
-        assert!(h.get_all_by_label(undo).count() >= 2, "{lang}: the row of Ctrl+Z");
+        h.get_by_label(undo);
         // the search box has the focus: typing filters
         assert!(in_dialog(&h), "the focus is in the list");
         h.event(Event::Text("F10".into()));

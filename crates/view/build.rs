@@ -1,6 +1,7 @@
 //! Embeds the browser build of the app (`apps/bicraft-web`, docs/webui.md) when
-//! `BICRAFT_WEBUI_DIR` names a folder holding `bicraft_web.js` and `bicraft_web_bg.wasm`
-//! (`cargo xtask webui` writes one and prints the variable to set). Both are stored gzip-compressed
+//! `BICRAFT_WEBUI_DIR` names a folder holding `bicraft_web.js`, `bicraft_web_bg.wasm` and `parts/`,
+//! what the app loads when it is used
+//! (`cargo xtask webui` writes one and prints the variable to set). All are stored gzip-compressed
 //! with their entity tags, and served under `/app/`.
 //!
 //! Without the variable (or with an incomplete folder) the build embeds nothing: `cargo build`
@@ -49,6 +50,7 @@ fn main() {
                 "const {name}_GZ: &[u8] = &[];\nconst {name}_ETAG: &str = \"\";\nconst {name}_LEN: usize = 0;\n"
             ));
         }
+        code.push_str("const PARTS: &[Part] = &[];\n");
     }
     code.push_str(&format!("const BUNDLED: bool = {embedded};\n"));
     if let Err(e) = std::fs::write(out.join("webui.rs"), code) {
@@ -59,17 +61,8 @@ fn main() {
 /// Compresses each file of `dir` into `out` and declares its constants in `code`.
 fn embed(dir: &Path, out: &Path, code: &mut String) -> Result<(), String> {
     for (name, file) in FILES {
-        let path = dir.join(file);
-        println!("cargo:rerun-if-changed={}", path.display());
-        let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if raw.is_empty() {
-            return Err(format!("{} is empty", path.display()));
-        }
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-        gz.write_all(&raw).map_err(|e| e.to_string())?;
-        let gz = gz.finish().map_err(|e| e.to_string())?;
         let target = format!("{file}.gz");
-        std::fs::write(out.join(&target), &gz).map_err(|e| format!("{target}: {e}"))?;
+        let raw = compress(&dir.join(file), &out.join(&target))?;
         code.push_str(&format!(
             "const {name}_GZ: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{target}\"));\n\
              const {name}_ETAG: &str = \"\\\"{:016x}\\\"\";\nconst {name}_LEN: usize = {};\n",
@@ -77,7 +70,45 @@ fn embed(dir: &Path, out: &Path, code: &mut String) -> Result<(), String> {
             raw.len()
         ));
     }
+    let parts = dir.join("parts");
+    println!("cargo:rerun-if-changed={}", parts.display());
+    let mut names: Vec<String> = std::fs::read_dir(&parts)
+        .map_err(|e| {
+            format!(
+                "{}: {e} (build the folder again: cargo xtask webui)",
+                parts.display()
+            )
+        })?
+        .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+        .collect();
+    names.sort();
+    code.push_str("const PARTS: &[Part] = &[\n");
+    for name in names {
+        let target = format!("part-{name}.gz");
+        let raw = compress(&parts.join(&name), &out.join(&target))?;
+        code.push_str(&format!(
+            "    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), {:?})), \"\\\"{:016x}\\\"\", {}),\n",
+            format!("/{target}"),
+            fnv1a(&raw),
+            raw.len()
+        ));
+    }
+    code.push_str("];\n");
     Ok(())
+}
+
+/// Writes file `from` gzip-compressed as `to`; gives its bytes.
+fn compress(from: &Path, to: &Path) -> Result<Vec<u8>, String> {
+    println!("cargo:rerun-if-changed={}", from.display());
+    let raw = std::fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    if raw.is_empty() {
+        return Err(format!("{} is empty", from.display()));
+    }
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    gz.write_all(&raw).map_err(|e| e.to_string())?;
+    let gz = gz.finish().map_err(|e| e.to_string())?;
+    std::fs::write(to, &gz).map_err(|e| format!("{}: {e}", to.display()))?;
+    Ok(raw)
 }
 
 /// FNV-1a, 64 bits: the entity tag of a file (a change detector, not a security measure).

@@ -18,6 +18,7 @@
 
 use serde_json::{Value, json};
 
+use crate::bidi;
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text};
 use crate::charts::{Bx, fit, font, tw};
 use crate::data::{Ctx, arr, clip, field_label, get, nk, sk};
@@ -359,6 +360,7 @@ fn placeholder(
 
 /// Greedy word wrap, at most 8 lines.
 pub(crate) fn wrap(ctx: &Ctx<'_>, f: &Font, text: &str, w: f32) -> Vec<String> {
+    let direction = bidi::paragraph(text);
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     for word in text.split_whitespace().take(200) {
@@ -368,7 +370,8 @@ pub(crate) fn wrap(ctx: &Ctx<'_>, f: &Font, text: &str, w: f32) -> Vec<String> {
             format!("{cur} {word}")
         };
         if ctx.fonts.measure(f, &next) > w && !cur.is_empty() {
-            out.push(std::mem::replace(&mut cur, word.to_string()));
+            let line = std::mem::replace(&mut cur, word.to_string());
+            out.push(bidi::line_of(direction, line));
             if out.len() >= 8 {
                 return out;
             }
@@ -377,7 +380,7 @@ pub(crate) fn wrap(ctx: &Ctx<'_>, f: &Font, text: &str, w: f32) -> Vec<String> {
         }
     }
     if !cur.is_empty() {
-        out.push(ctx.fonts.fit(f, &cur, w.max(1.0)));
+        out.push(ctx.fonts.fit(f, &bidi::line_of(direction, cur), w.max(1.0)));
     }
     out
 }

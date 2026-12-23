@@ -13,8 +13,9 @@ use bicraft_render::fallback::Ask;
 use bicraft_ui::App;
 use bicraft_ui::control::{Job, Ticket};
 use bicraft_ui::outline::{Follower, Outline};
+use bicraft_ui::reading::Chrome;
 use bicraft_ui::remote::{Failure, asset_ids};
-use bicraft_ui::shell::{Caps, PrefsStore, Shell, SignOutSlot};
+use bicraft_ui::shell::{Caps, OpenSlot, PrefsStore, Shell, SignOutSlot};
 use bicraft_ui::source::{Assets, Driver, EmbedCall, Link, Loaded, Origin, Request, Running, Server, Update};
 use serde_json::Value;
 use wasm_bindgen::JsCast as _;
@@ -79,6 +80,10 @@ pub fn start() {
         if let Some((chrome, page)) = bicraft_ui::reading::from_query(&query) {
             app.chrome = chrome;
             app.start_page = page;
+        } else if app.shell.no_commands && Config::from_meta(meta).control_token.is_none() {
+            // `bicraft-cli view`: the page follows a file, so it opens as the viewer; an agent's
+            // page (`--control`) keeps the whole app, whose views and forms it may ask for
+            app.chrome = Chrome::Viewer;
         }
         // the UI control channel, when the server relays one (`bicraft-cli view --control`)
         let control = Relay::start(&mut app, &pathname);
@@ -142,9 +147,13 @@ pub fn start() {
         if let Some(el) = loading {
             match result {
                 Ok(()) => el.remove(),
-                Err(e) => el.set_text_content(Some(&format!(
-                    "BIcraft could not start ({e:?}). A browser with WebGPU or WebGL2 is required."
-                ))),
+                // `boot.js` says so in words, with the link to the HTML page
+                Err(e) => {
+                    let _ = el.set_attribute(protocol::NO_START_WHY, &format!("{e:?}"));
+                    if let Ok(event) = web_sys::Event::new(protocol::NO_START_EVENT) {
+                        let _ = el.dispatch_event(&event);
+                    }
+                }
             }
         }
     });
@@ -485,12 +494,26 @@ fn shell() -> Shell {
         if !embedded() {
             s.sign_out = Some(Box::new(sign_out));
         }
+    } else {
+        // `bicraft-cli view` and `mcp --view`: the page follows the file or the agent's session,
+        // and its server runs the reader's gestures and exports only (none with `--read-only`)
+        let cfg = Config::from_meta(meta);
+        s.no_commands = true;
+        s.view_only = cfg.interact_token.is_none();
+        s.view_exports = !s.view_only;
+        if let Some(token) = cfg.open_token.clone() {
+            s.open_in_desktop = Some(Box::new(move |slot: OpenSlot| {
+                open_in_desktop(cfg.clone(), token.clone(), slot);
+            }));
+        }
     }
     // characters the bundled faces lack: fonts the server makes from its own
     s.find_faces = Some(bicraft_ui::shell::FindFaces {
         find: Box::new(find_faces),
         on_server: true,
     });
+    // the parts left out of the first download: files beside the page's own
+    s.load_part = Some(Box::new(load_part));
     // Import a visual from a file: the browser's file input, the file read in the page
     s.upload = Some(Box::new(upload));
     s.now = Some(Box::new(|| {
@@ -527,6 +550,23 @@ fn shell() -> Shell {
         });
     }));
     s
+}
+
+/// Asks the page's viewer to open the session's saved file with the default application of its
+/// computer, with the token its launch gave for that.
+fn open_in_desktop(cfg: Config, token: String, slot: OpenSlot) {
+    let path = web_sys::window()
+        .and_then(|w| w.location().pathname().ok())
+        .unwrap_or_default();
+    let route = Route::OpenInDesktop;
+    let url = protocol::url(&protocol::api_root(&path), &route, &cfg);
+    spawn_local(async move {
+        let r = match fetch(&url, Some((&token, "")), protocol::limit(&route)).await {
+            Ok((status, bytes)) => protocol::opened(status, &bytes),
+            Err(e) => Err(protocol::wording(&e)),
+        };
+        *slot.borrow_mut() = Some(r);
+    });
 }
 
 /// Largest file the browser uploads: its bytes go to the server in base64 inside one MCP
@@ -702,10 +742,20 @@ fn start_source(origin: Origin, link: Link) -> Box<dyn Driver> {
 
 /// A `fetch` on this origin: the status and the body (at most `limit` bytes).
 async fn fetch(url: &str, post: Option<(&str, &str)>, limit: u64) -> Result<(u16, Vec<u8>), Failure> {
+    fetch_cached(url, post, limit, web_sys::RequestCache::NoStore).await
+}
+
+/// [`fetch`] with the browser's cache used as `cache` says.
+async fn fetch_cached(
+    url: &str,
+    post: Option<(&str, &str)>,
+    limit: u64,
+    cache: web_sys::RequestCache,
+) -> Result<(u16, Vec<u8>), Failure> {
     let net = |e: JsValue| Failure::Network(e.as_string().unwrap_or_else(|| format!("{e:?}")));
     let window = web_sys::window().ok_or_else(|| Failure::Network("no window".into()))?;
     let init = web_sys::RequestInit::new();
-    init.set_cache(web_sys::RequestCache::NoStore);
+    init.set_cache(cache);
     init.set_credentials(web_sys::RequestCredentials::SameOrigin);
     if let Some((_, body)) = post {
         init.set_method("POST");
@@ -1035,7 +1085,6 @@ impl Browser {
         // changes nothing, so nothing is fetched again
         let token = self.cfg.borrow().interact_token.clone();
         if !self.doc
-            && self.workspace().is_some()
             && let Some(token) = token
             && let Some((action, key)) = bicraft_ui::remote::view_read(&id, &params)
         {
@@ -1301,6 +1350,9 @@ impl Browser {
         if b.st.borrow().stopped {
             return;
         }
+        b.link.send(Update::Offline {
+            wait_ms: u64::from(wait),
+        });
         let w = Rc::downgrade(b);
         let again = Closure::once_into_js(move || {
             if let Some(b) = w.upgrade() {
@@ -1532,6 +1584,21 @@ fn find_faces(ask: Ask, found: bicraft_ui::shell::FacesFound) {
             _ => Vec::new(),
         };
         found(answer);
+    });
+}
+
+/// Fetches part `name` of the app (`parts/<name>` beside the page) for `found`: `None` when the
+/// server cannot give it.
+fn load_part(name: &str, found: bicraft_ui::shell::PartFound) {
+    let url = protocol::part_url(name);
+    spawn_local(async move {
+        // revalidated as the page's own files are: a later load downloads nothing
+        let cache = web_sys::RequestCache::NoCache;
+        let answer = fetch_cached(&url, None, protocol::MAX_PART_BYTES, cache).await;
+        found(match answer {
+            Ok((200, body)) => Some(body),
+            _ => None,
+        });
     });
 }
 

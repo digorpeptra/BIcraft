@@ -1,13 +1,15 @@
-//! The Problems pane (G209): the findings of `model.analyze` on the open document, kept up to date
+//! The Problems pane (G209): everything the checks say of the open document, kept up to date
 //! while the pane is open. After each edit (a new snapshot revision) it waits for the edits to
-//! settle ([`DEBOUNCE`]), then sends `model.analyze` to the document's source, which answers on its
-//! own worker, so the window never waits for it. It runs BIcraft's model, Power Query and report
-//! rules; the best-practice rules join them behind a toggle.
+//! settle ([`DEBOUNCE`]), then sends `model.analyze` (BIcraft's model, Power Query and report
+//! rules; the best-practice rules join them behind a toggle), `model.validate` and
+//! `report.validate` to the document's source, which answers on its own worker, so the window
+//! never waits for them. [`crate::problem_rows`] puts the three answers together.
 //!
 //! The findings are listed errors first, each with its severity (icon and word), its message and
-//! where it is; a click selects its object: a visual or a page on the canvas, a table, column,
-//! measure or relationship in the Model view, a query in the Power Query editor. The status bar
-//! shows the count, and a click on it opens the pane.
+//! where it is; a click leads to its object: a visual or a page on the canvas, a table, column,
+//! measure or relationship in the Model view, a query in the Power Query editor, else the view of
+//! the report or of the model. The status bar shows the count, and a click on it opens the pane,
+//! as do the old links to the Validation view.
 //! Role: validate model report (ui)
 
 use egui::{RichText, Ui};
@@ -19,6 +21,7 @@ use crate::app::{Tab as View, Then, clip};
 use crate::i18n::Lang;
 use crate::icons::Icon;
 use crate::model_view::Sel;
+use crate::problem_rows::{self, rank};
 use crate::theme::Tokens;
 use crate::widgets;
 
@@ -27,6 +30,26 @@ pub const DEBOUNCE: f64 = 0.8;
 /// Findings asked for and listed.
 const MAX_FINDINGS: usize = 1000;
 
+/// The checks the pane runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Analyze,
+    Model,
+    Report,
+}
+
+impl Check {
+    const ALL: [Check; 3] = [Check::Analyze, Check::Model, Check::Report];
+
+    fn command(self) -> &'static str {
+        match self {
+            Check::Analyze => "model.analyze",
+            Check::Model => "model.validate",
+            Check::Report => "report.validate",
+        }
+    }
+}
+
 /// The pane's state, per document.
 #[derive(Debug, Default)]
 pub struct ProblemsUi {
@@ -34,16 +57,19 @@ pub struct ProblemsUi {
     pub open: bool,
     /// The best-practice rules run too.
     pub best_practices: bool,
-    /// The findings of the last analysis, errors first.
+    /// The findings of the last checks, errors first.
     pub findings: Vec<Value>,
-    /// Findings left out past [`MAX_FINDINGS`].
+    /// Findings counted and not listed (past [`MAX_FINDINGS`]).
     pub omitted: u64,
     /// Why the last analysis failed.
     pub error: Option<String>,
     /// The (revision, best practices) of the findings shown.
     pub analysed: Option<(u64, bool)>,
-    /// The analysis in flight.
+    /// The checks in flight.
     asked: Option<(u64, bool)>,
+    /// Those not answered yet, and the answers received.
+    waiting: Vec<Check>,
+    answers: Vec<(Check, Result<Value, String>)>,
     /// The revision last seen and when it was first seen (the debounce).
     seen: Option<(u64, f64)>,
 }
@@ -60,8 +86,12 @@ fn revision(app: &App) -> Option<u64> {
     app.loaded.as_ref()?.snap.get("revision")?.as_u64()
 }
 
-/// Opens or closes the pane.
+/// Opens or closes the pane; open but waiting for room (`crate::panes`), it is shown.
 pub fn toggle(app: &mut App) {
+    if crate::panes::folded(app, crate::panes::Pane::Problems) {
+        crate::panes::raise(app, crate::panes::Pane::Problems);
+        return;
+    }
     app.cmd.problems.open = !app.cmd.problems.open;
 }
 
@@ -90,52 +120,51 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(DEBOUNCE));
         return;
     }
-    if crate::ribbon::state(app, "model.analyze").is_err() {
+    // a model only, or a report only, has its own checks
+    let mut sent = Vec::new();
+    for check in Check::ALL {
+        let id = check.command();
+        if crate::ribbon::state(app, id).is_err() {
+            continue;
+        }
+        let params = match check {
+            Check::Analyze => json!({"default_rules": bpa, "max_findings": MAX_FINDINGS}),
+            Check::Model | Check::Report => json!({}),
+        };
+        if app.run(Call { id, params }, Then::Problems(rev, bpa, check)) {
+            sent.push(check);
+        }
+    }
+    if !sent.is_empty() {
+        let p = &mut app.cmd.problems;
+        p.asked = Some(want);
+        p.waiting = sent;
+        p.answers.clear();
+    }
+}
+
+/// The answer of `check`, asked at `rev`; the findings change once every check has answered.
+pub fn answer(app: &mut App, rev: u64, bpa: bool, check: Check, r: Result<Value, String>) {
+    let p = &mut app.cmd.problems;
+    if p.asked != Some((rev, bpa)) {
         return;
     }
-    let params = json!({"default_rules": bpa, "max_findings": MAX_FINDINGS});
-    if app.run(
-        Call {
-            id: "model.analyze",
-            params,
-        },
-        Then::Problems(rev, bpa),
-    ) {
-        app.cmd.problems.asked = Some(want);
+    let Some(i) = p.waiting.iter().position(|c| *c == check) else {
+        return;
+    };
+    p.waiting.remove(i);
+    p.answers.push((check, r));
+    if !p.waiting.is_empty() {
+        return;
     }
-}
-
-/// Severity rank: errors first.
-fn rank(f: &Value) -> u8 {
-    match f.get("severity").and_then(Value::as_str) {
-        Some("error") => 0,
-        Some("warning") => 1,
-        _ => 2,
-    }
-}
-
-/// The answer of an analysis asked at `rev`.
-pub fn answer(app: &mut App, rev: u64, bpa: bool, r: Result<Value, String>) {
-    let p = &mut app.cmd.problems;
     p.asked = None;
-    match r {
-        Ok(v) => {
-            let mut found: Vec<Value> = v
-                .get("findings")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            found.sort_by_key(rank);
-            p.findings = found;
-            p.omitted = v.get("findings_omitted").and_then(Value::as_u64).unwrap_or(0);
-            p.error = None;
-            p.analysed = Some((rev, bpa));
-        }
-        Err(e) => {
-            p.error = Some(e);
-            p.analysed = Some((rev, bpa));
-        }
-    }
+    p.analysed = Some((rev, bpa));
+    let answers = std::mem::take(&mut p.answers);
+    let snap = app.loaded.as_ref().map(|l| l.snap.as_ref());
+    let rows = problem_rows::collect(answers, snap, MAX_FINDINGS);
+    p.findings = rows.findings;
+    p.omitted = rows.omitted;
+    p.error = rows.error;
 }
 
 /// Counts of (errors, warnings, info) among the findings.
@@ -166,8 +195,38 @@ pub fn status_text(app: &App) -> String {
     )
 }
 
+/// The kind of a finding's object, in words.
+fn kind_word(l: Lang, kind: &str) -> &str {
+    match kind {
+        "measure" | "Measure" => l.t("measure", "mesure"),
+        "calculated column" => l.t("calculated column", "colonne calculée"),
+        "calculated table" => l.t("calculated table", "table calculée"),
+        "calculation item" | "calculation item format string" => l.t("calculation item", "élément de calcul"),
+        "row filter" => l.t("row filter", "filtre de lignes"),
+        "relationship" => l.t("relationship", "relation"),
+        "function" => l.t("function", "fonction"),
+        _ => kind,
+    }
+}
+
+/// What the panes call the visual `name` of page `page` (its title or type, never its id).
+pub(crate) fn visual_name(app: &App, page: &str, name: &str) -> Option<String> {
+    let pages = app.loaded.as_ref()?.snap.pointer("/report/pages")?.as_array()?;
+    let of = |v: &&Value, n: &str| v.get("name").and_then(Value::as_str) == Some(n);
+    let p = pages.iter().find(|p| of(p, page))?;
+    let v = p.get("visuals")?.as_array()?.iter().find(|v| of(v, name))?;
+    Some(crate::panes::visual_label(app, v))
+}
+
+/// What a finding says: its message, else its rule's name.
+pub(crate) fn message(f: &Value) -> &str {
+    let s = |k: &str| f.get(k).and_then(Value::as_str);
+    s("message").or_else(|| s("rule_name")).unwrap_or_default()
+}
+
 /// Where a finding is, in words.
-fn where_text(l: Lang, f: &Value) -> String {
+pub(crate) fn where_text(app: &App, f: &Value) -> String {
+    let l = app.lang;
     let loc = f.get("location");
     let s = |k: &str| loc.and_then(|x| x.get(k)).and_then(Value::as_str);
     let mut parts = Vec::new();
@@ -175,6 +234,9 @@ fn where_text(l: Lang, f: &Value) -> String {
         parts.push(crate::tr!(l, "Page {p}", "Page {p}", p));
     }
     if let Some(v) = s("visual") {
+        let v = s("page_name")
+            .and_then(|p| visual_name(app, p, v))
+            .unwrap_or_else(|| v.to_string());
         parts.push(crate::tr!(l, "visual {v}", "visuel {v}", v));
     }
     if let Some(q) = s("query") {
@@ -184,23 +246,32 @@ fn where_text(l: Lang, f: &Value) -> String {
         && let Some(o) = f.get("object").and_then(Value::as_str)
     {
         let kind = f.get("object_type").and_then(Value::as_str).unwrap_or_default();
-        parts.push(format!("{kind} {o}"));
+        parts.push(format!("{} {o}", kind_word(l, kind)));
+    }
+    for k in ["field", "path"] {
+        if let Some(x) = s(k) {
+            parts.push(x.to_string());
+        }
     }
     parts.join(", ")
 }
 
-/// The pane, when it is open.
-pub fn show(app: &mut App, ui: &mut Ui, frame: egui::Frame) {
+/// The pane's width when it first opens.
+pub(crate) const WIDTH: f32 = 320.0;
+
+/// The pane, when it is open and has room (`crate::panes`), `max` wide at most; returns its width.
+pub fn show(app: &mut App, ui: &mut Ui, frame: egui::Frame, max: f32, name: &'static str) -> Option<f32> {
     tick(app, ui.ctx());
-    if !app.cmd.problems.open {
-        return;
+    if !crate::panes::shown(app, crate::panes::Pane::Problems) {
+        return None;
     }
-    egui::Panel::right("bicraft-problems-pane")
+    let r = egui::Panel::right(name)
         .resizable(true)
-        .default_size(320.0)
-        .size_range(*crate::prefs::PANE_WIDTHS.start()..=*crate::prefs::PANE_WIDTHS.end())
+        .default_size(WIDTH)
+        .size_range(*crate::prefs::PANE_WIDTHS.start()..=max)
         .frame(frame)
         .show(ui, |ui| pane(app, ui));
+    Some(r.response.rect.width())
 }
 
 fn pane(app: &mut App, ui: &mut Ui) {
@@ -270,11 +341,8 @@ fn pane(app: &mut App, ui: &mut Ui) {
                     1 => ("⚠", l.t("Warning", "Avertissement"), t.warn),
                     _ => ("ℹ", l.t("Info", "Info"), t.text_dim),
                 };
-                let message = f
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_else(|| f.get("rule_name").and_then(Value::as_str).unwrap_or_default());
-                let place = where_text(l, f);
+                let message = message(f);
+                let place = where_text(app, f);
                 let mut text = egui::text::LayoutJob::default();
                 let font = crate::theme::font(13.0);
                 let add = |job: &mut egui::text::LayoutJob, s: &str, c: egui::Color32| {
@@ -299,9 +367,19 @@ fn pane(app: &mut App, ui: &mut Ui) {
                     add(&mut text, &format!("\n{place}"), t.text_dim);
                 }
                 text.wrap.max_width = ui.available_width();
+                // the rule's name; its id for a developer
+                let key = if app.prefs.developer {
+                    "rule_id"
+                } else {
+                    "rule_name"
+                };
+                let rule = f.get(key).and_then(Value::as_str);
                 let r = ui.push_id(("problem", i), |ui| {
-                    ui.add(egui::Button::selectable(false, text).wrap())
-                        .on_hover_text(f.get("rule_id").and_then(Value::as_str).unwrap_or_default())
+                    let r = ui.add(egui::Button::selectable(false, text).wrap());
+                    match rule {
+                        Some(rule) => r.on_hover_text(rule),
+                        None => r,
+                    }
                 });
                 if r.inner.clicked() {
                     picked = Some(i);
@@ -322,6 +400,8 @@ fn member(object: &str) -> Option<String> {
 
 /// Selects a finding's object.
 pub fn go(app: &mut App, f: &Value) {
+    // the view it leads to may have more panes: this one keeps its place
+    crate::panes::raise(app, crate::panes::Pane::Problems);
     let loc = f.get("location");
     let s = |k: &str| {
         loc.and_then(|x| x.get(k))
@@ -342,11 +422,17 @@ pub fn go(app: &mut App, f: &Value) {
         crate::pq_editor::open_on(app, Some(q));
         return;
     }
+    // of the report as a whole: its view
+    if f.pointer("/location/report").is_some() {
+        app.show_tab(View::Report);
+        return;
+    }
+    // of the model: its view, with the object selected when there is one
     let sel = model_sel(app, f);
+    if app.tab != View::Model {
+        app.show_tab(View::Model);
+    }
     if let Some(sel) = sel {
-        if app.tab != View::Model {
-            app.show_tab(View::Model);
-        }
         app.model_view.select(Some(sel));
     }
 }

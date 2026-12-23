@@ -1199,6 +1199,11 @@ pub(super) fn serve(
             if let Some(r) = only(stream, "GET") {
                 return r;
             }
+            // the app is the viewer; its own page makes the private view
+            if bicraft_view::webui::opens_app(state.config.viewer_html, head.query_param("ui")) {
+                bicraft_view::webui::write_to_app(stream, &format!("/w/{id}/view/app/"));
+                return Ok(Done::Answered);
+            }
             page(stream, state, &views, &caller)
         }
         "/app" => {

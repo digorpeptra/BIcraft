@@ -77,7 +77,9 @@ fn every_command_has_a_place_with_a_label_and_an_icon() {
         // two buttons with the same text in one place would be ambiguous
         let key = match p.at {
             At::Ribbon { tab, .. } => tab.name(),
+            At::TitleRow => "title row",
             At::Menu(m) => m.name(),
+            At::Pane(p) => p,
             At::Palette => "palette",
         };
         if let Some(other) = labels.insert(format!("{key}/{}", p.label), c.id) {
@@ -378,7 +380,14 @@ fn listings_show_place_shortcut_form_and_enabled() {
         .iter()
         .find(|c| c["id"] == "visual.filter")
         .unwrap();
-    assert_eq!(visual["place"]["contextual"], true);
+    assert_eq!(visual["place"]["kind"], "pane");
+    assert_eq!(visual["place"]["pane"], "Filters pane");
+    let place = |id: &str| {
+        let c = listed.as_array().unwrap().iter().find(|c| c["id"] == id);
+        c.unwrap()["place"].clone()
+    };
+    assert_eq!(place("visual.set_type")["contextual"], true);
+    assert_eq!(place("edit.undo")["kind"], "title_row");
     let enum_param = &visual["form"]
         .as_array()
         .unwrap()
@@ -439,9 +448,17 @@ fn rows() -> Vec<String> {
             }
         }
     }
+    for c in COMMANDS.iter().filter(|c| c.place.at == At::TitleRow) {
+        out.push(row(c, "Title row".into(), ""));
+    }
     for m in Menu::ALL {
         for c in COMMANDS.iter().filter(|c| c.place.at == At::Menu(m)) {
             out.push(row(c, format!("Menu: {}", m.caption()), ""));
+        }
+    }
+    for c in COMMANDS {
+        if let At::Pane(p) = c.place.at {
+            out.push(row(c, p.to_string(), ""));
         }
     }
     for c in COMMANDS.iter().filter(|c| c.place.at == At::Palette) {

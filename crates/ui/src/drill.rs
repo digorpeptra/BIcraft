@@ -171,6 +171,56 @@ fn page_name(app: &App) -> Option<String> {
     app.page_names().get(app.active_page()).map(|p| p.0.clone())
 }
 
+/// The Visual tab's Drill actions on the selected visual: its header's drill up, next level and
+/// expand, greyed at the end of its hierarchy (or without one).
+pub fn ribbon(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let Some(sel) = app.cmd.visual.clone() else { return };
+    let drill = visuals(app)
+        .into_iter()
+        .find(|(n, ..)| *n == sel.visual)
+        .map_or(Value::Null, |v| v.2);
+    let (role, drill) = drill_on(app, &sel.visual, &drill);
+    let mut send = None;
+    crate::widgets::rows(ui, |ui| {
+        for (icon, step, label) in [
+            (crate::icons::Icon::ChevronUp, "up", l.t("Drill up", "Remonter")),
+            (
+                crate::icons::Icon::ChevronDown,
+                "next",
+                l.t("Show next level", "Afficher le niveau suivant"),
+            ),
+            (
+                crate::icons::Icon::Hierarchy,
+                "expand",
+                l.t("Expand to next level", "Développer au niveau suivant"),
+            ),
+        ] {
+            let flag = format!("can_{step}");
+            let on = drill.get(&flag).and_then(Value::as_bool) == Some(true);
+            let r = crate::widgets::small_button(ui, icon, label, on, false);
+            let r = r.on_hover_text(if on {
+                label
+            } else {
+                l.t(
+                    "The visual has no level to go to.",
+                    "Le visuel n'a pas de niveau où aller.",
+                )
+            });
+            if r.clicked() {
+                send = Some(format!("drill_{step}"));
+            }
+        }
+    });
+    if let Some(action) = send {
+        let mut a = json!({"action": action, "page": sel.page, "visual": sel.visual});
+        if let Some(r) = role {
+            a["role"] = json!(r);
+        }
+        app.interact(a);
+    }
+}
+
 /// Where the header icons of a visual whose box is `screen` sit (right-aligned at its top).
 pub fn icon_rects(screen: Rect) -> Vec<(Icon, Rect)> {
     let y = screen.min.y + 2.0;
@@ -431,6 +481,13 @@ pub fn route(app: &mut App, action: &Value) -> bool {
     app.run(crate::actions::Call { id, params: p }, crate::app::Then::Nothing)
 }
 
+/// The action a click on `h` sends, copied.
+fn copied(h: &bicraft_render::hits::Hit) -> Option<Value> {
+    #[cfg(test)]
+    crate::tests::HIT_WORK.with(|n| n.set(n.get() + 1));
+    h.action_for(false)
+}
+
 /// A matrix row header's +/- button over the page drawn: (visual, hit rectangle in report pixels,
 /// expanded, member path, the action it sends).
 fn plus_minus(app: &App) -> Vec<(String, Rect, bool, Vec<Value>, Value)> {
@@ -441,12 +498,16 @@ fn plus_minus(app: &App) -> Vec<(String, Rect, bool, Vec<Value>, Value)> {
         .iter()
         .take(20_000)
         .filter_map(|h| {
-            let a = h.action_for(false)?;
-            let open = match a.get("action").and_then(Value::as_str)? {
+            // every hit of the page, each frame: only a +/- button's action is copied
+            let bicraft_render::hits::HitAction::Send { action, .. } = &h.action else {
+                return None;
+            };
+            let open = match action.get("action").and_then(Value::as_str)? {
                 "matrix_collapse" => true,
                 "matrix_expand" => false,
                 _ => return None,
             };
+            let a = copied(h)?;
             let path = a.get("path")?.as_array()?.clone();
             let (x, y, w, hh) = h.shape.bounds();
             let r = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, hh));

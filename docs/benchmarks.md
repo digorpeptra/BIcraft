@@ -406,6 +406,13 @@ before the fix are in the hot spots above.
 | edit loop ×100, one `bicraft-cli run` batch (300 commands) | 4.71 s (4.95 s) | 2.21 s (2.25 s) | 21 iteration/s / 45 iteration/s |  |
 | edit loop ×100, 100 separate `bicraft-cli run` processes | 10.15 s (15.43 s) | 3.83 s (3.91 s) | 10 iteration/s / 26 iteration/s |  |
 
+### The app: its start and a file's first page (2026-12-23)
+
+From the double click to the first page with its data, on the Windows laptop, medians of 5 starts before
+and after `perf/start-and-open`: a report of 1 M rows (PBIX) 1.32 → 0.60 s, of 10 M rows 2.52 → 0.63 s, a
+small one 0.71 → 0.49 s, the start screen 0.58 → 0.50 s. How it was measured, the processor time and each step:
+[ui-perf.md](ui-perf.md#measured-on-2026-12-23-starting-and-opening).
+
 ### MCP (stdio, one session)
 
 | Case | Windows median (p95) | WSL median (p95) | Throughput (Windows / WSL) | Notes |
@@ -594,6 +601,80 @@ the dates equal at every size).
   loader, so that is a separate change.
 - 50 M with `csv` was not run: the input (1.78 GB) and the table (about 7.2 GB) did not fit the
   free memory of the machine during the run.
+
+### CSV fields read in place, block by block (2026-12-23)
+
+`cargo run --release -p bicraft-data --example load_bench -- Ventes.csv` loads the same file by the
+same query as a refresh receives it (`load_m_chunks`), one load per process, and gives its
+time, processor time, peak memory and a checksum of the values
+([formats/data-sources.md](formats/data-sources.md), *Fast CSV loading*). Without and with the
+change in turn, five runs each, same checksums:
+
+| Machine | Rows | Time before → after | Processor time | Peak memory |
+|---|---:|---:|---:|---:|
+| 4 threads (AMD Ryzen 3 3200U, Linux), nothing else running | 10 M | 3.59–3.98 s → 0.51–0.54 s (×7) | 9.4–10.5 s → 1.9–2.0 s | 1,550 MB → 511 MB |
+| the same | 1 M | 0.40–0.49 s → 0.08 s (×5) | 0.96–1.23 s → 0.20–0.23 s | 205 MB → 85 MB |
+| 20 threads (the machine above, Windows), other builds using all of it | 10 M | 3.29–5.23 s → 0.40–0.70 s | 8.8–9.0 s → 1.2–1.4 s | 1,470 MB → 561 MB |
+
+- **Where the time went**, from loads with fewer types (10 M rows on Windows, processor time): a
+  text per cell for every column 10.7 s; the four whole numbers typed 7.0 s; the dates too
+  6.8 s; the amounts too 8.7 s. So parsing the amounts as doubles took 2 to 3 s of it, and most of the
+  rest was cells of 24 bytes and texts, each allocated, written to new memory and freed.
+- **What changed.** Numbers and dates are computed from the bytes of the file as they are
+  recognised; columns are one machine number per row, or texts and codes; the file is read in
+  blocks of 4 MiB that are used again, instead of regions of 64 MiB, by a thread of its own.
+
+### Parquet pages decoded straight into the columns (2026-12-23)
+
+The same program over a Parquet file of the same rows (laid out as files usually are: Snappy, a
+dictionary per column then plain pages once it is over 1 MiB, row groups of 1,048,576 rows; 142 MB
+at 10 M rows), on the machine of 4 threads above with nothing else running, without and with the change in turn, five runs each, same
+checksums ([formats/parquet.md](formats/parquet.md), *Large files*):
+
+| Rows | Time before → after | Processor time | Peak memory |
+|---:|---:|---:|---:|
+| 10 M | 0.71–0.94 s → 0.22–0.23 s (×3.3) | 1.9–2.5 s → 0.76–0.77 s | 522 MB → 369 MB |
+| 1 M | 0.106–0.119 s → 0.033–0.050 s (×3) | 0.17–0.19 s → 0.07–0.09 s | 64 MB → 51 MB |
+
+- **What changed**, with the time of the 10 M rows after each step: Snappy copies whole words into a
+  buffer of the page's size (472 → 978 MB/s on these pages, one thread), indices are unpacked
+  eight at a time and put straight into the column, and the memory of pages and chunks is used again
+  (0.31–0.34 s); the threads take a row group's columns one after the other, the largest first
+  (about 0.25 s); a column with a small dictionary stays codes, half the memory of its numbers
+  (0.22 s).
+- **What is left.** The process spends 0.39–0.41 s in the system over its whole run (new memory for the
+  320 MB of columns, the copy of the file, the memory given back). The two columns whose values
+  hardly repeat take more than half of the rest, much of it Snappy.
+
+### A CSV file into a PBIX (2026-12-23)
+
+`bicraft-cli run --file build.json` over the same star schema (`Ventes` of 10 M rows and its three
+dimensions, all from CSV files), from process start to the file saved and read back, on the same machine of
+4 threads with nothing else running: each build in turn, three runs each. The 135 table files each
+build stores are the same byte for byte.
+
+| Build | Time | Processor time | Peak memory |
+|---|---:|---:|---:|
+| Before | 15.2–15.9 s | 33.9–34.9 s | 1.3 GB |
+| CSV fields read in place (above) | 10.1–10.2 s | 23.0–23.5 s | 1.3 GB |
+| Numbers coded together | 7.7–7.8 s | 17.5–17.8 s | 1.3 GB |
+| Columns checked in one pass | 6.0–6.5 s (×2.5 in all) | 14.4–15.7 s | 1.3 GB |
+
+- **Numbers coded together.** The encoder takes a column as its distinct values and a code per row.
+  Each number was looked up by its hash, then by its value elsewhere in memory: up to 0.4 µs a row
+  once the distinct ones no longer fit the processor's caches. A table now holds each number beside its
+  code, and 64 rows are looked up at once, so that the reads overlap
+  ([formats/data-sources.md](formats/data-sources.md#from-the-columns-to-the-file)). Coding the 10 M rows
+  of one column on one thread, while a build ran: 999,961 distinct whole numbers 3.8 s → 0.42 s,
+  173,931 amounts 2.1–3.0 s → 0.32 s, 1,827 dates 0.65–0.71 s → 0.11–0.15 s, the columns of
+  11 to 1,001 whole numbers 0.35–0.63 s → 0.07–0.19 s.
+- **Columns checked in one pass.** Each encoded column is read back and compared with its values; its
+  distinct ids were then looked for by hashing the id of every row. The comparison now gives them:
+  0.09 to 0.72 s a column for 10 M rows, one thread, no longer spent. The numbers of a hierarchy
+  are sorted on their bits: 0.94 s → 0.32 s for the 999,961.
+- **What is left** (G262), from a refresh of the file, which gives its phases: 1.2 s of loading, 4.1 s of
+  encoding, 1.1 s of it compressing the 124 MB of the data model and checking it, and 0.8 s of writing and
+  reading back.
 
 ## PBIX refresh (2026-11-06)
 
@@ -1874,6 +1955,24 @@ that range (2 and 30 sorted lists, best of 9 runs), how many times as fast the b
 Keeping the bitmap from one period to the next gained little where the ids are many (the marking
 is the cost there), so each union makes its own.
 
+### Filters over the fact table (2026-12-23)
+
+G239 ([storage engine](storage-engine.md#filters-over-the-fact-table-preview_eval_factrowsrs-2026-12-23-g239)),
+10 M sales, `CALCULATE([CA], …)` with each filter below, alone or by month (60 cells). Release
+builds before and after, in turns, three rounds, each the best of three runs with `dax.clear_cache`
+before each; other sessions were building on the machine (processor 35–100 %). Same answers.
+
+| Filter | Before | After |
+|---|---:|---:|
+| `FILTER(Ventes, Ventes[Montant] > 1000)`, alone | 0.46–0.48 s | 0.05–0.07 s |
+| the same by month | 8.5–9.0 s | 0.04–0.06 s |
+| `FILTER(ALL(Ventes), Ventes[Montant] > 1000)` by month | 28 s, or stopped at 30 s | 0.05–0.06 s |
+| `… > 1000 && Ventes[Quantite] > 2` by month | 8.2 s (one round) | 0.03–0.07 s |
+| `… > 1000 \|\| Ventes[Quantite] > 2` by month | 9.3 s (one round) | 0.58–0.90 s |
+
+By month, a cell took some 75 ms in the scan and the hash of its filters, and 65 ms in the list of
+rows and the mask of each table.
+
 ### Composite measures and detail tables (2026-12-22)
 
 G238, on the `bigdim` file (10 M sales, 2 M customers whose name is unique), one release client with
@@ -1909,6 +2008,49 @@ ones among them take 10 ms or less, one past them 4.2 to 16.2 s. The table by cu
 than the memory kept for windows, so each of its windows is evaluated again (3.6 to 13.1 s). The
 same detail table sorted by its sales is refused as before, and as its export is: it has more than
 8,000,000 groups.
+
+### Filters, running totals and rankings (2026-12-23)
+
+The 22 queries on the machine of 4 threads (AMD Ryzen 3 3200U, Linux) with nothing else running:
+release builds of the commit before branch `perf/filtered-running-rank` and of the branch, without
+aggregations, two sessions of each in an order drawn for every query, the caches emptied before
+each run (*cold* above). 318 runs of each at 1 M rows, 106 at 10 M; every answer is the same. Medians,
+in ms:
+
+| Query | 1 M before → after | 10 M before → after | What changed ([storage-engine.md](storage-engine.md)) |
+|---|---:|---:|---|
+| Q10, running total by month | 5.36 → 2.68 (×2.0) | 55.0 → 19.5 (×2.8) | the sum by month is read from the kept sum by date; a filter on the grouping's column is part of its lookup |
+| Q13, rank of 1,000 products | 8.04 → 3.77 (×2.1) | 25.0 → 15.2 (×1.6) | the ranking is computed over all the cells at once |
+| Q15, sum under a filter on the fact | 2.37 → 1.84 (×1.3) | 17.3 → 12.2 (×1.4) | a filtered total adds in registers, a range of ids is a comparison |
+| Q09, two filters, sums by region | 4.41 → 3.33 (×1.3) | 65.5 → 45.3 (×1.4) | where few rows are left, only those are read |
+| Q11, last year's value by month | 4.82 → 3.13 (×1.5) | 37.8 → 16.0 (×2.4) | as Q10 |
+| Q03, Q04, Q08, Q12, Q14, Q16, Q19, Q20 | ×1.1–1.2 | ×1.1–1.6 | the kernel's loops are functions of their own |
+
+- **The others** (Q01, Q02, Q05–Q07, Q18, Q21, Q22) are level or up to a tenth faster. Q17, the
+  table by customer, was 9 to 11 % slower by its median in that run; with new processes, 12 times,
+  either build came first and the medians of one build went from 15 to 28 ms at 1 M rows.
+- **On Windows** (the machine above, shared with other builds) the processor cycles of each query
+  at 1 M rows on one thread, median of 102 runs: Q10 ×0.48, Q13 ×0.51, Q11 ×0.64, Q15 ×0.79, Q04
+  ×0.89, Q09 ×0.90, the others ×0.91–1.02.
+
+### From a file to the first answer (2026-12-23)
+
+The same builds and machine: a new process for each query opens the 106 MB file of 10 M rows
+(`file.open`) and answers once. 27 runs of each, best and median in ms, the same answers:
+
+| Query | Before | After |
+|---|---:|---:|
+| Q15, sum under a filter on the fact | 336 / 344 | 247 / 261 (×1.3) |
+| Q10, running total by month | 353 / 382 | 284 / 295 (×1.3) |
+| Q13, rank of 1,000 products | 336 / 357 | 282 / 301 (×1.2) |
+| Q09, two filters, sums by region | 436 / 457 | 426 / 451 (level) |
+
+- **What changed.** `file.open` no longer decompresses the whole data model: a query decompresses the
+  blocks of the columns it reads, 15 of 60 for Q15. The distinct ids of a column are found 1.0 to
+  3.2 times faster, depending on how many there are.
+- **Peak memory** after the first answer (median): 296 → 333 MB. The compressed part is held twice,
+  which takes more than the decompressed backup did.
+- **What is left** is G263.
 
 ### Engine changes, before and after (2026-10-24 to 2026-10-25)
 

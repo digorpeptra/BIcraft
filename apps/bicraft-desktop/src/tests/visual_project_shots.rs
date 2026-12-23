@@ -38,18 +38,27 @@ fn visual_project_screenshots() {
         ("fr-FR", "fr", false),
         ("en-US", "dark", true),
     ] {
-        let (insert, new, pack, run) = if lang == "fr-FR" {
+        let (insert, menu, new, pack, run) = if lang == "fr-FR" {
             (
                 "Insertion",
+                "Projets de visuel",
                 "Nouveau projet de visuel",
                 "Empaqueter un visuel",
                 "Exécuter",
             )
         } else {
-            ("Insert", "New visual project", "Package a visual", "Run")
+            (
+                "Insert",
+                "Visual projects",
+                "New visual project",
+                "Package a visual",
+                "Run",
+            )
         };
         let mut h = open(&path, lang, dark, insert);
         let project = dir.path().join(format!("bars-{suffix}"));
+        h.get_by_label(menu).click();
+        steps(&mut h);
         let at = h.get_by_label(new).rect();
         super::click(&mut h, at.center(), false);
         steps(&mut h);
@@ -83,6 +92,8 @@ fn visual_project_screenshots() {
             Some(Ok(Value::Object(_)))
         ));
         h.state_mut().form = None;
+        steps(&mut h);
+        h.get_by_label(menu).click();
         steps(&mut h);
         let at = h.get_by_label(pack).rect();
         super::click(&mut h, at.center(), false);

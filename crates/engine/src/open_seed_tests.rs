@@ -95,3 +95,126 @@ fn opening_another_file_reads_its_own_data() {
     let v = run(&mut s, "dax.evaluate", json!({"query": QUERY}));
     assert_eq!(row(&v), json!({"[s]": 89700, "[n]": 300, "[c]": 3}));
 }
+
+/// Where the store of the session's stored data keeps its backup.
+fn backing(s: &Session) -> &'static str {
+    let st = s.preview.lock();
+    match &st.store {
+        Some(Ok(store)) => store.backing().0,
+        other => panic!("no store: {}", other.is_some()),
+    }
+}
+
+/// A large file's `DataModel` stays compressed and every column read from it is the one the whole
+/// backup holds; a memory budget set later writes it decompressed to its temporary file.
+#[test]
+fn a_compressed_backup_gives_the_same_columns() {
+    let dir = TempDir::new("open-ranged");
+    let path = dir.join("seed.pbix");
+    std::fs::write(&path, many_blocks()).unwrap();
+    let all = json!({"query": "EVALUATE Sales ORDER BY Sales[Id]"});
+    let mut whole = Session::new();
+    run(&mut whole, "file.open", json!({"path": path}));
+    let want = run(&mut whole, "dax.evaluate", all.clone());
+    assert_eq!(backing(&whole), "memory");
+
+    super::set_ranged_min(0);
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    super::set_ranged_min(super::RANGED_FROM);
+    assert_eq!(
+        super::seed_state(&s),
+        (true, false),
+        "file.open hands its store over"
+    );
+    assert_eq!(
+        run(&mut s, "dax.evaluate", all.clone())["results"],
+        want["results"]
+    );
+    assert_eq!(backing(&s), "compressed");
+    assert_eq!(
+        run(&mut s, "model.summary", json!({})),
+        run(&mut whole, "model.summary", json!({})),
+        "the same model"
+    );
+    {
+        let st = s.preview.lock();
+        let Some(Ok(store)) = &st.store else {
+            panic!("no store")
+        };
+        store.spill(dir.path()).unwrap();
+        assert_eq!(store.backing().0, "file");
+    }
+    run(&mut s, "dax.clear_cache", json!({}));
+    assert_eq!(run(&mut s, "dax.evaluate", all)["results"], want["results"]);
+}
+
+/// A PBIX whose `DataModel` is in chunks of 64 KiB, the smallest: many blocks, of which opening the
+/// file reads some.
+fn many_blocks() -> Vec<u8> {
+    static FILE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let make = || {
+        let dir = TempDir::new("open-ranged-file");
+        let path = dir.join("first.pbix");
+        build(&path, 60_000);
+        let mut package = bicraft_opc::Package::open(&path).unwrap();
+        let part = package.get("DataModel").unwrap().data.clone();
+        let abf = bicraft_xpress9::decompress_datamodel(&part, super::MAX_BACKUP_BYTES).unwrap();
+        let mut like = bicraft_xpress9::inspect_datamodel(&part).unwrap();
+        like.chunks[0].uncompressed_size = 64 << 10;
+        like.chunks.push(like.chunks[0].clone());
+        let part = bicraft_xpress9::compress_datamodel(&abf, Some(&like)).unwrap();
+        package.put("DataModel", part, true);
+        package.to_bytes().unwrap()
+    };
+    FILE.get_or_init(make).clone()
+}
+
+/// Damage in what opening reads is said in the same words whichever way the part is read; damage
+/// in a column alone is said by the query that reads it, in the decoder's words.
+#[test]
+fn a_damaged_part_is_an_error_read_by_ranges() {
+    let dir = TempDir::new("open-ranged-bad");
+    let sound = bicraft_opc::Package::read_bytes(&many_blocks()).unwrap();
+    let len = sound.get("DataModel").unwrap().data.len();
+    let (mut at_open, mut at_query) = (0, 0);
+    // the file's bytes differ a little from one build to the next, so where 16 places fall does too:
+    // go on until both kinds are seen
+    for i in 0..96 {
+        if i >= 16 && at_open > 0 && at_query > 0 {
+            break;
+        }
+        let mut package = sound.clone();
+        let mut data = package.get("DataModel").unwrap().data.clone();
+        let place = if i < 16 {
+            i * (len - 120) / 15
+        } else {
+            (i - 16) * (len - 120) / 80 + 37
+        };
+        data[110 + place.min(len - 120)] ^= 0x55;
+        package.put("DataModel", data, true);
+        let bad = dir.join(format!("bad-{i}.pbix"));
+        std::fs::write(&bad, package.to_bytes().unwrap()).unwrap();
+        let [whole, ranged] = [super::RANGED_FROM, 0].map(|min| {
+            super::set_ranged_min(min);
+            let mut s = Session::new();
+            let opened = s.execute("file.open", &json!({"path": bad}));
+            super::set_ranged_min(super::RANGED_FROM);
+            opened.and_then(|_| s.execute("dax.evaluate", &json!({"query": "EVALUATE Sales"})))
+        });
+        let (Err(whole), Err(ranged)) = (whole, ranged) else {
+            continue;
+        };
+        if whole == ranged {
+            at_open += 1;
+        } else {
+            let said = ranged.rsplit("XPress9: ").next().unwrap_or(&ranged);
+            assert!(whole.contains(said), "damage {i}: {ranged}\nread whole: {whole}");
+            at_query += 1;
+        }
+    }
+    assert!(
+        at_open > 0 && at_query > 0,
+        "{at_open} at opening, {at_query} at the query"
+    );
+}

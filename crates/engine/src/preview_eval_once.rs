@@ -341,6 +341,12 @@ impl Engine<'_, '_> {
         ))
     }
 
+    /// Whether the condition `e` over the rows of `t` is made of comparisons of its columns with
+    /// values that read no row, which the columns' order answers.
+    pub(super) fn compares_values(&mut self, e: &Expr, t: TabId, s: &Scope) -> Result<bool, Fail> {
+        Ok(self.cond(e, t, s, 0)?.is_some())
+    }
+
     /// `e` as a condition made of comparisons.
     fn cond<'e>(&mut self, e: &'e Expr, t: TabId, s: &Scope, depth: usize) -> Result<Option<Cond<'e>>, Fail> {
         let Expr::Binary { op, lhs, rhs, .. } = e else {

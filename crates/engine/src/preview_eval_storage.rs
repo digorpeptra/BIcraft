@@ -44,12 +44,14 @@ pub(in crate::preview) mod cells;
 pub(super) mod iterx;
 #[path = "preview_eval_linear.rs"]
 pub(super) mod linear;
+#[path = "preview_eval_refold.rs"]
+pub(in crate::preview) mod refold;
 
 use super::trace;
 use super::tuples::{Held, Tuples};
 use super::{
     Agg, ColId, Combos, Dir, Engine, Env, FCtx, FKind, Fail, Filter, MAX_FILTER_HOPS, MeasureDef, NONE,
-    Scope, Tab, TabId, V, agg_function, as_num, currency, internal, overflow,
+    RelOverride, Scope, Tab, TabId, V, agg_function, as_num, currency, internal, overflow,
 };
 
 /// Cells of the `SUMMARIZECOLUMNS` tables kept between queries.
@@ -117,11 +119,14 @@ type EachKey = (usize, Vec<ColId>, usize, Vec<u64>, RelKey);
 /// The values `RANKX` ranks among, sorted, and the same without repeats (`DENSE`).
 pub(super) type Ranked = (Vec<f64>, Vec<f64>);
 
-type RelKey = Vec<(usize, Option<bool>, Option<u8>)>;
+pub(super) type RelKey = Vec<(usize, Option<bool>, Option<u8>)>;
 
-fn rel_key(fc: &FCtx) -> RelKey {
-    fc.rels
-        .iter()
+pub(super) fn rel_key(fc: &FCtx) -> RelKey {
+    rel_key_of(&fc.rels)
+}
+
+pub(super) fn rel_key_of(rels: &[RelOverride]) -> RelKey {
+    rels.iter()
         .map(|o| {
             let d = o.dir.map(|d| match d {
                 Dir::None => 0,
@@ -195,6 +200,99 @@ impl RowCodes {
 /// A column an iterator's body reads, its data, and the lookup table its codes are grouped by
 /// (`None`: its own codes).
 type BodyPart = (ColId, Arc<ColData>, Option<Arc<Lut>>);
+
+/// The states `acc` of finer groups added into `coarse_n` groups, `map` the group of each; `None`:
+/// states whose sum depends on the order (doubles). A state without a group (`usize::MAX`) is
+/// dropped, from counts, exact sums and ranks only.
+fn coarsen(acc: &Acc, map: &[usize], coarse_n: usize) -> Option<Acc> {
+    let sum_u = |v: &[u64]| {
+        let mut out = vec![0u64; coarse_n];
+        for (f, x) in v.iter().enumerate() {
+            if let Some(o) = map.get(f).and_then(|g| out.get_mut(*g)) {
+                *o = o.wrapping_add(*x);
+            }
+        }
+        out
+    };
+    let sum_i = |v: &[i128]| {
+        let mut out = vec![0i128; coarse_n];
+        for (f, x) in v.iter().enumerate() {
+            if let Some(o) = map.get(f).and_then(|g| out.get_mut(*g)) {
+                *o = o.saturating_add(*x);
+            }
+        }
+        out
+    };
+    Some(match acc {
+        Acc::Rows(v) => Acc::Rows(sum_u(v)),
+        Acc::Blanks(b) => Acc::Blanks(scan::BlankCounts {
+            nonblank: sum_u(&b.nonblank),
+            blank: sum_u(&b.blank),
+        }),
+        Acc::Cur { sums, counts } => Acc::Cur {
+            sums: sum_i(sums),
+            counts: sum_u(counts),
+        },
+        Acc::Int { sums, counts } => Acc::Int {
+            sums: sum_i(sums),
+            counts: sum_u(counts),
+        },
+        Acc::Ranks { min, max, seen } => {
+            let mut lo = vec![u32::MAX; coarse_n];
+            let mut hi = vec![0u32; coarse_n];
+            let mut sn = vec![false; coarse_n];
+            for f in 0..map.len() {
+                let (Some(g), Some(true)) = (map.get(f).copied(), seen.get(f).copied()) else {
+                    continue;
+                };
+                if let (Some(a), Some(b), Some(c), Some(x), Some(y)) = (
+                    lo.get_mut(g),
+                    hi.get_mut(g),
+                    sn.get_mut(g),
+                    min.get(f),
+                    max.get(f),
+                ) {
+                    *a = (*a).min(*x);
+                    *b = (*b).max(*y);
+                    *c = true;
+                }
+            }
+            Acc::Ranks {
+                min: lo,
+                max: hi,
+                seen: sn,
+            }
+        }
+        Acc::Distinct(d) => {
+            let mut out = scan::Distinct::new(coarse_n, d.card, MAX_ENTRY_BYTES)?;
+            let w = d.words();
+            for f in 0..map.len() {
+                let Some(g) = map.get(f).copied() else { continue };
+                let src = d.bits.get(f * w..f * w + w)?;
+                let dst = out.bits.get_mut(g * w..g * w + w)?;
+                for (a, b) in dst.iter_mut().zip(src) {
+                    *a |= *b;
+                }
+            }
+            Acc::Distinct(out)
+        }
+        Acc::Sparse(s) => Acc::Sparse(s.coarsen(map, coarse_n)?),
+        Acc::Hist(h) => {
+            let mut out = scan::Histogram::new(coarse_n, h.card, MAX_HISTOGRAM.max(h.counts.len()))?;
+            for f in 0..map.len() {
+                let Some(g) = map.get(f).copied() else { continue };
+                let src = h.group(f).to_vec();
+                let start = g * h.card;
+                let dst = out.counts.get_mut(start..start + h.card)?;
+                for (a, b) in dst.iter_mut().zip(src) {
+                    *a = a.wrapping_add(b);
+                }
+            }
+            Acc::Hist(out)
+        }
+        Acc::Float { .. } | Acc::Value(_) => return None,
+    })
+}
 
 /// How the rows of a scanned table map to the codes of a grouping column.
 pub(super) struct Lut {
@@ -703,7 +801,11 @@ impl Engine<'_, '_> {
         }
         let n = self.rows(t)?;
         let mut p = PredSet::all(n);
-        let mut any = false;
+        let unfolded = self.unfold(fc, t)?;
+        // (a filter over a fact table's rows does not keep its blank row)
+        let mut any = unfolded.is_some();
+        p.blank = !any;
+        let fc = unfolded.as_ref().unwrap_or(fc);
         let own: Vec<Filter> = fc.filters.iter().filter(|f| f.table == t).cloned().collect();
         for f in &own {
             any = true;
@@ -743,6 +845,11 @@ impl Engine<'_, '_> {
                     if let Some(m) = self.link_rows(fc, t, l, n)? {
                         p.masks.push(Arc::new(m));
                     }
+                }
+                FKind::Fact(k, i) => {
+                    let m = self.fact_mask(k, *i)?;
+                    p.blank &= m.get(n).copied().unwrap_or(false);
+                    p.masks.push(m);
                 }
             }
         }
@@ -1317,7 +1424,7 @@ impl Engine<'_, '_> {
 
     /// The tables whose filters reach `t` in the relationship state of `fc` (the traversal of
     /// [`Engine::mask_from`]).
-    fn reach(&mut self, fc: &FCtx, t: TabId) -> Result<Arc<Vec<bool>>, Fail> {
+    pub(super) fn reach(&mut self, fc: &FCtx, t: TabId) -> Result<Arc<Vec<bool>>, Fail> {
         let key = (t, rel_key(fc));
         if let Some(r) = self.store_mut()?.reach.get(&key) {
             return Ok(Arc::clone(r));
@@ -1345,7 +1452,7 @@ impl Engine<'_, '_> {
     /// records in `paths` each way it reaches `target` (relationship, and whether the hop goes
     /// from a many side to a one side), stopping after two.
     #[allow(clippy::too_many_arguments)]
-    fn walk(
+    pub(super) fn walk(
         &self,
         fc: &FCtx,
         x: TabId,
@@ -1620,7 +1727,7 @@ impl Engine<'_, '_> {
     }
 
     /// Content hash of a filter (bitmaps hashed once per allocation).
-    fn filter_fp(&mut self, f: &Filter) -> Result<u64, Fail> {
+    pub(super) fn filter_fp(&mut self, f: &Filter) -> Result<u64, Fail> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         f.table.hash(&mut h);
         f.cols.hash(&mut h);
@@ -1640,10 +1747,18 @@ impl Engine<'_, '_> {
             }
             FKind::Link(l) => {
                 3u8.hash(&mut h);
-                l.to.hash(&mut h);
-                l.hops.hash(&mut h);
-                l.rows.hash(&mut h);
-                l.cols.hash(&mut h);
+                let fp = l.fp.get_or_init(|| {
+                    let mut lh = std::collections::hash_map::DefaultHasher::new();
+                    (l.to, &l.hops, &l.rows, &l.cols).hash(&mut lh);
+                    lh.finish()
+                });
+                fp.hash(&mut h);
+                None
+            }
+            FKind::Fact(k, i) => {
+                4u8.hash(&mut h);
+                i.hash(&mut h);
+                self.fact_fp(k)?.hash(&mut h);
                 None
             }
         };
@@ -1808,6 +1923,8 @@ impl Engine<'_, '_> {
         t: TabId,
         fold: usize,
     ) -> Result<(Vec<AggKey>, Vec<Filter>), Fail> {
+        let unfolded = self.unfold(fc, t)?;
+        let fc = unfolded.as_ref().unwrap_or(fc);
         let reach = self.reach(fc, t)?;
         // the filters that become grouping columns (one code, or a set of codes of a column with
         // few values: time intelligence, slicers), each with its filters; the rest is the base.
@@ -2115,12 +2232,13 @@ impl Engine<'_, '_> {
         for f in &base {
             fps.push(self.filter_fp(f)?);
         }
-        fps.sort_unstable();
+        let mut sorted = fps.clone();
+        sorted.sort_unstable();
         let key = EntryKey {
             agg,
             col: c,
             groups: keys.iter().map(|(g, _)| *g).collect(),
-            base: fps,
+            base: sorted,
             rels: rel_key(fc),
             wanted: self.wanted_fps(keys),
             terms: Vec::new(),
@@ -2131,7 +2249,13 @@ impl Engine<'_, '_> {
             applied: fc.applied,
             memo: Default::default(),
         };
-        self.cached_entry(key, |eng| eng.compute(agg, c, d, t, n, &base_fc, keys))
+        self.cached_entry(key, |eng| {
+            if let Some(e) = eng.refold((agg, c), (t, n), &base_fc, &fps, keys)? {
+                eng.trace_cache(trace::Cache::Derived);
+                return Ok(Some(e));
+            }
+            eng.compute(agg, c, d, t, n, &base_fc, keys)
+        })
     }
 
     /// The entry of `key`: kept, folded from a finer one, or computed by `make` and kept.
@@ -2238,94 +2362,7 @@ impl Engine<'_, '_> {
                 }
             }
         }
-        let sum_u = |v: &[u64]| {
-            let mut out = vec![0u64; coarse_n];
-            for (f, x) in v.iter().enumerate() {
-                if let Some(o) = map.get(f).and_then(|g| out.get_mut(*g)) {
-                    *o = o.wrapping_add(*x);
-                }
-            }
-            out
-        };
-        let sum_i = |v: &[i128]| {
-            let mut out = vec![0i128; coarse_n];
-            for (f, x) in v.iter().enumerate() {
-                if let Some(o) = map.get(f).and_then(|g| out.get_mut(*g)) {
-                    *o = o.saturating_add(*x);
-                }
-            }
-            out
-        };
-        let acc = match &fine.acc {
-            Acc::Rows(v) => Acc::Rows(sum_u(v)),
-            Acc::Blanks(b) => Acc::Blanks(scan::BlankCounts {
-                nonblank: sum_u(&b.nonblank),
-                blank: sum_u(&b.blank),
-            }),
-            Acc::Cur { sums, counts } => Acc::Cur {
-                sums: sum_i(sums),
-                counts: sum_u(counts),
-            },
-            Acc::Int { sums, counts } => Acc::Int {
-                sums: sum_i(sums),
-                counts: sum_u(counts),
-            },
-            Acc::Ranks { min, max, seen } => {
-                let mut lo = vec![u32::MAX; coarse_n];
-                let mut hi = vec![0u32; coarse_n];
-                let mut sn = vec![false; coarse_n];
-                for f in 0..fine_n {
-                    let (Some(g), Some(true)) = (map.get(f).copied(), seen.get(f).copied()) else {
-                        continue;
-                    };
-                    if let (Some(a), Some(b), Some(c), Some(x), Some(y)) = (
-                        lo.get_mut(g),
-                        hi.get_mut(g),
-                        sn.get_mut(g),
-                        min.get(f),
-                        max.get(f),
-                    ) {
-                        *a = (*a).min(*x);
-                        *b = (*b).max(*y);
-                        *c = true;
-                    }
-                }
-                Acc::Ranks {
-                    min: lo,
-                    max: hi,
-                    seen: sn,
-                }
-            }
-            Acc::Distinct(d) => {
-                let mut out = scan::Distinct::new(coarse_n, d.card, MAX_ENTRY_BYTES)?;
-                let w = d.words();
-                for f in 0..fine_n {
-                    let Some(g) = map.get(f).copied() else { continue };
-                    let src = d.bits.get(f * w..f * w + w)?;
-                    let dst = out.bits.get_mut(g * w..g * w + w)?;
-                    for (a, b) in dst.iter_mut().zip(src) {
-                        *a |= *b;
-                    }
-                }
-                Acc::Distinct(out)
-            }
-            Acc::Sparse(s) => Acc::Sparse(s.coarsen(&map, coarse_n)?),
-            Acc::Hist(h) => {
-                let mut out = scan::Histogram::new(coarse_n, h.card, MAX_HISTOGRAM.max(h.counts.len()))?;
-                for f in 0..fine_n {
-                    let Some(g) = map.get(f).copied() else { continue };
-                    let src = h.group(f).to_vec();
-                    let start = g * h.card;
-                    let dst = out.counts.get_mut(start..start + h.card)?;
-                    for (a, b) in dst.iter_mut().zip(src) {
-                        *a = a.wrapping_add(b);
-                    }
-                }
-                Acc::Hist(out)
-            }
-            Acc::Float { .. } | Acc::Value(_) => return None,
-        };
-        Some(Entry { cards, acc })
+        coarsen(&fine.acc, &map, coarse_n).map(|acc| Entry { cards, acc })
     }
 
     /// Bytes per group of the state of `agg` over a column of `card` codes.

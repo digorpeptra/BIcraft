@@ -178,7 +178,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
     .show(ctx, |ui| {
         ui.set_width(480.0);
-        go = body(ui, &mut d, l, &mut close);
+        widgets::dialog_body(ui, "bicraft-autodetect-body", |ui| body(ui, &mut d, l));
+        go = footer(ui, &mut d, l, &mut close);
     });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -190,7 +191,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) -> Option<Call> {
+fn body(ui: &mut Ui, d: &mut Dialog, l: Lang) {
     let t = Tokens::get(ui.ctx());
     ui.label(
         RichText::new(l.t(
@@ -202,7 +203,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) -> Option<Call> 
     ui.add_space(6.0);
     let Some(found) = d.found.as_mut() else {
         ui.label(l.t("Looking for relationships…", "Recherche des relations…"));
-        return None;
+        return;
     };
     if found.is_empty() && d.error.is_none() {
         ui.label(l.t(
@@ -236,20 +237,23 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) -> Option<Call> 
     if let Some(e) = &d.error {
         ui.label(RichText::new(format!("⚠ {e}")).color(t.warn));
     }
-    ui.add_space(8.0);
-    let mut go = None;
-    ui.horizontal(|ui| {
-        let c = call(d);
-        let n = d.found.iter().flatten().filter(|f| f.on).count();
-        let why = l.t("Tick a relationship first", "Cochez d'abord une relation");
-        let label = crate::tr!(l, "Add ({n})", "Ajouter ({n})", n);
-        if widgets::primary(ui, &label, c.is_some(), why).clicked() && c.is_some() {
-            d.error = None;
-            go = c;
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
-    });
+}
+
+/// Add (the ticked relationships) and Cancel; the call Add sends.
+fn footer(ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) -> Option<Call> {
+    let c = call(d);
+    let n = d.found.iter().flatten().filter(|f| f.on).count();
+    let label = crate::tr!(l, "Add ({n})", "Ajouter ({n})", n);
+    let add = widgets::Primary {
+        label: &label,
+        enabled: c.is_some(),
+        why: l.t("Tick a relationship first", "Cochez d'abord une relation"),
+    };
+    let footer = widgets::dialog_footer(ui, Some(add), l.t("Cancel", "Annuler"), |_| {});
+    *close |= footer.cancel.clicked();
+    let go = c.filter(|_| footer.ok());
+    if go.is_some() {
+        d.error = None;
+    }
     go
 }

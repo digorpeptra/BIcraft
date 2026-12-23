@@ -824,8 +824,11 @@ impl<'a> Doc<'a> {
             } else {
                 c
             };
-            if let Some(g) = self.fonts.char_gid(face, c) {
-                uni.push((g, c));
+            // a bracket is drawn as the other of its pair in text written from right to left
+            for c in [c, crate::bidi::mirrored(c)] {
+                if let Some(g) = self.fonts.char_gid(face, c) {
+                    uni.push((g, c));
+                }
             }
         }
         let Some(Some(fu)) = self.faces.get_mut(&face) else {

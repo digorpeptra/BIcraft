@@ -185,10 +185,10 @@ fn the_french_menu_and_the_palette_open_the_same_dialog() {
     let mut h = app("fr-FR");
     open_dialog(
         &mut h,
-        "Options de Transformer les données",
+        "Options : Transformer les données",
         "Modifier les paramètres",
     );
-    // the dialog's Cancel is in French (the ribbon's Undo shares the word)
+    // the dialog's Cancel is in French
     let open = h.query_all_by_label("Annuler").count();
     assert_eq!(value_of(&h, "Year"), "2025");
     h.state_mut().cmd.param_edit = None;

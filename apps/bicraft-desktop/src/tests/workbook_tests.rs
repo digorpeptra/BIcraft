@@ -52,7 +52,7 @@ fn the_open_dialog_opens_a_power_pivot_workbook() {
     let mut h = open_from_file_view(&path, "en-US", (1280.0, 800.0));
     wait(&mut h, "the snapshot", |a| a.loaded.is_some());
     assert_eq!(h.state().error, None);
-    assert_eq!(h.state().title(), "Sales book.xlsx · rev 0");
+    assert_eq!(h.state().title(), "Sales book.xlsx");
     let model = h.state().loaded.as_ref().unwrap().snap["model"].clone();
     let tables: Vec<&str> = model["tables"]
         .as_array()

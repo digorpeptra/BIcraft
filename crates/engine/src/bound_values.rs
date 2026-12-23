@@ -350,6 +350,10 @@ pub(crate) fn apply(
         return;
     }
     let columns = distinct(&bound);
+    if data.is_none() {
+        // left to a later snapshot (`watch::data_pending`)
+        o.insert("bound_pending".into(), json!(true));
+    }
     let row = data
         .filter(|d| d.get("status").and_then(Value::as_str) == Some("ok"))
         .and_then(|d| d.get("rows"))

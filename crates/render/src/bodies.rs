@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 
+use crate::bidi;
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, svg_path};
 use crate::charts::{Bx, fit, font};
 use crate::data::{Col, Ctx, Dataset, Fmt, PT, Rc, arr, clampf, fin, get, is_num_col, nk, safe_font, sk};
@@ -915,6 +916,63 @@ struct Piece {
     w: f32,
 }
 
+/// Draws a line with text written from right to left in it, in a paragraph of direction
+/// `right_to_left`: its pieces placed in the order they are drawn, and drawn in the order they are
+/// read (a PDF's reading order).
+fn reordered_line(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    line: &[Piece],
+    right_to_left: bool,
+    mut x: f32,
+    baseline: f32,
+) {
+    // neighbours of one style are one text
+    let mut text = String::new();
+    let mut parts: Vec<(usize, usize, &Piece)> = Vec::new();
+    for p in line {
+        let start = text.len();
+        text.push_str(&p.text);
+        match parts.last_mut() {
+            Some((_, end, q)) if (&q.font, q.color, q.underline) == (&p.font, p.color, p.underline) => {
+                *end = text.len();
+            }
+            _ => parts.push((start, text.len(), p)),
+        }
+    }
+    let mut placed: Vec<(usize, f32, String, &Piece)> = Vec::new();
+    if let [(_, _, p)] = parts.as_slice() {
+        placed.push((0, x, bidi::line_of(Some(right_to_left), text), p));
+    } else {
+        for run in bidi::visual_runs(&text, Some(right_to_left)) {
+            let mut cut: Vec<(usize, &str, &Piece)> = parts
+                .iter()
+                .filter_map(|&(start, end, p)| {
+                    let start = start.max(run.range.start);
+                    let t = text.get(start..end.min(run.range.end))?;
+                    (!t.is_empty()).then_some((start, t, p))
+                })
+                .collect();
+            if run.right_to_left {
+                cut.reverse();
+            }
+            for (start, t, p) in cut {
+                let t = bidi::line_of(Some(run.right_to_left), t.to_string());
+                let w = ctx.fonts.measure(&p.font, &t);
+                placed.push((start, x, t, p));
+                x += w;
+            }
+        }
+        placed.sort_by_key(|p| p.0);
+    }
+    for (_, x, t, p) in &placed {
+        let t = Text::new(t, p.font.clone(), p.color)
+            .base(Base::Alphabetic)
+            .underline(p.underline);
+        cv.text(ctx.fonts, &t, *x, baseline);
+    }
+}
+
 /// Text box paragraphs with runs: wrapped to the box (CSS `pre-wrap`, `overflow-wrap: anywhere`).
 pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
     let t = get(v, "text");
@@ -1054,6 +1112,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
         if y > b.h {
             break;
         }
+        let direction = bidi::paragraph(&runs.iter().map(|r| r.0.as_str()).collect::<String>());
         // split runs into words and spaces
         let mut pieces: Vec<Piece> = Vec::new();
         for (text, f, c, ul) in runs {
@@ -1176,6 +1235,11 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                 "right" => b.w - width,
                 _ => 0.0,
             };
+            if let Some(rtl) = direction {
+                reordered_line(cv, ctx, line.get(..end).unwrap_or(&[]), rtl, x, baseline);
+                y += lh;
+                continue;
+            }
             for p in line.iter().take(end) {
                 let t = Text::new(&p.text, p.font.clone(), p.color)
                     .base(Base::Alphabetic)

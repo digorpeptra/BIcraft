@@ -135,7 +135,7 @@ fn performance_analyzer_screenshots() {
                 app,
             );
         wait(&mut h, "the first snapshot", ready);
-        h.state_mut().ribbon_tab = bicraft_ui::registry::Tab::Analyze;
+        h.state_mut().ribbon_tab = bicraft_ui::registry::Tab::Optimize;
         h.step();
         h.step();
         h.get_by_role_and_label(egui::accesskit::Role::Button, open)

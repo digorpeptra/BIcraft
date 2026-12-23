@@ -62,6 +62,10 @@ pub fn section(app: &mut App, ui: &mut Ui, category: &mut Option<&'static str>) 
         .color(t.text_dim),
     );
     ui.add_space(6.0);
+    if !crate::parts::ready(ui, l, bicraft_parts::TEMPLATES) {
+        ui.add_space(14.0);
+        return;
+    }
     let before = *category;
     ui.horizontal_wrapped(|ui| {
         if ui
@@ -138,6 +142,10 @@ fn card(ui: &mut Ui, tpl: &bicraft_templates::Template, t: &Tokens) -> egui::Res
     let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H), Sense::click());
     let label = format!("{}. {}", tpl.name, tpl.description);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    // a card out of view has its place and its name; its picture is read once it is scrolled to
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
     let p = ui.painter_at(rect.expand(3.0));
     if resp.hovered() || resp.has_focus() {
         p.rect_filled(rect, CornerRadius::same(6), t.hover);

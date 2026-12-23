@@ -19,7 +19,7 @@ use serde_json::Value;
 pub struct Config {
     /// `X-Bicraft-Token` of `api/interact` (`None`: a read-only viewer).
     pub interact_token: Option<String>,
-    /// The open-in-Desktop token (`bicraft-cli view` only; not used by the app yet).
+    /// The open-in-Desktop token (`bicraft-cli view` only, without `--no-open-button`).
     pub open_token: Option<String>,
     /// The private view (`bicraft-cli serve` only).
     pub view: Option<String>,
@@ -250,6 +250,8 @@ pub enum Route<'a> {
     State,
     Events,
     Interact,
+    /// Opens the session's saved file in Power BI Desktop, on the computer of `bicraft-cli view`.
+    OpenInDesktop,
     Asset(&'a str),
     /// Fonts for characters (`bicraft_render::face_server::path`).
     Font(&'a str),
@@ -285,6 +287,7 @@ pub fn url(root: &str, route: &Route<'_>, cfg: &Config) -> String {
         Route::State => "api/state".to_string(),
         Route::Events => "api/events".to_string(),
         Route::Interact => "api/interact".to_string(),
+        Route::OpenInDesktop => "api/open-in-desktop".to_string(),
         Route::Asset(id) => format!("api/asset/{id}"),
         Route::Font(ask) => format!("api/font/{ask}"),
         Route::ControlEvents => "api/control/events".to_string(),
@@ -297,6 +300,36 @@ pub fn url(root: &str, route: &Route<'_>, cfg: &Config) -> String {
     }
 }
 
+/// The answer of [`Route::OpenInDesktop`] (docs/view-snapshot.md): the path opened and whether
+/// the session has changes that file does not hold, or why nothing was opened.
+pub fn opened(status: u16, body: &[u8]) -> Result<(String, bool), String> {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    match v.get("path").and_then(Value::as_str) {
+        Some(path) if status == 200 && v.get("ok") == Some(&Value::Bool(true)) => Ok((
+            path.to_string(),
+            v.get("unsaved").and_then(Value::as_bool).unwrap_or_default(),
+        )),
+        // the viewer's own sentence (no file yet, one just opened), else the status
+        _ => Err(Some(message(body))
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| Failure::Status(status, String::new()).to_string())),
+    }
+}
+
+/// The event `boot.js` waits for on the loading line when the app cannot start (no way to draw),
+/// and the attribute that says why.
+pub const NO_START_EVENT: &str = "bicraft-no-start";
+pub const NO_START_WHY: &str = "data-why";
+
+/// The largest part accepted.
+pub const MAX_PART_BYTES: u64 = bicraft_parts::MAX_PART_BYTES as u64;
+
+/// The URL of part `name` of the app, relative to the page (`…/app/`, `…/embed/`), whose files it
+/// is one of (docs/webui.md, "Parts loaded when asked for").
+pub fn part_url(name: &str) -> String {
+    format!("parts/{name}")
+}
+
 /// The largest body accepted from `route` (as the desktop's client).
 pub fn limit(route: &Route<'_>) -> u64 {
     match route {
@@ -304,7 +337,11 @@ pub fn limit(route: &Route<'_>) -> u64 {
         Route::Asset(_) => MAX_ASSET_BYTES,
         Route::Download(_) => MAX_EXPORT_BYTES,
         Route::Font(_) => bicraft_render::face_server::MAX_ANSWER as u64 + (1 << 20),
-        Route::Events | Route::Interact | Route::ControlEvents | Route::ControlReply => 1 << 20,
+        Route::Events
+        | Route::Interact
+        | Route::OpenInDesktop
+        | Route::ControlEvents
+        | Route::ControlReply => 1 << 20,
     }
 }
 
@@ -627,6 +664,38 @@ mod tests {
         for bad in ["", "/", "../x.pdf", "a/../../x", "/etc/passwd", "C:/x.pdf", "c:x"] {
             assert_eq!(file_url("s", bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_answer_of_open_in_desktop_is_read() {
+        let cfg = Config::default();
+        assert_eq!(url("/", &Route::OpenInDesktop, &cfg), "/api/open-in-desktop");
+        let ok = json!({"ok": true, "path": "C:/r/Shop.pbip", "unsaved": true}).to_string();
+        assert_eq!(
+            opened(200, ok.as_bytes()),
+            Ok(("C:/r/Shop.pbip".to_string(), true))
+        );
+        let why = "nothing to open: save the session as a .pbix or .pbip file first";
+        let refused = json!({"ok": false, "error": why}).to_string();
+        assert_eq!(opened(409, refused.as_bytes()), Err(why.to_string()));
+        // never a success without the server's yes
+        for (status, body) in [
+            (200, refused.as_str()),
+            (500, ok.as_str()),
+            (200, "{}"),
+            (502, ""),
+        ] {
+            assert!(opened(status, body.as_bytes()).is_err(), "{status} {body}");
+        }
+    }
+
+    /// The loader of the page listens for the event the app sends when it cannot start.
+    #[test]
+    fn the_loader_hears_that_the_app_cannot_start() {
+        let boot = include_str!("../../../crates/view/src/webui/boot.js");
+        assert!(boot.contains(&format!("addEventListener(\"{NO_START_EVENT}\"")));
+        assert_eq!(NO_START_WHY, "data-why");
+        assert!(boot.contains("dataset.why"));
     }
 
     #[test]

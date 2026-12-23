@@ -17,9 +17,9 @@
 //!
 //! When wgpu cannot open the window (no adapter, a lost device, no surface: eframe returns its
 //! error before the app is created, so before the first frame), the app starts itself again once
-//! with `--renderer gl` and ends with that run's exit code (G133). The app, its file, the control
-//! channel and the recovery journal are made only once the window is there, so the failed start
-//! leaves nothing behind.
+//! with `--renderer gl` and ends with that run's exit code (G133). The file is opened while the
+//! window is made: a failed start stops it, and it had only been read (no journal before the first
+//! edit). The control channel starts once the window is there.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![deny(
     clippy::unwrap_used,
@@ -36,6 +36,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use bicraft_env::timings;
 use bicraft_ui::source::Server;
 
 const USAGE: &str = "\
@@ -241,6 +242,7 @@ fn port(s: &str) -> Result<u16, String> {
 }
 
 fn main() -> ExitCode {
+    timings::mark("process started");
     bicraft_http::install_crypto_provider();
     let start = match startup(std::env::args().skip(1)) {
         Ok(s) => s,
@@ -338,14 +340,25 @@ fn main() -> ExitCode {
         renderer: renderer.eframe(),
         ..Default::default()
     };
-    graphics(&mut options);
+    let graphics = bicraft_desktop::graphics::settings(&mut options);
+    // the formatting options of every visual type come from more than 1 MB of schema, read at the
+    // first use: before a file's first snapshot or the Format pane has to wait for them
+    let formatting = std::thread::Builder::new().name("bicraft-formatting".into());
+    let _ = formatting.spawn(|| {
+        bicraft_visuals::visual_types();
+        timings::mark("visual types' formatting read");
+    });
     if control.is_some() && control_file.is_none() {
         eprintln!("bicraft: control channel: no place for the token file: give --control-file");
         return ExitCode::FAILURE;
     }
-    // the app (its settings, its file or server, the recovery journal) and the control channel
-    // are made once the window and its renderer are there, before the first frame: a start that
-    // fails earlier, and runs again with OpenGL, has opened nothing and bound no port
+    // the file is read and its first page computed on their own threads while the window and its
+    // renderer are made; the control channel is made after them: a start that fails, and runs
+    // again with OpenGL, has bound no port, and drops the app, which stops reading
+    let window: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    let mut app = new_app((&lang, lang_given), file, server, &window);
+    app.start(&wake(&window));
+    timings::mark("window asked for");
     let created = Arc::new(AtomicBool::new(false));
     let made = Arc::clone(&created);
     let r = eframe::run_native(
@@ -353,9 +366,9 @@ fn main() -> ExitCode {
         options,
         Box::new(move |cc| {
             made.store(true, Ordering::SeqCst);
-            let window: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+            timings::mark("window and graphics device ready");
+            graphics.done();
             let _ = window.set(cc.egui_ctx.clone());
-            let mut app = new_app((&lang, lang_given), file, server, &window);
             let control = match control {
                 None => None,
                 Some(p) => Some(
@@ -386,6 +399,17 @@ fn main() -> ExitCode {
     }
 }
 
+/// Asks for a frame of `window`; before it is there, nothing: its first frame takes in all that
+/// was sent.
+fn wake(window: &Arc<OnceLock<egui::Context>>) -> Arc<dyn Fn() + Send + Sync> {
+    let window = Arc::clone(window);
+    Arc::new(move || {
+        if let Some(ctx) = window.get() {
+            ctx.request_repaint();
+        }
+    })
+}
+
 /// The app in the native shell, in `lang` (whatever the settings say when `lang_given`), with `file` or `server` open; the system's high
 /// contrast sets its first theme and is followed while it runs (a repaint of `window`).
 fn new_app(
@@ -397,14 +421,9 @@ fn new_app(
     let mut shell = bicraft_desktop::shell(bicraft_desktop::prefs::default_path());
     shell.lang_given = lang_given;
     shell.system_high_contrast = bicraft_desktop::contrast::system_high_contrast();
-    let w = Arc::clone(window);
     shell.system_contrast = Some(bicraft_desktop::contrast::watch(
         shell.system_high_contrast,
-        Arc::new(move || {
-            if let Some(ctx) = w.get() {
-                ctx.request_repaint();
-            }
-        }),
+        wake(window),
     ));
     let mut app = bicraft_desktop::App::new(lang, shell);
     if let Some(f) = file {
@@ -447,28 +466,6 @@ fn restart_with_gl(wgpu: &eframe::Error) -> ExitCode {
     }
 }
 
-/// Windows: DirectX 12 only, with the FXC shader compiler that ships with Windows, unless
-/// `WGPU_BACKEND` / `WGPU_DX12_COMPILER` say otherwise (GL drivers and a stray dxcompiler.dll can
-/// fail before the first frame; DeckCraft hit both). Linux: Vulkan only in a Wayland session
-/// without libwayland-egl, which wgpu's OpenGL panics without.
-fn graphics(options: &mut eframe::NativeOptions) {
-    #[cfg(windows)]
-    if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
-        use eframe::wgpu::{Backends, Dx12Compiler};
-        create.instance_descriptor.backends = Backends::from_env().unwrap_or(Backends::DX12);
-        create.instance_descriptor.backend_options.dx12.shader_compiler =
-            Dx12Compiler::from_env().unwrap_or(Dx12Compiler::Fxc);
-    }
-    #[cfg(target_os = "linux")]
-    if !bicraft_desktop::window_libs::opengl_loads()
-        && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
-    {
-        create.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN;
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let _ = options;
-}
-
 /// Starts the control channel on `port`, attached to the app, its token written to `file`; the
 /// address and the file go to stderr (never the token).
 fn start_control(
@@ -480,13 +477,7 @@ fn start_control(
     use bicraft_desktop::control;
     let file = file.ok_or("no place for the token file: give --control-file")?;
     let (tx, rx) = std::sync::mpsc::sync_channel(bicraft_ui::control::MAX_QUEUED);
-    let w = Arc::clone(window);
-    let notify: control::Notify = Arc::new(move || {
-        if let Some(ctx) = w.get() {
-            ctx.request_repaint();
-        }
-    });
-    let server = control::start(port, tx, notify, control::Limits::default())
+    let server = control::start(port, tx, wake(window), control::Limits::default())
         .map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     server
         .write_file(file)

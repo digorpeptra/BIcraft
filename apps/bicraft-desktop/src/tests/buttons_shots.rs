@@ -8,7 +8,6 @@
 use std::path::{Path, PathBuf};
 
 use bicraft_engine::Session;
-use bicraft_ui::registry::Tab as RTab;
 use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -176,16 +175,16 @@ fn buttons_screenshots() {
     let dir = Temp::new("buttons-shots");
     let path = project(dir.path());
     for (lang, suffix, dark, action, format, visual_cards) in [
-        ("en-US", "en", false, "Action", "Format visual", "Visual cards"),
+        ("en-US", "en", false, "Action…", "Format visual", "Visual cards"),
         (
             "fr-FR",
             "fr",
             false,
-            "Action",
+            "Action…",
             "Mettre en forme le visuel",
             "Cartes du visuel",
         ),
-        ("en-US", "dark", true, "Action", "Format visual", "Visual cards"),
+        ("en-US", "dark", true, "Action…", "Format visual", "Visual cards"),
     ] {
         let mut app = crate::app(lang, None).with_sync_render();
         app.open_path(&path);
@@ -220,7 +219,8 @@ fn buttons_screenshots() {
         let page = h.state().page_names()[0].0.clone();
         let name = go["name"].as_str().unwrap().to_string();
         bicraft_ui::canvas::select(h.state_mut(), &page, std::slice::from_ref(&name));
-        h.state_mut().ribbon_tab = RTab::Format;
+        steps(&mut h, 3);
+        h.get_by_role_and_label(Role::Button, format).click();
         steps(&mut h, 3);
         h.get_by_label(action).click();
         steps(&mut h, 6);

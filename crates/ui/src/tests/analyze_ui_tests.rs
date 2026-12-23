@@ -118,7 +118,7 @@ fn a_broken_field_is_listed_with_go_to_visual() {
 fn fix_unbinds_the_stale_field_and_analyzes_again() {
     let mut h = app();
     analyze(&mut h);
-    h.get_by_label("Fix (visual.unbind)").click();
+    h.get_by_label("Fix").click();
     steps(&mut h, 10);
     h.get_by_label("✓ No broken reference in the report");
     let fields = h

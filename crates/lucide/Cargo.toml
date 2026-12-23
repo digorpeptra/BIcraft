@@ -12,6 +12,8 @@ keywords = ["icons", "svg", "lucide"]
 categories = ["multimedia::images"]
 
 [dependencies]
+# The browser app loads the catalogue when it is used.
+bicraft-parts.workspace = true
 # Inflates the catalogue packed at build time (the zlib codec the workspace already uses).
 flate2.workspace = true
 

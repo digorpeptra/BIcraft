@@ -18,6 +18,7 @@ use crate::i18n::Lang;
 use crate::ribbon::VisualSel;
 use crate::rich_text::{Align, CLOSE, Doc, List, OPEN, Style};
 use crate::theme::Tokens;
+use crate::widgets;
 
 /// Largest image the window sends (the engine's cap).
 pub const MAX_IMAGE_BYTES: usize = 16 << 20;
@@ -381,7 +382,7 @@ pub fn parse_hex(s: &str) -> Option<[u8; 3]> {
 }
 
 /// The snapshot's object of a visual on page `page`.
-pub fn snap_visual(app: &App, page: &str, visual: &str) -> Option<Value> {
+pub fn snap_visual<'a>(app: &'a App, page: &str, visual: &str) -> Option<&'a Value> {
     let snap = &app.loaded.as_ref()?.snap;
     snap.pointer("/report/pages")?
         .as_array()?
@@ -391,7 +392,6 @@ pub fn snap_visual(app: &App, page: &str, visual: &str) -> Option<Value> {
         .as_array()?
         .iter()
         .find(|v| v.get("name").and_then(Value::as_str) == Some(visual))
-        .cloned()
 }
 
 fn snap_page(app: &App, page: &str) -> Option<Value> {
@@ -524,7 +524,7 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
 
 /// Opens the in-place editor on a text box.
 pub fn open_editor(app: &mut App, sel: &VisualSel) {
-    let v = snap_visual(app, &sel.page, &sel.visual);
+    let v = snap_visual(app, &sel.page, &sel.visual).cloned();
     if let Some(v) = &v
         && !v
             .get("type")
@@ -547,13 +547,19 @@ pub fn open_editor(app: &mut App, sel: &VisualSel) {
     app.cmd.rich.editor = Some(Editor::new(&sel.page, &sel.visual, doc));
 }
 
-fn open_action(app: &mut App, sel: &VisualSel) {
-    let v = snap_visual(app, &sel.page, &sel.visual).unwrap_or(Value::Null);
-    let ty = v.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-    if !["actionButton", "image", "shape", "basicShape"]
+/// Whether a visual of type `ty` can have an action (`visual.set_action`).
+pub fn takes_action(ty: &str) -> bool {
+    ["actionButton", "image", "shape", "basicShape"]
         .iter()
-        .any(|t| t.eq_ignore_ascii_case(&ty))
-    {
+        .any(|t| t.eq_ignore_ascii_case(ty))
+}
+
+fn open_action(app: &mut App, sel: &VisualSel) {
+    let v = snap_visual(app, &sel.page, &sel.visual)
+        .cloned()
+        .unwrap_or(Value::Null);
+    let ty = v.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+    if !takes_action(&ty) {
         app.status = app
             .lang
             .t(
@@ -1345,6 +1351,7 @@ fn buttons_window(app: &mut App, ctx: &egui::Context) {
     }
     let l = app.lang;
     let mut open = true;
+    let mut close = false;
     let mut picked = None;
     egui::Window::new(l.t("Insert a button", "Insérer un bouton"))
         .id(Id::unique("bicraft-insert-buttons"))
@@ -1365,7 +1372,10 @@ fn buttons_window(app: &mut App, ctx: &egui::Context) {
                         }
                     }
                 });
+            let footer = widgets::dialog_footer(ui, None, l.t("Cancel", "Annuler"), |_| {});
+            close = footer.cancel.clicked();
         });
+    open &= !close;
     if let Some(k) = picked {
         open = false;
         if let Some(page) = shown_page(app) {
@@ -1395,6 +1405,7 @@ fn choose_image_window(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let mut picked: Option<String> = None;
     let mut relist = false;
+    let mut close = false;
     egui::Window::new(l.t("Choose an image", "Choisir une image"))
         .id(Id::unique("bicraft-choose-image"))
         .open(&mut open)
@@ -1437,7 +1448,10 @@ fn choose_image_window(app: &mut App, ctx: &egui::Context) {
                     });
                 }
             }
+            let footer = widgets::dialog_footer(ui, None, l.t("Cancel", "Annuler"), |_| {});
+            close = footer.cancel.clicked();
         });
+    open &= !close;
     if relist {
         app.list_files();
     }
@@ -1475,6 +1489,7 @@ fn image_window(app: &mut App, ctx: &egui::Context) {
     };
     let l = app.lang;
     let mut open = true;
+    let mut close = false;
     let (mut apply, mut replace) = (false, false);
     egui::Window::new(l.t("Image", "Image"))
         .id(Id::unique("bicraft-image-options"))
@@ -1487,13 +1502,18 @@ fn image_window(app: &mut App, ctx: &egui::Context) {
                 ui.label(l.t("Scaling", "Mise à l'échelle"));
                 scaling_combo(ui, l, "bicraft-image-scaling", &mut f.scaling);
             });
-            ui.horizontal(|ui| {
+            let primary = widgets::Primary {
+                label: l.t("Apply scaling", "Appliquer la mise à l'échelle"),
+                enabled: true,
+                why: "",
+            };
+            let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |ui| {
                 replace = ui.button(l.t("Replace image…", "Remplacer l'image…")).clicked();
-                apply = ui
-                    .button(l.t("Apply scaling", "Appliquer la mise à l'échelle"))
-                    .clicked();
             });
+            apply = footer.ok();
+            close = footer.cancel.clicked();
         });
+    open &= !close;
     if replace {
         pick_image(app, ImageTarget::Replace(f.sel.clone()));
     }
@@ -1551,6 +1571,7 @@ fn action_window(app: &mut App, ctx: &egui::Context) {
     let drill_pages = pages(app, Some("drillthrough"));
     let bookmarks = bookmark_list(app);
     let mut open = true;
+    let mut close = false;
     let (mut apply, mut style) = (false, false);
     egui::Window::new(l.t("Action", "Action"))
         .id(Id::unique("bicraft-action-editor"))
@@ -1559,52 +1580,53 @@ fn action_window(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -20.0))
         .resizable(false)
         .show(ctx, |ui| {
-            egui::Grid::new("bicraft-action-grid")
-                .num_columns(2)
-                .show(ui, |ui| {
-                    ui.label(l.t("Type", "Type"));
-                    let label = |k: &str| {
-                        ACTION_KINDS
-                            .iter()
-                            .find(|x| x.0 == k)
-                            .map_or(l.t("None", "Aucune"), |x| l.t(x.1, x.2))
-                    };
-                    egui::ComboBox::from_id_salt("bicraft-action-type")
-                        .selected_text(label(&f.kind))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut f.kind, "none".to_string(), l.t("None", "Aucune"));
-                            for (k, en, fr) in ACTION_KINDS {
-                                ui.selectable_value(&mut f.kind, (*k).to_string(), l.t(en, fr));
-                            }
-                        });
-                    ui.end_row();
-                    // fx: the destination comes from a field's value (Microsoft Learn, "Set the
-                    // page navigation destination conditionally")
-                    let takes_fx = matches!(
-                        f.kind.as_str(),
-                        "page_navigation" | "drillthrough" | "bookmark" | "web_url"
-                    );
-                    if takes_fx {
-                        ui.label("");
-                        ui.checkbox(
-                            &mut f.fx,
-                            l.t(
-                                "fx  Conditional destination (based on a field)",
-                                "fx  Destination conditionnelle (selon un champ)",
-                            ),
-                        );
+            widgets::dialog_body(ui, "bicraft-action-editor-body", |ui| {
+                egui::Grid::new("bicraft-action-grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label(l.t("Type", "Type"));
+                        let label = |k: &str| {
+                            ACTION_KINDS
+                                .iter()
+                                .find(|x| x.0 == k)
+                                .map_or(l.t("None", "Aucune"), |x| l.t(x.1, x.2))
+                        };
+                        egui::ComboBox::from_id_salt("bicraft-action-type")
+                            .selected_text(label(&f.kind))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut f.kind, "none".to_string(), l.t("None", "Aucune"));
+                                for (k, en, fr) in ACTION_KINDS {
+                                    ui.selectable_value(&mut f.kind, (*k).to_string(), l.t(en, fr));
+                                }
+                            });
                         ui.end_row();
-                    }
-                    match f.kind.as_str() {
-                        _ if takes_fx && f.fx => {
-                            ui.label(l.t("Based on field", "Selon le champ"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut f.field)
-                                    .hint_text("[Measure] / Table[Column]"),
+                        // fx: the destination comes from a field's value (Microsoft Learn, "Set the
+                        // page navigation destination conditionally")
+                        let takes_fx = matches!(
+                            f.kind.as_str(),
+                            "page_navigation" | "drillthrough" | "bookmark" | "web_url"
+                        );
+                        if takes_fx {
+                            ui.label("");
+                            ui.checkbox(
+                                &mut f.fx,
+                                l.t(
+                                    "fx  Conditional destination (based on a field)",
+                                    "fx  Destination conditionnelle (selon un champ)",
+                                ),
                             );
                             ui.end_row();
-                            ui.label("");
-                            ui.label(
+                        }
+                        match f.kind.as_str() {
+                            _ if takes_fx && f.fx => {
+                                ui.label(l.t("Based on field", "Selon le champ"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut f.field)
+                                        .hint_text("[Measure] / Table[Column]"),
+                                );
+                                ui.end_row();
+                                ui.label("");
+                                ui.label(
                                 RichText::new(l.t(
                                     "Its value names the page, bookmark or URL (exact match).",
                                     "Sa valeur nomme la page, le signet ou l'URL (correspondance exacte).",
@@ -1612,137 +1634,146 @@ fn action_window(app: &mut App, ctx: &egui::Context) {
                                 .small()
                                 .weak(),
                             );
-                            ui.end_row();
-                        }
-                        "page_navigation" | "drillthrough" => {
-                            ui.label(l.t("Destination", "Destination"));
-                            let list = if f.kind == "drillthrough" {
-                                &drill_pages
-                            } else {
-                                &all_pages
-                            };
-                            let shown =
-                                list.iter().find(|(n, _)| *n == f.destination).map_or(
+                                ui.end_row();
+                            }
+                            "page_navigation" | "drillthrough" => {
+                                ui.label(l.t("Destination", "Destination"));
+                                let list = if f.kind == "drillthrough" {
+                                    &drill_pages
+                                } else {
+                                    &all_pages
+                                };
+                                let shown = list.iter().find(|(n, _)| *n == f.destination).map_or(
                                     l.t("Choose a page", "Choisir une page").to_string(),
                                     |(_, d)| d.clone(),
                                 );
-                            egui::ComboBox::from_id_salt("bicraft-action-dest")
-                                .selected_text(shown)
-                                .show_ui(ui, |ui| {
-                                    if list.is_empty() {
-                                        ui.label(l.t("No drillthrough page", "Aucune page d'extraction"));
-                                    }
-                                    for (n, d) in list {
-                                        ui.selectable_value(&mut f.destination, n.clone(), d);
-                                    }
-                                });
-                            ui.end_row();
+                                egui::ComboBox::from_id_salt("bicraft-action-dest")
+                                    .selected_text(shown)
+                                    .show_ui(ui, |ui| {
+                                        if list.is_empty() {
+                                            ui.label(l.t("No drillthrough page", "Aucune page d'extraction"));
+                                        }
+                                        for (n, d) in list {
+                                            ui.selectable_value(&mut f.destination, n.clone(), d);
+                                        }
+                                    });
+                                ui.end_row();
+                            }
+                            "bookmark" => {
+                                ui.label(l.t("Bookmark", "Signet"));
+                                let shown = bookmarks.iter().find(|(n, _)| *n == f.bookmark).map_or(
+                                    if f.bookmark.is_empty() {
+                                        l.t("Choose a bookmark", "Choisir un signet").to_string()
+                                    } else {
+                                        f.bookmark.clone()
+                                    },
+                                    |(_, d)| d.clone(),
+                                );
+                                egui::ComboBox::from_id_salt("bicraft-action-bookmark")
+                                    .selected_text(shown)
+                                    .show_ui(ui, |ui| {
+                                        if bookmarks.is_empty() {
+                                            ui.label(l.t("No bookmark", "Aucun signet"));
+                                        }
+                                        for (n, d) in &bookmarks {
+                                            ui.selectable_value(&mut f.bookmark, n.clone(), d);
+                                        }
+                                    });
+                                ui.end_row();
+                            }
+                            "web_url" => {
+                                ui.label(l.t("Web URL", "URL web"));
+                                ui.text_edit_singleline(&mut f.url);
+                                ui.end_row();
+                            }
+                            _ => {}
                         }
-                        "bookmark" => {
-                            ui.label(l.t("Bookmark", "Signet"));
-                            let shown = bookmarks.iter().find(|(n, _)| *n == f.bookmark).map_or(
-                                if f.bookmark.is_empty() {
-                                    l.t("Choose a bookmark", "Choisir un signet").to_string()
-                                } else {
-                                    f.bookmark.clone()
-                                },
-                                |(_, d)| d.clone(),
-                            );
-                            egui::ComboBox::from_id_salt("bicraft-action-bookmark")
-                                .selected_text(shown)
-                                .show_ui(ui, |ui| {
-                                    if bookmarks.is_empty() {
-                                        ui.label(l.t("No bookmark", "Aucun signet"));
-                                    }
-                                    for (n, d) in &bookmarks {
-                                        ui.selectable_value(&mut f.bookmark, n.clone(), d);
-                                    }
-                                });
+                        ui.label(l.t("Tooltip", "Info-bulle"));
+                        ui.text_edit_singleline(&mut f.tooltip);
+                        ui.end_row();
+                        if f.kind == "drillthrough" {
+                            ui.label(l.t("Enabled tooltip", "Info-bulle si actif"));
+                            ui.text_edit_singleline(&mut f.enabled_tooltip);
                             ui.end_row();
-                        }
-                        "web_url" => {
-                            ui.label(l.t("Web URL", "URL web"));
-                            ui.text_edit_singleline(&mut f.url);
-                            ui.end_row();
-                        }
-                        _ => {}
-                    }
-                    ui.label(l.t("Tooltip", "Info-bulle"));
-                    ui.text_edit_singleline(&mut f.tooltip);
-                    ui.end_row();
-                    if f.kind == "drillthrough" {
-                        ui.label(l.t("Enabled tooltip", "Info-bulle si actif"));
-                        ui.text_edit_singleline(&mut f.enabled_tooltip);
-                        ui.end_row();
-                        ui.label(l.t("Disabled tooltip", "Info-bulle si désactivé"));
-                        ui.text_edit_singleline(&mut f.disabled_tooltip);
-                        ui.end_row();
-                    }
-                });
-            apply = ui.button(l.t("Apply action", "Appliquer l'action")).clicked();
-            let shape = f.visual_type.eq_ignore_ascii_case("shape");
-            if f.visual_type.eq_ignore_ascii_case("actionButton") || shape {
-                ui.separator();
-                ui.label(
-                    RichText::new(if shape {
-                        l.t("Shape style", "Style de la forme")
-                    } else {
-                        l.t("Button style", "Style du bouton")
-                    })
-                    .strong(),
-                );
-                egui::Grid::new("bicraft-button-style")
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        ui.label(l.t("State", "État"));
-                        let states = [
-                            ("default", "Default", "Par défaut"),
-                            ("hover", "On hover", "Au survol"),
-                            ("press", "On press", "Au clic"),
-                            ("disabled", "Disabled", "Désactivé"),
-                        ];
-                        let shown = states
-                            .iter()
-                            .find(|(k, ..)| *k == f.state)
-                            .map_or(f.state.as_str(), |(_, en, fr)| l.t(en, fr))
-                            .to_string();
-                        egui::ComboBox::from_id_salt("bicraft-button-state")
-                            .selected_text(shown)
-                            .show_ui(ui, |ui| {
-                                for (k, en, fr) in states {
-                                    // a shape has no disabled state (no action that can fail)
-                                    if shape && k == "disabled" {
-                                        continue;
-                                    }
-                                    ui.selectable_value(&mut f.state, k.to_string(), l.t(en, fr));
-                                }
-                            });
-                        ui.end_row();
-                        ui.label(l.t("Text", "Texte"));
-                        ui.text_edit_singleline(&mut f.text);
-                        ui.end_row();
-                        color_row(ui, l.t("Font colour", "Couleur de police"), &mut f.font_color);
-                        color_row(ui, l.t("Fill", "Remplissage"), &mut f.fill);
-                        ui.label(l.t("Fill transparency", "Transparence du remplissage"));
-                        ui.add(egui::Slider::new(&mut f.fill_transparency, 0.0..=100.0).suffix(" %"));
-                        ui.end_row();
-                        ui.label(l.t("Border", "Bordure"));
-                        ui.checkbox(&mut f.outline, l.t("Show", "Afficher"));
-                        ui.end_row();
-                        if f.outline {
-                            color_row(
-                                ui,
-                                l.t("Border colour", "Couleur de la bordure"),
-                                &mut f.outline_color,
-                            );
-                            ui.label(l.t("Border width", "Épaisseur de la bordure"));
-                            ui.add(egui::Slider::new(&mut f.outline_weight, 0.0..=20.0).suffix(" px"));
+                            ui.label(l.t("Disabled tooltip", "Info-bulle si désactivé"));
+                            ui.text_edit_singleline(&mut f.disabled_tooltip);
                             ui.end_row();
                         }
                     });
-                style = ui.button(l.t("Apply style", "Appliquer le style")).clicked();
-            }
+                let shape = f.visual_type.eq_ignore_ascii_case("shape");
+                if f.visual_type.eq_ignore_ascii_case("actionButton") || shape {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(if shape {
+                            l.t("Shape style", "Style de la forme")
+                        } else {
+                            l.t("Button style", "Style du bouton")
+                        })
+                        .strong(),
+                    );
+                    egui::Grid::new("bicraft-button-style")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label(l.t("State", "État"));
+                            let states = [
+                                ("default", "Default", "Par défaut"),
+                                ("hover", "On hover", "Au survol"),
+                                ("press", "On press", "Au clic"),
+                                ("disabled", "Disabled", "Désactivé"),
+                            ];
+                            let shown = states
+                                .iter()
+                                .find(|(k, ..)| *k == f.state)
+                                .map_or(f.state.as_str(), |(_, en, fr)| l.t(en, fr))
+                                .to_string();
+                            egui::ComboBox::from_id_salt("bicraft-button-state")
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    for (k, en, fr) in states {
+                                        // a shape has no disabled state (no action that can fail)
+                                        if shape && k == "disabled" {
+                                            continue;
+                                        }
+                                        ui.selectable_value(&mut f.state, k.to_string(), l.t(en, fr));
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label(l.t("Text", "Texte"));
+                            ui.text_edit_singleline(&mut f.text);
+                            ui.end_row();
+                            color_row(ui, l.t("Font colour", "Couleur de police"), &mut f.font_color);
+                            color_row(ui, l.t("Fill", "Remplissage"), &mut f.fill);
+                            ui.label(l.t("Fill transparency", "Transparence du remplissage"));
+                            ui.add(egui::Slider::new(&mut f.fill_transparency, 0.0..=100.0).suffix(" %"));
+                            ui.end_row();
+                            ui.label(l.t("Border", "Bordure"));
+                            ui.checkbox(&mut f.outline, l.t("Show", "Afficher"));
+                            ui.end_row();
+                            if f.outline {
+                                color_row(
+                                    ui,
+                                    l.t("Border colour", "Couleur de la bordure"),
+                                    &mut f.outline_color,
+                                );
+                                ui.label(l.t("Border width", "Épaisseur de la bordure"));
+                                ui.add(egui::Slider::new(&mut f.outline_weight, 0.0..=20.0).suffix(" px"));
+                                ui.end_row();
+                            }
+                        });
+                    style = ui.button(l.t("Apply style", "Appliquer le style")).clicked();
+                }
+            });
+            let primary = widgets::Primary {
+                label: l.t("Apply action", "Appliquer l'action"),
+                enabled: true,
+                why: "",
+            };
+            // Apply keeps the editor open (the style applies on its own), so it is Closed
+            let footer = widgets::dialog_footer(ui, Some(primary), l.t("Close", "Fermer"), |_| {});
+            apply = footer.ok();
+            close = footer.cancel.clicked();
         });
+    open &= !close;
     if apply {
         let mut p = json!({"page": f.sel.page, "visual": f.sel.visual, "type": f.kind});
         let takes_fx = matches!(
@@ -1809,6 +1840,7 @@ fn page_window(app: &mut App, ctx: &egui::Context) {
     };
     let l = app.lang;
     let mut open = true;
+    let mut close = false;
     let mut apply = false;
     let mut pick: Option<bool> = None;
     let mut remove: Option<bool> = None;
@@ -1819,109 +1851,123 @@ fn page_window(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -20.0))
         .resizable(false)
         .show(ctx, |ui| {
-            for background in [true, false] {
-                let (title, color, tr, sc) = if background {
-                    (
-                        l.t("Canvas background", "Arrière-plan du canevas"),
-                        &mut f.bg,
-                        &mut f.bg_transparency,
-                        &mut f.bg_scaling,
-                    )
-                } else {
-                    (
-                        l.t("Wallpaper", "Papier peint"),
-                        &mut f.wp,
-                        &mut f.wp_transparency,
-                        &mut f.wp_scaling,
-                    )
-                };
-                ui.label(RichText::new(title).strong());
-                egui::Grid::new(("bicraft-page-layer", background))
+            widgets::dialog_body(ui, "bicraft-page-format-body", |ui| {
+                for background in [true, false] {
+                    let (title, color, tr, sc) = if background {
+                        (
+                            l.t("Canvas background", "Arrière-plan du canevas"),
+                            &mut f.bg,
+                            &mut f.bg_transparency,
+                            &mut f.bg_scaling,
+                        )
+                    } else {
+                        (
+                            l.t("Wallpaper", "Papier peint"),
+                            &mut f.wp,
+                            &mut f.wp_transparency,
+                            &mut f.wp_scaling,
+                        )
+                    };
+                    ui.label(RichText::new(title).strong());
+                    egui::Grid::new(("bicraft-page-layer", background))
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label(l.t("Colour", "Couleur"));
+                            ui.horizontal(|ui| {
+                                let mut c =
+                                    color.map_or(Color32::WHITE, |c| Color32::from_rgb(c[0], c[1], c[2]));
+                                if ui.color_edit_button_srgba(&mut c).changed() {
+                                    *color = Some([c.r(), c.g(), c.b()]);
+                                }
+                                ui.label(color.map_or_else(|| l.t("default", "par défaut").to_string(), hex));
+                                if color.is_some() && ui.small_button(l.t("Default", "Par défaut")).clicked()
+                                {
+                                    *color = None;
+                                }
+                            });
+                            ui.end_row();
+                            ui.label(l.t("Transparency", "Transparence"));
+                            ui.add(egui::Slider::new(tr, 0.0..=100.0).suffix(" %"));
+                            ui.end_row();
+                            ui.label(l.t("Image", "Image"));
+                            ui.horizontal(|ui| {
+                                if ui.button(l.t("Browse…", "Parcourir…")).clicked() {
+                                    pick = Some(background);
+                                }
+                                if ui.button(l.t("Remove", "Retirer")).clicked() {
+                                    remove = Some(background);
+                                }
+                            });
+                            ui.end_row();
+                            ui.label(l.t("Image fit", "Ajustement de l'image"));
+                            scaling_combo(
+                                ui,
+                                l,
+                                if background {
+                                    "bicraft-bg-fit"
+                                } else {
+                                    "bicraft-wp-fit"
+                                },
+                                sc,
+                            );
+                            ui.end_row();
+                        });
+                    ui.separator();
+                }
+                ui.label(RichText::new(l.t("Canvas settings", "Paramètres du canevas")).strong());
+                egui::Grid::new("bicraft-page-size")
                     .num_columns(2)
                     .show(ui, |ui| {
-                        ui.label(l.t("Colour", "Couleur"));
-                        ui.horizontal(|ui| {
-                            let mut c = color.map_or(Color32::WHITE, |c| Color32::from_rgb(c[0], c[1], c[2]));
-                            if ui.color_edit_button_srgba(&mut c).changed() {
-                                *color = Some([c.r(), c.g(), c.b()]);
-                            }
-                            ui.label(color.map_or_else(|| l.t("default", "par défaut").to_string(), hex));
-                            if color.is_some() && ui.small_button(l.t("Default", "Par défaut")).clicked() {
-                                *color = None;
-                            }
-                        });
+                        ui.label(l.t("Type", "Type"));
+                        egui::ComboBox::from_id_salt("bicraft-page-size-type")
+                            .selected_text(
+                                SIZES_PAGE
+                                    .iter()
+                                    .find(|x| x.0 == f.size)
+                                    .map_or("16:9", |x| l.t(x.1, x.2)),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (k, en, fr) in SIZES_PAGE {
+                                    ui.selectable_value(&mut f.size, (*k).to_string(), l.t(en, fr));
+                                }
+                            });
                         ui.end_row();
-                        ui.label(l.t("Transparency", "Transparence"));
-                        ui.add(egui::Slider::new(tr, 0.0..=100.0).suffix(" %"));
-                        ui.end_row();
-                        ui.label(l.t("Image", "Image"));
-                        ui.horizontal(|ui| {
-                            if ui.button(l.t("Browse…", "Parcourir…")).clicked() {
-                                pick = Some(background);
-                            }
-                            if ui.button(l.t("Remove", "Retirer")).clicked() {
-                                remove = Some(background);
-                            }
-                        });
-                        ui.end_row();
-                        ui.label(l.t("Image fit", "Ajustement de l'image"));
-                        scaling_combo(
-                            ui,
-                            l,
-                            if background {
-                                "bicraft-bg-fit"
+                        if f.size == "custom" {
+                            ui.label(l.t("Width (px)", "Largeur (px)"));
+                            ui.add(egui::DragValue::new(&mut f.width).range(1.0..=20_000.0));
+                            ui.end_row();
+                            ui.label(l.t("Height (px)", "Hauteur (px)"));
+                            ui.add(egui::DragValue::new(&mut f.height).range(1.0..=20_000.0));
+                            ui.end_row();
+                        }
+                        ui.label(l.t("Vertical alignment", "Alignement vertical"));
+                        egui::ComboBox::from_id_salt("bicraft-page-valign")
+                            .selected_text(if f.valign == "middle" {
+                                l.t("Middle", "Milieu")
                             } else {
-                                "bicraft-wp-fit"
-                            },
-                            sc,
-                        );
+                                l.t("Top", "Haut")
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut f.valign, "top".to_string(), l.t("Top", "Haut"));
+                                ui.selectable_value(
+                                    &mut f.valign,
+                                    "middle".to_string(),
+                                    l.t("Middle", "Milieu"),
+                                );
+                            });
                         ui.end_row();
                     });
-                ui.separator();
-            }
-            ui.label(RichText::new(l.t("Canvas settings", "Paramètres du canevas")).strong());
-            egui::Grid::new("bicraft-page-size")
-                .num_columns(2)
-                .show(ui, |ui| {
-                    ui.label(l.t("Type", "Type"));
-                    egui::ComboBox::from_id_salt("bicraft-page-size-type")
-                        .selected_text(
-                            SIZES_PAGE
-                                .iter()
-                                .find(|x| x.0 == f.size)
-                                .map_or("16:9", |x| l.t(x.1, x.2)),
-                        )
-                        .show_ui(ui, |ui| {
-                            for (k, en, fr) in SIZES_PAGE {
-                                ui.selectable_value(&mut f.size, (*k).to_string(), l.t(en, fr));
-                            }
-                        });
-                    ui.end_row();
-                    if f.size == "custom" {
-                        ui.label(l.t("Width (px)", "Largeur (px)"));
-                        ui.add(egui::DragValue::new(&mut f.width).range(1.0..=20_000.0));
-                        ui.end_row();
-                        ui.label(l.t("Height (px)", "Hauteur (px)"));
-                        ui.add(egui::DragValue::new(&mut f.height).range(1.0..=20_000.0));
-                        ui.end_row();
-                    }
-                    ui.label(l.t("Vertical alignment", "Alignement vertical"));
-                    egui::ComboBox::from_id_salt("bicraft-page-valign")
-                        .selected_text(if f.valign == "middle" {
-                            l.t("Middle", "Milieu")
-                        } else {
-                            l.t("Top", "Haut")
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut f.valign, "top".to_string(), l.t("Top", "Haut"));
-                            ui.selectable_value(&mut f.valign, "middle".to_string(), l.t("Middle", "Milieu"));
-                        });
-                    ui.end_row();
-                });
-            apply = ui
-                .button(l.t("Apply page format", "Appliquer le format"))
-                .clicked();
+            });
+            let primary = widgets::Primary {
+                label: l.t("Apply page format", "Appliquer le format"),
+                enabled: true,
+                why: "",
+            };
+            let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+            apply = footer.ok();
+            close = footer.cancel.clicked();
         });
+    open &= !close;
     let page = f.page.clone();
     if let Some(background) = pick {
         pick_image(

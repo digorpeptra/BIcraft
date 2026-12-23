@@ -6,6 +6,7 @@
 //!   ([`local`], re-read when it changes on disk) and the blocking client of a BIcraft server
 //!   ([`remote`]);
 //! - the file dialogs, without a modal loop ([`dialogs`]), the settings file ([`prefs`]), `BICRAFT_SERVER_TOKEN`, the OS language;
+//! - what draws the window, its graphics card opened ahead ([`graphics`]);
 //! - Windows integration (`--register`: [`register`], [`lnk`]) and the icon.
 //!
 //! Everything drawn is the shared UI's, so the desktop and the browser look and behave the same.
@@ -28,6 +29,7 @@ use bicraft_ui::source::{self, Origin};
 pub mod contrast;
 pub mod control;
 pub mod dialogs;
+pub mod graphics;
 pub mod headless;
 pub mod lnk;
 pub mod local;

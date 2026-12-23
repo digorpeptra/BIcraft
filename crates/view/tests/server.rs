@@ -123,7 +123,7 @@ fn handle_is_send_and_sync() {
 fn serves_the_page() {
     let view = start();
     assert!(view.url().starts_with("http://127.0.0.1:"));
-    let r = get(view.addr(), "/");
+    let r = get(view.addr(), "/?ui=html");
     assert_eq!(r.status, 200);
     assert!(r.header("content-type").unwrap().starts_with("text/html"));
     assert_eq!(r.header("content-length").unwrap(), r.body.len().to_string());
@@ -132,7 +132,7 @@ fn serves_the_page() {
     let text = r.text();
     assert!(text.starts_with("<!doctype html>"));
     assert!(text.contains("'api/events'"));
-    assert_eq!(get(view.addr(), "/?x=1").status, 200);
+    assert_eq!(get(view.addr(), "/?x=1&ui=html").status, 200);
 }
 
 #[test]
@@ -269,8 +269,11 @@ fn malformed_and_oversized_requests() {
         s.write_all(b"GET / HT").unwrap();
     }
     // Lenient bare-LF request still parses.
-    assert_eq!(send(addr, b"GET / HTTP/1.1\nHost: localhost\n\n").status, 200);
-    assert_eq!(get(addr, "/").status, 200);
+    assert_eq!(
+        send(addr, b"GET /?ui=html HTTP/1.1\nHost: localhost\n\n").status,
+        200
+    );
+    assert_eq!(get(addr, "/?ui=html").status, 200);
 }
 
 #[test]
@@ -283,7 +286,7 @@ fn slow_clients_time_out() {
     let r = parse(&read_all(&mut s));
     assert_eq!(r.status, 408);
     assert!(started.elapsed() < Duration::from_secs(12));
-    assert_eq!(get(addr, "/").status, 200);
+    assert_eq!(get(addr, "/?ui=html").status, 200);
 }
 
 #[test]
@@ -450,7 +453,7 @@ fn assets_are_served_with_safe_headers() {
     assert_eq!(r.status, 304);
     assert!(r.body.is_empty());
     // The page may load same-origin images.
-    let page = get(addr, "/");
+    let page = get(addr, "/?ui=html");
     assert!(
         page.header("content-security-policy")
             .unwrap()
@@ -650,7 +653,7 @@ fn json_body(r: &Response) -> Value {
 fn the_page_carries_the_token_only_when_enabled() {
     let plain = start();
     assert!(plain.open_token().is_none());
-    let page = get(plain.addr(), "/").text();
+    let page = get(plain.addr(), "/?ui=html").text();
     assert!(page.contains(r#"<meta name="bicraft-open-token" content="">"#));
     let r = post_open(
         plain.addr(),
@@ -663,7 +666,7 @@ fn the_page_carries_the_token_only_when_enabled() {
     let (view, _) = with_opener(None);
     let token = view.open_token().unwrap().to_string();
     assert_eq!(token.len(), 32);
-    let r = get(view.addr(), "/");
+    let r = get(view.addr(), "/?ui=html");
     assert_eq!(r.header("cache-control").as_deref(), Some("no-store"));
     assert!(
         r.text()
@@ -828,7 +831,7 @@ fn interactions_need_the_token_this_origin_and_a_json_body() {
     let plain = start();
     assert!(plain.interact_token().is_none());
     assert!(
-        get(plain.addr(), "/")
+        get(plain.addr(), "/?ui=html")
             .text()
             .contains(r#"<meta name="bicraft-interact-token" content="">"#)
     );
@@ -844,7 +847,7 @@ fn interactions_need_the_token_this_origin_and_a_json_body() {
     let addr = view.addr();
     let token = view.interact_token().unwrap().to_string();
     assert!(view.open_token().is_none(), "the open button stays off");
-    assert!(get(addr, "/").text().contains(&format!(
+    assert!(get(addr, "/?ui=html").text().contains(&format!(
         r#"<meta name="bicraft-interact-token" content="{token}">"#
     )));
     let json_type = ("Content-Type", "application/json");
@@ -917,10 +920,8 @@ fn serves_the_browser_app() {
     let view = bicraft_view::start_with(
         "127.0.0.1:0".parse().unwrap(),
         bicraft_view::ViewOptions {
-            opener: None,
             interactions: true,
-            control: false,
-            faces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -933,10 +934,28 @@ fn serves_the_browser_app() {
         assert_eq!(r.status, 404);
         assert!(r.text().contains("without the browser app"));
         assert_eq!(get(a, "/app/bicraft_web.js").status, 404);
-        // the HTML page is unchanged
+        // the HTML page is the viewer
         assert_eq!(get(a, "/").status, 200);
+        assert_eq!(view.page_url(), view.url());
         return;
     }
+    // the app is the viewer: the address leads to it, and to the page it replaced when asked
+    assert_eq!(view.page_url(), format!("{}app/", view.url()));
+    let to = get(a, "/");
+    assert_eq!(to.status, 303);
+    assert_eq!(to.header("location").as_deref(), Some("/app/"));
+    assert_eq!(to.header("cache-control").as_deref(), Some("no-store"));
+    assert!(get(a, "/?ui=html").text().contains("bicraft-download"));
+    let page = bicraft_view::start_with(
+        "127.0.0.1:0".parse().unwrap(),
+        bicraft_view::ViewOptions {
+            html: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(get(page.addr(), "/").status, 200, "--ui html");
+    assert_eq!(page.page_url(), page.url());
     assert_eq!(r.status, 200);
     assert_eq!(
         r.header("content-security-policy").as_deref(),

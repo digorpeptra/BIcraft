@@ -89,6 +89,12 @@ pub fn open_model(path: &Path, lang: &str, size: (f32, f32)) -> Harness<'static,
     let mut h = harness(app, size);
     wait(&mut h, "the snapshot", |a| a.loaded.is_some());
     wait(&mut h, "the diagram", |a| a.model_view.diagram().is_some());
+    // the checks come after the first snapshot (local.rs)
+    wait(&mut h, "the checks", |a| {
+        a.loaded
+            .as_ref()
+            .is_some_and(|l| !bicraft_engine::watch::unchecked(&l.snap))
+    });
     h
 }
 
@@ -126,7 +132,7 @@ fn model_tab_draws_the_viewers_diagram_and_shows_details() {
     h.get_by_label("Model diagram");
     h.get_by_label("Semantic model · click a table, column or measure");
     h.get_by_label("1 invalid measure");
-    h.get_by_label("Fit");
+    h.get_by_label("Fit to window");
 
     // a click on Sales' header: the table's details
     let p = head(h.state(), "Sales");
@@ -227,12 +233,12 @@ fn zoom_pan_and_fit() {
         (pan1 - pan0 - Vec2::new(-80.0, -40.0)).length() < 2.0,
         "{pan0:?} → {pan1:?}"
     );
-    // the "+" and "−" buttons
-    h.get_by_label("+").click();
+    // the status bar's zoom
+    h.get_by_label("Zoom in").click();
     h.step();
     assert!(h.state().model_view.zoom > z1);
-    // Fit: the whole diagram is in the window
-    h.get_by_label("Fit").click();
+    // Fit to window: the whole diagram is in it
+    h.get_by_label("Fit to window").click();
     h.step();
     h.step();
     let mv = &h.state().model_view;
@@ -254,7 +260,7 @@ fn french_model_tab() {
     let path = star(dir.path());
     let mut h = open_model(&path, "fr-FR", (1200.0, 800.0));
     h.get_by_label("Diagramme du modèle");
-    h.get_by_label("Ajuster");
+    h.get_by_label("Ajuster à la fenêtre");
     h.get_by_label("1 mesure non valide");
     let p = head(h.state(), "Sales");
     click(&mut h, p, false);
@@ -274,7 +280,7 @@ fn dark_mode_follows_the_preference() {
     assert!(h.ctx.global_style().visuals.dark_mode);
 }
 
-/// A model-only `.bim`: no error bar; the Model and Validation tabs work, the Report tab says
+/// A model-only `.bim`: no error bar; the Model and Validation views work, the Report view says
 /// there is no report (as the viewer's empty state).
 #[test]
 fn a_model_only_bim_works_without_an_error() {
@@ -286,13 +292,13 @@ fn a_model_only_bim_works_without_an_error() {
     let mut h = open_model(&path, "en-US", (1200.0, 800.0));
     assert_eq!(h.state().error, None);
     h.get_by_label("Model diagram");
-    h.get_by_label("Report").click();
+    h.get_by_label("Report view").click();
     h.step();
     h.step();
     h.get_by_label("No report in this file");
     assert_eq!(h.state().error, None);
-    h.get_by_label("Validation view").click();
+    h.get_by_label("Problems").click();
     h.step();
     assert_eq!(h.state().error, None);
-    assert_eq!(h.state().title(), "star.bim · rev 0");
+    assert_eq!(h.state().title(), "star.bim");
 }

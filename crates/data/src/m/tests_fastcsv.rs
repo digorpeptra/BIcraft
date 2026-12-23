@@ -1,9 +1,8 @@
 //! The CSV fast path (`fastcsv.rs`) against the evaluator: generated CSV files of every shape
 //! the fast path takes (quotes, embedded line breaks, empty fields, short and long records,
 //! cultures, dates, decimals, currency, BOM, CRLF, lone CR, code pages, multi-byte
-//! delimiters), loaded both ways, must give the same table or the same error. Regions and
-//! chunks are tiny in tests (`REGION`, `MIN_CHUNK`), so these small files cross many region
-//! and chunk boundaries.
+//! delimiters), loaded both ways, must give the same table or the same error. Blocks are tiny in
+//! tests (`BLOCK`, `MIN_BLOCK`), so these small files cross many block boundaries.
 
 use super::*;
 use crate::tempdir::TempDir;
@@ -172,6 +171,14 @@ fn query(path: &str, opts: &str, promote: bool, types: &[(String, &str)], cultur
     format!("{steps}\nin\n    {last}")
 }
 
+/// Whether two cells are the same value, doubles bit for bit.
+fn same(x: &CellValue, y: &CellValue) -> bool {
+    match (x, y) {
+        (CellValue::Real(p), CellValue::Real(q)) => p.to_bits() == q.to_bits() || p.is_nan() && q.is_nan(),
+        _ => x == y,
+    }
+}
+
 /// Loads both ways; the fast path must take the query (unless `may_fall_back`). Returns
 /// whether it did.
 fn compare(case: &Case, may_fall_back: bool) -> bool {
@@ -186,26 +193,23 @@ fn compare(case: &Case, may_fall_back: bool) -> bool {
     };
     match (&fast, &slow) {
         (Ok(f), Ok(s)) => {
-            if f != s {
-                let names = |t: &TableData| {
-                    t.columns()
-                        .iter()
-                        .map(|c| (c.name.clone(), c.data_type))
-                        .collect::<Vec<_>>()
-                };
-                assert_eq!(names(f), names(s), "{}", case.expr);
-                assert_eq!(f.row_count(), s.row_count(), "{}", case.expr);
-                for (a, b) in f.columns().iter().zip(s.columns()) {
-                    for (r, (x, y)) in a.values.iter().zip(&b.values).enumerate() {
-                        let nan = matches!((x, y), (CellValue::Real(p), CellValue::Real(q)) if p.is_nan() && q.is_nan());
-                        assert!(
-                            nan || x == y,
-                            "column {} row {}: {x:?} != {y:?}\n{}",
-                            a.name,
-                            r + 1,
-                            case.expr
-                        );
-                    }
+            let names = |t: &TableData| {
+                t.columns()
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(names(f), names(s), "{}", case.expr);
+            assert_eq!(f.row_count(), s.row_count(), "{}", case.expr);
+            for (a, b) in f.columns().iter().zip(s.columns()) {
+                for (r, (x, y)) in a.values.iter().zip(&b.values).enumerate() {
+                    assert!(
+                        same(x, y),
+                        "column {} row {}: {x:?} != {y:?}\n{}",
+                        a.name,
+                        r + 1,
+                        case.expr
+                    );
                 }
             }
             for i in 0..f.columns().len() {
@@ -215,21 +219,25 @@ fn compare(case: &Case, may_fall_back: bool) -> bool {
         (Err(f), Err(s)) => assert_eq!(f, s, "{}", case.expr),
         _ => panic!("fast {fast:?}\nslow {slow:?}\n{}", case.expr),
     }
-    compare_chunked(case, &main, &fast);
+    for packed in [false, true] {
+        compare_chunked(case, &main, &fast, packed);
+    }
     true
 }
 
-/// The same load handed to a sink region by region: the chunks, end to end, are the fast
-/// path's table (or the load fails the same way). The sink may see rows before the fast path
-/// gives up (a region that is not ASCII under a code page); then nothing else is compared.
-fn compare_chunked(case: &Case, main: &ast::Expr, fast: &Result<TableData, Error>) {
+/// The same load handed to a sink block by block, its columns packed or one cell per row: the
+/// chunks, end to end, are the fast path's table (or the load fails the same way). The sink may
+/// see rows before the fast path gives up; then nothing else is compared.
+fn compare_chunked(case: &Case, main: &ast::Expr, fast: &Result<TableData, Error>, packed: bool) {
     let mut chunks: Vec<TableData> = Vec::new();
     let mut sink = |t: crate::Chunk, _: &[usize]| -> Result<(), Error> {
+        let cells = |c: &crate::ChunkColumn| matches!(c.values, crate::Values::Cells(_));
+        assert!(packed || t.columns().iter().all(cells));
         chunks.push(t.into_table().unwrap());
         Ok(())
     };
     let mut interp = eval::Interp::new(&case.opts, Vec::new());
-    let streamed = fastcsv::try_load_into(main, &mut interp, &case.opts, Some(&mut sink));
+    let streamed = fastcsv::try_load_into(main, &mut interp, &case.opts, Some(&mut sink), packed);
     drop(interp);
     let (columns, rows) = match (fast, streamed) {
         (_, None) => {
@@ -264,13 +272,7 @@ fn compare_chunked(case: &Case, main: &ast::Expr, fast: &Result<TableData, Error
             .collect();
         assert_eq!(joined.len(), col.values.len(), "{}", case.expr);
         for (x, y) in joined.iter().zip(&col.values) {
-            let nan = matches!((x, y), (CellValue::Real(p), CellValue::Real(q)) if p.is_nan() && q.is_nan());
-            assert!(
-                nan || *x == y,
-                "column {}: {x:?} != {y:?}\n{}",
-                col.name,
-                case.expr
-            );
+            assert!(same(x, y), "column {}: {x:?} != {y:?}\n{}", col.name, case.expr);
         }
     }
 }
@@ -397,6 +399,243 @@ fn the_bench_shape_takes_the_fast_path() {
         opts: options(&dir, "en-US"),
     };
     compare(&case, false);
+}
+
+/// A text close to what the direct forms read: digits of every length, a sign, a separator and a
+/// few decimals (at most `most` digits on each side of it) or an ISO date, one byte of it
+/// sometimes replaced or added.
+fn near_number(rng: &mut Rng, most: usize) -> String {
+    let digits = |rng: &mut Rng, n: usize| -> String {
+        (0..n).map(|_| char::from(b'0' + rng.below(10) as u8)).collect()
+    };
+    let mut s = match rng.below(4) {
+        0 => format!(
+            "{}{}-{:02}-{:02}",
+            [19, 20][rng.below(2)],
+            digits(rng, 2),
+            rng.below(14),
+            rng.below(33)
+        ),
+        1 => {
+            let n = rng.below(most + 4);
+            digits(rng, n)
+        }
+        _ => {
+            let (n, m) = (rng.below(most + 1), rng.below(most + 1));
+            let sep = [".", ","][rng.below(2)];
+            let (whole, part) = (digits(rng, n), digits(rng, m));
+            if rng.below(5) == 0 {
+                format!("0{sep}{}", "0".repeat(m))
+            } else {
+                format!("{whole}{sep}{part}")
+            }
+        }
+    };
+    if rng.below(3) == 0 {
+        s.insert(0, '-');
+    }
+    if rng.below(5) == 0 {
+        // the bytes next to the digits in ASCII among them
+        let odd = ["/", ":", " ", "-", "+", ".", "e", "\0", "é", "\u{a0}", "p"];
+        let at = rng.below(s.len() + 1);
+        let end = if rng.below(2) == 0 {
+            at
+        } else {
+            (at + 1).min(s.len())
+        };
+        s.replace_range(at..end, rng.pick(&odd));
+    }
+    s
+}
+
+#[test]
+fn numbers_and_dates_read_in_place_are_the_evaluators() {
+    let dir = TempDir::new("fastcsv-direct");
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let path = dir.join("n.csv");
+    for (culture, delim) in [
+        ("en-US", ","),
+        ("fr-FR", ";"),
+        ("de-DE", "\t"),
+        ("en-US", "-"),
+        ("fr-FR", ","),
+    ] {
+        let types = [
+            "Int64.Type",
+            "type number",
+            "Currency.Type",
+            "type date",
+            "type datetime",
+        ];
+        let mut s = String::from("C0;C1;C2;C3;C4\n").replace(';', delim);
+        for _ in 0..700 {
+            let most = |ty: &str| if ty == "Currency.Type" { 6 } else { 17 };
+            let cell = |ty: &&str| {
+                let text = near_number(&mut rng, most(ty));
+                if text.contains(delim) {
+                    format!("\"{text}\"")
+                } else {
+                    text
+                }
+            };
+            let cells: Vec<String> = types.iter().map(cell).collect();
+            s.push_str(&cells.join(delim));
+            s.push('\n');
+        }
+        std::fs::write(&path, &s).unwrap();
+        let types: Vec<(String, &str)> = (0..5).map(|i| (format!("C{i}"), types[i])).collect();
+        let opts = format!(", [Delimiter = \"{}\"]", delim.replace('\t', "#(tab)"));
+        let case = Case {
+            expr: query("n.csv", &opts, true, &types, Some(culture)),
+            opts: options(&dir, "en-US"),
+        };
+        compare(&case, false);
+        // one value over the currency's range would fail both loads, and compare nothing
+        let t = load_m_with(&case.expr, &case.opts).unwrap();
+        for c in t.columns() {
+            let read = c.values.iter().filter(|v| **v != CellValue::Null).count();
+            assert!(read > 50, "{} has {read} values", c.name);
+        }
+    }
+}
+
+/// Files many blocks long whose records do not end where a block's quotes say: line breaks in
+/// quotes, stray quotes, records longer than a block, lines ending with a CR alone, bytes that are
+/// not UTF-8.
+#[test]
+fn blocks_that_end_inside_records() {
+    let dir = TempDir::new("fastcsv-blocks");
+    let mut rng = Rng(0x2127_599B_F432_5C37);
+    let path = dir.join("b.csv");
+    let quoted: &[&[u8]] = &[
+        b"\"two\nlines\"",
+        b"\"cr\r\nlf \"\"q\"\"\"",
+        b"\"\n\n\n\"",
+        b"\"v\xE9lo\n\"",
+        b"\"a\"x",
+    ];
+    let plain: &[&[u8]] = &[
+        b"v\xE9lo",
+        b"\xC3\xA9t\xC3\xA9",
+        b"5\" pipe",
+        b"",
+        b"\xE2\x82",
+        b"x",
+    ];
+    for case in 0..48 {
+        let end: &[u8] = [&b"\n"[..], b"\r\n", b"\r"][case % 3];
+        let stray = case % 4 == 0;
+        let mut bytes = b"C0;C1;C2".to_vec();
+        bytes.extend(end);
+        for row in 0..150 {
+            bytes.extend(row.to_string().as_bytes());
+            bytes.push(b';');
+            match rng.below(12) {
+                0 => bytes.extend(format!("\"{}\"", "long\n".repeat(20 + rng.below(200))).as_bytes()),
+                1..4 => bytes.extend(quoted[rng.below(quoted.len())]),
+                4 if !stray => bytes.push(b'y'),
+                _ => bytes.extend(plain[rng.below(plain.len())]),
+            }
+            bytes.extend(format!(";{}.5", rng.below(1000)).as_bytes());
+            bytes.extend(end);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        for quote in ["QuoteStyle.Csv", "QuoteStyle.None"] {
+            let encoding = [
+                "",
+                ", Encoding = 1252",
+                ", Encoding = 28591",
+                ", Encoding = 20127",
+            ][rng.below(4)];
+            let opts = format!(", [Delimiter = \";\"{encoding}, QuoteStyle = {quote}]");
+            let types = [("C0".into(), "Int64.Type"), ("C2".into(), "type number")];
+            let case = Case {
+                expr: query("b.csv", &opts, true, &types, Some("en-US")),
+                opts: options(&dir, "en-US"),
+            };
+            compare(&case, false);
+        }
+    }
+}
+
+/// The packed columns of a CSV file: numbers and dates as machine numbers, a text column as its
+/// distinct values and codes while they repeat, else one text per row.
+#[test]
+fn columns_are_packed_and_unrepeated_texts_are_not() {
+    let dir = TempDir::new("fastcsv-packed");
+    let mut s = String::from("N;Few;Many;D;F;C\n");
+    for i in 0..400 {
+        s.push_str(&format!("{i};same;t{i};2026-01-{:02};{i}.5;", 1 + i % 28));
+        s.push_str(if i % 7 == 0 { "\n" } else { "2.5\n" });
+    }
+    std::fs::write(dir.join("p.csv"), &s).unwrap();
+    let types = [
+        ("N".into(), "Int64.Type"),
+        ("D".into(), "type date"),
+        ("F".into(), "type number"),
+        ("C".into(), "Currency.Type"),
+    ];
+    let case = Case {
+        expr: query("p.csv", ", [Delimiter = \";\"]", true, &types, None),
+        opts: options(&dir, "en-US"),
+    };
+    compare(&case, false);
+    let (mut chunks, mut unrepeated) = (0, 0);
+    let mut sink = |t: crate::Chunk| -> Result<(), Error> {
+        let kind = |i: usize| match &t.columns()[i].values {
+            crate::Values::Cells(_) => "cells",
+            crate::Values::Coded(_) => "coded",
+            crate::Values::Int { .. } => "int",
+            crate::Values::Decimal { .. } => "decimal",
+            crate::Values::Real { .. } => "real",
+            crate::Values::DateTime { .. } => "datetime",
+        };
+        assert_eq!(
+            [0, 1, 3, 4, 5].map(kind),
+            ["int", "coded", "datetime", "real", "decimal"]
+        );
+        chunks += 1;
+        unrepeated += usize::from(kind(2) == "cells");
+        Ok(())
+    };
+    let loaded = load_m_chunks(&case.expr, &case.opts, &mut sink).unwrap();
+    assert!(
+        matches!(loaded, Chunked::Streamed { rows: 400, .. }),
+        "{loaded:?}"
+    );
+    assert!(chunks > 1 && unrepeated > 0, "{unrepeated} of {chunks} chunks");
+}
+
+/// A record longer than a block is read beside a table already kept: the budget covers both.
+#[test]
+fn a_long_record_counts_beside_the_table_kept() {
+    let dir = TempDir::new("fastcsv-long-record");
+    let mut s = String::from("A,B\n");
+    for i in 0..100_000 {
+        s.push_str(&format!("{},{}\n", i % 10, "x".repeat(20)));
+    }
+    let load = |text: &str, budget: usize| {
+        std::fs::write(dir.join("l.csv"), text).unwrap();
+        let expr = query(
+            "l.csv",
+            ", [Delimiter = \",\", Columns = 1]",
+            true,
+            &[("A".into(), "Int64.Type")],
+            None,
+        );
+        let mut o = options(&dir, "en-US");
+        o.limits.max_load_bytes = budget;
+        load_m_with(&expr, &o).map(|t| t.row_count())
+    };
+    let long = format!("{s}1,{}\n", "y".repeat(600_000));
+    let budget = 3_600_000;
+    assert_eq!(load(&s, budget), Ok(100_000));
+    let refused = load(&long, budget).unwrap_err();
+    assert!(
+        matches!(&refused, Error::LimitExceeded(m) if m.contains("load budget")),
+        "{refused}"
+    );
+    assert_eq!(load(&long, 20 * budget), Ok(100_001));
 }
 
 #[test]

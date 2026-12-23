@@ -426,7 +426,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(640.0);
-            body(ui, &mut d, l, &t, &mut acts, &mut close);
+            widgets::dialog_body(ui, "bicraft-source-settings-body", |ui| {
+                body(ui, &mut d, l, &t, &mut acts)
+            });
+            footer(ui, &d, l, &mut acts, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -560,7 +563,39 @@ fn sign_out(app: &mut App, i: usize) {
     send(app, SIGN_OUT, source_params(&r));
 }
 
-fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>, close: &mut bool) {
+/// The open form's own buttons (Sign in or OK, then Cancel), else Close.
+fn footer(ui: &mut Ui, d: &Dialog, l: Lang, acts: &mut Vec<Act>, close: &mut bool) {
+    let row = |i: usize| d.rows.as_ref().is_some_and(|r| r.get(i).is_some());
+    let signing = d.sign_in.as_ref().is_some_and(|f| row(f.row));
+    let editing = d.edit.as_ref().is_some_and(|e| row(e.row));
+    let primary = (signing || editing).then(|| widgets::Primary {
+        label: if signing {
+            l.t("Sign in", "Se connecter")
+        } else {
+            "OK"
+        },
+        enabled: true,
+        why: "",
+    });
+    let cancel = if signing || editing {
+        l.t("Cancel", "Annuler")
+    } else {
+        l.t("Close", "Fermer")
+    };
+    let footer = widgets::dialog_footer(ui, primary, cancel, |_| {});
+    if footer.ok() {
+        acts.push(if signing { Act::SignInGo } else { Act::Ok });
+    }
+    if footer.cancel.clicked() {
+        if signing || editing {
+            acts.push(Act::Cancel);
+        } else {
+            *close = true;
+        }
+    }
+}
+
+fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     ui.label(RichText::new(l.t(
         "Manage the credentials and privacy levels of the data sources this file uses. Credentials are kept in memory for this session only, never in the file; privacy levels are yours, kept in this app's settings, never in the file.",
         "Gérez les informations d'identification et les niveaux de confidentialité des sources de données de ce fichier. Les informations d'identification ne sont gardées qu'en mémoire, pour cette session, jamais dans le fichier ; les niveaux de confidentialité sont les vôtres, gardés dans les paramètres de l'application, jamais dans le fichier.",
@@ -698,24 +733,18 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>, c
         && let Some(r) = rows.get(e.row)
     {
         ui.separator();
-        edit_ui(ui, e, r, l, t, acts);
+        edit_ui(ui, e, r, l, t);
     }
     if let Some(f) = d.sign_in.as_mut()
         && let Some(r) = rows.get(f.row)
     {
         ui.separator();
-        sign_in_ui(ui, f, r, l, t, acts);
+        sign_in_ui(ui, f, r, l, t);
     }
     if let Some(e) = &d.error {
         ui.add_space(4.0);
         ui.label(RichText::new(format!("⚠ {e}")).color(t.warn));
     }
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if ui.button(l.t("Close", "Fermer")).clicked() {
-            *close = true;
-        }
-    });
 }
 
 /// Where the selected source's sign-in stands: an icon and words, the device code to type, the
@@ -814,7 +843,7 @@ fn salesforce_sign_in_ui(ui: &mut Ui, f: &mut SignInForm, l: Lang, t: &Tokens) {
     );
 }
 
-fn sign_in_ui(ui: &mut Ui, f: &mut SignInForm, r: &Row, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+fn sign_in_ui(ui: &mut Ui, f: &mut SignInForm, r: &Row, l: Lang, t: &Tokens) {
     ui.label(RichText::new(clip(&r.source, 100)).font(theme::bold(14.0)));
     if r.kind == "salesforce" {
         salesforce_sign_in_ui(ui, f, l, t);
@@ -828,15 +857,6 @@ fn sign_in_ui(ui: &mut Ui, f: &mut SignInForm, r: &Row, l: Lang, t: &Tokens, act
             "Rester connecté (gardé dans le magasin d'identifiants de cet ordinateur)",
         ),
     );
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, l.t("Sign in", "Se connecter"), true, "").clicked() {
-            acts.push(Act::SignInGo);
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            acts.push(Act::Cancel);
-        }
-    });
 }
 
 /// The sign-in form of an organizational account (Microsoft Entra ID).
@@ -885,7 +905,7 @@ fn entra_sign_in_ui(ui: &mut Ui, f: &mut SignInForm, l: Lang) {
     }
 }
 
-fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
     ui.label(RichText::new(clip(&r.source, 100)).font(theme::bold(14.0)));
     ui.add_space(4.0);
     ui.label(RichText::new(l.t("Credentials", "Informations d'identification")).font(theme::bold(13.0)));
@@ -1233,15 +1253,6 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
         "Quand une requête combine des sources, les données d'une source sans niveau ne sont envoyées à aucune autre source tant que vous n'en fixez pas un, celles d'une source d'organisation jamais à une source publique ou sans niveau, ni celles d'une source privée à une autre source, sauf si vous avez choisi d'ignorer les niveaux de confidentialité pour ce fichier (Options, Confidentialité).",
     ))
     .color(t.text_dim));
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, "OK", true, "").clicked() {
-            acts.push(Act::Ok);
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            acts.push(Act::Cancel);
-        }
-    });
 }
 
 /// An Azure Storage account's credential: its kind (the one held, shown when the dialog opens)

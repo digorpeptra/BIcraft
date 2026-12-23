@@ -1379,13 +1379,12 @@ impl<'e> Encoder<'e> {
             _ => ColumnEncoding::value(s.base_id, s.magnitude, s.storage_type),
         }
         .with_logical_type(Some(logical));
-        let entries = distinct_entries(&ids, dictionary.as_ref(), encoding).map_err(|e| fail(&e))?;
         // Round trip: the stored values must be the given ones.
-        if !decodes_to(&ids, dictionary.as_ref(), encoding, values).map_err(|e| fail(&e))? {
-            return Err(fail(
-                &"internal check failed: the encoded column does not decode to its values",
-            ));
-        }
+        let entries = read_back(&ids, dictionary.as_ref(), encoding, values)
+            .map_err(|e| fail(&e))?
+            .ok_or_else(|| {
+                fail(&"internal check failed: the encoded column does not decode to its values")
+            })?;
 
         let in_mdx = md::column_available_in_mdx(&c.extra);
         let mut members = None;
@@ -1841,40 +1840,45 @@ fn coded_rows(
     Ok(rows)
 }
 
-/// Whether the data ids `ids` (one per row) decode to `values`: one id per distinct value, and
-/// that id's value the same as stored ([`same_cell`]) as the distinct value.
-fn decodes_to(
+/// The [`distinct_entries`] of the data ids `ids` (one per row) a column was given, or `None` when
+/// they do not decode to its `values`: one id per distinct value, and that id's value the same as
+/// stored ([`same_cell`]) as the distinct value.
+fn read_back(
     ids: &[u32],
     dictionary: Option<&Dictionary>,
     encoding: ColumnEncoding,
     values: &CodedColumn,
-) -> Result<bool, bicraft_vertipaq::Error> {
+) -> Result<Option<Vec<(u32, CellValue)>>, bicraft_vertipaq::Error> {
     if ids.len() != values.len() {
-        return Ok(false);
+        return Ok(None);
     }
     const UNSEEN: u32 = u32::MAX;
     let mut id_of: Vec<u32> = vec![UNSEEN; values.distinct().len()];
+    let (mut codes, mut met) = (Vec::new(), Vec::new());
     for (&id, &code) in ids.iter().zip(values.codes()) {
         let Some(slot) = id_of.get_mut(code as usize) else {
-            return Ok(false);
+            return Ok(None);
         };
         if *slot == UNSEEN {
             *slot = id;
+            codes.push(code as usize);
+            met.push(id);
         } else if *slot != id {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    let (codes, seen): (Vec<usize>, Vec<u32>) = id_of
-        .iter()
-        .enumerate()
-        .filter(|(_, id)| **id != UNSEEN)
-        .map(|(c, id)| (c, *id))
-        .unzip();
-    let back = ids_to_values(&seen, dictionary, encoding)?;
-    Ok(codes
+    let back = ids_to_values(&met, dictionary, encoding)?;
+    let same = codes
         .iter()
         .zip(&back)
-        .all(|(&c, b)| values.distinct().get(c).is_some_and(|v| same_cell(b, v))))
+        .all(|(&c, b)| values.distinct().get(c).is_some_and(|v| same_cell(b, v)));
+    if !same {
+        return Ok(None);
+    }
+    // values stored alike (0 and -0) have one id
+    let mut seen = HashSet::with_capacity(met.len());
+    let entries = met.into_iter().zip(back).filter(|(id, _)| seen.insert(*id));
+    Ok(Some(entries.collect()))
 }
 
 /// Equal as stored: numbers by value (an integer stored in a double column reads back as a
@@ -2157,6 +2161,74 @@ mod tests {
         let fr = TextStorage::for_culture("fr-FR", false);
         assert!(unique(&[t("À"), t("à")], &fr).is_err());
         assert!(unique(&[t("a"), t("à")], &fr).is_ok());
+    }
+
+    /// The entries read back with a column's values are those the ids of all its rows give, values
+    /// stored alike included; ids of other values are refused.
+    #[test]
+    fn entries_read_back_are_those_of_the_rows() {
+        let t = |s: &str| CellValue::Text(s.into());
+        let pools = [
+            (
+                LogicalType::Int64,
+                vec![-5, 0, 7, 1 << 40].into_iter().map(CellValue::Int).collect(),
+            ),
+            (LogicalType::Decimal, (0..30).map(CellValue::Decimal).collect()),
+            (LogicalType::String, vec![t("a"), t("A"), t(""), t("é")]),
+            (
+                LogicalType::Double,
+                vec![
+                    CellValue::Real(0.0),
+                    CellValue::Real(-0.0),
+                    CellValue::Int(0),
+                    CellValue::Int(1),
+                    CellValue::Real(1.0),
+                    CellValue::Real(1.5),
+                    CellValue::Real(f64::NAN),
+                ],
+            ),
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut refused = 0;
+        for round in 0..800 {
+            let (logical, pool): &(LogicalType, Vec<CellValue>) = &pools[round % 4];
+            let cell = |i: usize| pool.get(i).cloned().unwrap_or(CellValue::Null);
+            let rows: Vec<CellValue> = (0..next(40)).map(|_| cell(next(pool.len() + 1))).collect();
+            let values = CodedColumn::from_values(rows).unwrap();
+            let enc = encode_coded(&values, *logical, &EncodeOptions::default()).unwrap();
+            let meta = parse_idfmeta(&enc.idfmeta).unwrap();
+            let ids = decode_data_ids(&enc.idf, &meta, &bicraft_vertipaq::Limits::default()).unwrap();
+            let dictionary = enc.dictionary.as_ref().map(|d| parse_dictionary(d).unwrap());
+            let encoding = match enc.stats.kind {
+                EncodingKind::Hash => ColumnEncoding::hash(enc.stats.storage_type),
+                _ => ColumnEncoding::value(enc.stats.base_id, enc.stats.magnitude, enc.stats.storage_type),
+            }
+            .with_logical_type(Some(*logical));
+            let back = |ids: &[u32]| read_back(ids, dictionary.as_ref(), encoding, &values).unwrap();
+            let want = distinct_entries(&ids, dictionary.as_ref(), encoding).unwrap();
+            assert_eq!(
+                format!("{:?}", back(&ids)),
+                format!("{:?}", Some(want)),
+                "{values:?}"
+            );
+            assert!(ids.is_empty() || back(&ids[1..]).is_none());
+            // a row given the id of another value
+            let mut other = ids.clone();
+            if !ids.is_empty() {
+                other[next(ids.len())] = ids[next(ids.len())];
+            }
+            if other != ids {
+                assert!(back(&other).is_none(), "{ids:?} {other:?} {values:?}");
+                refused += 1;
+            }
+        }
+        assert!(refused > 300, "{refused}");
     }
 
     /// G236: the "one" side answered from the distinct values is the one its rows give, with the

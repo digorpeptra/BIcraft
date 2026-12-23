@@ -49,6 +49,9 @@ pub struct Target {
 
 /// The distinct `select` actions of `visual` on the page shown (a point, not the background).
 pub fn targets(app: &App, visual: &str) -> Vec<Target> {
+    if app.shell.view_only {
+        return Vec::new();
+    }
     let Some((_, Ok(img))) = app.shown.as_ref() else {
         return Vec::new();
     };

@@ -4,10 +4,11 @@
 //! same command id, its menu for a menu button). Escape backs out one level, Alt, F10 or a click
 //! hides them.
 //!
-//! The letters come from the registry ([`crate::registry`]): the tabs' captions and the buttons'
-//! texts in the UI's language, in the registry's order, so they are the same in every session and
-//! never collide within a level ([`assign`]). The UI's own view buttons (zoom, fit, Show
-//! validation) have no command and no letter.
+//! The letters come from the ribbon's layout ([`crate::ribbon_layout`]): the tabs' captions and
+//! the buttons' texts in the UI's language, in the layout's order (a group that does not show
+//! included), so they are the same in every session and never collide within a level
+//! ([`assign`]). The UI's own view buttons (Page options, Show panes, Check) have no command and
+//! no letter.
 
 use egui::{Context, Event, Id, Key, LayerId, Order, Rect, Response, Ui};
 
@@ -124,15 +125,12 @@ pub fn tab_codes(l: Lang) -> Vec<(Tab, String)> {
     Tab::ALL.iter().copied().zip(assign(&texts)).collect()
 }
 
-/// The codes of tab `tab`'s buttons in `l`: each command the registry places on it, in the
-/// registry's order.
+/// The codes of tab `tab`'s buttons in `l`: its commands and menu buttons, in the layout's
+/// order.
 pub fn button_codes(tab: Tab, l: Lang) -> Vec<(&'static str, String)> {
-    let cmds: Vec<&'static registry::Cmd> = registry::ribbon_groups(tab)
-        .into_iter()
-        .flat_map(|(_, c)| c)
-        .collect();
-    let texts: Vec<&str> = cmds.iter().map(|c| c.text(l)).collect();
-    cmds.iter().map(|c| c.id).zip(assign(&texts)).collect()
+    let buttons = crate::ribbon_layout::tipped(tab, l);
+    let texts: Vec<&str> = buttons.iter().map(|(_, text)| *text).collect();
+    buttons.iter().map(|(id, _)| *id).zip(assign(&texts)).collect()
 }
 
 /// The ribbon is there and takes the keys: no File view, dialog, palette or form.
@@ -351,7 +349,7 @@ pub fn finish(app: &mut App, ctx: &Context) {
 const BADGE: egui::Vec2 = egui::vec2(18.0, 16.0);
 
 /// Draws the letters of the level shown: under the middle of each tab, over the bottom of each
-/// button (several commands on one button side by side).
+/// button (two that touch side by side).
 fn paint(app: &mut App, ctx: &Context) {
     let l = app.lang;
     let tips = &app.keyboard.tips;
@@ -379,7 +377,7 @@ fn paint(app: &mut App, ctx: &Context) {
         let w = BADGE.x.max(10.0 + 8.0 * code.chars().count() as f32);
         let center = egui::pos2(r.center().x, r.bottom() - BADGE.y / 2.0);
         let mut badge = Rect::from_center_size(center, egui::vec2(w, BADGE.y));
-        // several commands on one button (Model › New parameter): side by side
+        // two buttons narrower than their badges: side by side
         while drawn.iter().any(|(_, b)| b.intersects(badge)) {
             badge = badge.translate(egui::vec2(w + 2.0, 0.0));
         }
@@ -407,13 +405,6 @@ mod tests {
             check(&tabs, "tabs");
             for tab in Tab::ALL {
                 let codes: Vec<String> = button_codes(tab, l).into_iter().map(|(_, c)| c).collect();
-                assert_eq!(
-                    codes.len(),
-                    registry::ribbon_groups(tab)
-                        .iter()
-                        .map(|g| g.1.len())
-                        .sum::<usize>()
-                );
                 check(&codes, &format!("{tab:?}"));
             }
         }

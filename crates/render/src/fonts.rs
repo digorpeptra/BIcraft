@@ -21,6 +21,7 @@ use skrifa::raw::{FontData, FontRead, TableProvider};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{Path as SkPath, PathBuilder};
 
+use crate::bidi;
 use crate::fallback::Fallback;
 
 /// The bundled Selawik faces (SIL OFL 1.1, `crates/render/fonts/OFL-Selawik.txt`), shared with the
@@ -237,7 +238,7 @@ impl LoadedFace {
         };
         g != 0
             && self
-                .shape(c.encode_utf8(&mut [0; 4]))
+                .shape(c.encode_utf8(&mut [0; 4]), None)
                 .is_some_and(|s| !s.is_empty())
             && (c.is_whitespace() || self.outline(g).is_some())
     }
@@ -302,13 +303,21 @@ impl LoadedFace {
     /// Shapes `text` (one face, one line) with OpenType shaping (harfrust: GSUB ligatures and
     /// contextual forms, GPOS and `kern` kerning, marks), HarfBuzz's default features as Chromium
     /// applies them. Glyph ids with their advance and offsets, in ems, and cluster (byte offset in
-    /// `text`); `None` when the face's layout tables cannot be read.
-    fn shape(&self, text: &str) -> Option<Vec<(u16, f32, f32, f32, usize)>> {
+    /// `text`), from left to right; `None` when the face's layout tables cannot be read.
+    /// `right_to_left` is the direction the text is written in (`None`: that of its script).
+    fn shape(&self, text: &str, right_to_left: Option<bool>) -> Option<Vec<(u16, f32, f32, f32, usize)>> {
         let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = self.data.clone();
         let font = harfrust::Font::new(harfrust::font::Blob::from(blob), self.index)?;
         let shaper = harfrust::ShaperFont::new(&font);
         let mut out = harfrust::Buffer::new();
         out.push_str(text);
+        if let Some(rtl) = right_to_left {
+            out.set_direction(if rtl {
+                harfrust::Direction::RightToLeft
+            } else {
+                harfrust::Direction::LeftToRight
+            });
+        }
         out.guess_segment_properties();
         harfrust::shape(&shaper, &mut out, harfrust::ShapeOptions::new()).ok()?;
         let k = 1.0 / self.upem;
@@ -1316,10 +1325,8 @@ impl FontBook {
     }
 
     /// Splits `text` into runs of one face each (per-character fallback along the font's chain:
-    /// a character the first faces lack comes from the next face that has it, as browsers do),
-    /// then shapes each run.
-    fn shape_line(&self, font: &Font, text: &str) -> Shaped {
-        let chain = self.chain(font);
+    /// a character the first faces lack comes from the next face that has it, as browsers do).
+    fn face_runs(&self, chain: &[usize], text: &str) -> Vec<(Option<usize>, String)> {
         let mut found: HashMap<char, Option<usize>> = HashMap::new();
         let mut runs: Vec<(Option<usize>, String)> = Vec::new();
         for c in text.chars().take(MAX_LINE_CHARS) {
@@ -1375,6 +1382,32 @@ impl FontBook {
                 _ => runs.push((face, c.to_string())),
             }
         }
+        runs
+    }
+
+    /// Shapes `text`, run of one face by run of one face. With text written from right to left in
+    /// it, the runs are put in the order they are drawn first ([`bidi`]).
+    fn shape_line(&self, font: &Font, text: &str) -> Shaped {
+        let chain = self.chain(font);
+        let mut runs: Vec<(Option<usize>, String, Option<bool>)> = Vec::new();
+        if bidi::reorders(text) {
+            let text: String = text
+                .chars()
+                .take(MAX_LINE_CHARS)
+                .filter(|c| *c == '\t' || !c.is_control())
+                .collect();
+            for run in bidi::visual_runs(&text, None) {
+                let rtl = run.right_to_left;
+                let mut faces = self.face_runs(&chain, text.get(run.range).unwrap_or(""));
+                if rtl {
+                    faces.reverse();
+                }
+                runs.extend(faces.into_iter().map(|(f, s)| (f, s, Some(rtl))));
+            }
+        } else {
+            let faces = self.face_runs(&chain, text);
+            runs.extend(faces.into_iter().map(|(f, s)| (f, s, None)));
+        }
         let mut out = Shaped::default();
         let mut x = 0.0f32;
         let tofu = |c: char, x: &mut f32, out: &mut Shaped| {
@@ -1390,8 +1423,8 @@ impl FontBook {
                 m.insert(c);
             }
         };
-        for (face, s) in runs {
-            let shaped = face.and_then(|i| self.load(i).and_then(|f| f.shape(&s)).map(|g| (i, g)));
+        for (face, s, rtl) in runs {
+            let shaped = face.and_then(|i| self.load(i).and_then(|f| f.shape(&s, rtl)).map(|g| (i, g)));
             match shaped {
                 Some((i, glyphs)) => {
                     for (gid, adv, dx, dy, cluster) in glyphs {

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
+use bicraft_env::timings;
 use bicraft_render::fallback::Fallback;
 use bicraft_render::gantt::View as GanttView;
 use bicraft_render::states::Pointer;
@@ -298,6 +299,7 @@ impl Pages {
             .name("bicraft-render".into())
             .spawn(move || {
                 let fonts = font_book_with(own);
+                timings::mark("page fonts read");
                 while let Ok(mut job) = jobs.recv() {
                     // only the latest request matters
                     loop {
@@ -307,6 +309,7 @@ impl Pages {
                             Err(TryRecvError::Disconnected) => return,
                         }
                     }
+                    timings::mark("page render starts");
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         render_at(
                             &job.snap,
@@ -320,6 +323,7 @@ impl Pages {
                         )
                     }))
                     .unwrap_or_else(|_| Err("internal error while rendering".into()));
+                    timings::mark("page rendered");
                     if done.send((job.turn, (job.key, r.map(Arc::new)))).is_err() {
                         return;
                     }

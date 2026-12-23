@@ -8,6 +8,8 @@
 //!
 //! A foundation crate: no workspace dependency, usable by every layer (`cargo xtask layers`).
 
+pub mod timings;
+
 use std::env::VarError;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

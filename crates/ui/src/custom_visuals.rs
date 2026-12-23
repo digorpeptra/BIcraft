@@ -16,6 +16,7 @@ use crate::app::Then;
 use crate::i18n::Lang;
 use crate::shell::{Picked, UploadSlot};
 use crate::theme::Tokens;
+use crate::widgets;
 
 pub const IMPORT: &str = "visual.import_custom";
 pub const REMOVE: &str = "visual.remove_custom";
@@ -329,61 +330,67 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(420.0);
-            if list.is_empty() {
-                ui.label(egui::RichText::new(no_visual(l)).color(t.text_dim));
-            }
-            for (e, n) in list.iter().zip(&counts) {
-                ui.horizontal(|ui| {
-                    let tex = e.icon.as_deref().and_then(|id| icon_of(app, ui.ctx(), id));
-                    match tex {
-                        Some(tex) => {
-                            ui.add(egui::Image::new((tex, vec2(20.0, 20.0))));
-                        }
-                        None => {
-                            ui.add_space(24.0);
-                        }
-                    }
-                    ui.label(&e.label);
-                    if *n > 0 {
-                        ui.label(egui::RichText::new(used_text(l, *n)).small().color(t.text_dim));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = crate::tr!(l, "Remove {label}", "Supprimer {label}", label = e.label);
-                        let b = ui.button(l.t("Remove", "Supprimer"));
-                        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-                        if b.clicked() {
-                            if *n > 0 {
-                                d.confirm = Some(e.name.clone());
-                            } else {
-                                remove = Some((e.name.clone(), false));
+            widgets::dialog_body(ui, "bicraft-remove-custom-visual-body", |ui| {
+                if list.is_empty() {
+                    ui.label(egui::RichText::new(no_visual(l)).color(t.text_dim));
+                }
+                for (e, n) in list.iter().zip(&counts) {
+                    ui.horizontal(|ui| {
+                        let tex = e.icon.as_deref().and_then(|id| icon_of(app, ui.ctx(), id));
+                        match tex {
+                            Some(tex) => {
+                                ui.add(egui::Image::new((tex, vec2(20.0, 20.0))));
+                            }
+                            None => {
+                                ui.add_space(24.0);
                             }
                         }
+                        ui.label(&e.label);
+                        if *n > 0 {
+                            ui.label(egui::RichText::new(used_text(l, *n)).small().color(t.text_dim));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = crate::tr!(l, "Remove {label}", "Supprimer {label}", label = e.label);
+                            let b = ui.button(l.t("Remove", "Supprimer"));
+                            b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+                            if b.clicked() {
+                                if *n > 0 {
+                                    d.confirm = Some(e.name.clone());
+                                } else {
+                                    remove = Some((e.name.clone(), false));
+                                }
+                            }
+                        });
                     });
-                });
-            }
+                }
+                if let Some(name) = &d.confirm {
+                    let n = list
+                        .iter()
+                        .zip(&counts)
+                        .find(|(e, _)| &e.name == name)
+                        .map_or(0, |(_, n)| *n);
+                    ui.separator();
+                    ui.label(confirm_text(l, n));
+                }
+            });
+            // a visual the report uses is asked about first: the footer then answers that
             if let Some(name) = d.confirm.clone() {
-                let n = list
-                    .iter()
-                    .zip(&counts)
-                    .find(|(e, _)| e.name == name)
-                    .map_or(0, |(_, n)| *n);
-                ui.separator();
-                ui.label(confirm_text(l, n));
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(l.t("Remove it, keep the visuals", "Le supprimer, garder les visuels"))
-                        .clicked()
-                    {
-                        remove = Some((name.clone(), true));
-                    }
-                    if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                        d.confirm = None;
-                    }
-                });
-            }
-            ui.add_space(4.0);
-            if ui.button(l.t("Close", "Fermer")).clicked() {
-                close = true;
+                let force = widgets::Primary {
+                    label: l.t("Remove it, keep the visuals", "Le supprimer, garder les visuels"),
+                    enabled: true,
+                    why: "",
+                };
+                let footer = widgets::dialog_footer(ui, Some(force), l.t("Cancel", "Annuler"), |_| {});
+                if footer.ok() {
+                    remove = Some((name, true));
+                }
+                if footer.cancel.clicked() {
+                    d.confirm = None;
+                }
+            } else {
+                close |= widgets::dialog_footer(ui, None, l.t("Close", "Fermer"), |_| {})
+                    .cancel
+                    .clicked();
             }
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

@@ -12,10 +12,14 @@
 //! ```
 //!
 //! (also without the last step or the last two, and as nested calls). Instead of building an M
-//! value per cell, the file is streamed in regions, each parsed in parallel chunks by
-//! [`crate::csvscan`] with `Csv.Document`'s rules and typed straight into the columns with the
-//! conversions `Table.TransformColumnTypes` and the load make (`convert::convert_to`, then
-//! `super::cell` and the coercion), with exact fast forms for the usual texts.
+//! value per cell, the file is read in blocks that end at a line break, each parsed on a worker
+//! thread ([`super::csvrows`], with `Csv.Document`'s rules for records) and typed straight into
+//! packed columns with the conversions `Table.TransformColumnTypes` and the load make
+//! (`convert::convert_to`, then `super::cell` and the coercion), with exact fast forms for the
+//! usual texts. This thread reads the file ahead of the workers and takes their blocks in the
+//! file's order. A line break may sit inside a quoted field, so a block that ends inside a record
+//! is noticed and the record is read again with the block after it: the result is always the
+//! sequential one.
 //!
 //! The result is the evaluator's: same names, types, values, errors as blanks (or the first
 //! value error with `strict_errors`), the same row, cell, step and time limits. Anything else
@@ -24,24 +28,29 @@
 //! by [`crate::Limits::max_bytes`] here but by `max_file_bytes` and the memory budget
 //! `max_load_bytes`.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Mutex, mpsc};
 
 use super::ast::{Bindings, Expr};
 use super::convert::{self, CultureInfo};
+use super::csvrows::{Part, Shape};
 use super::eval::{Env, Interp};
 use super::lib::{self, opt_number, text};
 use super::value::{Column, Facet, Flow, Func, Kind, MType, Num, Value};
 use crate::csvscan::{self, Budget, Dialect, Quoting, Rec, Scan, Stop};
 use crate::value::{self as cv, Coercion};
-use crate::{CellValue, ColumnData, DataType, DateKind, Error, SourceOptions, TableData};
+use crate::{
+    CellValue, Chunk, ChunkColumn, ColumnData, DataType, DateKind, Error, SourceOptions, TableData, Values,
+};
 
-/// Bytes read per region (tiny in tests, so small files exercise the streaming).
-#[cfg(not(test))]
-const REGION: usize = 64 << 20;
-#[cfg(test)]
-const REGION: usize = 3001;
+/// Bytes a table kept whole is sized from (tiny in tests, as [`BLOCK`]).
+const REGION: usize = if cfg!(test) { 3001 } else { 64 << 20 };
+/// Most and fewest bytes read per block (tiny in tests, so small files exercise the streaming).
+const BLOCK: usize = if cfg!(test) { 211 } else { 4 << 20 };
+const MIN_BLOCK: usize = if cfg!(test) { 97 } else { 256 << 10 };
 
 /// The recognised query.
 struct Plan {
@@ -91,7 +100,7 @@ pub(super) fn try_load(
     interp: &mut Interp,
     opts: &SourceOptions,
 ) -> Option<Result<TableData, Error>> {
-    try_load_into(main, interp, opts, None).map(|r| r.map(|(t, _)| t))
+    try_load_into(main, interp, opts, None, false).map(|r| r.map(|(t, _)| t))
 }
 
 /// Receives the rows of a table in consecutive chunks (each a table of the same columns).
@@ -101,7 +110,8 @@ pub type Sink<'s> = &'s mut (dyn FnMut(TableData) -> Result<(), Error> + Send);
 /// as blanks).
 pub type CountSink<'s> = &'s mut (dyn FnMut(crate::Chunk, &[usize]) -> Result<(), Error> + Send);
 
-/// [`try_load`], handing the rows to `sink` region by region when there is one: the table
+/// [`try_load`], handing the rows to `sink` block by block when there is one (`packed`: their
+/// columns may be packed, `super::load_m_chunks`): the table
 /// returned then has the columns and no rows, with the row count beside it. A sink that saw
 /// rows before a `None` (the evaluator runs the query after all) must drop them. An error after
 /// some chunks (a value error found at the end) is an error of the whole load.
@@ -110,13 +120,14 @@ pub(super) fn try_load_into(
     interp: &mut Interp,
     opts: &SourceOptions,
     sink: Option<CountSink<'_>>,
+    packed: bool,
 ) -> Option<Result<(TableData, usize), Error>> {
     let plan = match plan(main, interp, opts) {
         Ok(p) => p,
         Err(Outcome::Fallback) => return None,
         Err(Outcome::Fail(e)) => return Some(Err(e)),
     };
-    match load(&plan, interp, opts, sink) {
+    match load(&plan, interp, opts, sink, packed) {
         Ok(t) => Some(Ok(t)),
         Err(Outcome::Fallback) => None,
         Err(Outcome::Fail(e)) => Some(Err(e)),
@@ -332,7 +343,7 @@ fn plan(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Result<Plan, 
 
 /// The fast form of a column's conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fast {
+pub(super) enum Fast {
     /// Untyped, `any` or `text`: the text.
     Text,
     Int,
@@ -344,12 +355,12 @@ enum Fast {
 
 /// One column's conversion.
 #[derive(Debug, Clone, Copy)]
-struct Spec {
+pub(super) struct Spec {
     kind: Kind,
     nullable: bool,
     facet: Facet,
-    declared: DataType,
-    fast: Fast,
+    pub(super) declared: DataType,
+    pub(super) fast: Fast,
 }
 
 impl Spec {
@@ -388,7 +399,7 @@ impl Spec {
 }
 
 /// Why a cell did not convert.
-enum CellErr {
+pub(super) enum CellErr {
     /// `super::cell` refused the value (`strict_errors`).
     Cell(String),
     /// The coercion to the column type failed.
@@ -434,7 +445,7 @@ fn general(
 
 /// One text cell, as `TransformColumnTypes` and the load convert it; `erred` is set when it
 /// converts to an error value (loaded as a blank).
-fn convert_cell(
+pub(super) fn convert_cell(
     s: &str,
     spec: &Spec,
     c: &CultureInfo,
@@ -477,35 +488,23 @@ fn convert_cell(
     general(s, spec, c, nulls, erred)
 }
 
-/// One chunk's columns.
-struct Part {
-    cols: Vec<Vec<CellValue>>,
-    records: usize,
-    /// Error values per column, loaded as blanks.
-    errors: Vec<usize>,
-    /// First errors per column (row in the chunk, 1-based; message).
-    cell_errs: Vec<Option<(usize, String)>>,
-    coerce_errs: Vec<Option<(usize, String)>>,
-    fallback: bool,
-    text_bytes: usize,
-}
-
 /// The table being loaded.
 struct Loader<'p, 's> {
     plan: &'p Plan,
-    /// Where each region's rows go (`None`: kept in `cols`).
+    /// Where each block's rows go (`None`: kept in `cols`).
     sink: Option<CountSink<'s>>,
-    /// Error values per column of the rows not handed to the sink yet.
-    errors: Vec<usize>,
-    /// Chunks handed to the sink.
-    sunk: usize,
+    packed: bool,
     nulls: bool,
-    threads: usize,
     header: Option<Header>,
     cols: Vec<Vec<CellValue>>,
+    /// The first blocks of a table kept whole, until it can be sized, and their text's bytes.
+    first: Vec<Part>,
+    first_bytes: usize,
     rows: usize,
     records: usize,
     text_bytes: usize,
+    /// Bytes held for the whole load: the table kept, a UTF-16 file's text.
+    held: usize,
     cell_errs: Vec<Option<(usize, String)>>,
     coerce_errs: Vec<Option<(usize, String)>>,
     budget: Budget,
@@ -515,11 +514,10 @@ struct Loader<'p, 's> {
 struct Header {
     names: Vec<Rc<str>>,
     specs: Vec<Spec>,
-    width: usize,
 }
 
-impl Loader<'_, '_> {
-    fn dialect(&self, max_cell: usize) -> Dialect<'_> {
+impl<'p> Loader<'p, '_> {
+    fn dialect(&self, max_cell: usize) -> Dialect<'p> {
         Dialect {
             quoting: self.plan.quoting,
             delim: self.plan.delim.as_bytes(),
@@ -533,10 +531,6 @@ impl Loader<'_, '_> {
             "a text value is longer than {} bytes",
             interp.limits.max_cell_bytes
         )))
-    }
-
-    fn check_records(&self, interp: &Interp, records: usize) -> Result<(), Outcome> {
-        interp.check_rows(records).map_err(Outcome::from)
     }
 
     /// Reads the first record (names and width); the offset where data starts, or `None` when
@@ -590,213 +584,131 @@ impl Loader<'_, '_> {
             }
         }
         self.cols = (0..width).map(|_| Vec::new()).collect();
-        self.errors = vec![0; width];
         self.cell_errs = vec![None; width];
         self.coerce_errs = vec![None; width];
-        self.header = Some(Header { names, specs, width });
+        self.header = Some(Header { names, specs });
         Ok(Some(if self.plan.promote { next } else { 0 }))
     }
 
-    /// Loads the records of `text` (a region); returns the bytes consumed and whether the
-    /// input is done.
-    fn region(
+    /// What the records are read into, once the header is known.
+    fn shape(&self, max_cell: usize) -> Result<Shape<'p>, Outcome> {
+        let h = self.header.as_ref().ok_or(Outcome::Fallback)?;
+        let culture = &self.plan.culture;
+        Ok(Shape {
+            dialect: self.dialect(max_cell),
+            specs: h.specs.clone(),
+            culture,
+            sep: u8::try_from(culture.decimal).ok().filter(u8::is_ascii),
+            nulls: self.nulls,
+            extra_error: self.plan.extra_error,
+            packed: self.packed && self.sink.is_some(),
+        })
+    }
+
+    /// Counts `bytes` beside what the whole load holds.
+    fn need(&mut self, bytes: usize) -> Result<(), Outcome> {
+        let bytes = self.held.saturating_add(bytes);
+        self.budget
+            .need(bytes, &format!("loading `{}`", self.plan.path))
+            .map_err(Outcome::Fail)
+    }
+
+    /// Takes the columns read from the next `bytes` bytes of the text (`last`: its end), with
+    /// `buffers` bytes held beside the table.
+    fn take(
         &mut self,
         interp: &mut Interp,
-        text: &str,
-        eof: bool,
-        buffers: usize,
-    ) -> Result<(usize, bool), Outcome> {
-        let start = match &self.header {
-            Some(_) => 0,
-            None => match self.header(interp, text, eof)? {
-                Some(s) => s,
-                None => return Ok((0, false)),
-            },
-        };
-        let Some(h) = &self.header else {
-            return Err(Outcome::Fallback);
-        };
-        let width = h.width;
-        let specs = &h.specs;
-        let d = self.dialect(interp.limits.max_cell_bytes);
-        let culture = &self.plan.culture;
-        let sep = u8::try_from(culture.decimal).ok().filter(u8::is_ascii);
-        let nulls = self.nulls;
-        let extra_error = self.plan.extra_error;
-        let work = |from: usize, nominal_end: usize| {
-            let mut buf = String::new();
-            csvscan::parse_chunk(
-                text,
-                from,
-                nominal_end,
-                eof,
-                &d,
-                width,
-                || Part {
-                    cols: (0..width).map(|_| Vec::new()).collect(),
-                    records: 0,
-                    errors: vec![0; width],
-                    cell_errs: vec![None; width],
-                    coerce_errs: vec![None; width],
-                    fallback: false,
-                    text_bytes: 0,
-                },
-                |p, rec| {
-                    let n = rec.count();
-                    if extra_error && n > width {
-                        p.fallback = true;
-                        return false;
-                    }
-                    p.records += 1;
-                    for (i, (col, spec)) in p.cols.iter_mut().zip(specs).enumerate() {
-                        let s = rec.field(text, i).map_or("", |f| f.0);
-                        let mut erred = false;
-                        let v = match convert_cell(s, spec, culture, (sep, nulls), &mut buf, &mut erred) {
-                            Ok(v) => {
-                                if erred && let Some(e) = p.errors.get_mut(i) {
-                                    *e += 1;
-                                }
-                                v
-                            }
-                            Err(CellErr::Fatal) => {
-                                p.fallback = true;
-                                return false;
-                            }
-                            Err(CellErr::Cell(m)) => {
-                                if let Some(e @ None) = p.cell_errs.get_mut(i) {
-                                    *e = Some((p.records, m));
-                                }
-                                CellValue::Null
-                            }
-                            Err(CellErr::Coerce(m)) => {
-                                if let Some(e @ None) = p.coerce_errs.get_mut(i) {
-                                    *e = Some((p.records, m));
-                                }
-                                CellValue::Null
-                            }
-                        };
-                        if let CellValue::Text(t) = &v {
-                            p.text_bytes += t.len() + csvscan::TEXT_OVERHEAD;
-                        }
-                        col.push(v);
-                    }
-                    true
-                },
-            )
-        };
-        let parts = csvscan::run_region(text, start, self.threads, &work);
-        let Some(last) = parts.last() else {
-            return Err(Outcome::Fallback);
-        };
-        let (end, stop) = (last.end, last.stop);
-        let region_records: usize = parts.iter().map(|p| p.out.records).sum();
-        if parts.iter().any(|p| p.out.fallback) {
+        mut part: Part,
+        stop: Stop,
+        (bytes, last, buffers): (usize, bool, usize),
+    ) -> Result<(), Outcome> {
+        if part.fallback {
             return Err(Outcome::Fallback);
         }
         // Limits in the evaluator's order: rows as records are read, then a long text.
-        self.check_records(interp, self.records.saturating_add(region_records))?;
+        self.records = self.records.saturating_add(part.records);
+        interp.check_rows(self.records).map_err(Outcome::from)?;
         if let Stop::Bad(_) = stop {
             return Err(Self::too_long(interp));
         }
         let ops = self.plan.ops.len() as u64;
         interp
-            .tick((region_records as u64).saturating_mul(2 + ops))
+            .tick((part.records as u64).saturating_mul(2 + ops))
             .map_err(Outcome::from)?;
+        for (errs, more) in [
+            (&mut self.cell_errs, &mut part.cell_errs),
+            (&mut self.coerce_errs, &mut part.coerce_errs),
+        ] {
+            for (e, pe) in errs.iter_mut().zip(more.iter_mut()) {
+                if e.is_none()
+                    && let Some((r, m)) = pe.take()
+                {
+                    *e = Some((self.rows + r, m));
+                }
+            }
+        }
+        self.rows += part.records;
+        let width = part.cols.len();
+        if self.sink.is_some() {
+            let cells = part
+                .records
+                .saturating_mul(width)
+                .saturating_mul(csvscan::CELL_BYTES);
+            self.need(cells.saturating_add(part.text_bytes).saturating_add(buffers))?;
+            if part.records > 0 && width > 0 {
+                let chunk = self.chunk(part.cols)?;
+                if let Some(sink) = self.sink.as_mut() {
+                    sink(chunk, &part.errors).map_err(Outcome::Fail)?;
+                }
+            }
+            return Ok(());
+        }
+        self.text_bytes = self.text_bytes.saturating_add(part.text_bytes);
+        if self.sized {
+            self.keep(part);
+        } else {
+            self.first_bytes = self.first_bytes.saturating_add(bytes);
+            self.first.push(part);
+            if last || self.first_bytes >= REGION {
+                self.size(interp, last, buffers)?;
+            }
+        }
+        self.held = self
+            .cols
+            .iter()
+            .map(|c| c.capacity().saturating_mul(csvscan::CELL_BYTES))
+            .fold(self.text_bytes, usize::saturating_add);
+        self.need(buffers)
+    }
 
-        let region_text: usize = parts.iter().map(|p| p.out.text_bytes).sum();
-        if !self.sized && region_records > 0 && self.sink.is_none() {
-            // The table's size, estimated from this region, before keeping anything.
-            self.sized = true;
-            let consumed = end.saturating_sub(start).max(1);
-            let est = if eof {
-                region_records
+    /// Adds a block's rows to the table kept whole.
+    fn keep(&mut self, part: Part) {
+        for (col, more) in self.cols.iter_mut().zip(part.cols) {
+            col.append(&mut more.into_cells());
+        }
+    }
+
+    /// The table's size, estimated from its first blocks, before keeping anything.
+    fn size(&mut self, interp: &Interp, all: bool, buffers: usize) -> Result<(), Outcome> {
+        self.sized = true;
+        let parts = std::mem::take(&mut self.first);
+        let records = self.rows;
+        if records > 0 {
+            let est = if all {
+                records
             } else {
-                (self.plan.size as f64 * region_records as f64 / consumed as f64) as usize + 1
+                (self.plan.size as f64 * records as f64 / self.first_bytes.max(1) as f64) as usize + 1
             };
-            let per_row = region_text as f64 / region_records.max(1) as f64;
-            self.budget.need(
-                csvscan::table_bytes(est, width, per_row).saturating_add(buffers),
-                &format!("loading `{}`", self.plan.path),
-            )?;
+            let per_row = self.text_bytes as f64 / records as f64;
+            self.need(csvscan::table_bytes(est, self.cols.len(), per_row).saturating_add(buffers))?;
             let cap = (est as f64 * 1.03) as usize + 1024;
             let cap = cap.min(interp.limits.max_rows.saturating_add(1));
             for c in &mut self.cols {
                 c.reserve_exact(cap);
             }
         }
-        for mut p in parts {
-            for (errs, perrs) in [
-                (&mut self.cell_errs, &mut p.out.cell_errs),
-                (&mut self.coerce_errs, &mut p.out.coerce_errs),
-            ] {
-                for (e, pe) in errs.iter_mut().zip(perrs.iter_mut()) {
-                    if e.is_none()
-                        && let Some((r, m)) = pe.take()
-                    {
-                        *e = Some((self.rows + r, m));
-                    }
-                }
-            }
-            for (col, mut pc) in self.cols.iter_mut().zip(p.out.cols.drain(..)) {
-                col.append(&mut pc);
-            }
-            for (e, pe) in self.errors.iter_mut().zip(&p.out.errors) {
-                *e = e.saturating_add(*pe);
-            }
-            self.rows += p.out.records;
-        }
-        self.records = self.records.saturating_add(region_records);
-        self.text_bytes = self.text_bytes.saturating_add(region_text);
-        if self.sink.is_some() && self.cols.iter().any(|c| !c.is_empty()) {
-            // The region's rows go to the sink; the loader keeps none of them.
-            self.budget.need(
-                self.held().saturating_add(buffers),
-                &format!("loading `{}`", self.plan.path),
-            )?;
-            let cols: Vec<Vec<CellValue>> = self.cols.iter_mut().map(std::mem::take).collect();
-            let chunk = self.table(cols)?;
-            self.text_bytes = 0;
-            self.sunk = self.sunk.saturating_add(1);
-            let errors = std::mem::replace(&mut self.errors, vec![0; width]);
-            if let Some(sink) = self.sink.as_mut() {
-                sink(chunk.into(), &errors).map_err(Outcome::Fail)?;
-            }
-        }
-        let held: usize = self
-            .cols
-            .iter()
-            .map(|c| c.capacity().saturating_mul(csvscan::CELL_BYTES))
-            .fold(self.text_bytes, usize::saturating_add);
-        self.budget.need(
-            held.saturating_add(buffers),
-            &format!("loading `{}`", self.plan.path),
-        )?;
-        Ok(match stop {
-            Stop::End => (text.len(), true),
-            _ => (end, false),
-        })
-    }
-
-    /// Forgets what was loaded, to load the input again from its start.
-    fn restart(&mut self, limits: &crate::Limits) {
-        self.header = None;
-        self.cols = Vec::new();
-        self.rows = 0;
-        self.records = 0;
-        self.text_bytes = 0;
-        self.errors = Vec::new();
-        self.cell_errs = Vec::new();
-        self.coerce_errs = Vec::new();
-        self.budget = Budget::new(limits);
-        self.sized = false;
-    }
-
-    /// Bytes of the rows held.
-    fn held(&self) -> usize {
-        self.cols
-            .iter()
-            .map(|c| c.capacity().saturating_mul(csvscan::CELL_BYTES))
-            .fold(self.text_bytes, usize::saturating_add)
+        parts.into_iter().for_each(|p| self.keep(p));
+        Ok(())
     }
 
     /// The table and its row count (with a sink, the columns without rows).
@@ -826,30 +738,43 @@ impl Loader<'_, '_> {
         Ok((table, rows))
     }
 
-    /// The columns `cols` (one per header column) as a table.
-    fn table(&self, cols: Vec<Vec<CellValue>>) -> Result<TableData, Outcome> {
-        let Some(h) = &self.header else {
-            return Err(Outcome::Fallback);
-        };
-        let mut types: Vec<MType> = vec![MType::any(); h.width];
-        for (name, ty) in &self.plan.ops {
-            if let Some(i) = h.names.iter().position(|n| **n == **name)
-                && let Some(t) = types.get_mut(i)
-            {
-                *t = ty.clone();
-            }
-        }
-        let kinds = types
+    /// The M date type each column is declared with.
+    fn date_kinds(&self, h: &Header) -> Vec<Option<DateKind>> {
+        h.names
             .iter()
-            .map(|t| match t.kind {
-                Kind::Date => Some(DateKind::Date),
-                Kind::Time => Some(DateKind::Time),
-                Kind::DateTime => Some(DateKind::DateTime),
-                Kind::DateTimeZone => Some(DateKind::DateTimeZone),
-                Kind::Duration => Some(DateKind::Duration),
-                _ => None,
+            .map(|n| {
+                let (_, ty) = self.plan.ops.iter().find(|(name, _)| **name == **n)?;
+                match ty.kind {
+                    Kind::Date => Some(DateKind::Date),
+                    Kind::Time => Some(DateKind::Time),
+                    Kind::DateTime => Some(DateKind::DateTime),
+                    Kind::DateTimeZone => Some(DateKind::DateTimeZone),
+                    Kind::Duration => Some(DateKind::Duration),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// A block's columns `cols` (one per header column) as a chunk.
+    fn chunk(&self, cols: Vec<Values>) -> Result<Chunk, Outcome> {
+        let h = self.header.as_ref().ok_or(Outcome::Fallback)?;
+        let columns = h.names.iter().zip(&h.specs).zip(cols);
+        let columns = columns
+            .map(|((name, spec), values)| ChunkColumn {
+                name: name.to_string(),
+                data_type: spec.declared,
+                values,
             })
             .collect();
+        let mut data = Chunk::new(columns).map_err(Outcome::Fail)?;
+        data.set_date_kinds(self.date_kinds(h));
+        Ok(data)
+    }
+
+    /// The columns `cols` (one per header column) as a table.
+    fn table(&self, cols: Vec<Vec<CellValue>>) -> Result<TableData, Outcome> {
+        let h = self.header.as_ref().ok_or(Outcome::Fallback)?;
         let columns = h
             .names
             .iter()
@@ -867,119 +792,367 @@ impl Loader<'_, '_> {
             })
             .collect();
         let mut data = TableData::new(columns).map_err(Outcome::Fail)?;
-        data.set_date_kinds(kinds);
+        data.set_date_kinds(self.date_kinds(h));
         Ok(data)
     }
 }
 
-/// How the file's bytes become text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    /// UTF-8, streamed (invalid bytes switch to [`Mode::Whole`]).
-    Utf8,
-    /// A single-byte code page whose ASCII bytes are ASCII, streamed while the text is ASCII.
-    Ascii,
-    /// Decoded whole by the evaluator's `decode` (UTF-16, other bytes of a code page, invalid
-    /// UTF-8).
-    Whole,
+/// The file's bytes in blocks that end at a line break.
+struct Blocks<'p> {
+    from: Box<dyn Read>,
+    /// The code page of the bytes (`None`: UTF-8).
+    page: Option<i64>,
+    /// Bytes per block.
+    size: usize,
+    /// `QuoteStyle.Csv`: a line break may sit inside a quoted field.
+    quoted: bool,
+    /// Bytes read after the last block's end.
+    rest: Vec<u8>,
+    /// Buffers given back, used again.
+    spare: Vec<Vec<u8>>,
+    done: bool,
+    plan: &'p Plan,
+}
+
+impl Blocks<'_> {
+    /// The next block, or `None` after the last. `loader`'s budget covers a line longer than a
+    /// block, for which more is read.
+    fn next(&mut self, loader: &mut Loader<'_, '_>) -> Result<Option<Vec<u8>>, Outcome> {
+        if self.done {
+            return Ok(None);
+        }
+        let mut buf = self.spare.pop().unwrap_or_default();
+        buf.clear();
+        buf.append(&mut self.rest);
+        loop {
+            let more = self.size.max(buf.len());
+            buf.try_reserve(more).map_err(|_| Outcome::Fallback)?;
+            let got = self
+                .from
+                .by_ref()
+                .take(more as u64)
+                .read_to_end(&mut buf)
+                .map_err(|_| Outcome::Fallback)?;
+            if got < more {
+                self.done = true;
+                return Ok(Some(buf));
+            }
+            if let Some(end) = block_end(&buf, self.quoted) {
+                self.rest.extend_from_slice(buf.get(end..).unwrap_or_default());
+                buf.truncate(end);
+                return Ok(Some(buf));
+            }
+            loader.need(buf.capacity().saturating_mul(2))?;
+        }
+    }
+
+    /// The text of a block.
+    fn text(bytes: Vec<u8>, page: Option<i64>) -> Option<String> {
+        if page.is_none() || bytes.is_ascii() {
+            match String::from_utf8(bytes) {
+                Ok(s) => Some(s),
+                Err(e) => lib::misc::decode_part(e.as_bytes(), None),
+            }
+        } else {
+            lib::misc::decode_part(&bytes, page)
+        }
+    }
+}
+
+/// Where a block of `b` ends: after its last line break, the last one with an even number of
+/// quotes before it when a line break may be quoted (after a stray quote none may be: the last one
+/// then). Only a guess there, checked when the blocks are put together.
+fn block_end(b: &[u8], quoted: bool) -> Option<usize> {
+    let mut inside = quoted && b.iter().filter(|c| **c == b'"').count() % 2 == 1;
+    let mut last = None;
+    for (i, c) in b.iter().enumerate().rev() {
+        match c {
+            b'\n' if !inside => return Some(i + 1),
+            b'\n' if last.is_none() => last = Some(i + 1),
+            b'"' if quoted => inside = !inside,
+            _ => {}
+        }
+    }
+    // a file whose lines end with a CR alone: after one that no LF follows
+    last.or_else(|| {
+        let before = b.split_last().map_or(b, |(_, before)| before);
+        before.iter().rposition(|c| *c == b'\r').map(|i| i + 1)
+    })
+}
+
+/// A block a worker reads.
+struct Job {
+    index: usize,
+    bytes: Vec<u8>,
+    page: Option<i64>,
+    last: bool,
+}
+
+/// A block read: its text, the columns of its whole records, where the first record not read
+/// starts and why the reading stopped.
+struct Block {
+    index: usize,
+    text: String,
+    part: Part,
+    end: usize,
+    stop: Stop,
+    last: bool,
+}
+
+/// Reads `text`, which starts at a record. With `QuoteStyle.None` a line break always ends a
+/// record, so a block is read as a text of its own; else a record may go on in the next one.
+fn read_block(index: usize, text: String, last: bool, shape: &Shape<'_>) -> Block {
+    let whole = last || shape.dialect.quoting == Quoting::MNone;
+    let (part, end, stop) = shape.read(&text, whole);
+    Block {
+        index,
+        text,
+        part,
+        end,
+        stop,
+        last,
+    }
+}
+
+impl Job {
+    /// `None`: the evaluator runs the query.
+    fn read(self, shape: &Shape<'_>) -> Option<Block> {
+        let (index, last) = (self.index, self.last);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let text = Blocks::text(self.bytes, self.page)?;
+            Some(read_block(index, text, last, shape))
+        }))
+        .ok()
+        .flatten()
+    }
+}
+
+/// A record that goes on after its block: its text so far, read again once `goal` bytes are
+/// there (twice what was read in vain, so a long record costs time in proportion to its length).
+#[derive(Default)]
+struct Tail {
+    text: String,
+    goal: usize,
+}
+
+/// Hands the next block, in the file's order, to `loader`; returns its buffer.
+fn put(
+    loader: &mut Loader<'_, '_>,
+    interp: &mut Interp,
+    shape: &Shape<'_>,
+    tail: &mut Tail,
+    mut block: Block,
+    buffers: usize,
+) -> Result<Vec<u8>, Outcome> {
+    if !tail.text.is_empty() {
+        tail.text.push_str(&block.text);
+        if !block.last && tail.text.len() < tail.goal {
+            loader.need(tail.text.capacity().saturating_add(buffers))?;
+            return Ok(block.text.into_bytes());
+        }
+        block = read_block(block.index, std::mem::take(&mut tail.text), block.last, shape);
+    }
+    let Block {
+        text,
+        part,
+        end,
+        stop,
+        last,
+        ..
+    } = block;
+    loader.take(interp, part, stop, (end, last, buffers))?;
+    if let Some(rest) = text.get(end..)
+        && !last
+        && !rest.is_empty()
+    {
+        tail.text.push_str(rest);
+        tail.goal = rest.len().saturating_mul(2);
+    }
+    Ok(text.into_bytes())
+}
+
+/// Reads the header, then every record, the blocks parsed on `threads` workers.
+fn stream(
+    loader: &mut Loader<'_, '_>,
+    interp: &mut Interp,
+    mut blocks: Blocks<'_>,
+    threads: usize,
+) -> Result<(), Outcome> {
+    let mut text = String::new();
+    let start = loop {
+        let Some(bytes) = blocks.next(loader)? else {
+            return Err(Outcome::Fallback);
+        };
+        text.push_str(&Blocks::text(bytes, blocks.page).ok_or(Outcome::Fallback)?);
+        if let Some(start) = loader.header(interp, &text, blocks.done)? {
+            break start;
+        }
+    };
+    let shape = loader.shape(interp.limits.max_cell_bytes)?;
+    let shape = &shape;
+    let mut tail = Tail::default();
+    // the header's block, without it: UTF-8 whatever the file's code page
+    text.drain(..start);
+    let first = Job {
+        index: 0,
+        bytes: text.into_bytes(),
+        page: None,
+        last: blocks.done,
+    };
+    let left = blocks.plan.size as usize / blocks.size;
+    let workers = threads.min(left);
+    if first.last || workers <= 1 {
+        let mut job = Some(first);
+        while let Some(j) = job {
+            let (index, held) = (j.index, j.bytes.capacity().saturating_mul(2));
+            let block = j.read(shape).ok_or(Outcome::Fallback)?;
+            let spare = put(loader, interp, shape, &mut tail, block, held)?;
+            blocks.spare.push(spare);
+            job = blocks.next(loader)?.map(|bytes| Job {
+                index: index + 1,
+                bytes,
+                page: blocks.page,
+                last: blocks.done,
+            });
+        }
+        return Ok(());
+    }
+    // declared before the scope, so that the workers can borrow it
+    let (jobs, queue) = mpsc::channel::<Job>();
+    let queue = Mutex::new(queue);
+    std::thread::scope(|scope| {
+        // dropped when this returns, which ends the workers
+        let jobs = jobs;
+        let (done, results) = mpsc::channel::<Option<Block>>();
+        for _ in 0..workers {
+            let (done, queue) = (done.clone(), &queue);
+            let work = move || {
+                loop {
+                    let job = match queue.lock() {
+                        Ok(queue) => queue.recv(),
+                        Err(_) => return,
+                    };
+                    let Ok(job) = job else { return };
+                    if done.send(job.read(shape)).is_err() {
+                        return;
+                    }
+                }
+            };
+            std::thread::Builder::new()
+                .name("bicraft-csv".into())
+                .spawn_scoped(scope, work)
+                .map_err(|_| Outcome::Fallback)?;
+        }
+        drop(done);
+        // blocks given to the workers and not taken back yet: one each, and a few ahead of them
+        let window = workers.saturating_add(3);
+        let held = window.saturating_mul(blocks.size).saturating_mul(2);
+        let mut waiting: BTreeMap<usize, Block> = BTreeMap::new();
+        let (mut sent, mut taken) = (0usize, 0usize);
+        let mut job = Some(first);
+        loop {
+            while let Some(j) = job.take() {
+                jobs.send(j).map_err(|_| Outcome::Fallback)?;
+                sent += 1;
+                if sent - taken >= window {
+                    break;
+                }
+                job = blocks.next(loader)?.map(|bytes| Job {
+                    index: sent,
+                    bytes,
+                    page: blocks.page,
+                    last: blocks.done,
+                });
+            }
+            if taken == sent {
+                return Ok(());
+            }
+            let block = loop {
+                if let Some(b) = waiting.remove(&taken) {
+                    break b;
+                }
+                // a worker that stopped leaves the query to the evaluator
+                let b = results.recv().ok().flatten().ok_or(Outcome::Fallback)?;
+                waiting.insert(b.index, b);
+            };
+            taken += 1;
+            let spare = put(loader, interp, shape, &mut tail, block, held)?;
+            blocks.spare.push(spare);
+            job = blocks.next(loader)?.map(|bytes| Job {
+                index: sent,
+                bytes,
+                page: blocks.page,
+                last: blocks.done,
+            });
+        }
+    })
 }
 
 fn load(
     plan: &Plan,
     interp: &mut Interp,
     opts: &SourceOptions,
-    mut sink: Option<CountSink<'_>>,
+    sink: Option<CountSink<'_>>,
+    packed: bool,
 ) -> Result<(TableData, usize), Outcome> {
     interp.tick(plan.size / 64).map_err(Outcome::from)?;
-    let mut file = std::fs::File::open(&plan.full).map_err(|_| Outcome::Fallback)?;
-    let mut buf: Vec<u8> = Vec::new();
-    let read = |file: &mut std::fs::File, buf: &mut Vec<u8>, n: usize| -> Result<bool, Outcome> {
-        buf.try_reserve(n).map_err(|_| Outcome::Fallback)?;
-        let got = file
-            .by_ref()
-            .take(n as u64)
-            .read_to_end(buf)
-            .map_err(|_| Outcome::Fallback)?;
-        Ok(got < n)
-    };
-    let mut eof = read(&mut file, &mut buf, REGION)?;
-    let mode = if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        buf.drain(..3);
-        Mode::Utf8
-    } else if buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]) {
-        Mode::Whole
-    } else {
-        match plan.encoding.map(|c| c as i64) {
-            None | Some(65001) => Mode::Utf8,
-            Some(1252 | 28591 | 20127) => Mode::Ascii,
-            _ => Mode::Whole,
-        }
-    };
     let limits = interp.limits;
     let mut loader = Loader {
         plan,
-        sink: sink.take(),
-        errors: Vec::new(),
-        sunk: 0,
+        sink,
+        packed,
         nulls: !opts.strict_errors,
-        threads: csvscan::threads(),
         header: None,
         cols: Vec::new(),
+        first: Vec::new(),
+        first_bytes: 0,
         rows: 0,
         records: 0,
         text_bytes: 0,
+        held: 0,
         cell_errs: Vec::new(),
         coerce_errs: Vec::new(),
         budget: Budget::new(&limits),
         sized: false,
     };
-    if mode != Mode::Whole {
-        loop {
-            let (valid, region_eof) = match mode {
-                Mode::Ascii if !buf.is_ascii() => break,
-                Mode::Ascii => (buf.len(), eof),
-                _ => match std::str::from_utf8(&buf) {
-                    Ok(_) => (buf.len(), eof),
-                    Err(e) if e.error_len().is_none() && !eof => (e.valid_up_to(), false),
-                    Err(_) => break,
-                },
-            };
-            let text =
-                std::str::from_utf8(buf.get(..valid).unwrap_or_default()).map_err(|_| Outcome::Fallback)?;
-            let buffers = buf.capacity();
-            let (consumed, done) = loader.region(interp, text, region_eof, buffers)?;
-            if done {
-                return loader.finish();
-            }
-            buf.drain(..consumed.min(buf.len()));
-            if eof {
-                // Only an incomplete character can be left at the end: invalid UTF-8.
-                break;
-            }
-            eof = read(&mut file, &mut buf, REGION)?;
-        }
-        // Not text the stream can take: decode the whole file as the evaluator does. Rows a
-        // sink already took would come twice: the evaluator runs the query instead.
-        if loader.sunk > 0 {
-            return Err(Outcome::Fallback);
-        }
-        loader.restart(&limits);
+    let mut file = std::fs::File::open(&plan.full).map_err(|_| Outcome::Fallback)?;
+    let mut rest = Vec::new();
+    file.by_ref()
+        .take(3)
+        .read_to_end(&mut rest)
+        .map_err(|_| Outcome::Fallback)?;
+    let utf16 = rest.starts_with(&[0xFF, 0xFE]) || rest.starts_with(&[0xFE, 0xFF]);
+    let mut page = plan.encoding.map(|c| c as i64).filter(|c| *c != 65001);
+    if rest == [0xEF, 0xBB, 0xBF] {
+        // a byte order mark wins over the code page
+        rest.clear();
+        page = None;
     }
-    drop(buf);
-    file = std::fs::File::open(&plan.full).map_err(|_| Outcome::Fallback)?;
-    let size = usize::try_from(plan.size).unwrap_or(usize::MAX);
-    loader
-        .budget
-        .need(size.saturating_mul(4), &format!("loading `{}`", plan.path))?;
-    let mut bytes = Vec::new();
-    read(&mut file, &mut bytes, size.saturating_add(1))?;
-    let text = lib::misc::decode(&bytes, plan.encoding).map_err(Outcome::from)?;
-    drop(bytes);
-    let buffers = text.len();
-    let (_, done) = loader.region(interp, &text, true, buffers)?;
-    if !done {
-        return Err(Outcome::Fallback);
+    let threads = csvscan::threads();
+    let mut blocks = Blocks {
+        from: Box::new(file),
+        page,
+        size: (plan.size as usize / threads.saturating_mul(2)).clamp(MIN_BLOCK, BLOCK),
+        quoted: plan.quoting == Quoting::MCsv,
+        rest,
+        spare: Vec::new(),
+        done: false,
+        plan,
+    };
+    if utf16 || matches!(page, Some(1200 | 1201)) {
+        // two bytes a unit: decoded whole, as the evaluator does
+        let size = usize::try_from(plan.size).unwrap_or(usize::MAX);
+        loader.need(size.saturating_mul(4))?;
+        let mut bytes = std::mem::take(&mut blocks.rest);
+        blocks
+            .from
+            .read_to_end(&mut bytes)
+            .map_err(|_| Outcome::Fallback)?;
+        let text = lib::misc::decode(&bytes, plan.encoding).map_err(Outcome::from)?;
+        loader.held = text.capacity();
+        blocks.from = Box::new(std::io::Cursor::new(text.into_bytes()));
+        blocks.page = None;
     }
-    drop(text);
+    stream(&mut loader, interp, blocks, threads)?;
     loader.finish()
 }

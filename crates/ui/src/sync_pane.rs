@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::icons::Icon;
-use crate::panes::exec;
+use crate::panes::{exec, need, reason};
 use crate::ribbon;
 use crate::theme::Tokens;
 use crate::widgets;
@@ -93,23 +93,11 @@ fn rows(app: &App) -> Option<Vec<Seg>> {
                     .and_then(Value::as_bool)
                     .unwrap_or(true)
             };
-            let label = v
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|t| !t.trim().is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    v.get("type")
-                        .and_then(Value::as_str)
-                        .and_then(|t| crate::panes::type_label(t, app.lang))
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| "Slicer".to_string());
             out.push(Seg {
                 page: page_name.to_string(),
                 page_display: page_display.to_string(),
                 visual: visual.to_string(),
-                label,
+                label: crate::panes::visual_label(app, v),
                 group,
                 field_changes: flag("field_changes"),
                 filter_changes: flag("filter_changes"),
@@ -151,8 +139,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .color(t.text_dim),
         );
     }
-    let can_edit = ribbon::state(app, "slicer.set_sync").is_ok();
     let selected = app.sync.selected.clone();
+    // why Synchronize and Unsync are greyed
+    let picked = need(
+        ribbon::state(app, "slicer.set_sync"),
+        !selected.is_empty(),
+        l.t(
+            "select a slicer in the list",
+            "sélectionnez un segment dans la liste",
+        ),
+    );
     let mut act: Option<(&'static str, Value)> = None;
     let mut select: Option<((String, String), bool)> = None;
 
@@ -194,15 +190,19 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     .iter()
                     .map(|(page, visual)| json!({"page": page, "visual": visual}))
                     .collect();
-                if widgets::small_button(
+                let named = need(
+                    picked.clone(),
+                    !group.is_empty(),
+                    l.t("type a group name", "saisissez un nom de groupe"),
+                );
+                let r = widgets::small_button(
                     ui,
                     Icon::Link,
                     l.t("Synchronize", "Synchroniser"),
-                    !segments.is_empty() && !group.is_empty() && can_edit,
+                    named.is_ok(),
                     false,
-                )
-                .clicked()
-                {
+                );
+                if reason(r, l, &named).clicked() {
                     act = Some((
                         "slicer.set_sync",
                         json!({"segments": segments, "group": group,
@@ -210,15 +210,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                "filter_changes": app.sync.filter_changes}),
                     ));
                 }
-                if widgets::small_button(
+                let r = widgets::small_button(
                     ui,
                     Icon::Ungroup,
                     l.t("Unsync", "Dissocier"),
-                    !selected.is_empty() && can_edit,
+                    picked.is_ok(),
                     false,
-                )
-                .clicked()
-                {
+                );
+                if reason(r, l, &picked).clicked() {
                     act = Some(("slicer.set_sync", json!({"segments": segments, "group": null})));
                 }
             });

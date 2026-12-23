@@ -13,6 +13,7 @@ use crate::app::clip;
 use crate::data_view::{self, Col};
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
+use crate::widgets;
 
 /// A column's filter in the Data view.
 #[derive(Debug, Clone, PartialEq)]
@@ -306,19 +307,21 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 ui.radio_value(&mut d.or, true, l.t("Or", "Ou"));
             });
             test_row(ui, "second", d.kind, &mut d.second, true, l);
-            ui.horizontal(|ui| {
-                if ui.button(l.t("OK", "OK")).clicked() {
-                    let tests: Vec<(String, Value)> = [&d.first, &d.second]
-                        .into_iter()
-                        .filter(|(op, _)| !op.is_empty())
-                        .map(|(op, text)| (op.clone(), value_of(d.kind, text)))
-                        .collect();
-                    apply = Some(ColFilter::Custom { tests, or: d.or });
-                }
-                if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                    close = true;
-                }
-            });
+            let ok = widgets::Primary {
+                label: l.t("OK", "OK"),
+                enabled: true,
+                why: "",
+            };
+            let footer = widgets::dialog_footer(ui, Some(ok), l.t("Cancel", "Annuler"), |_| {});
+            if footer.ok() {
+                let tests: Vec<(String, Value)> = [&d.first, &d.second]
+                    .into_iter()
+                    .filter(|(op, _)| !op.is_empty())
+                    .map(|(op, text)| (op.clone(), value_of(d.kind, text)))
+                    .collect();
+                apply = Some(ColFilter::Custom { tests, or: d.or });
+            }
+            close |= footer.cancel.clicked();
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;

@@ -24,6 +24,7 @@ use serde_json::Value;
 use crate::app::{clip, issue_text};
 use crate::diagram::{self, Diagram, Hit, Order};
 use crate::i18n::Lang;
+use crate::icons::Icon;
 use crate::source::Loaded;
 use crate::widgets;
 
@@ -217,6 +218,13 @@ pub struct ModelView {
     /// Whether the session can edit the model (the app sets it each frame): drags and the
     /// Properties pane's fields are off otherwise.
     pub editable: bool,
+    /// Whether Get data and Enter data can run (the app sets it each frame), for a model with no
+    /// tables, and the one clicked (the app runs it).
+    pub ways: Option<crate::empty_state::Ways>,
+    pub start: Option<&'static str>,
+    /// The tables another caller just changed and how strongly each is lit (the app sets them
+    /// each frame, `crate::flash`).
+    pub changed: HashMap<String, f32>,
     /// The gesture in progress.
     drag: Option<Drag>,
     /// Cards dropped, shown at their new places until the next snapshot: (snapshot, [(table,
@@ -364,6 +372,9 @@ impl Default for ModelView {
             run: None,
             form: None,
             editable: false,
+            ways: None,
+            start: None,
+            changed: HashMap::new(),
             drag: None,
             moved: None,
             edit: None,
@@ -772,6 +783,14 @@ impl ModelView {
             .show(ui, |ui| self.layout_tabs_ui(ui, &tabs, shown.as_deref(), l));
         self.shown_layout = shown.clone();
         if d.cards.is_empty() {
+            if all_shown
+                && crate::empty_state::no_tables(full)
+                && let Some(ways) = &self.ways
+            {
+                ui.add_space((ui.available_height() / 3.0).clamp(0.0, 240.0));
+                self.start = crate::empty_state::model(ui, l, ways);
+                return;
+            }
             let text = if all_shown {
                 l.t("The model has no tables yet", "Le modèle n'a pas encore de table")
             } else {
@@ -979,44 +998,34 @@ impl ModelView {
             ui.label(small(l.t("- - - inactive", "- - - inactive")));
             ui.label(RichText::new("ƒx").italics().small().color(pal.accent_ink));
             ui.label(small(l.t("calculated", "calculé")));
-            ui.separator();
-            let center = self.canvas.center();
-            if ui
-                .small_button("−")
-                .on_hover_text(crate::chord_label::label(
-                    l.t("Zoom out (Ctrl+wheel)", "Zoom arrière (Ctrl+molette)"),
-                    ui.ctx().os(),
-                ))
-                .clicked()
-            {
-                self.zoom_about(center, 1.0 / 1.25);
-            }
-            ui.label(RichText::new(format!("{:.0} %", self.zoom * 100.0)).small());
-            if ui
-                .small_button("+")
-                .on_hover_text(crate::chord_label::label(
-                    l.t("Zoom in (Ctrl+wheel)", "Zoom avant (Ctrl+molette)"),
-                    ui.ctx().os(),
-                ))
-                .clicked()
-            {
-                self.zoom_about(center, 1.25);
-            }
-            if ui.small_button("100 %").clicked() {
-                self.zoom = 1.0;
-                self.pan = Vec2::ZERO;
-            }
-            if ui
-                .small_button(l.t("Fit", "Ajuster##zoom to fit"))
-                .on_hover_text(l.t(
-                    "The whole diagram in the window",
-                    "Tout le diagramme dans la fenêtre",
-                ))
-                .clicked()
-            {
-                self.fit();
-            }
         });
+    }
+
+    /// The status bar's zoom of the diagram, right to left: the percentage, then Zoom in, Zoom
+    /// out, Actual size and Fit to window.
+    pub fn zoom_controls(&mut self, ui: &mut egui::Ui, l: Lang) {
+        let t = crate::theme::Tokens::get(ui.ctx());
+        let pct = format!("{:.0} %", self.zoom * 100.0);
+        ui.label(
+            RichText::new(pct)
+                .font(crate::theme::font(12.0))
+                .color(t.text_dim),
+        );
+        let center = self.canvas.center();
+        if widgets::status_icon(ui, Icon::ZoomIn, l.t("Zoom in", "Zoom avant"), false).clicked() {
+            self.zoom_about(center, 1.25);
+        }
+        if widgets::status_icon(ui, Icon::ZoomOut, l.t("Zoom out", "Zoom arrière"), false).clicked() {
+            self.zoom_about(center, 1.0 / 1.25);
+        }
+        if widgets::status_icon(ui, Icon::Search, l.t("Actual size", "Taille réelle"), false).clicked() {
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+        }
+        let fit = l.t("Fit to window", "Ajuster à la fenêtre");
+        if widgets::status_icon(ui, Icon::FitSmall, fit, false).clicked() {
+            self.fit();
+        }
     }
 
     // --- the diagram ------------------------------------------------------------------------
@@ -1134,8 +1143,9 @@ impl ModelView {
                 _ => {}
             }
         }
-        // Delete removes the selected relationship
+        // Delete removes the selected relationship (not from behind a dialog)
         if self.editable
+            && ui.memory(|m| m.top_modal_layer().is_none())
             && !ui.ctx().egui_wants_keyboard_input()
             && let Some(Sel::Rel(i)) = self.sel
             && let Some(r) = rel_at(model, i)
@@ -1281,6 +1291,9 @@ impl ModelView {
                 continue;
             };
             self.draw_card(&painter, xf, k, card, t, visible, composite, l, pal);
+            if let Some(strength) = self.changed.get(&card.name) {
+                crate::flash::outline(&painter, xf.r(card.rect), pal.accent, *strength);
+            }
         }
         // a column dragged towards another: a line to the pointer, the row under it lit
         if let Some(Drag::Column { from, at, .. }) = &self.drag {
@@ -1797,6 +1810,11 @@ impl ModelView {
             let mut props = crate::props_pane::Props {
                 l,
                 editable: self.editable,
+                why: self
+                    .menu_states
+                    .get("diagram.rename")
+                    .and_then(|s| s.as_ref().err())
+                    .map(String::as_str),
                 edit: &mut self.edit,
                 run: &mut self.run,
                 muted: pal.muted,
@@ -1811,6 +1829,11 @@ impl ModelView {
         let mut props = crate::props_pane::Props {
             l,
             editable: self.editable,
+            why: self
+                .menu_states
+                .get("diagram.rename")
+                .and_then(|s| s.as_ref().err())
+                .map(String::as_str),
             edit: &mut self.edit,
             run: &mut self.run,
             muted: pal.muted,

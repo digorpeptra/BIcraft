@@ -104,6 +104,9 @@ pub fn action(d: &Dialog) -> Value {
 /// slicer click (the server runs it on the reader's own view): the command's needs apply, not
 /// the reader's refusal of edits.
 pub fn state(app: &App) -> Result<(), String> {
+    if app.shell.view_only {
+        return Err(crate::follow::reason(app.lang).to_string());
+    }
     crate::registry::enabled(
         COMMAND,
         crate::registry::Context {
@@ -115,33 +118,31 @@ pub fn state(app: &App) -> Result<(), String> {
     .map_err(|why| crate::registry::reason_text(&why, app.lang))
 }
 
-/// The Modeling tab's Security group button (after the registry's role buttons).
+/// The Modeling tab's View as button (Security, beside Manage roles).
 pub fn ribbon(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     let st = state(app);
-    widgets::group(ui, |ui| {
-        let on = current(app).is_some();
-        let r = widgets::toggle_button(
-            ui,
-            Icon::Lock,
-            l.t("View as", "Afficher en tant que"),
-            st.is_ok(),
-            on,
-            true,
-        );
-        let tip = match &st {
-            Ok(()) => l
-                .t(
-                    "See the report as the members of roles see it (row-level security)",
-                    "Voir le rapport comme le voient les membres de rôles (sécurité au niveau des lignes)",
-                )
-                .to_string(),
-            Err(why) => why.clone(),
-        };
-        if r.on_hover_text(tip).clicked() && st.is_ok() {
-            open(app);
-        }
-    });
+    let on = current(app).is_some();
+    let r = widgets::toggle_button(
+        ui,
+        Icon::Lock,
+        l.t("View as", "Afficher en tant que"),
+        st.is_ok(),
+        on,
+        true,
+    );
+    let tip = match &st {
+        Ok(()) => l
+            .t(
+                "See the report as the members of roles see it (row-level security)",
+                "Voir le rapport comme le voient les membres de rôles (sécurité au niveau des lignes)",
+            )
+            .to_string(),
+        Err(why) => why.clone(),
+    };
+    if r.on_hover_text(tip).clicked() && st.is_ok() {
+        open(app);
+    }
 }
 
 /// Draws the dialog when it is open.
@@ -160,10 +161,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(360.0);
-            if let Some(a) = body(ui, &mut d, l, &mut close) {
-                app.interact(a);
+            widgets::dialog_body(ui, "bicraft-view-as-body", |ui| body(ui, &mut d, l));
+            let primary = widgets::Primary {
+                label: l.t("OK", "OK"),
+                enabled: true,
+                why: "",
+            };
+            let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+            if footer.ok() {
+                app.interact(action(&d));
                 close = true;
             }
+            close |= footer.cancel.clicked();
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 close = true;
             }
@@ -171,8 +180,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     app.cmd.view_as = (open && !close).then_some(d);
 }
 
-/// The dialog's controls; the action to send when OK is clicked (`close` on Cancel).
-fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) -> Option<Value> {
+/// The dialog's controls.
+fn body(ui: &mut Ui, d: &mut Dialog, l: Lang) {
     let t = Tokens::get(ui.ctx());
     ui.label(l.t(
         "See the report as the members of these roles see it:",
@@ -225,17 +234,6 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) -> Option<Value>
                 }
             }
         });
-    ui.add_space(10.0);
-    let mut go = None;
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, l.t("OK", "OK"), true, "").clicked() {
-            go = Some(action(d));
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
-    });
-    go
 }
 
 /// The banner over the views while View as is on: who the report is seen as, and Stop viewing.

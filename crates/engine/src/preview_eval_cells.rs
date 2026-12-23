@@ -18,6 +18,11 @@
 //!   *touched* columns) get the same filters. So the real [`Engine::calc_ctx`] runs on one cell
 //!   of each, and the filters it leaves of the other grouping columns (found by address) are
 //!   the columns the inner expression still varies by.
+//! - **`RANKX`** among `ALL` of a table's columns finds what it ranks among
+//!   ([`Engine::rank_values`]) once per different context: the filters on the ranked columns do
+//!   not change it, so the rows of a ranking by product share one. The value ranked is a tree.
+//! - **`HASONEVALUE`** and **`SELECTEDVALUE`** of a grouping column: its value in the cell, where
+//!   the count of its table's rows says that one is visible.
 //! - **Anything else** is evaluated by the evaluator itself, once per different context it can
 //!   see, by the same argument.
 //!
@@ -34,12 +39,12 @@ use std::time::Instant;
 use bicraft_dax::ast::Expr;
 
 use super::super::{
-    Bind, MAX_EXPR_DEPTH, MAX_MEASURE_DEPTH, arg, arith, compares, divide, mem, need, negate, reads_data,
-    strictly_equal, timed_out, to_date_args, truth, window,
+    Bind, MAX_EXPR_DEPTH, MAX_MEASURE_DEPTH, arg, arith, compares, divide, keyword, mem, need, negate, num,
+    rank_among, reads_data, strictly_equal, timed_out, to_date_args, truth, window,
 };
 use super::{
     Agg, ColData, ColId, Combos, Engine, Entry, Env, FCtx, Fail, Lut, MAX_CACHE_BYTES, MAX_ENTRY_BYTES,
-    MeasureDef, Scope, TabId, V, VecPlan, entry_bytes, folds, pure_function, scan,
+    MeasureDef, Ranked, Scope, TabId, V, VecPlan, entry_bytes, folds, pure_function, scan,
 };
 
 /// Fewest cells computed this way: below, the cells one by one read the same scans, and only
@@ -228,6 +233,29 @@ struct Calc {
     parts: Vec<Option<Node>>,
 }
 
+/// `RANKX(ALL(…), measure, …)`: what it ranks among in each context it can see, and the value
+/// ranked.
+struct Rank {
+    args: Vec<Option<Expr>>,
+    at: At,
+    keys: Rc<Keys>,
+    known: Vec<Option<Arc<Ranked>>>,
+    value: Node,
+    asc: bool,
+    dense: bool,
+}
+
+/// `HASONEVALUE(c)` or `SELECTEDVALUE(c, …)`, `c` a grouping column of the cells.
+struct One {
+    /// The visible rows of the column's table.
+    rows: Node,
+    /// The call, for a cell without any (the blank row, or no value).
+    e: Rc<Expr>,
+    at: At,
+    /// `SELECTEDVALUE`'s column and its position in a combination.
+    value: Option<(ColId, usize)>,
+}
+
 /// A pure function called on the values of its arguments.
 struct Pure {
     /// The call, each argument that is not a literal named after its place.
@@ -248,6 +276,8 @@ enum Node {
     Values(Vec<V>, Option<Rc<Keys>>),
     PerKey(Box<PerKey>),
     Calc(Box<Calc>),
+    Rank(Box<Rank>),
+    One(Box<One>),
     /// An expression a cell may not need, made into a tree by the first that does.
     Later(Box<(Rc<Expr>, At)>),
     /// `-`, `+` or `NOT`.
@@ -302,7 +332,7 @@ impl Engine<'_, '_> {
     /// Whether a table's rows come from a DirectQuery source, or are the groups it sent back: this
     /// form may read a table the cells one by one do not (one related to a filtered table, which
     /// turns out to hold no filter), and there a table read is a statement sent.
-    fn reads_a_source(&self) -> bool {
+    pub(super) fn reads_a_source(&self) -> bool {
         let m = self.model;
         self.ctx.st.dq_model.is_some()
             || m.tables
@@ -640,6 +670,11 @@ impl Engine<'_, '_> {
                 self.calc_node(calc, at, cells)
             }
             "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" => self.iterated(e, &d, cells),
+            "RANKX" => self.rank_node(args, d, cells),
+            "HASONEVALUE" | "SELECTEDVALUE" => match self.per_key(e, at, cells) {
+                Err(Halt::Leave) => self.one_node(e, &up, args, at, cells),
+                r => r,
+            },
             _ if pure_function(&up, args.len()) => self.pure_node(e, name, args, at, cells),
             _ => Err(Halt::Leave),
         }
@@ -941,6 +976,60 @@ impl Engine<'_, '_> {
         })))
     }
 
+    /// `RANKX` with these arguments, as [`Engine::rankx`] reads them.
+    fn rank_node(&mut self, args: &[Option<Expr>], at: At, cells: &mut Cells<'_>) -> Done<Node> {
+        let (src, body) = (need(args, 0, "RANKX")?, need(args, 1, "RANKX")?);
+        let ranked = self.all_columns(src).ok_or(Halt::Leave)?;
+        let asc = match arg(args, 3).map(keyword) {
+            None => false,
+            Some(Some(k)) if k == "ASC" || k == "DESC" => k == "ASC",
+            Some(_) => return Err(Halt::Leave),
+        };
+        let dense = match arg(args, 4).map(keyword) {
+            None => false,
+            Some(Some(k)) if k == "SKIP" || k == "DENSE" => k == "DENSE",
+            Some(_) => return Err(Halt::Leave),
+        };
+        // each row ranked replaces the filters on the ranked columns by its own
+        let mut seen = self.touched(body, false, &at)?;
+        let axes = &at.level.axes;
+        seen.retain(|p| !axes.iter().any(|(c, q)| q == p && ranked.contains(c)));
+        let keys = self.few_keys(&seen, &at.level, cells)?;
+        let value = self.node(arg(args, 2).unwrap_or(body), &at, cells)?;
+        Ok(Node::Rank(Box::new(Rank {
+            args: args.to_vec(),
+            known: vec![None; keys.count],
+            at,
+            keys,
+            value,
+            asc,
+            dense,
+        })))
+    }
+
+    /// `HASONEVALUE` or `SELECTEDVALUE` (`up`) of a column each cell has one value of: that one,
+    /// where a row of the column's table is visible.
+    fn one_node(
+        &mut self,
+        e: &Expr,
+        up: &str,
+        args: &[Option<Expr>],
+        at: &At,
+        cells: &mut Cells<'_>,
+    ) -> Done<Node> {
+        let c = self.col_arg(need(args, 0, up)?, &[], up)?;
+        let axis = at.level.axes.iter().find(|(a, _)| *a == c).copied();
+        let axis = axis.ok_or(Halt::Leave)?;
+        let t = self.col_table(c)?;
+        let counted = self.value_cols(t).first().copied().ok_or(Halt::Leave)?;
+        Ok(Node::One(Box::new(One {
+            rows: self.leaf(Agg::CountRows, counted, at, cells)?,
+            e: Rc::new(e.clone()),
+            at: at.clone(),
+            value: (up == "SELECTEDVALUE").then_some(axis),
+        })))
+    }
+
     /// Runs `f` in the context of cell `i` at `at`: its shared filters, then the cell's codes.
     fn in_cell<R>(
         &mut self,
@@ -1206,6 +1295,32 @@ impl Engine<'_, '_> {
                 }
                 match c.parts.get_mut(k) {
                     Some(Some(part)) => self.cell(part, cells, i)?,
+                    _ => return Err(Halt::Leave),
+                }
+            }
+            Node::One(o) => {
+                let rows = self.cell(&mut o.rows, cells, i)?;
+                if num(&rows)?.is_some_and(|n| n > 0.0) {
+                    match o.value {
+                        None => V::Bool(true),
+                        Some((c, p)) => {
+                            let combo = cells.combos.get(i).ok_or(Halt::Leave)?;
+                            self.value_of_code(c, combo.get(p).copied().ok_or(Halt::Leave)?)?
+                        }
+                    }
+                } else {
+                    self.in_cell(&o.at, cells, i, |eng, s, _| eng.scalar(&o.e, s))?
+                }
+            }
+            Node::Rank(r) => {
+                let x = num(&self.cell(&mut r.value, cells, i)?)?.unwrap_or(0.0);
+                let k = r.keys.at(i);
+                if let Some(None) = r.known.get(k) {
+                    let among = self.in_cell(&r.at, cells, i, |eng, s, _| eng.rank_values(&r.args, s))?;
+                    *r.known.get_mut(k).ok_or(Halt::Leave)? = Some(among.ok_or(Halt::Leave)?);
+                }
+                match r.known.get(k) {
+                    Some(Some(among)) if !x.is_nan() => rank_among(among, x, r.asc, r.dense),
                     _ => return Err(Halt::Leave),
                 }
             }

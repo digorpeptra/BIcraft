@@ -2,14 +2,13 @@
 //! Hebrew…): the shell looks for a face, away from the window's thread and only once a text needs
 //! one ([`crate::shell::FindFaces`]: the system's fonts on the desktop, the server's in the
 //! browser), and the report pages and the app's own text draw with the same one. Until it comes,
-//! or without one, such characters are boxes; the status line says once what to do about them, and
-//! once that text written from right to left is not reordered (docs/gaps.md G254).
+//! or without one, such characters are boxes; the status line says once what to do about them.
 //!
 //! Role: find font
 
 use std::sync::Arc;
 
-use bicraft_render::fallback::{Fallback, FoundFace, right_to_left};
+use bicraft_render::fallback::{Fallback, FoundFace};
 use egui::epaint::text::{FallbackRequest, FontInsert, FontPriority, FontProvider, InsertFontFamily};
 use egui::{FontData, FontFamily};
 
@@ -28,8 +27,6 @@ pub struct Faces {
     installed: Option<u64>,
     /// The message about characters without a face was given.
     told: bool,
-    /// The message about text written from right to left was given.
-    told_order: bool,
     /// Languages of the interface whose letters no face has.
     unreadable: Vec<Lang>,
 }
@@ -98,16 +95,6 @@ pub(crate) fn follow(app: &mut App, ctx: &egui::Context) {
         .unwrap_or("");
     found.set_languages(&[culture, &app.ui_tag]);
     if let Some(ask) = found.take() {
-        if !app.faces.told_order && ask.chars.iter().any(|c| right_to_left(*c)) {
-            app.faces.told_order = true;
-            app.status = app
-                .lang
-                .t(
-                    "Text written from right to left is not reordered yet: its words, and the numbers or other text beside it, can be in the wrong order.",
-                    "Le texte écrit de droite à gauche n'est pas encore réordonné : ses mots, et les nombres ou l'autre texte à côté, peuvent être dans le mauvais ordre.",
-                )
-                .to_string();
-        }
         let (to, asked, wake) = (Arc::clone(&found), ask.clone(), ctx.clone());
         let given = Box::new(move |answer| {
             to.provide(&asked, answer);

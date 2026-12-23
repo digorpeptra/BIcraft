@@ -1,8 +1,9 @@
 //! Stable-Rust fuzz smoke test of the Parquet reader (docs/fuzzing.md): random bytes, and files of
-//! BIcraft's own writer with bytes changed or cut, never panic, and what reads stays within the
-//! caps.
+//! BIcraft's own writer with bytes changed or cut, never panic, what reads stays within the caps,
+//! and the typed columns a load reads hold the same values.
 
 use bicraft_parquet::write::{Codec, Column, Encoding, File, Logical, Unit};
+use bicraft_parquet::{Budget, Caps, ColumnValues, Reader};
 
 fn xorshift(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -52,7 +53,34 @@ fn seeds() -> Vec<Vec<u8>> {
         }
         out.push(f.to_bytes());
     }
+    // enough rows for each entry that a load keeps the codes
+    let few = |i: i64| (i % 7 != 0).then_some(i % 3);
+    let f = File::new().codec(Codec::Snappy).page_rows(50);
+    let dictionary = |c: Column| c.encoding(Encoding::Dictionary);
+    out.push(
+        f.column(dictionary(Column::int64("a", (0..200).map(few).collect())))
+            .column(dictionary(Column::double(
+                "b",
+                (0..200).map(|i| few(i).map(|v| v as f64)).collect(),
+            )))
+            .to_bytes(),
+    );
     out
+}
+
+/// The row groups of a file read by `read`, `None` when one is refused.
+fn groups<T>(
+    data: &[u8],
+    caps: &Caps,
+    read: impl Fn(&mut Reader<&[u8]>, usize, usize, &mut Budget) -> bicraft_parquet::Result<T>,
+) -> Option<Vec<T>> {
+    let mut r = Reader::open(data, caps).ok()?;
+    let mut budget = Budget::new(caps.max_value_bytes, caps.max_value_total);
+    let rows = r.groups().to_vec();
+    rows.iter()
+        .enumerate()
+        .map(|(i, n)| read(&mut r, i, *n, &mut budget).ok())
+        .collect()
 }
 
 #[test]
@@ -80,6 +108,7 @@ fn mutated_files_never_panic() {
         ..Default::default()
     };
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let (mut read, mut coded) = (0, 0);
     for good in seeds() {
         assert!(bicraft_parquet::read(&good, &caps).is_ok());
         for _ in 0..1500 {
@@ -95,7 +124,24 @@ fn mutated_files_never_panic() {
                     assert!(doc.columns.iter().all(|c| c.values.len() == doc.rows));
                 }
                 bicraft_parquet::fuzz(input);
+                let values = groups(input, &caps, |r, i, n, b| r.read_group(i, n, b));
+                let typed = groups(input, &caps, |r, i, n, b| r.read_group_typed(i, n, b));
+                let codes = groups(input, &caps, |r, i, n, b| r.read_group_coded(i, n, b));
+                assert_eq!(
+                    (values.is_some(), typed.is_some()),
+                    (typed.is_some(), codes.is_some())
+                );
+                let columns = |g: Option<Vec<Vec<ColumnValues>>>| g.into_iter().flatten().flatten();
+                let values = values.into_iter().flatten().flatten();
+                for ((v, t), c) in values.zip(columns(typed)).zip(columns(codes)) {
+                    // compared as text: a changed byte can make a NaN
+                    assert_eq!(format!("{v:?}"), format!("{:?}", t.to_values()));
+                    assert_eq!(format!("{v:?}"), format!("{:?}", c.to_values()));
+                    read += 1;
+                    coded += usize::from(matches!(c, ColumnValues::Coded { .. }));
+                }
             }
         }
     }
+    assert!(read > 1000 && coded > 100, "{read} columns read, {coded} coded");
 }

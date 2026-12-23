@@ -77,8 +77,8 @@ const REPORT: &str = "Report settings, current file";
 fn choosing_a_page_shows_it_and_nothing_applies_before_ok() {
     let mut h = app("en-US");
     open_options(&mut h, "File", "Options and settings");
-    // Global › Data load first, as in Desktop; one page at a time
-    h.get_by_label("Detect column types and headers when reading files and web data");
+    // the file's data load first; one page at a time
+    h.get_by_label("Autodetect new relationships after data is loaded");
     assert!(
         h.query_by_label("Let report readers personalize the visuals")
             .is_none()
@@ -88,7 +88,7 @@ fn choosing_a_page_shows_it_and_nothing_applies_before_ok() {
     assert_eq!(page(&h), Some(Page::ReportSettings));
     h.get_by_label("Let report readers personalize the visuals");
     assert!(
-        h.query_by_label("Detect column types and headers when reading files and web data")
+        h.query_by_label("Autodetect new relationships after data is loaded")
             .is_none()
     );
     // a change waits for OK
@@ -138,7 +138,7 @@ fn the_keyboard_reaches_the_page_list_and_ok() {
     let mut h = app("en-US");
     open_options(&mut h, "File", "Options and settings");
     // the list has the focus, on the page shown
-    assert!(h.get_by_label("Data load, global").is_focused());
+    assert!(h.get_by_label("Data load, current file").is_focused());
     // Tab goes through the list and the page to OK, never out of the dialog
     let mut saw_list = false;
     let mut saw_ok = false;
@@ -269,6 +269,51 @@ fn the_search_ignores_case_and_accents_and_reads_english_in_french() {
     h.get_by_label("Aucun paramètre ne correspond à « zzq »");
 }
 
+#[test]
+fn what_bicraft_does_not_apply_is_folded_under_one_line() {
+    let mut h = app("en-US");
+    crate::options_dialog::open(h.state_mut(), Page::GlobalDataLoad);
+    steps(&mut h, 3);
+    h.get_by_label("Detect column types and headers when reading files and web data");
+    assert!(h.query_by_label("Background data").is_none(), "folded");
+    let notes = ITEMS
+        .iter()
+        .filter(|i| i.page == Page::GlobalDataLoad && i.control == Control::NotApplied)
+        .count();
+    h.get_by_label(&format!("{notes} options BIcraft does not apply"))
+        .click();
+    steps(&mut h, 8);
+    h.get_by_label("Background data");
+}
+
+#[test]
+fn options_open_with_no_file_on_the_global_pages() {
+    let app = App::new("en-US", engine_shell(Caps::DESKTOP, session)).with_sync_render();
+    let mut h = harness(app, (1400.0, 900.0));
+    steps(&mut h, 6);
+    h.get_by_label("Options and settings").click();
+    steps(&mut h, 3);
+    h.get_by_label("Options").click();
+    steps(&mut h, 4);
+    assert_eq!(page(&h), Some(Page::GlobalRegional));
+    h.get_by_label("Data load, global");
+    assert!(h.query_by_label("Data load, current file").is_none());
+    assert!(h.state().backstage.is_some(), "the File view stays");
+    // the search offers no option of a file
+    find(&mut h, "Search settings", "autodetect");
+    h.get_by_label("No setting matches “autodetect”");
+    h.key_press(Key::Escape);
+    steps(&mut h, 3);
+    h.key_press(Key::Escape);
+    steps(&mut h, 3);
+    assert!(h.state().cmd.options.is_none());
+    // the Settings button too
+    h.get_by_label("Settings").click();
+    steps(&mut h, 4);
+    assert_eq!(page(&h), Some(Page::GlobalRegional));
+    h.get_by_label("Data load, global");
+}
+
 /// Every control and note of every page is found by its own label, in both languages, and its
 /// page draws it under that label: the search and the pages read one table.
 #[test]
@@ -283,6 +328,11 @@ fn every_option_is_found_by_its_own_label_and_drawn_on_its_page() {
     for p in Page::ALL {
         crate::options_dialog::open(h.state_mut(), p);
         steps(&mut h, 3);
+        // what BIcraft does not apply is under one line
+        if let Some(fold) = h.query_by_label_contains("BIcraft does not apply") {
+            fold.click();
+            steps(&mut h, 8);
+        }
         for item in ITEMS.iter().filter(|i| i.page == p && i.listed()) {
             // drawn only while the file asks to ignore the privacy levels (privacy tests)
             if item.control == Control::FirewallAsk {

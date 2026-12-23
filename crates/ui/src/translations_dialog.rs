@@ -256,7 +256,10 @@ fn show_export(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(460.0);
-            export_body(app, ui, &mut d, l, &mut close);
+            widgets::dialog_body(ui, "bicraft-translations-export-body", |ui| {
+                export_body(app, ui, &mut d, l)
+            });
+            export_footer(app, ui, &mut d, l, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -264,7 +267,62 @@ fn show_export(app: &mut App, ctx: &egui::Context) {
     app.cmd.translations_export = (open && !close).then_some(d);
 }
 
-fn export_body(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang, close: &mut bool) {
+/// A culture ticked or typed: the export has a column.
+fn has_culture(d: &Export) -> bool {
+    !d.cultures.is_empty() || !d.extra.trim().is_empty()
+}
+
+/// Export (with the system's Save dialog when the shell has one) and Cancel.
+fn export_footer(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang, close: &mut bool) {
+    let dialog = app.shell.pick_save.is_some();
+    let can = has_culture(d);
+    let name = d.target.trim().to_string();
+    let primary = widgets::Primary {
+        label: if dialog {
+            l.t("Export…", "Exporter…")
+        } else {
+            l.t("Export", "Exporter")
+        },
+        enabled: can && (dialog || crate::remote::safe_relative(&name)),
+        why: if can {
+            l.t(
+                "A workspace-relative name",
+                "Un nom relatif à l'espace de travail",
+            )
+        } else {
+            l.t(
+                "Tick a culture or type a new one.",
+                "Cochez une culture ou saisissez-en une nouvelle.",
+            )
+        },
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+    *close |= footer.cancel.clicked();
+    let go = if dialog {
+        // the Save dialog answers on this frame or a later one (the window is drawn every frame)
+        app.pick_save_at(
+            egui::Id::unique("translations.export"),
+            footer.ok(),
+            l.t("Export translations", "Exporter les traductions"),
+            &format!("translations.{}", d.format),
+            &[d.format],
+        )
+        .map(|p| p.display().to_string())
+    } else {
+        footer.ok().then_some(name)
+    };
+    if let Some(to) = go {
+        let then = if app.shell.download.is_some() {
+            Then::Download(OUTPUT, to.clone())
+        } else {
+            Then::Output(OUTPUT)
+        };
+        app.run(export_call(d, &to), then);
+        d.ran = true;
+    }
+}
+
+fn export_body(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang) {
     let t = Tokens::get(ui.ctx());
     ui.label(l.t(
         "A spreadsheet for translators: one row per caption, description and display folder, one column per culture. Nothing is translated automatically.",
@@ -321,31 +379,10 @@ fn export_body(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang, close: &mut 
             ".csv (UTF-8, séparateur virgule)",
         ),
     );
-    ui.add_space(8.0);
-    let can = !d.cultures.is_empty() || !d.extra.trim().is_empty();
-    let default = format!("translations.{}", d.format);
-    let mut go: Option<String> = None;
-    if app.shell.pick_save.is_some() {
-        let mut ask = false;
-        ui.horizontal(|ui| {
-            ask = widgets::primary(ui, l.t("Export…", "Exporter…"), can, "").clicked() && can;
-            if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                *close = true;
-            }
-        });
-        // the Save dialog answers on this frame or a later one (the window is drawn every frame)
-        go = app
-            .pick_save_at(
-                egui::Id::unique("translations.export"),
-                ask,
-                l.t("Export translations", "Exporter les traductions"),
-                &default,
-                &[d.format],
-            )
-            .map(|p| p.display().to_string());
-    } else {
+    if app.shell.pick_save.is_none() {
+        ui.add_space(8.0);
         if d.target.is_empty() || !d.target.ends_with(&format!(".{}", d.format)) {
-            d.target = default;
+            d.target = format!("translations.{}", d.format);
         }
         ui.horizontal(|ui| {
             let r = ui.label(l.t("File name", "Nom du fichier"));
@@ -356,29 +393,6 @@ fn export_body(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang, close: &mut 
             )
             .labelled_by(r.id);
         });
-        let name = d.target.trim().to_string();
-        let ok = can && crate::remote::safe_relative(&name);
-        ui.horizontal(|ui| {
-            let reason = l.t(
-                "A workspace-relative name",
-                "Un nom relatif à l'espace de travail",
-            );
-            if widgets::primary(ui, l.t("Export", "Exporter"), ok, reason).clicked() && ok {
-                go = Some(name.clone());
-            }
-            if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                *close = true;
-            }
-        });
-    }
-    if let Some(to) = go {
-        let then = if app.shell.download.is_some() {
-            Then::Download(OUTPUT, to.clone())
-        } else {
-            Then::Output(OUTPUT)
-        };
-        app.run(export_call(d, &to), then);
-        d.ran = true;
     }
     if d.ran
         && let Some((id, r)) = &app.output
@@ -428,7 +442,10 @@ fn show_import(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(760.0);
-            import_body(ui, &mut d, l, upload, &mut calls, &mut choose, &mut close);
+            widgets::dialog_body(ui, "bicraft-translations-import-body", |ui| {
+                import_body(ui, &mut d, l, upload, &mut calls, &mut choose)
+            });
+            import_footer(ui, &d, l, &mut calls, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -463,6 +480,25 @@ fn count(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(0)
 }
 
+/// Apply (once a preview shows changes) and Close.
+fn import_footer(ui: &mut Ui, d: &Import, l: Lang, calls: &mut Vec<(Call, Then)>, close: &mut bool) {
+    let ready = matches!(&d.preview, Some(Ok(v)) if count(v, "changed") > 0
+        || v.get("cultures_added").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
+    let primary = widgets::Primary {
+        label: l.t("Apply", "Appliquer"),
+        enabled: ready,
+        why: l.t(
+            "Preview a file with changes first.",
+            "Affichez d'abord l'aperçu d'un fichier qui apporte des modifications.",
+        ),
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Close", "Fermer"), |_| {});
+    if footer.ok() {
+        calls.push((import_call(d, false), Then::Translations(Step::Apply)));
+    }
+    *close |= footer.cancel.clicked();
+}
+
 fn import_body(
     ui: &mut Ui,
     d: &mut Import,
@@ -470,7 +506,6 @@ fn import_body(
     upload: bool,
     calls: &mut Vec<(Call, Then)>,
     choose: &mut bool,
-    close: &mut bool,
 ) {
     let t = Tokens::get(ui.ctx());
     ui.label(l.t(
@@ -482,8 +517,12 @@ fn import_body(
     if upload {
         ui.horizontal(|ui| {
             let busy = d.pending.is_some();
-            if widgets::primary(ui, l.t("Choose a file…", "Choisir un fichier…"), !busy, "").clicked()
-                && !busy
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(l.t("Choose a file…", "Choisir un fichier…")),
+                )
+                .clicked()
             {
                 *choose = true;
             }
@@ -501,8 +540,8 @@ fn import_body(
             )
             .labelled_by(r.id);
             let ok = !d.name.trim().is_empty();
-            let b = widgets::primary(ui, l.t("Preview", "Aperçu"), ok, "");
-            if b.clicked() && ok {
+            let b = ui.add_enabled(ok, egui::Button::new(l.t("Preview", "Aperçu")));
+            if b.clicked() {
                 preview_now = true;
             }
         });
@@ -512,18 +551,6 @@ fn import_body(
         d.said = None;
         calls.push((import_call(d, true), Then::Translations(Step::Preview)));
     }
-    let ready = matches!(&d.preview, Some(Ok(v)) if count(v, "changed") > 0
-        || v.get("cultures_added").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
-    ui.horizontal(|ui| {
-        let b = ui.add_enabled(ready, egui::Button::new(l.t("Apply", "Appliquer")));
-        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, l.t("Apply", "Appliquer")));
-        if b.clicked() && ready {
-            calls.push((import_call(d, false), Then::Translations(Step::Apply)));
-        }
-        if ui.button(l.t("Close", "Fermer")).clicked() {
-            *close = true;
-        }
-    });
     if let Some(said) = &d.said {
         let color = if said.starts_with('✕') {
             t.err_text

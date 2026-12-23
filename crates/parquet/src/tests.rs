@@ -452,6 +452,70 @@ fn every_encoding_codec_and_page_version_decodes_to_the_same_typed_columns() {
     }
 }
 
+/// Pages of more than 64 rows, with and without blanks one after the other, of columns whose
+/// dictionaries take indices of 1 to 17 bits: the values written, whatever the encoding.
+#[test]
+fn long_pages_decode_to_the_values_written() {
+    const ROWS: usize = 70_000;
+    // the second of every three pages has blanks
+    let some = |i: usize| i / 1000 % 3 != 1 || !i.is_multiple_of(5);
+    for distinct in [2, 5, 200, 300, 5000, ROWS] {
+        let at = |i: usize| i.wrapping_mul(7919) % distinct;
+        let int = |i: usize| some(i).then(|| at(i) as i64 - 3);
+        let small = |i: usize| some(i).then(|| (at(i) as i32).wrapping_mul(-61_000));
+        for e in [E::Plain, E::Dictionary] {
+            let ints = |v: Vec<Option<i32>>| C::int32("c", v).encoding(e);
+            let small_values = || (0..ROWS).map(small).collect::<Vec<_>>();
+            let f = File::new()
+                .codec(Codec::Snappy)
+                .group_rows(ROWS)
+                .page_rows(1000)
+                .column(C::int64("i64", (0..ROWS).map(int).collect()).encoding(e))
+                .column(ints(small_values()))
+                .column(ints(small_values()).logical(Logical::Integer {
+                    bits: 32,
+                    signed: false,
+                }))
+                .column(
+                    C::double("d", (0..ROWS).map(|i| int(i).map(|v| v as f64 / 8.0)).collect()).encoding(e),
+                )
+                .column(ints((0..ROWS).map(|i| int(i).map(|v| v as i32)).collect()).logical(Logical::Date))
+                .column(
+                    C::int64("dec", (0..ROWS).map(int).collect())
+                        .encoding(e)
+                        .logical(Logical::Decimal {
+                            scale: 2,
+                            precision: 18,
+                        }),
+                )
+                .to_bytes();
+            let want: [&dyn Fn(usize) -> Option<V>; 6] = [
+                &|i| int(i).map(V::Int),
+                &|i| small(i).map(|v| V::Int(v.into())),
+                &|i| small(i).map(|v| V::Int(i64::from(v as u32))),
+                &|i| int(i).map(|v| V::Double(v as f64 / 8.0)),
+                &|i| int(i).map(|v| V::Date(v as i32)),
+                &|i| {
+                    int(i).map(|v| V::Decimal {
+                        unscaled: v.into(),
+                        scale: 2,
+                    })
+                },
+            ];
+            let (values, typed) = read_both(&f, &Caps::default()).unwrap();
+            for (c, want) in want.iter().enumerate() {
+                let (typed, values) = (typed[0][c].to_values(), &values[0][c]);
+                assert_eq!((typed.len(), values.len()), (ROWS, ROWS));
+                for row in 0..ROWS {
+                    let want = want(row).unwrap_or(V::Null);
+                    let got = (&typed[row], &values[row]);
+                    assert_eq!(got, (&want, &want), "{distinct} {e:?} column {c} row {row}");
+                }
+            }
+        }
+    }
+}
+
 /// A decimal wider than 128 bits is a double, given by its row: the typed decode places it at
 /// the same row but the second page's, and its unscaled buffer stays aligned.
 #[test]
@@ -548,7 +612,7 @@ fn an_all_blank_dictionary_page_without_values_decodes_to_blanks() {
             ty,
             conv,
         };
-        let mut t = crate::typed::AsTyped::new(&leaf);
+        let mut t = crate::typed::AsTyped::new(&leaf, 0, false);
         let mut budget = crate::Budget::new(1 << 20, 1 << 20);
         let page = t.page(
             &mut crate::encoding::Cur::new(&[]),
@@ -561,4 +625,127 @@ fn an_all_blank_dictionary_page_without_values_decodes_to_blanks() {
         assert!(page.is_ok(), "{conv:?}: {page:?}");
         assert_eq!(t.finish().to_values(), vec![V::Null; 3], "{conv:?}");
     }
+}
+
+/// A page's bytes, levels, encoding and count of values.
+type Page = (Vec<u8>, Option<Vec<u32>>, i32, usize);
+
+/// A column given by its codes holds the rows its values do, whatever its pages (indices, plain values
+/// after them, blanks only, a last page read in part), its entries in the order the rows first use
+/// them; a dictionary too large beside the rows gives values.
+#[test]
+fn a_column_given_by_its_codes_holds_the_same_rows() {
+    use crate::column::{Conv, Leaf, Target};
+    use crate::encoding::{Cur, PLAIN, Phys, PhysType, RLE_DICTIONARY};
+    use crate::typed::AsTyped;
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let kinds = [
+        (PhysType::Int64, Conv::Int, T::Int64),
+        (PhysType::Int32, Conv::UInt32, T::Int64),
+        (PhysType::Int32, Conv::Date, T::Date),
+        (PhysType::Double, Conv::Float, T::Double),
+        (PhysType::Int64, Conv::Decimal(2), T::Int64),
+        (
+            PhysType::Int64,
+            Conv::Timestamp(crate::meta::Unit::Millis),
+            T::Int64,
+        ),
+    ];
+    let (mut coded, mut plain) = (0, 0);
+    for round in 0..600 {
+        let (phys, conv, ty) = kinds[round % kinds.len()];
+        let leaf = Leaf {
+            name: "c".into(),
+            phys,
+            optional: true,
+            ty,
+            conv,
+        };
+        let len = 1 + next(12);
+        let value = |i: usize| (i as i64 * 7919) % 1000 - 300;
+        let entries = match phys {
+            PhysType::Int32 => Phys::I32((0..len).map(|i| value(i) as i32).collect()),
+            PhysType::Double => Phys::F64((0..len).map(|i| value(i) as f64 / 8.0).collect()),
+            _ => Phys::I64((0..len).map(value).collect()),
+        };
+        let rows = 64 + next(400);
+        let mut pages: Vec<Page> = Vec::new();
+        let mut have = 0;
+        while have < rows {
+            let n = 1 + next(90);
+            let levels: Option<Vec<u32>> = match next(4) {
+                0 => None,
+                1 => Some(vec![0; n]),
+                _ => Some((0..n).map(|_| next(3).min(1) as u32).collect()),
+            };
+            let nn = levels
+                .as_ref()
+                .map_or(n, |l| l.iter().filter(|x| **x == 1).count());
+            let w = 4;
+            let page = if next(12) == 0 {
+                let values = (0..nn).map(|_| value(next(40)));
+                let bytes = match phys {
+                    PhysType::Int32 => values.flat_map(|v| (v as i32).to_le_bytes()).collect(),
+                    PhysType::Double => values.flat_map(|v| (v as f64).to_le_bytes()).collect(),
+                    _ => values.flat_map(i64::to_le_bytes).collect(),
+                };
+                (bytes, levels, PLAIN, nn)
+            } else {
+                let indices: Vec<u32> = (0..nn).map(|_| next(len) as u32).collect();
+                let mut bytes = vec![w];
+                bytes.extend(crate::write::hybrid_packed(&indices, w.into()));
+                (bytes, levels, RLE_DICTIONARY, nn)
+            };
+            pages.push(page);
+            have += n;
+        }
+        let decode = |coded: bool| {
+            let mut budget = crate::Budget::new(1 << 20, 1 << 20);
+            let mut t = AsTyped::new(&leaf, rows, coded);
+            let dict = t.dictionary(entries.clone(), &leaf, &mut budget).unwrap();
+            for (bytes, levels, encoding, nn) in &pages {
+                let mut cur = Cur::new(bytes);
+                t.page(
+                    &mut cur,
+                    *encoding,
+                    levels.as_deref(),
+                    *nn,
+                    Some(&dict),
+                    &mut budget,
+                )
+                .unwrap();
+            }
+            assert_eq!(t.len(), have);
+            t.truncate(rows);
+            t.finish()
+        };
+        let (want, got) = (decode(false), decode(true));
+        assert_eq!(want.rows(), rows);
+        assert_eq!(
+            (got.rows(), got.nulls()),
+            (want.rows(), want.nulls()),
+            "round {round}"
+        );
+        assert_eq!(got.to_values(), want.to_values(), "round {round}");
+        if let crate::ColumnValues::Coded { entries, codes } = &got {
+            let mut most = 0;
+            for code in codes {
+                assert!(*code <= most + 1, "round {round}");
+                most = most.max(*code);
+            }
+            assert!(entries.rows() >= most as usize && entries.nulls() == 0);
+            assert!(len * 32 <= rows);
+            coded += 1;
+        } else {
+            plain += 1;
+        }
+        assert_eq!(got.decode(), want, "round {round}");
+    }
+    assert!(coded > 100 && plain > 100, "{coded} coded, {plain} not");
 }

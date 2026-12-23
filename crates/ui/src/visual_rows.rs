@@ -215,6 +215,10 @@ fn tables(snap: &Value, page: usize) -> (String, Vec<Table>) {
 /// asks for the window of each visual scrolled past the rows held. Returns what the renderer
 /// takes.
 pub fn update(app: &mut App, page: usize) -> Further {
+    // a viewer that asks its server nothing scrolls the snapshot's rows
+    if app.shell.view_only {
+        return Further::default();
+    }
     let Some((seq, snap)) = app.loaded.as_ref().map(|l| (l.seq, Arc::clone(&l.snap))) else {
         return Further::default();
     };

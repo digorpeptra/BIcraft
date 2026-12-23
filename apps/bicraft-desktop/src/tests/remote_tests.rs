@@ -7,7 +7,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{Access, AuthConfig, Authenticator, Grant};
@@ -106,7 +106,7 @@ fn readers_and_editors_read_and_click_remotely() {
     wait(&mut r, "the reader's snapshot", ready);
     assert_eq!(r.state().access.as_deref(), Some("reader"));
     assert!(
-        r.state().title().starts_with("shop.pbip · rev "),
+        r.state().title().starts_with("shop.pbip"),
         "{}",
         r.state().title()
     );
@@ -139,6 +139,18 @@ fn readers_and_editors_read_and_click_remotely() {
 
     // a server restart: the views are gone; the window reconnects and opens a new one
     drop(server);
+    // meanwhile the window says when the server is asked again
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let said = |r: &egui_kittest::Harness<'_, App>| {
+        r.output().shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.starts_with("offline, retrying"))
+        })
+    };
+    while !said(&r) {
+        assert!(Instant::now() < deadline, "the stopped server is not said");
+        std::thread::sleep(Duration::from_millis(20));
+        r.step();
+    }
     let server = start(dir.path(), &t, &addr.to_string());
     run(addr, &t.editor, "file.open", json!({"path": "shop.pbip"}));
     // the first click after the restart meets the old view: the client replaces it

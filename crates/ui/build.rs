@@ -1,5 +1,6 @@
 //! Compiles the interface's catalogue files (`lang/<tag>.json`, docs/translating.md) into the
-//! crate: the header of each and its translated phrases, without the empty ones and the
+//! crate: the header of each and, in a file of its own (`lang-<tag>.txt`), its translated phrases,
+//! without the empty ones and the
 //! translators' notes. A new file in the folder is a new language, with no code to change.
 //!
 //! Role: convert language
@@ -23,6 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     files.sort();
+    let to = std::env::var("OUT_DIR")?;
+    let to = Path::new(&to);
     let mut out = String::from("static FILES: &[File] = &[\n");
     for p in files {
         let bad = |what: &str| format!("{}: {what}; run `cargo xtask lang --check`", p.display());
@@ -54,16 +57,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
             }
         }
+        // a file of its own: the browser app loads the language chosen (docs/webui.md)
+        let part = format!("lang-{}.txt", s(&v, "language"));
+        std::fs::write(to.join(&part), &phrases)?;
         writeln!(
             out,
-            "    File {{ tag: {:?}, name: {:?}, reviewed: {}, phrases: {:?} }},",
+            "    File {{ tag: {:?}, name: {:?}, reviewed: {}, translated: {}, part: {part:?}, \
+             phrases: || bicraft_parts::embedded!({part:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), {:?}))) }},",
             s(&v, "language"),
             s(&v, "name"),
             s(&v, "state") == "reviewed",
-            phrases
+            !phrases.is_empty(),
+            format!("/{part}"),
         )?;
     }
     out.push_str("];\n");
-    std::fs::write(Path::new(&std::env::var("OUT_DIR")?).join("languages.rs"), out)?;
+    std::fs::write(to.join("languages.rs"), out)?;
     Ok(())
 }

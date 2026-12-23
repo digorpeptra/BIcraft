@@ -21,13 +21,12 @@ use crate::registry::Tab as RTab;
 use crate::shell::Caps;
 
 /// The views and the rail's names for them, in the rail's order.
-const VIEWS: [(Tab, &str, &str); 6] = [
+const VIEWS: [(Tab, &str, &str); 5] = [
     (Tab::Report, "Report view", "Vue rapport"),
     (Tab::Data, "Data view", "Vue données"),
     (Tab::Model, "Model view", "Vue modèle"),
     (Tab::Query, "DAX query view", "Vue de requête DAX"),
     (Tab::Tmdl, "TMDL view", "Vue TMDL"),
-    (Tab::Validation, "Validation view", "Vue validation"),
 ];
 
 fn session() -> Session {

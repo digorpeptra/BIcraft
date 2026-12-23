@@ -11,12 +11,10 @@ use crate::App;
 use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
-use crate::registry::{self, Cmd};
+use crate::registry;
 use crate::theme::{self, Tokens};
 use crate::widgets;
 
-/// The registry group the menu button stands for.
-pub const GROUP: &str = "Parameters";
 pub const WHAT_IF: &str = "parameter.what_if";
 pub const FIELDS: &str = "parameter.fields";
 /// Most fields the dialog lists.
@@ -160,53 +158,6 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
     true
 }
 
-/// The ribbon's New parameter button: a menu of the group's commands (each greyed with its
-/// reason when it cannot run).
-pub fn ribbon_button(app: &mut App, ui: &mut Ui, cmds: &[&'static Cmd]) {
-    let l = app.lang;
-    let any = cmds.iter().any(|c| crate::ribbon::state(app, c.id).is_ok());
-    let r = widgets::big_button(
-        ui,
-        crate::icons::Icon::Calculator,
-        l.t("New parameter", "Nouveau paramètre"),
-        any,
-    )
-    .on_hover_text(l.t(
-        "A numeric range (what-if) or a fields parameter",
-        "Une plage numérique (scénario) ou un paramètre de champs",
-    ));
-    // each command's key tip on the one button runs that command, as its menu item does
-    let mut picked: Option<&'static Cmd> = None;
-    for c in cmds {
-        if crate::key_tips::button(app, ui, c.id, &r) {
-            picked = Some(c);
-        }
-    }
-    if !any {
-        if let Some(c) = picked {
-            let p = crate::ribbon::prefill(app, c, None);
-            crate::ribbon::invoke(app, c.id, p);
-        }
-        return;
-    }
-    egui::Popup::menu(&r).show(|ui| {
-        for c in cmds {
-            let st = crate::ribbon::state(app, c.id);
-            let b = ui
-                .add_enabled(st.is_ok(), egui::Button::new(c.text(l)))
-                .on_hover_text(c.tooltip(l, &st, app.caps().reserved_keys, ui.ctx().os()));
-            if b.clicked() {
-                picked = Some(c);
-                ui.close();
-            }
-        }
-    });
-    if let Some(c) = picked {
-        let p = crate::ribbon::prefill(app, c, None);
-        crate::ribbon::invoke(app, c.id, p);
-    }
-}
-
 /// A number typed in the dialog (`0,5` in French too).
 fn number(s: &str) -> Option<f64> {
     let t = s.trim().replace(',', ".");
@@ -299,7 +250,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
     .show(ctx, |ui| {
         ui.set_width(460.0);
-        body(app, ui, &mut d, l, &mut close);
+        widgets::dialog_body(ui, "bicraft-new-parameter-body", |ui| body(app, ui, &mut d, l));
+        footer(app, ui, &mut d, l, &mut close);
     });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -325,7 +277,32 @@ fn text_field(ui: &mut Ui, label: &str, value: &mut String, width: f32) {
     });
 }
 
-fn body(app: &mut App, ui: &mut Ui, d: &mut ParamDialog, l: Lang, close: &mut bool) {
+/// Why the last Create was refused, then Create and Cancel.
+fn footer(app: &mut App, ui: &mut Ui, d: &mut ParamDialog, l: Lang, close: &mut bool) {
+    if let Some(p) = &d.problem {
+        let t = Tokens::of(app.prefs.theme);
+        ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
+    }
+    let primary = widgets::Primary {
+        label: l.t("Create", "Créer"),
+        enabled: true,
+        why: "",
+    };
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+    if footer.ok() {
+        let page = app.page_names().get(app.active_page()).map(|p| p.0.clone());
+        match call(d, page.as_deref(), l) {
+            Ok(c) => {
+                app.run(c, Then::Nothing);
+                *close = true;
+            }
+            Err(e) => d.problem = Some(e),
+        }
+    }
+    *close |= footer.cancel.clicked();
+}
+
+fn body(app: &mut App, ui: &mut Ui, d: &mut ParamDialog, l: Lang) {
     let t = Tokens::of(app.prefs.theme);
     let heading = match d.kind {
         Kind::WhatIf => l.t(
@@ -356,25 +333,6 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut ParamDialog, l: Lang, close: &mut bo
             l.t("Add a slicer to this page", "Ajouter un segment à cette page"),
         ),
     );
-    if let Some(p) = &d.problem {
-        ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
-    }
-    ui.add_space(8.0);
-    let page = app.page_names().get(app.active_page()).map(|p| p.0.clone());
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, l.t("Create", "Créer"), true, "").clicked() {
-            match call(d, page.as_deref(), l) {
-                Ok(c) => {
-                    app.run(c, Then::Nothing);
-                    *close = true;
-                }
-                Err(e) => d.problem = Some(e),
-            }
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
-    });
 }
 
 fn what_if_fields(ui: &mut Ui, d: &mut ParamDialog, l: Lang) {

@@ -79,7 +79,13 @@ const PRESET_ITEMS: [(Option<&str>, &str, &str); 3] = [
 pub fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) -> bool {
     let st = crate::ribbon::state(app, c.id);
     let label = c.text(app.lang);
-    let tip = c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os());
+    let tip = c.tooltip(
+        app.lang,
+        &st,
+        app.caps().reserved_keys,
+        ui.ctx().os(),
+        app.prefs.developer,
+    );
     match c.id {
         PAUSE => {
             let on = paused(app);
@@ -141,6 +147,16 @@ pub fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) -> bool {
             }
             true
         }
+        // the pane's toggle (View › Show panes has it too)
+        PERF => {
+            let on = crate::panes::shown(app, crate::panes::Pane::Perf);
+            let r = widgets::toggle_button(ui, c.icon(), label, st.is_ok(), on, big);
+            let tipped = crate::key_tips::button(app, ui, c.id, &r) && st.is_ok();
+            if r.on_hover_text(tip).clicked() || tipped {
+                crate::panes::toggle(app, crate::panes::Pane::Perf);
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -192,28 +208,6 @@ pub fn banner(app: &mut App, ui: &mut Ui) {
     }
     if resume {
         pause(app, false);
-    }
-}
-
-/// Optimize › Performance: the Performance analyzer button (it toggles the pane, as the one in
-/// Analyze › Performance does).
-pub fn performance_group(app: &mut App, ui: &mut Ui) {
-    let Some(c) = crate::registry::find(PERF) else {
-        return;
-    };
-    let label = c.text(app.lang);
-    let st = crate::ribbon::state(app, PERF);
-    let tip = c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os());
-    let on = app.cmd.perf.open;
-    let mut go = false;
-    widgets::group(ui, |ui| {
-        let r = widgets::toggle_button(ui, c.icon(), label, st.is_ok(), on, true);
-        if r.on_hover_text(tip).clicked() && st.is_ok() {
-            go = true;
-        }
-    });
-    if go {
-        crate::ribbon::invoke(app, PERF, json!({}));
     }
 }
 

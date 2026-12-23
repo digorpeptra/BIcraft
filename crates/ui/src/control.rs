@@ -795,8 +795,12 @@ pub(crate) fn idle(app: &App) -> bool {
     app.tab != View::Report || app.backstage.is_some() || app.page_names().is_empty() || drawn
 }
 
-/// A visual with bound fields has no data yet (`bicraft_engine::watch::data_pending`).
+/// A visual with bound fields has no data yet, or no value for a text bound to a measure, or the
+/// file is not checked yet (`bicraft_engine::watch::data_pending`).
 fn data_pending(snap: &Value) -> bool {
+    if unchecked(snap) {
+        return true;
+    }
     let pages = snap.pointer("/report/pages").and_then(Value::as_array);
     pages.into_iter().flatten().any(|p| {
         let visuals = p.get("visuals").and_then(Value::as_array);
@@ -805,9 +809,14 @@ fn data_pending(snap: &Value) -> bool {
                 .get("fields")
                 .and_then(Value::as_array)
                 .is_some_and(|f| !f.is_empty());
-            bound && v.get("data").is_none_or(Value::is_null)
+            (bound && v.get("data").is_none_or(Value::is_null)) || v.get("bound_pending").is_some()
         })
     })
+}
+
+/// The model and the report are still to be checked: a later snapshot says what was found.
+pub(crate) fn unchecked(snap: &Value) -> bool {
+    snap.pointer("/validation/pending").and_then(Value::as_bool) == Some(true)
 }
 
 fn page_shown(app: &App, name: &str) -> bool {
@@ -1175,7 +1184,6 @@ pub fn tab_name(t: RTab) -> &'static str {
         RTab::File => "file",
         RTab::Home => "home",
         RTab::Insert => "insert",
-        RTab::Report => "report",
         RTab::Model => "model",
         RTab::Design => "design",
         RTab::Analyze => "analyze",

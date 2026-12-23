@@ -311,13 +311,6 @@ fn is_cjk(c: char) -> bool {
         | 0xFF00..=0xFFEF | 0x1F200..=0x1F2FF | 0x20000..=0x3FFFF)
 }
 
-/// Whether `c` is written from right to left (Hebrew, Arabic, Syriac, Thaana, N'Ko and their
-/// neighbours): lines are not reordered for them (docs/gaps.md G254).
-pub fn right_to_left(c: char) -> bool {
-    matches!(u32::from(c), 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE | 0x10800..=0x10FFF
-        | 0x1E800..=0x1EFFF)
-}
-
 fn is_hangul(c: char) -> bool {
     matches!(u32::from(c), 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF)
 }
@@ -583,8 +576,13 @@ fn open(path: &Path, index: u32, room: usize) -> Option<(Arc<FoundFace>, LoadedF
 /// of `chars` drawn as the bundled Selawik draws `like`.
 #[doc(hidden)]
 pub fn stand_in(family: &str, chars: &[char], like: char) -> Option<Vec<u8>> {
+    stand_in_each(family, &chars.iter().map(|c| (*c, like)).collect::<Vec<_>>())
+}
+
+/// [`stand_in`] with, for each character, the one it is drawn as.
+#[doc(hidden)]
+pub fn stand_in_each(family: &str, chars: &[(char, char)]) -> Option<Vec<u8>> {
     let selawik = LoadedFace::new(Arc::new(fonts::SELAWIK_REGULAR.to_vec()), 0)?;
-    let (gid, _) = selawik.glyph(like)?;
     let units: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
     let mut name = Vec::new();
     // one record: Windows, Unicode BMP, en-US, family name
@@ -593,7 +591,10 @@ pub fn stand_in(family: &str, chars: &[char], like: char) -> Option<Vec<u8>> {
         name.extend_from_slice(&x.to_be_bytes());
     }
     name.extend_from_slice(&units);
-    let map = chars.iter().map(|c| (*c, gid)).collect();
+    let map = chars
+        .iter()
+        .map(|(c, like)| Some((*c, selawik.glyph(*like)?.0)))
+        .collect::<Option<_>>()?;
     let tables = ttf_subset::tables(fonts::SELAWIK_REGULAR, 0)?
         .into_iter()
         .filter(|(tag, _)| !matches!(tag, b"GSUB" | b"GPOS" | b"GDEF"))

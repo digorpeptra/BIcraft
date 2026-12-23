@@ -35,6 +35,8 @@ fn rect_of(h: &Hit) -> Rect {
 
 /// The tree visual `name` of the snapshot shown (its `x`, `width`, `data`).
 fn visual<'a>(snap: &'a Value, name: &str) -> Option<&'a Value> {
+    #[cfg(test)]
+    crate::tests::HIT_WORK.with(|n| n.set(n.get() + 1));
     snap.get("report")?
         .get("pages")?
         .as_array()?
@@ -92,7 +94,8 @@ fn controls(app: &App) -> Vec<Control> {
         if out.len() >= MAX_CONTROLS {
             break;
         }
-        let v = snap.and_then(|s| visual(s, &h.visual));
+        // looked up for a control only: every hit of the page passes here each frame
+        let v = || snap.and_then(|s| visual(s, &h.visual));
         let mut selected = None;
         let label = match &h.action {
             HitAction::Popup(p) if p.get("kind").and_then(Value::as_str) == Some("decomp_expand") => {
@@ -122,7 +125,7 @@ fn controls(app: &App) -> Vec<Control> {
                     let Some(text) = h.tip.first().map(|t| clip(&t.1, 120)) else {
                         continue;
                     };
-                    let shown = v
+                    let shown = v()
                         .and_then(|v| v.get("key_influencers"))
                         .and_then(|k| k.get("selected"))
                         .and_then(Value::as_u64)
@@ -136,12 +139,12 @@ fn controls(app: &App) -> Vec<Control> {
                         l,
                         "Remove the level {level}",
                         "Retirer le niveau {level}",
-                        level = level_field(v, level)
+                        level = level_field(v(), level)
                     )
                 }
                 Some("decomp_scroll") if action.get("shift").is_some() => {
                     // the left arrow is on the visual's left half
-                    let centre = v.map_or(0.0, |v| {
+                    let centre = v().map_or(0.0, |v| {
                         let n = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
                         n("x") + n("width") / 2.0
                     });
@@ -155,7 +158,7 @@ fn controls(app: &App) -> Vec<Control> {
                 }
                 Some("decomp_scroll") => {
                     let level = action.get("level").and_then(Value::as_u64).unwrap_or(0);
-                    let field = level_field(v, level);
+                    let field = level_field(v(), level);
                     // the up arrow is above the tree's bars, the down arrow below them
                     if rect_of(h).center().y < bars_middle(img.hits.as_slice(), &h.visual) {
                         crate::tr!(

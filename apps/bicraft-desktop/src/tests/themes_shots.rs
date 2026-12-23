@@ -156,7 +156,10 @@ fn themes_screenshots() {
         save(&mut h, &shots, &format!("themes-applied-{theme}-{lang}"));
     }
     // the high-contrast app theme, with the report in high contrast, in English and French
-    for (lang, label) in [("en-US", "High contrast"), ("fr-FR", "Contraste élevé")] {
+    for (lang, menu, label) in [
+        ("en-US", "Theme options", "High contrast"),
+        ("fr-FR", "Options de thème", "Contraste élevé"),
+    ] {
         let mut app = crate::app(lang, None).with_sync_render();
         app.prefs.panes.data = false;
         app.prefs.panes.filters = false;
@@ -164,6 +167,9 @@ fn themes_screenshots() {
         let mut h = harness(app);
         wait(&mut h, "the first snapshot", ready);
         h.state_mut().ribbon_tab = bicraft_ui::registry::Tab::Home;
+        h.step();
+        h.step();
+        h.get_by_label(menu).click();
         h.step();
         h.step();
         h.get_by_label(label).click();

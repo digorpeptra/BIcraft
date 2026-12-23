@@ -57,6 +57,13 @@ pub struct SnapshotLimits {
     /// Time one snapshot may spend computing visual data that is not cached yet; visuals left
     /// over get `data: null` and are computed by a later snapshot.
     pub data_budget_ms: u64,
+    /// Only the shown page's visuals are computed: the other pages' keep what is already
+    /// computed, or `data: null` for a later snapshot. A front end that shows the first page
+    /// before it computes the others sets it.
+    pub shown_page_only: bool,
+    /// Whether the model and the report are checked. Without it a snapshot carries what an
+    /// earlier one found on the same state, or `validation.pending`, for a later one to do.
+    pub validate: bool,
 }
 
 impl Default for SnapshotLimits {
@@ -78,6 +85,8 @@ impl Default for SnapshotLimits {
             data_rows_per_visual: 1000,
             data_table_rows: crate::preview::STORAGE_TABLE_ROWS,
             data_budget_ms: 1000,
+            shown_page_only: false,
+            validate: true,
         }
     }
 }
@@ -200,7 +209,9 @@ impl Session {
 fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Value {
     // this view's View as (a viewer's own state on a server), for every evaluation below
     let _view_as = crate::call_scope::view_as(view.view_as().cloned());
-    let (model_validation, report_validation) = validations(s, limits);
+    let checked = validations(s, limits);
+    let unchecked = checked.is_none();
+    let (model_validation, report_validation) = checked.unwrap_or_default();
     // under a server's model roles: only the metadata those roles may see (role_metadata.rs),
     // no role, no model validation (it names every object), no saved DAX query or TMDL script
     let served = crate::call_scope::served_now().is_some();
@@ -209,6 +220,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
     // and in the report part, no field, filter or formatting naming what the roles hide
     let hidden = served_view.as_ref().map(|(_, h)| h);
     let model_validation = model_validation.filter(|_| !served);
+    bicraft_env::timings::mark("snapshot: model and report validated");
 
     let model = shown_model
         .map(|m| model_json(m, model_validation.as_ref(), limits))
@@ -250,6 +262,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
             Some(e) => (&e.data, &e.display),
             None => (base, base),
         };
+        bicraft_env::timings::mark("snapshot: model described");
         let theme = theme::resolve(r);
         let preview = PreviewLimits {
             rows_per_visual: limits.data_rows_per_visual,
@@ -267,6 +280,8 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         let on = crate::optimize::paused(base) && !refresh;
         // a visual's own Refresh (visual.refresh): that visual once, the others still paused
         let only = s.preview.take_refresh_one();
+        // a refresh of a paused report is for every page, once
+        let shown_page = limits.shown_page_only && !refresh;
         let mut data = preview::report_data(
             s,
             data_r,
@@ -277,6 +292,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                 on,
                 main: true,
                 only: &only,
+                shown_page,
             },
         );
         // highlighted visuals: their values under the selection, joined to their full values
@@ -293,6 +309,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                     on,
                     main: false,
                     only: &only,
+                    shown_page,
                 },
             );
             parts.retain(|k, _| e.highlight_targets.contains(k));
@@ -312,6 +329,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         } else {
             HashMap::new()
         };
+        bicraft_env::timings::mark("snapshot: visuals evaluated");
         let extras = Extras {
             data,
             key_influencers,
@@ -326,6 +344,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                     on,
                     main: true,
                     only: &only,
+                    shown_page,
                 },
             ),
             theme,
@@ -384,12 +403,16 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
             }
         }
     }
+    if unchecked && let Some(v) = snap.get_mut("validation").and_then(Value::as_object_mut) {
+        v.insert("pending".into(), json!(true));
+    }
     snap
 }
 
 /// The model and report validations of the session as it is, from the last snapshot's when the
-/// session has not changed since (they are most of a snapshot's work on a small model).
-fn validations(s: &Session, limits: &SnapshotLimits) -> (Checked, Checked) {
+/// session has not changed since (they are most of a snapshot's work on a small model). `None`
+/// when they are still to do and `limits` leaves them to a later snapshot.
+fn validations(s: &Session, limits: &SnapshotLimits) -> Option<(Checked, Checked)> {
     let schemas = s.report.as_ref().is_some_and(|r| {
         let visuals = r
             .pages
@@ -406,8 +429,11 @@ fn validations(s: &Session, limits: &SnapshotLimits) -> (Checked, Checked) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(v) = kept.as_ref().filter(|v| v.key == key) {
-            return (v.model.clone(), v.report.clone());
+            return Some((v.model.clone(), v.report.clone()));
         }
+    }
+    if !limits.validate {
+        return None;
     }
     let model = s.model.as_ref().map(|_| model_validation(s));
     let report = s.report.as_ref().map(|_| report_validation(s, schemas));
@@ -419,7 +445,7 @@ fn validations(s: &Session, limits: &SnapshotLimits) -> (Checked, Checked) {
         model: model.clone(),
         report: report.clone(),
     });
-    (model, report)
+    Some((model, report))
 }
 
 /// The commands an editor cannot run now, and why ([`Session::command_enabled`]): the app greys

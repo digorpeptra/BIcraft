@@ -46,8 +46,8 @@ pub mod write;
 mod tests;
 
 use std::borrow::Cow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub use encoding::{Phys, PhysType};
 use meta::FileMeta;
@@ -266,6 +266,10 @@ pub trait Source {
     fn size(&self) -> u64;
     /// `len` bytes from `offset`; an error when the range is not inside the file.
     fn read_at(&mut self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>>;
+    /// [`Source::read_at`] into a buffer of the caller's, whose memory may be used again.
+    fn read_into(&mut self, offset: u64, len: usize, _spare: Vec<u8>) -> Result<Vec<u8>> {
+        self.read_at(offset, len).map(Cow::into_owned)
+    }
 }
 
 impl Source for &[u8] {
@@ -305,11 +309,16 @@ impl Source for FileSource {
     }
 
     fn read_at(&mut self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+        self.read_into(offset, len, Vec::new()).map(Cow::Owned)
+    }
+
+    fn read_into(&mut self, offset: u64, len: usize, spare: Vec<u8>) -> Result<Vec<u8>> {
         use std::io::{Read, Seek, SeekFrom};
         if offset.checked_add(len as u64).is_none_or(|end| end > self.size) {
             return Err(malformed("a range lies outside the file"));
         }
-        let mut buf = Vec::new();
+        let mut buf = spare;
+        buf.clear();
         buf.try_reserve_exact(len)
             .map_err(|_| Error::Limit(format!("cannot hold {len} bytes of the Parquet file")))?;
         let io = |e: std::io::Error| Error::Malformed(format!("the file could not be read: {e}"));
@@ -321,7 +330,7 @@ impl Source for FileSource {
         if buf.len() != len {
             return Err(malformed("truncated"));
         }
-        Ok(Cow::Owned(buf))
+        Ok(buf)
     }
 }
 
@@ -375,6 +384,27 @@ pub struct Reader<S> {
     caps: Caps,
     rows: usize,
     groups: Vec<usize>,
+    /// The memory of the last row group's column chunks and pages, for the next one's: touching
+    /// fresh memory costs as much as reading a file the system has cached.
+    chunks: Vec<Vec<u8>>,
+    pages: Pages,
+}
+
+/// Buffers of decompressed pages no longer used, for the next pages (of any thread).
+#[derive(Debug, Default)]
+struct Pages(Mutex<Vec<Vec<u8>>>);
+
+impl Pages {
+    fn take(&self) -> Vec<u8> {
+        let pages = self.0.lock().ok();
+        pages.and_then(|mut pages| pages.pop()).unwrap_or_default()
+    }
+
+    fn give(&self, page: Vec<u8>) {
+        if let Ok(mut pages) = self.0.lock() {
+            pages.push(page);
+        }
+    }
 }
 
 impl<S: Source> Reader<S> {
@@ -417,6 +447,8 @@ impl<S: Source> Reader<S> {
             caps: caps.clone(),
             rows,
             groups,
+            chunks: Vec::new(),
+            pages: Pages::default(),
         })
     }
 
@@ -455,6 +487,17 @@ impl<S: Source> Reader<S> {
         self.read_group_as::<AsTyped>(i, take, budget)
     }
 
+    /// [`Reader::read_group_typed`], a column of numbers or dates that its pages give by a small
+    /// dictionary being left as its entries and codes ([`ColumnValues::Coded`]).
+    pub fn read_group_coded(
+        &mut self,
+        i: usize,
+        take: usize,
+        budget: &mut Budget,
+    ) -> Result<Vec<ColumnValues>> {
+        self.read_group_as::<AsCoded>(i, take, budget)
+    }
+
     fn read_group_as<D: Decode>(
         &mut self,
         i: usize,
@@ -478,6 +521,7 @@ impl<S: Source> Reader<S> {
         // time); a column's error waits its turn in the order the values come back.
         let mut chunks: Vec<Chunk<'_>> = Vec::with_capacity(self.leaves.len());
         let mut bytes = 0usize;
+        let mut spares = std::mem::take(&mut self.chunks).into_iter();
         for (c, leaf) in self.leaves.iter().enumerate() {
             let named = |e: Error| column::name_error(e, &leaf.name);
             let Some(chunk) = g.columns.get(c) else {
@@ -505,12 +549,12 @@ impl<S: Source> Reader<S> {
                     self.caps.max_chunk_bytes
                 )));
             }
-            match self.src.read_at(start, len) {
+            match self.src.read_into(start, len, spares.next().unwrap_or_default()) {
                 Ok(data) => {
                     bytes = bytes.saturating_add(len);
                     chunks.push(Chunk {
                         leaf,
-                        data: Some((chunk, data.into_owned())),
+                        data: Some((chunk, data)),
                         error: None,
                     });
                 }
@@ -521,39 +565,49 @@ impl<S: Source> Reader<S> {
                 }),
             }
         }
-        let cores = threads();
-        let parallel = cores > 1 && chunks.len() > 1 && bytes >= PARALLEL_BYTES;
+        let count = threads().min(chunks.len());
+        let parallel = count > 1 && bytes >= PARALLEL_BYTES;
         let mut out: Vec<Option<Result<D::Col>>> = Vec::with_capacity(chunks.len());
         if parallel {
             // The columns charge one pool holding the budget's remaining total, so together they
             // hold no more text than the serial read would; what is left goes back after.
             let pool = Arc::new(AtomicUsize::new(budget.left));
-            let caps = &self.caps;
+            let with = (&self.caps, &self.pages);
             let work = |c: &Chunk<'_>| {
                 let (chunk, data) = c.data.as_ref()?;
                 let named = |e: Error| column::name_error(e, &c.leaf.name);
-                let mut local = Budget::pooled(caps.max_value_bytes, Arc::clone(&pool));
-                Some(D::decode(data, chunk, c.leaf, (n, take), caps, &mut local).map_err(named))
+                let mut local = Budget::pooled(with.0.max_value_bytes, Arc::clone(&pool));
+                Some(D::decode(data, chunk, c.leaf, (n, take), with, &mut local).map_err(named))
             };
-            let work = &work;
-            let count = cores.saturating_sub(1).min(chunks.len() - 1);
-            std::thread::scope(|s| {
-                let spawned: Vec<_> = chunks
-                    .iter()
-                    .skip(1)
-                    .take(count)
-                    .map(|c| s.spawn(move || work(c)))
-                    .collect();
-                out.push(chunks.first().and_then(work));
-                for (k, h) in spawned.into_iter().enumerate() {
-                    out.push(match h.join() {
-                        Ok(r) => r,
-                        // a worker that panicked is redone on this thread
-                        Err(_) => chunks.get(k + 1).and_then(work),
-                    });
+            // each thread takes the next column, the largest first so that they end together
+            let mut order: Vec<usize> = (0..chunks.len()).collect();
+            let size = |c: &Chunk<'_>| c.data.as_ref().map_or(0, |(_, data)| data.len());
+            order.sort_by_key(|i| std::cmp::Reverse(chunks.get(*i).map_or(0, size)));
+            let next = AtomicUsize::new(0);
+            let columns = || {
+                let mut done = Vec::new();
+                while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    done.push((i, chunks.get(i).and_then(work)));
                 }
-                out.extend(chunks.iter().skip(1 + count).map(work));
+                done
+            };
+            out.resize_with(chunks.len(), || None);
+            std::thread::scope(|s| {
+                let spawned: Vec<_> = (1..count).map(|_| s.spawn(columns)).collect();
+                let mut done = columns();
+                done.extend(spawned.into_iter().filter_map(|h| h.join().ok()).flatten());
+                for (i, column) in done {
+                    if let Some(slot) = out.get_mut(i) {
+                        *slot = column;
+                    }
+                }
             });
+            // the columns of a worker that panicked are redone on this thread
+            for (c, slot) in chunks.iter().zip(&mut out) {
+                if slot.is_none() {
+                    *slot = work(c);
+                }
+            }
             budget.left = pool.load(Ordering::Relaxed);
         } else {
             for c in &chunks {
@@ -563,7 +617,8 @@ impl<S: Source> Reader<S> {
                 };
                 let named = |e: Error| column::name_error(e, &c.leaf.name);
                 out.push(Some(
-                    D::decode(data, chunk, c.leaf, (n, take), &self.caps, budget).map_err(named),
+                    D::decode(data, chunk, c.leaf, (n, take), (&self.caps, &self.pages), budget)
+                        .map_err(named),
                 ));
             }
         }
@@ -577,6 +632,7 @@ impl<S: Source> Reader<S> {
                 return Err(malformed("missing column chunk"));
             };
             values.push(decoded?);
+            self.chunks.extend(c.data.map(|(_, data)| data));
         }
         Ok(values)
     }
@@ -629,7 +685,7 @@ trait Decode {
         chunk: &meta::ChunkMeta,
         leaf: &column::Leaf,
         rows: (usize, usize),
-        caps: &Caps,
+        with: (&Caps, &Pages),
         budget: &mut Budget,
     ) -> Result<Self::Col>;
 }
@@ -646,14 +702,14 @@ impl Decode for AsValues {
         chunk: &meta::ChunkMeta,
         leaf: &column::Leaf,
         (n, take): (usize, usize),
-        caps: &Caps,
+        with: (&Caps, &Pages),
         budget: &mut Budget,
     ) -> Result<Vec<Value>> {
         let mut values = Vec::new();
         values
             .try_reserve_exact(take)
             .map_err(|_| Error::Limit(format!("cannot hold {take} Parquet values")))?;
-        column::read_chunk(data, chunk, leaf, (n, take), caps, budget, &mut values)?;
+        column::read_chunk(data, chunk, leaf, (n, take), with, budget, &mut values)?;
         Ok(values)
     }
 }
@@ -668,10 +724,27 @@ impl Decode for AsTyped {
         chunk: &meta::ChunkMeta,
         leaf: &column::Leaf,
         (n, take): (usize, usize),
-        caps: &Caps,
+        with: (&Caps, &Pages),
         budget: &mut Budget,
     ) -> Result<ColumnValues> {
-        column::read_chunk_typed(data, chunk, leaf, (n, take), caps, budget)
+        column::read_chunk_typed(data, chunk, leaf, (n, take), with, budget, false)
+    }
+}
+
+struct AsCoded;
+
+impl Decode for AsCoded {
+    type Col = ColumnValues;
+
+    fn decode(
+        data: &[u8],
+        chunk: &meta::ChunkMeta,
+        leaf: &column::Leaf,
+        (n, take): (usize, usize),
+        with: (&Caps, &Pages),
+        budget: &mut Budget,
+    ) -> Result<ColumnValues> {
+        column::read_chunk_typed(data, chunk, leaf, (n, take), with, budget, true)
     }
 }
 

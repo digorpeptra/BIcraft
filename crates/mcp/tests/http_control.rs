@@ -110,7 +110,7 @@ struct View {
 }
 
 fn page_view(addr: SocketAddr, who: &str) -> View {
-    let r = request(addr, "GET", "/w/a/view/", &bearer(who), b"");
+    let r = request(addr, "GET", "/w/a/view/?ui=html", &bearer(who), b"");
     assert_eq!(r.status, 200, "{}", r.text());
     let html = r.text();
     View {

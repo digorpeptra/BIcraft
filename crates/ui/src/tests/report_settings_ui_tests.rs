@@ -79,7 +79,7 @@ pub(super) fn click_option(h: &mut Harness<'_, App>, label: &str) {
 }
 
 /// File › Options and settings, then its Options entry: the dialog opens over the document, on
-/// Global › Data load.
+/// Current file › Data load.
 pub(super) fn open_options(h: &mut Harness<'_, App>, file: &str, options: &str) {
     h.get_by_label(file).click();
     steps(h, 3);
@@ -91,7 +91,7 @@ pub(super) fn open_options(h: &mut Harness<'_, App>, file: &str, options: &str) 
     assert!(h.state().backstage.is_none(), "the File view closes");
     assert_eq!(
         h.state().cmd.options.as_ref().map(|d| d.page),
-        Some(crate::options_dialog::Page::GlobalDataLoad)
+        Some(crate::options_dialog::Page::FileDataLoad)
     );
 }
 
@@ -399,7 +399,7 @@ fn the_filters_pane_loses_its_search_box_when_the_report_turns_it_off() {
 fn data_load_privacy_and_model_pages_run_their_commands() {
     let mut h = app("en-US");
     // type detection: a window preference Get data sends, saved by OK
-    open_options(&mut h, "File", "Options and settings");
+    open_page(&mut h, "File", "Options and settings", "Data load, global");
     click_option(
         &mut h,
         "Detect column types and headers when reading files and web data",
@@ -446,7 +446,10 @@ fn data_load_privacy_and_model_pages_run_their_commands() {
     assert_eq!(last(&h, "model.set"), json!({"parallel_loading": 4}));
     open_page(&mut h, "File", "Options and settings", LOAD);
     assert!(h.query_by_label("Most tables loaded at once").is_some());
-    // the options BIcraft does not apply are notes with the reason, never check boxes
+    // the options BIcraft does not apply are notes with the reason, never check boxes, under one
+    // line
+    h.get_by_label_contains("BIcraft does not apply").click();
+    steps(&mut h, 8);
     h.get_by_label("Background data");
     assert!(
         h.get_all_by_label_contains("Not applied by BIcraft:")

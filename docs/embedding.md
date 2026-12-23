@@ -65,6 +65,9 @@ viewer, the browser app at `/view/app/`, the login pages and every error page, k
 `frame-ancestors 'none'`, with or without embedding. Without allowed origins the embed page is
 not framed by anyone (`'none'`), and with embedding off entirely it answers 404.
 
+The embed page keeps its address and is the browser app, as it has always been; the reader's viewer
+at `/view/` opens the same app since 2026-12-23 (`--ui html`: the HTML page, for one version).
+
 The embed page itself holds no data and needs no credentials: it is the browser app, which reads
 its token and asks for the report with it. It answers the same for every well-formed workspace id,
 so it says nothing about which workspaces exist.

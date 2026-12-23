@@ -238,6 +238,14 @@ The nightly workflow also runs the whole gate on the latest stable Rust, so a ne
 lints show up there before CI's pinned toolchain is bumped. It runs at 02:17 UTC on main and on
 demand (Actions > Nightly > Run workflow).
 
+## Kubernetes
+
+`.github/workflows/kubernetes.yml` runs `cargo xtask deploy kind-smoke` and `cargo xtask deploy
+controller-smoke` ([kubernetes.md](kubernetes.md#validation)), one job each, on a Linux runner: once
+a day, on demand, and on a push to a `ci/kube*` branch. Each job builds the image from the sources
+and deletes its cluster; nothing is published. The gate keeps only the static checks
+(`cargo xtask deploy check`).
+
 ## GitHub jobs
 
 `.github/workflows/ci.yml`, on pushes to main and on pull requests:

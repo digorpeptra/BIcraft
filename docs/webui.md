@@ -3,9 +3,9 @@
 Decision of 2026-10-29: the web viewer and the desktop app must not differ. There is **one UI**:
 the egui app of [`crates/ui`](../crates/ui) (`bicraft_ui::App`). It runs natively in
 [`bicraft`](desktop.md), and compiled to WebAssembly in the browser, served by
-`bicraft-cli view` and `bicraft-cli serve`. The HTML viewer (`crates/view/src/page.html`) stays the
-default until the egui path has every one of its features (the checklist below); then it is
-removed.
+`bicraft-cli view` and `bicraft-cli serve`. Since 2026-12-23 it is the viewer those two open. The
+HTML viewer it replaced (`crates/view/src/page.html`) is kept for one version, with `--ui html`, and
+is removed in the next.
 
 This page covers the toolchain, the two shells, serving, and the parity checklist.
 The look (tokens, fonts, chrome, icons, widgets, light and dark) is specified in [design.md](design.md).
@@ -43,15 +43,15 @@ The look (tokens, fonts, chrome, icons, widgets, light and dark) is specified in
   (`Caps`: open files, connect to a server, quit; open-in-Desktop and download for phase 2), how
   a data source starts, the Open dialog, where preferences are kept, how the title is set, and
   the token Connect to server starts with. The app hides what a shell cannot do: in the browser
-  the Home ribbon's File group has Reload only (no Open, recent files, Connect or Quit, dropped
-  files ignored; Ctrl+O opens the File view's Open), since the file and the server are the page's.
+  the File view has no Connect, servers or Quit (dropped
+  files are ignored; Ctrl+O opens the File view's Open), since the file and the server are the page's.
 - **Data sources.** Natively, `source::spawn` runs `local::run` (an engine session) or
   `remote::run` (the blocking HTTPS client) on a thread. In the browser there are no threads and
   no blocking sockets: the shell's sources are *driven* (`Running::Driven`): each request goes to
   the driver as the window sends it, and it answers through the same `Link`, as futures on the
   page's event loop. The page renderer falls back to the window's thread when it cannot start one
   (the browser), with the bundled fonts.
-- **Title.** Both shells show the viewer's tab title, `● file · rev N` (`●` with unsaved edits;
+- **Title.** Both shells show the same title, `● file` (`●` with unsaved edits, `· rev N` with the developer option;
   the origin's name until the first snapshot): the window title natively, `document.title` in the
   browser.
 - **Fonts.** The same in both shells, installed by the app on its first frame
@@ -111,11 +111,18 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
 |---|---|---|
 | app page | `/app/` (`/app` → 308) | `/w/<id>/view/app/` (new private view, as `…/view/`) |
 | files | `/app/boot.js`, `/app/bicraft_web.js`, `/app/bicraft_web_bg.wasm` | same under `/w/<id>/view/app/` |
-| default UI | `/` (HTML) unless `--ui egui` | `/w/<id>/view/` (HTML) |
+| the viewer's address | `/`: 303 to `/app/` | `/w/<id>/view/`: 303 to `/w/<id>/view/app/`, once the caller is known |
+| the HTML page | `/?ui=html`; `/` with `--ui html` | `/w/<id>/view/?ui=html`; `/w/<id>/view/` with `--ui html` |
 | embed page | none | `/w/<id>/view/embed/`, with `--embed-origin` or `--embed-secret-file` only: the app with no credentials of its own, framed by the allowed origins (docs/embedding.md) |
 
-- `bicraft-cli view FILE --ui egui` prints (and with `--open` opens) the `/app/` URL. The HTML page
-  stays at `/`.
+- `bicraft-cli view FILE`, `mcp --view` and `serve` print (and with `--open` open) the app's URL.
+  `--ui html` prints and serves the HTML page instead and says on stderr that it goes in the next
+  version. A build without the app serves the HTML page and says why; `--ui egui` there is an error.
+  The embed page has always been the app, and its address does not change.
+- **A browser that cannot run the app** (no WebAssembly, or neither WebGL 2 nor WebGPU) gets one
+  sentence and the link to the HTML page, `?ui=html` (`crates/view/src/webui/boot.js`, in English or
+  French); so does one where the app finds no way to draw when it starts. An embedded report has the
+  sentence without the link: the HTML page asks for a sign-in.
 - **Same checks as the HTML page**: `Host` (DNS rebinding), authentication, the workspace ACL,
   GET only; interactions keep the token, `Origin` and `Sec-Fetch-Site` checks.
 - **Headers.** The page: `Cache-Control: no-store` and its own CSP
@@ -130,6 +137,29 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
   tabs and a toolbar of the reader's tools); an editor switches with View › Reading view and
   View › Report only. Both are view state of the window (`crates/ui/src/reading.rs`), not engine
   commands.
+
+### The page of `bicraft-cli view`
+
+The page follows a file, or an agent's session (`mcp --view`); its server runs no engine command. So
+it opens as the viewer (`Shell::no_commands`): the report, a Report and a Model button, the reader's
+tools and exports, and no editing control. A command an agent or a palette asks for is refused with
+the reason. With `--control` the whole app shows, as before: an agent asks for its views and forms.
+
+- **Open in Power BI Desktop**, in the title row: the viewer opens the session's saved file on its
+  own computer (`POST api/open-in-desktop` with the token of the launch, read from the page's
+  `bicraft-open-token` slot; `--no-open-button` leaves it empty and the button out). On a server the
+  title row has **Download** instead: the saved file, by the file route. Both say when the session
+  has changes that file does not hold, and are greyed with the server's reason when there is none.
+- **What another caller changed** (`crates/ui/src/flash.rs`): the visuals of the page and the tables
+  of the Model view get an outline that fades in 2.4 s. The window's own edits get none. The status
+  bar's last command has its time in its tooltip, and its error.
+- **`--read-only`** (`Shell::view_only`, no interaction token): nothing on the page takes a click.
+  The reader turns the pages in the window alone, and **Follow active page**
+  (`crates/ui/src/follow.rs`) shows the session's page again and keeps to it.
+- **Offline**: the status bar counts down to the next try, and the snapshot is read again as soon as
+  the server answers. A server whose snapshot has a newer format is said in the title row.
+- **Under 860 points of width** a pane opens over the page, one at a time (`crates/ui/src/panes.rs`,
+  in every shell).
 
 ## Screen readers
 
@@ -206,15 +236,71 @@ Measured on Windows, 2026-10-29, `cargo xtask webui` (profile `webui`, no wasm-o
 | total | 10.93 MB | 3.95 MB (budget 8 MB) |
 
 On 2026-12-22, with seven interface languages: 28.46 MB, 9.60 MB in gzip, over the budget (v0.11.1:
-9.26 MB); G259 is to bring it back under.
+9.26 MB). Since G259 (2026-12-23, without `wasm-opt`): 20.87 MB, 7.17 MB in gzip.
+With the app as the viewer (2026-12-23): 21.19 MB, 7.30 MB in gzip.
 
-A browser downloads it once; later loads revalidate (304). The bulk is wgpu/naga, egui and
-`bicraft-render` (with its fonts).
+A browser downloads it once; later loads revalidate (304).
 
-The interface's languages are inside the module ([translating.md](translating.md)). A complete one adds
-about 0.34 MB, 0.10 MB in gzip (estimated on 2026-12-22 from the French phrases written as a file):
-0.5 MB in gzip for the five languages, so all are embedded and
-none is loaded apart.
+### What each part weighs
+
+Measured on 2026-12-22 in a build that keeps the names of its functions; each part is compressed alone, so
+the figures do not add up exactly. Before G259 everything was in the first download.
+
+| Part | Size | gzip | Now |
+|---|---|---|---|
+| Code | 21.56 MB | 6.44 MB | in the module; `bicraft-ui` compiled for size |
+| Fonts egui brings: Ubuntu Light, Hack, Noto Emoji, an icon font | 1.35 MB | 0.74 MB | Hack (0.14 MB) in the module; the server sends the glyphs of the others |
+| The interface in five languages (English and French are in the code) | 1.64 MB | 0.48 MB | loaded: one, when chosen |
+| Fonts with Calibri's widths (Carlito, four faces) | 0.82 MB | 0.33 MB | in the module |
+| Noto subsets (symbols, Greek, Cyrillic, mathematics, emoji) | 0.46 MB | 0.24 MB | in the module |
+| Detailed map (1:50m) | 0.31 MB | 0.22 MB | in the module |
+| The templates' names and pictures | 0.20 MB | 0.20 MB | loaded: the gallery of templates |
+| The icon gallery | 0.15 MB | 0.15 MB | loaded: Insert › Icons, the icons of values |
+| Selawik, four faces | 0.17 MB | 0.09 MB | in the module |
+| Theme schema (the Format pane's properties) | 1.26 MB | 0.08 MB | in the module |
+| Outlines of countries (1:110m) | 0.04 MB | 0.03 MB | in the module |
+
+The templates' reports (2.19 MB) and the TypeScript sources of the custom visuals are not in it: only
+the engine, on the server, uses them.
+
+The code by crate, before `bicraft-ui` was compiled for size (code of a library made for a type of
+another crate counts for the library):
+
+| Crate | Size | gzip |
+|---|---|---|
+| `bicraft-ui` | 7.61 MB | 2.23 MB |
+| the standard library | 3.65 MB | 0.86 MB |
+| `egui`, `epaint`, `eframe` | 2.64 MB | 0.72 MB |
+| `bicraft-render` | 2.08 MB | 0.72 MB |
+| `wgpu`, `naga` | 1.83 MB | 0.59 MB |
+| text shaping and outlines (`harfrust`, `read-fonts`, `skrifa`) | 1.02 MB | 0.35 MB |
+| drawing and images (`tiny-skia`, `vello`, `usvg`, `resvg`, JPEG, PNG, WebP) | 1.38 MB | 0.44 MB |
+
+### Parts loaded when asked for
+
+`crates/parts` names them. A native build holds each part as before (`embedded!`), so the desktop app is
+unchanged and asks for nothing. In the browser the first use of a part asks for it, once:
+
+```text
+GET parts/icons.bin | templates.bin | lang-<tag>.txt     beside the page's own files (…/app/, …/embed/)
+```
+
+- `cargo xtask webui` writes them into `parts/` of the bundle, `crates/view/build.rs` embeds them in the
+  server's binary with the module, and the server answers them as the page's other files (gzip, entity
+  tag, 304). Nothing comes from a third party.
+- Until a list is here, its place says "Loading from the server…"; when the server cannot give it, a
+  message says so with a "Try again" button. The interface stays in English until its language is here,
+  and a message says when it cannot be had.
+- **Characters.** The interface draws none of its own words with Ubuntu Light, Noto Emoji or the icon font:
+  only a reader's data needs them (emoji, extended Greek and Latin). The app asks the server for such characters
+  as for any it lacks ([below](#characters-the-bundled-faces-lack-2026-12-22-g43)), and `bicraft-cli`
+  holds these faces for a server without fonts.
+- **For size.** `[profile.webui.package.bicraft-ui]` has `opt-level = "s"`; drawing the pages
+  (`bicraft-render`) and egui stay at 3. It takes about 1 MB off the download
+  (estimated from the other parts' sizes). Its cost, measured natively on
+  Windows with the UI speed test at 100,000 rows (three runs of each build in turns, beside other builds, 2026-12-23):
+  dragging, resizing, typing and the Format pane 6.2–7.7 ms a frame at 3, 7.2–9.4 ms at `s`; the times to a drawn
+  page overlap from run to run. Not measured in a browser.
 
 ## Tests and checks
 
@@ -231,11 +317,11 @@ none is loaded apart.
 - `crates/ui/src/tests.rs` (no GPU, part of `cargo xtask ci`):
   `the_desktop_and_the_browser_draw_the_same_frames` builds the app with `Caps::DESKTOP` and
   `Caps::BROWSER` on one snapshot (a report with a slicer, a card and a chart, and its model) and
-  compares, for the Report, Model and Validation tabs, in English and French, light and dark,
+  compares, for the Report, Model and Data views, in English and French, light and dark,
   everything the frame sends to the GPU: the tessellated meshes (positions, texture coordinates,
   colours, clip rectangles), the font atlas and the page image; equal inputs draw equal pixels.
   Also: the fonts are Selawik with semibold headings, every non-ASCII character of the UI's
-  strings has a glyph, the Home ribbon per shell, the title, the empty Report tab of a model-only
+  strings has a glyph, the File view per shell, the title, the empty Report view of a model-only
   snapshot; light by default and the dark toggle kept (a blocked store too), the chrome's pills,
   `✓`/`✕` from the symbol face, the pages' bundled fonts on the render thread.
 - The desktop's own tests cover the app through the native shell (clicks give the viewer's
@@ -285,9 +371,9 @@ none is loaded apart.
   fallback; a click on a page tab changes the page, a click on a slicer item filters
   the visuals (French chrome from the browser's language). `?webgl` forces WebGL2.
 - **Manual check**: build the bundle, build `bicraft-cli`
-  with `BICRAFT_WEBUI_DIR`, run `bicraft-cli view crates/engine/tests/fixtures/layout-oracle/visuals/legacy/visuals.pbip --ui egui --open`,
-  check that the page tabs and the page appear, a slicer click filters, the Model and
-  Validation tabs show, and a change to the file appears without a reload. Then
+  with `BICRAFT_WEBUI_DIR`, run `bicraft-cli view crates/engine/tests/fixtures/layout-oracle/visuals/legacy/visuals.pbip --open`,
+  check that the page tabs and the page appear, a slicer click filters, the Model view and the
+  Problems pane show, and a change to the file appears without a reload. Then
   `bicraft-cli serve` with a token, `POST /w/<id>/view/login`, open the login URL and
   `/w/<id>/view/app/`.
 
@@ -464,7 +550,9 @@ the menus call too).
   checkbox is drawn in its default state with `(default)` and left out of the parameters until
   touched (Reset leaves it out again); one without a fixed default (left out means unchanged) is
   drawn mixed with `(not set)`; an enum says `(default) json`, a text field shows it as its hint.
-  Required fields carry `*`; Run (or Ctrl+Enter) checks the values first and shows each problem
+  Fields are labelled in words (`form_labels.rs`), the form says what the command does, and its button is
+  named by its verb (Add, Create, Delete, Import, Apply, Show…); the command's id shows only to a developer.
+  Required fields carry `*`; the button (or Ctrl+Enter) checks the values first and shows each problem
   under its field, then the command's answer (`✓ Done` and the answer, below) or its error
   (`✕ Error: …`) inline. Paths use the
   desktop's Open, Save or folder dialog, and in the browser the workspace's files
@@ -480,6 +568,11 @@ the menus call too).
   and 64 columns, the rest stays in the JSON). An object is a **key/value tree** (nested objects,
   lists and grids fold). The **JSON** toggle shows the answer as it came, and Copy JSON copies
   it whole. The answer is read once when it arrives; frames only draw it.
+- **Answers in words** (`crates/ui/src/readable.rs`): the answer window shows History, Where
+  used, Unused objects, Best practices, Validate model and Validate report, Aggregations, Memory
+  budget and Licences as lists and text, with the grid or tree above behind **Details**. A step
+  of History goes back to it (`edit.undo`, `edit.redo` with `steps`); an object's row has Go to,
+  as the Problems pane's rows. The command's id shows with the developer setting only.
 - **Search**: the title row's search button opens the palette (and closes it), as Ctrl+Shift+P.
 - **Shortcuts** (`ribbon::shortcuts`, the registry's chords): none while text is typed or a
   dialog, the palette or a form is open. Ctrl+S saves; Ctrl+O is the desktop's Open dialog and,
@@ -512,7 +605,7 @@ request to the server, the server hands it to the app page over an event stream,
 it in the window (`bicraft_ui::control`, the code the desktop runs) and posts the reply back.
 
 ```text
-bicraft-cli view Sales.pbip --ui egui --open --control     # the app page and the relay
+bicraft-cli view Sales.pbip --open --control               # the app page and the relay
 bicraft-cli ui --view ui.inspect                        # the token file of bicraft-cli view
 bicraft-cli ui --view ui.screenshot --out page.png      # the canvas as drawn (WebGPU or WebGL2)
 ```
@@ -607,8 +700,9 @@ GET {root}api/font/ja-JP,fr/4e2d-6587     languages, the most wanted first (`-`:
 ```
 
 - **From which fonts.** `bicraft-cli view` and `bicraft-cli serve` look in the folders of `--font-dir DIR`
-  (repeatable), then of `BICRAFT_FONT_DIRS`, then in the server's system fonts. A container image
-  has none: mount a folder with, for example, Noto Sans CJK (SIL OFL 1.1) and name it.
+  (repeatable), then of `BICRAFT_FONT_DIRS`, then in the server's system fonts, then in the faces
+  egui brings, which the server holds (emoji, extended Greek and Latin; [Size](#size)). A container image
+  has no other: mount a folder with, for example, Noto Sans CJK (SIL OFL 1.1) and name it.
 - **What is sent.** A font made for the request with the glyphs of those characters only; for a
   script whose letters join, stack or reorder (Arabic, Hebrew, Thai, the scripts of India…), that
   script's glyphs and its layout tables, so that its words keep their shape. At most 256
@@ -625,6 +719,21 @@ GET {root}api/font/ja-JP,fr/4e2d-6587     languages, the most wanted first (`-`:
 - **Without a font** the characters stay boxes, and the status line says once which, and to start
   the server with `--font-dir`.
 
+## Text written from right to left (2026-12-22)
+
+egui lays the parts of a line from left to right and has no hook to change it. An egui plugin
+(`crates/ui/src/bidi.rs`, added with the fonts) looks at the texts painted in a pass once it is over; one with
+Hebrew or Arabic in it is laid out again with its lines in visual order
+([render.md](render.md#text-written-from-right-to-left-2026-12-22) has the rules), wrapped and cut as it is
+read. Labels, buttons, lists, menus and tooltips need nothing for it; what a screen reader is given
+does not change; other texts are not touched.
+
+A text box is left as egui draws it. Its caret and selection are placed on egui's own layout, which
+counts more glyphs than characters in a word written from right to left (egui 0.38.1, tested:
+`egui_counts_more_characters_than_a_right_to_left_word_has`), so they are already beside the wrong letter; they
+would be further off a reordered line. A label being selected is left so too, until the
+selection ends. Both are in [G254](gaps-open.md#g254-text-written-from-right-to-left-is-not-reordered-2026-12-22).
+
 ## Parity checklist: page.html → egui (desktop and browser)
 
 Status: ✅ done in egui · 🟡 partly · ❌ missing · ➖ not applicable / not wanted. The browser
@@ -637,16 +746,16 @@ difference is the shell's.
 |---|---|---|---|
 | Brand logo and name | ✅ title row (painted mark) | ✅ | design.md: the mark drawn from `bicraft-icon.svg` |
 | Source path (RTL-clipped), format/kind pill | 🟡 file name + format pill | 🟡 | the path is the name's tooltip, not RTL-clipped |
-| `rev N` pill, unsaved `● model` / `● report` pills | ✅ title row | ✅ | amber dot for unsaved parts |
-| Last command pill (✓/✕ id, flash, time) | 🟡 status bar `✓ id` / `✕ id` | 🟡 | no flash, no time |
-| Snapshot version pill (newer format) | ❌ | ❌ | |
-| Document title `● file · rev N` | ✅ window title | ✅ `document.title` | the shared `App::window_title`; the browser shell sets `document.title` |
-| Connection state (connecting, live, offline · retrying in N s) | 🟡 status bar pill (live, connecting, offline) | 🟡 | no retry countdown |
-| "Open in Power BI Desktop" button (token, busy, messages, unsaved warning) | ❌ | ❌ | `bicraft-cli view` only; the token is read by the browser source |
-| Download of the saved file (server mode, unsaved warning) | ❌ | ❌ | server only |
+| `rev N` pill, unsaved `● model` / `● report` pills | ✅ title row | ✅ | one "Unsaved changes" / "Saved" pill; `rev N` with the developer option only |
+| Last command pill (✓/✕ id, flash, time) | ✅ status bar: the action in words, 6 s, its time and error in the tooltip | ✅ | ids with the developer option |
+| Snapshot version pill (newer format) | ✅ "Newer server" in the title row | ✅ | |
+| Document title `● file` | ✅ window title | ✅ `document.title` | the shared `App::window_title`; the browser shell sets `document.title` |
+| Connection state (connecting, live, offline · retrying in N s) | ✅ status bar pill | ✅ | |
+| "Open in Power BI Desktop" button (token, busy, messages, unsaved warning) | ➖ Home's command | ✅ title row | `bicraft-cli view` and `mcp --view` |
+| Download of the saved file (server mode, unsaved warning) | ➖ | ✅ title row | server only |
 | Role (reader/editor) | ✅ status bar | ✅ status bar (`view.role`) | |
 | Favicon | ➖ window icon ✅ | ✅ | `/app/` carries the viewer's two icons (a test keeps them equal) |
-| View switch (Report, Model, Validation) | ✅ view rail at the left edge (Report, Data, Model, DAX query, TMDL, Validation; `view_rail.rs`) | ✅ the same rail | the status bar's view icons gave way to it (2026-12-02); the ribbon's Modeling tab keeps its commands in every view; `ui.set {"view": …}` on the control channel |
+| View switch (Report, Model, Validation) | ✅ view rail at the left edge (Report, Data, Model, DAX query, TMDL; `view_rail.rs`; validation is the Problems pane) | ✅ the same rail | the status bar's view icons gave way to it (2026-12-02); the ribbon's Modeling tab keeps its commands in every view; `ui.set {"view": …}` on the control channel |
 
 ### Report tab
 
@@ -655,9 +764,9 @@ difference is the shell's.
 | Page tabs (active dot, hidden pages dimmed, issue counts, 500 cap, truncated note) | ✅ page tabs at the bottom (the only page navigator) | ✅ | also edits: add, rename, duplicate, delete, hide, type, drag to reorder ([desktop.md](desktop.md)) |
 | File view: New, Open, Recent, Info, Save, Save As, Export (convert, PNG, compare) | ✅ | ✅ (Browse = workspace files) | not in page.html; commands through the source (see "Editing from the window") |
 | Several files open (document tabs) | ✅ up to 8 | ✅ up to 8, each a document view of its own on the server (parallel) | "Document tabs in the browser" |
-| Page change sends `page` when interactive; "Follow active page" otherwise | ✅ sends `page` | ✅ | follow mode: read-only viewers |
+| Page change sends `page` when interactive; "Follow active page" otherwise | ✅ sends `page` | ✅ both | follow mode: `--read-only` |
 | Rendered mode (theme, data, wallpaper, page background, images) | ✅ bicraft-render | ✅ | the same renderer as `bicraft-cli render` |
-| Wireframe mode (type icon, title, fields per role) | ❌ | ❌ | |
+| Wireframe mode (type icon, title, fields per role) | ➖ | ➖ | dropped 2026-12-23: it dates from before the renderer |
 | Page info (size, visual count, theme name, hidden, top-500 note) | ❌ | ❌ | |
 | Visual selection → details panel (issues, fields, data preview 30 rows, position, identity, group members, raw JSON) | partly: the Build pane (type, fields by well) | partly: the same | the egui app edits the fields (Build and Data panes, drag and drop, below); issues, data preview, position and raw JSON not shown yet |
 | Field editing: Data pane (tables, columns, measures, hierarchies, folders, search, hidden toggle), Build pane (type picker, wells, aggregation, ×), drag and drop to wells and onto visuals | ✅ | ✅ | not in page.html; every edit an engine command (`visual.bind`, `visual.unbind`, `visual.move_field`, `visual.set_aggregation`, `visual.set_type`); readers read-only |
@@ -665,8 +774,8 @@ difference is the shell's.
 | DAX formula bar: `Name = <DAX>` of the selected measure, calculated column or calculated table, colours, expand, Enter / Esc, autocomplete, signature help, live check | ✅ | ✅ | not in page.html (it shows a measure's DAX read-only in its details); commits through `measure.set`, `column.set`, `partition.set` + `table.rename`, `measure.add`; checks through `dax.validate` on the document's source; readers read-only |
 | Canvas editing: select (click, Ctrl+click, rubber band, Ctrl+A), drag to move, eight resize handles, smart guides and Grid snap, arrow keys, align and distribute, layer order, group, copy, paste and duplicate across pages and documents | ✅ | ✅ (the browser's clipboard, an in-app fallback) | not in page.html; one engine command per gesture (`visual.move`, `visual.align`, `visual.order`, `visual.group`, `visual.copy`, `visual.paste`, `visual.duplicate`); readers select and copy only |
 | Page panel (page props, visuals with issues, all visuals) | ❌ | ❌ | |
-| Change flash on visuals that changed | ❌ | ❌ | |
-| Fit page / fit width | ✅ (Report ribbon) | ✅ | page.html fits the width of its stage |
+| Change flash on visuals that changed | ✅ | ✅ | another caller's changes only |
+| Fit page / fit width | ✅ (View › Page view, status bar) | ✅ | page.html fits the width of its stage |
 | Resizes without rebuilding | ✅ re-render at size and DPI | ✅ | |
 
 ### Interactions
@@ -687,7 +796,7 @@ difference is the shell's.
 | Edit interactions mode (Filter / Highlight / None icons per target, live preview, Esc) | ✅ | ✅ | not in page.html; the same frames in both shells (`the_mode_draws_the_same_frames_in_both_shells`); docs/desktop.md "Edit interactions" |
 | Error toast of a refused action (6 s) | 🟡 red bar `✕ reason` | 🟡 red bar | stays until closed |
 | Escape closes popup / clears selection | 🟡 popup only | 🟡 | |
-| Read-only viewer (`--read-only`, no token) | 🟡 | 🟡 clicks answer "read-only" | page.html shows no hit regions then |
+| Read-only viewer (`--read-only`, no token) | ➖ | ✅ no hit regions | as page.html |
 | Drill: header icons on hover (up, drill mode, next level, expand all; on a selected point with drill mode off, drill down on that point; a matrix with hierarchies on Rows and Columns, "Drill on" Rows / Columns), right-click Drill down / up / Show next level / Expand to next level | ✅ | ✅ | page.html too: the header icons (buttons on hover or keyboard focus, labelled, greyed from the drill state; `drillHead`, `drillOn`) and the data point menu on right click, Shift+F10 or the context-menu key (`ctxMenu`: menuitems, arrows, Escape back to the visual) |
 | Matrix +/− and Expand / Collapse > Selection, Entire level, All | ✅ | ✅ | page.html: the +/- buttons and the menu's Expand / Collapse entries (Selection from a member's +/-) |
 | Drillthrough (right click > Drill through, Drillthrough buttons, Back) | ✅ | ✅ | page.html: the menu's Drill through to each page; cross-report: the other report opens in a tab and is filtered, in `bicraft-cli view` the viewer opens it in its session (a viewer that cannot says which report to open; docs/view-snapshot.md "Cross-report drillthrough") |
@@ -705,16 +814,16 @@ difference is the shell's.
 | Model diagram: layered table cards, relationship lines (cardinality, direction, inactive), pan/zoom/fit | ✅ (`diagram.rs`, `model_view.rs`) | ✅ same code | `→` in tooltips and lists (fonts: see above) |
 | Table cards: columns/measures, types, calculated, hidden, "show all" | ✅ | ✅ | headers semibold (Selawik); invalid measures with the wavy underline, under the name |
 | Side panel: model, invalid measures, tables; table/column/measure/relationship details, DAX expression, diagnostics | ✅ details panel | ✅ | "Mentioned in measures" is a text search, not the dependency analysis |
-| Change flash on tables and measures | ❌ | ❌ | |
+| Change flash on tables and measures | ✅ | ✅ | a measure lights its table |
 
 ### Validation tab
 
 | page.html feature | desktop | browser | Notes |
 |---|---|---|---|
-| Model card: status, invalid objects with diagnostics | ✅ | ✅ | |
-| Click jumps to the model object | ❌ | ❌ | |
-| Report card: status, error and warning counts, issues | ✅ | ✅ | |
-| Visual issues card (sorted, click jumps to the visual) | ❌ | ❌ | |
+| Model card: status, invalid objects with diagnostics | ✅ Problems pane | ✅ | |
+| Click jumps to the model object | ✅ | ✅ | |
+| Report card: status, error and warning counts, issues | ✅ Problems pane | ✅ | |
+| Visual issues card (sorted, click jumps to the visual) | ✅ | ✅ | errors first |
 | Truncated notes | 🟡 | 🟡 | |
 
 ### Global
@@ -728,7 +837,7 @@ difference is the shell's.
 | Empty states (waiting, no report, no pages, no model, snapshot error) | 🟡 | 🟡 | no report (a `.bim`) and no pages ✅ as page.html, without an error bar; snapshot error still the red bar |
 | Remembered tab and display mode (`localStorage`) | ✅ settings file (tab, fit, theme, ribbon) | ✅ `localStorage` (UI preferences only, see "Browser storage") | |
 | Hostile-input caps (500 visuals, 300 tables, 1500 relationships, virtualized lists) | ✅ renderer caps | ✅ | |
-| Narrow / mobile layout (≤ 860 px stacks the panels) | ❌ | ❌ | egui panels do not reflow; fit width helps |
+| Narrow / mobile layout (≤ 860 px stacks the panels) | ✅ | ✅ | the panes open over the page, one at a time |
 | Touch | ➖ | 🟡 egui touch events | untested |
 | Accessibility: roles, `aria-*`, keyboard focus on visuals (Enter/Space) | 🟡 AccessKit tree, every control named (EN, FR); Ctrl+F6 sections, Tab inside a section, modal dialogs that give the focus back, the focus ring (docs/desktop.md "Keyboard navigation") | 🟡 eframe web AccessKit, the same code; F6 and Ctrl+F6 not checked in a browser | visuals are not focusable items |
 | Keyboard: Escape; Ctrl+O; the command palette (Ctrl+Shift+P, or the title row's search); the registry's shortcuts (Ctrl+M, Ctrl+Z, Ctrl+Y, Ctrl+N, Ctrl+Shift+S, Delete, F5 Refresh or Reload) | ✅ | ✅ F5 kept from the browser; New is Alt+N (browsers keep Ctrl+N) | M11, "Keyboard in the browser" |
@@ -753,7 +862,7 @@ difference is the shell's.
 - The look is DeckCraft's design system with BIcraft's amber accent ([design.md](design.md)):
   title row, tab row and ribbon card, status bar, light by default with a kept dark toggle.
 - The ribbon is built from the engine's command registry (ROADMAP M11): every ribbon-placed
-  command is a button of its tab and group (Home, Insert, Report, Model, Design, Analyze, View, Optimize, and the
+  command is a button of its tab and group (Home, Insert, Modeling, Design, Analyze, View, Optimize, and the
   contextual Visual, Table and Measure tabs), greyed with the session's reason; menu-placed ones
   are in the right-click menus. The browser links no engine: both shells compile the same table,
   `crates/ui/src/registry_table.rs`, generated from `bicraft_engine::COMMANDS` and checked by a
@@ -763,18 +872,18 @@ difference is the shell's.
 
 ### Browser-only differences (by design, from the shell's capabilities)
 
-- The Home ribbon's File group has Reload only: no Open, recent files, Connect or Quit (no
+- The File view has no Connect, servers or Quit (no
   file dialog; the file and the server are the page's); Ctrl+O opens the File view's Open; files
   dropped on the canvas are ignored (no paths in a browser). Everywhere else the two shells draw the same frames.
 - The File view: Open lists Recent and Browse (the server workspace's files on `bicraft-cli serve`;
   nothing on `bicraft-cli view`), no Servers; Export and Save As take a workspace-relative name instead
   of the Save dialog; New creates the project at the workspace's root; no template tile.
-- Local `bicraft-cli view` sends no role, so an error bar stays until closed after the stream
-  recovers.
+- `bicraft-cli view` runs no engine command: its page opens as the viewer
+  ([its page](#the-page-of-bicraft-cli-view)).
 - Keyboard reservation: New is Alt+N instead of Ctrl+N, shown in its tooltip and palette row
   ("Keyboard in the browser").
 - Exports (M11.21, G53): a visual's Export data and File › Export's Export to PDF, Print, Render
-  to PNG, Document the model, Convert and Redact a copy ask for no file name: on `bicraft-cli serve`
+  to PNG, Document the model, Convert and Redact a copy ask for no file name: on `bicraft-cli serve` and `view`
   (`Shell::view_exports`) the app sends them as `Request::Export` to the tab's view, the server
   runs `visual.export_data`, `report.export_pdf`, `report.render`, `model.document`, a
   conversion or a redacted copy of the saved file under that view's own state (its slicers, View as, a reader's
@@ -809,12 +918,13 @@ difference is the shell's.
    both shells, the `.bim` fix, the favicon of `/app/`, the wavy underline; a test proves the
    two shells draw the same frames.
 2. Close the parity gaps above, in order of use: header (source, revision, unsaved, last
-   command, connection), visual details panel (selection, fields, data preview), wireframe mode,
-   validation jumps and visual issues, open-in-Desktop and download (`Caps::open_in_desktop`,
-   `Caps::download`), remembered UI preferences in the browser (a `PrefsStore` over
+   command, connection), visual details panel (selection, fields, data preview), validation jumps and
+   visual issues, open-in-Desktop and download (`Shell::open_in_desktop`, `Shell::download`; both
+   done 2026-12-23, the wireframe mode dropped), remembered UI preferences in the browser (a `PrefsStore` over
    `localStorage`, never tokens), narrow layout, accessibility of the page's visuals.
 3. Run the interaction oracle on the egui path: the desktop test that compares a click's result
    with page.html's action (`slicer_and_data_point_clicks_match_the_viewer`) extended to every
    row of the interaction table, plus a headless-browser smoke test of `/app/` where a browser
    is available (wasm-bindgen-test, or Edge/Chrome headless with WebGL via SwiftShader).
-4. Make `/app/` the default (`/` redirects, `--ui html` keeps the old page for a release), then remove `page.html` and its tests once the checklist is all ✅ or ➖.
+4. Make `/app/` the default (`/` redirects, `--ui html` keeps the old page for a release): done
+   2026-12-23. Then remove `page.html` and its tests, in the version after.

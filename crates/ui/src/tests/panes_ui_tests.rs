@@ -1223,7 +1223,7 @@ fn a_display_folders_new_measure_goes_into_the_folder() {
     h.get_by_label("Money").click();
     steps(&mut h, 3);
     shift_f10(&mut h, "Raw");
-    h.get_by_label("New measure").click();
+    h.get_all_by_label("New measure").last().unwrap().click();
     steps(&mut h, 3);
     let t = h.state().formula.target.clone().expect("the bar is open");
     assert!(t.new && t.table == "Sales", "{t:?}");

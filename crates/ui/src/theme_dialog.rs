@@ -686,7 +686,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(720.0);
-            body(ui, &mut d, l, &mut call, &mut close);
+            widgets::dialog_body(ui, "bicraft-customize-theme-body", |ui| body(ui, &mut d, l));
+            footer(ui, &d, l, &mut call, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -697,7 +698,33 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, call: &mut Option<Call>, close: &mut bool) {
+/// What is wrong, "No change yet." at the left, then Apply and Cancel.
+fn footer(ui: &mut Ui, d: &Dialog, l: Lang, call: &mut Option<Call>, close: &mut bool) {
+    let t = Tokens::get(ui.ctx());
+    let problems = d.problems(l);
+    for p in problems.iter().take(3) {
+        ui.label(RichText::new(format!("⚠ {p}")).color(t.err_text));
+    }
+    let c = d.apply_call();
+    let primary = widgets::Primary {
+        label: l.t("Apply", "Appliquer"),
+        enabled: problems.is_empty(),
+        why: problems.first().map(String::as_str).unwrap_or_default(),
+    };
+    let unchanged = c.is_none();
+    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |ui| {
+        if unchanged {
+            ui.label(RichText::new(l.t("No change yet.", "Aucune modification.")).color(t.text_dim));
+        }
+    });
+    if footer.ok() {
+        *call = c;
+        *close = true;
+    }
+    *close |= footer.cancel.clicked();
+}
+
+fn body(ui: &mut Ui, d: &mut Dialog, l: Lang) {
     let t = Tokens::get(ui.ctx());
     ui.horizontal_top(|ui| {
         ui.set_height(BODY_HEIGHT);
@@ -741,28 +768,6 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, call: &mut Option<Call>, close: &m
                     grid(ui, d, rows, l, &t);
                 });
         });
-    });
-    ui.add_space(6.0);
-    let problems = d.problems(l);
-    for p in problems.iter().take(3) {
-        ui.label(RichText::new(format!("⚠ {p}")).color(t.err_text));
-    }
-    ui.separator();
-    ui.horizontal(|ui| {
-        let c = d.apply_call();
-        let ok = problems.is_empty();
-        let reason = problems.first().map(String::as_str).unwrap_or_default();
-        let r = widgets::primary(ui, l.t("Apply", "Appliquer"), ok, reason);
-        if r.clicked() && ok {
-            *call = c;
-            *close = true;
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
-        if d.apply_call().is_none() {
-            ui.label(RichText::new(l.t("No change yet.", "Aucune modification.")).color(t.text_dim));
-        }
     });
 }
 

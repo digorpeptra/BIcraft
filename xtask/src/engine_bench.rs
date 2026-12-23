@@ -274,12 +274,12 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn opt<'a>(a: &[&'a str], name: &str) -> Option<&'a str> {
+pub(crate) fn opt<'a>(a: &[&'a str], name: &str) -> Option<&'a str> {
     let i = a.iter().position(|x| *x == name)?;
     a.get(i + 1).copied()
 }
 
-fn num(a: &[&str], name: &str) -> Result<Option<u64>, String> {
+pub(crate) fn num(a: &[&str], name: &str) -> Result<Option<u64>, String> {
     opt(a, name)
         .map(|v| {
             v.replace('_', "")
@@ -293,13 +293,13 @@ pub(crate) fn write(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn read_json(path: &Path) -> Result<Value, String> {
+pub(crate) fn read_json(path: &Path) -> Result<Value, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     serde_json::from_slice(bytes).map_err(|e| format!("{}: bad JSON: {e}", path.display()))
 }
 
-fn str_of<'v>(v: &'v Value, k: &str) -> &'v str {
+pub(crate) fn str_of<'v>(v: &'v Value, k: &str) -> &'v str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
@@ -797,7 +797,7 @@ pub fn swap_datamodel(pbix: &Path, image: &Path, out: &Path) -> Result<(), Strin
 // bicraft (MCP session)
 // ---------------------------------------------------------------------------------------------
 
-struct Mcp {
+pub(crate) struct Mcp {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -806,7 +806,7 @@ struct Mcp {
 
 impl Mcp {
     /// `aggs`: report-derived aggregations on (else `BICRAFT_AGGREGATIONS=0`).
-    fn start(bin: &Path, aggs: bool) -> Result<Self, String> {
+    pub(crate) fn start(bin: &Path, aggs: bool) -> Result<Self, String> {
         let mut child = Command::new(bin)
             .arg("mcp")
             .env("BICRAFT_AGGREGATIONS", if aggs { "1" } else { "0" })
@@ -861,7 +861,11 @@ impl Mcp {
     }
 
     /// `run_command`: (wall seconds, structured result or error text).
-    fn command(&mut self, command: &str, params: Value) -> Result<(f64, Result<Value, String>), String> {
+    pub(crate) fn command(
+        &mut self,
+        command: &str,
+        params: Value,
+    ) -> Result<(f64, Result<Value, String>), String> {
         let t = Instant::now();
         let mut r = self.request(
             "tools/call",
@@ -880,11 +884,11 @@ impl Mcp {
         Ok((wall, Ok(structured)))
     }
 
-    /// Peak working set and peak private bytes of the server process (Windows), in bytes.
-    fn peak_memory(&self) -> Value {
+    /// Peak working set and, on Windows, peak private bytes of the server process, in bytes.
+    pub(crate) fn peak_memory(&self) -> Value {
         let pid = self.child.id();
         if !cfg!(windows) {
-            return Value::Null;
+            return peak_rss(pid).map_or(Value::Null, |b| json!({"peak_working_set": b}));
         }
         let ps =
             format!("$p = Get-Process -Id {pid}; \"$($p.PeakWorkingSet64) $($p.PeakPagedMemorySize64)\"");
@@ -902,13 +906,21 @@ impl Mcp {
         }
     }
 
-    fn close(mut self) {
+    pub(crate) fn close(mut self) {
         drop(self.stdin);
         let _ = self.child.wait();
     }
 }
 
-fn median(v: &[f64]) -> Option<f64> {
+/// Peak resident memory of a running process, in bytes (`VmHWM`, Linux).
+pub(crate) fn peak_rss(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+    let kb: u64 = line.trim().trim_end_matches("kB").trim().parse().ok()?;
+    kb.checked_mul(1024)
+}
+
+pub(crate) fn median(v: &[f64]) -> Option<f64> {
     let mut v: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
     if v.is_empty() {
         return None;
@@ -922,7 +934,7 @@ fn median(v: &[f64]) -> Option<f64> {
     })
 }
 
-fn eval_params(dax: &str, timeout: u64) -> Value {
+pub(crate) fn eval_params(dax: &str, timeout: u64) -> Value {
     json!({"query": dax, "max_rows": 1_000_000, "timeout_ms": timeout})
 }
 
@@ -931,7 +943,7 @@ fn elapsed_s(r: &Value) -> Option<f64> {
 }
 
 /// Results in the shape of `desktop.ps1`: `[{columns: [{name, type}], rows: [[cells]]}]`.
-fn result_sets(r: &Value) -> Value {
+pub(crate) fn result_sets(r: &Value) -> Value {
     let sets = r
         .get("results")
         .and_then(Value::as_array)

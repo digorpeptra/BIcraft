@@ -523,10 +523,25 @@ not choose by language. Bold and italic text in a found face is drawn in its reg
 
 **Scripts whose letters join, stack or reorder.** Within a run of one face, harfrust shapes the text
 for the page, and for egui too: Arabic letters join, Thai and Devanagari marks and vowels take
-their place, and a run of Hebrew or Arabic is laid from right to left. Neither reorders a line
-(the Unicode bidirectional algorithm): on a page, numbers or other text beside Hebrew or Arabic are
-on the wrong side of it; in the app's own text, the words of a phrase are in reverse order too.
-The app says so once in the status line; what was observed is in [G254](gaps-open.md#g254-text-written-from-right-to-left-is-not-reordered-2026-12-22).
+their place, and a run of Hebrew or Arabic is laid from right to left.
+
+### Text written from right to left (2026-12-22)
+
+A line with Hebrew or Arabic in it is put in the order it is drawn by the Unicode bidirectional
+algorithm ([UAX #9](https://www.unicode.org/reports/tr9/), `unicode-bidi`; `crates/render/src/bidi.rs`),
+on the pages, in the images and in the PDF: `shape_line` (`crates/render/src/fonts.rs`) takes the runs of
+one direction from left to right, cuts each by face and tells harfrust the direction, which turns
+the brackets. Any other line is shaped as before.
+
+- **Direction.** A text reads from right to left when its first letter does. A visual's alignment does
+  not change (G256).
+- **Lines.** Text is measured, wrapped and cut with an ellipsis as it is read. A line cut from a paragraph keeps
+  the paragraph's direction: it starts with an invisible direction mark when it would read the
+  other way alone (`line_of`).
+- **Text boxes.** A line of several styles is ordered as one (`reordered_line`, `crates/render/src/bodies.rs`), and
+  its parts are written in reading order.
+
+What is left is in [G254](gaps-open.md#g254-text-written-from-right-to-left-is-not-reordered-2026-12-22).
 
 ## Decomposition tree (2026-11-04)
 
@@ -2160,9 +2175,7 @@ words in the snapshot's UI language (English and French tables); the calendar pe
 are not checked against Desktop (the oracle's `CalendarMonths` / `CalendarYears` literals are
 not Desktop's: it shows them unset); custom visuals (with their package's icon), maps and key influencers are labelled
 boxes; decomposition trees: see "Decomposition tree" for what is left; hinting is vertical only and by the automatic hinter
-where the font has no hints (DirectWrite's own rendering is not reproduced, see "Hinting");
-right-to-left text is shaped but not reordered by the
-bidi algorithm.
+where the font has no hints (DirectWrite's own rendering is not reproduced, see "Hinting").
 
 Statuses: a visual is `drawn` only when everything it shows was evaluated. Text box dynamic
 values, button text and fill and titles bound to measures are evaluated (`docs/view-snapshot.md`,

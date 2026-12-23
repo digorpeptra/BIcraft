@@ -326,8 +326,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let l = app.lang;
     let mut open = true;
     let mut close = false;
-    // the body scrolls when the window is lower than the dialog
-    let max_h = (ctx.content_rect().height() - 140.0).max(200.0);
     egui::Window::new(l.t("New date table", "Nouvelle table de dates"))
         .id(egui::Id::unique("bicraft-new-date-table"))
         .collapsible(false)
@@ -336,10 +334,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(520.0);
-            egui::ScrollArea::vertical()
-                .id_salt("bicraft-date-table-body")
-                .max_height(max_h)
-                .show(ui, |ui| body(app, ui, &mut d, l, &mut close));
+            widgets::dialog_body(ui, "bicraft-date-table-body", |ui| body(app, ui, &mut d, l));
+            footer(app, ui, &mut d, l, &mut close);
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -394,7 +390,33 @@ fn heading(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(crate::theme::bold(13.0)));
 }
 
-fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
+/// Why the last Create was refused, then Create and Cancel.
+fn footer(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
+    if let Some(p) = &d.problem {
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("⚠ {p}")).color(Tokens::get(ui.ctx()).err_text));
+    }
+    let create = widgets::Primary {
+        label: l.t("Create", "Créer"),
+        enabled: true,
+        why: "",
+    };
+    let footer = widgets::dialog_footer(ui, Some(create), l.t("Cancel", "Annuler"), |_| {});
+    if footer.ok() {
+        match call(d, l) {
+            Ok(c) => {
+                d.problem = None;
+                app.run(c, Then::DateTable);
+                // an answer given at once (a synchronous shell) is kept
+                d.problem = app.cmd.date_table.as_ref().and_then(|x| x.problem.clone());
+            }
+            Err(e) => d.problem = Some(e),
+        }
+    }
+    *close |= footer.cancel.clicked();
+}
+
+fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
     let t = Tokens::of(app.prefs.theme);
     ui.label(
         RichText::new(l.t(
@@ -526,25 +548,4 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
                 }
             });
     }
-    if let Some(p) = &d.problem {
-        ui.add_space(4.0);
-        ui.label(RichText::new(format!("⚠ {p}")).color(t.err_text));
-    }
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, l.t("Create", "Créer"), true, "").clicked() {
-            match call(d, l) {
-                Ok(c) => {
-                    d.problem = None;
-                    app.run(c, Then::DateTable);
-                    // an answer given at once (a synchronous shell) is kept
-                    d.problem = app.cmd.date_table.as_ref().and_then(|x| x.problem.clone());
-                }
-                Err(e) => d.problem = Some(e),
-            }
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            *close = true;
-        }
-    });
 }

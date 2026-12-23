@@ -39,14 +39,16 @@ impl Kind {
 }
 
 /// A multiplicative hash of a number's bits (the codes' map; the values are the source's, a
-/// collision only lengthens a probe).
+/// collision only lengthens a probe) and of the names an expression reads on every row.
 #[derive(Default)]
-struct Mix(u64);
+pub(in crate::preview) struct Mix(u64);
 
 impl Hasher for Mix {
     fn write(&mut self, bytes: &[u8]) {
-        for b in bytes {
-            self.0 = (self.0.rotate_left(8) ^ u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let (words, rest) = bytes.as_chunks::<8>();
+        let last = rest.iter().fold(0, |n, b| (n << 8) | u64::from(*b));
+        for w in words.iter().map(|w| u64::from_le_bytes(*w)).chain([last]) {
+            self.0 = (self.0.rotate_left(8) ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
     }
 

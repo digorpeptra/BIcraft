@@ -756,16 +756,18 @@ fn tab_wrap(app: &mut App, ctx: &Context) {
     }
 }
 
-/// The open dialogs: each `Middle` layer drawn in this frame. The topmost is egui's modal layer
+/// The open dialogs: each `Middle` layer drawn in this frame, and the Create / Edit relationship
+/// window (`Foreground`, over Manage relationships). The topmost is egui's modal layer
 /// (Tab stays inside it, the window under it does not take clicks); a new one takes the focus
 /// (its first control when opened from the keyboard); a closed one gives the focus back.
 fn dialogs(app: &mut App, ctx: &Context) {
+    let editor = Id::unique("bicraft-edit-relationship");
     let mut open: Vec<LayerId> = ctx.viewport(|v| {
         // a layer drawn before keeps an empty list: only those with widgets are open
         v.this_pass
             .widgets
             .layers()
-            .filter(|(l, w)| l.order == Order::Middle && !w.is_empty())
+            .filter(|(l, w)| (l.order == Order::Middle || l.id == editor) && !w.is_empty())
             .map(|(l, _)| *l)
             .collect()
     });

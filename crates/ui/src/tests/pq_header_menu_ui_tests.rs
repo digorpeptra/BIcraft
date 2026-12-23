@@ -164,7 +164,7 @@ fn a_cells_menu_copies_and_replaces_its_value() {
     let mut h = opened("en-US");
     preview(&mut h);
     right_click(&mut h, "Lyon");
-    h.get_by_label("Copy").click();
+    h.get_all_by_label("Copy").last().unwrap().click();
     h.step();
     let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
         egui::OutputCommand::CopyText(t) => Some(t.clone()),

@@ -171,7 +171,9 @@ fn a_second_refresh_reuses_the_unchanged_query_and_the_full_box_runs_it_again() 
     let mut h = open(Caps::DESKTOP, &path);
     press(&mut h, Key::F5);
     answer(&mut h);
+    // closed: the next frame no longer has the window, whose keys are its own
     h.state_mut().cmd.result = None;
+    steps(&mut h, 1);
     press(&mut h, Key::F5);
     let a = answer(&mut h);
     assert_eq!(a["reused"], json!(["Sales"]), "{a}");

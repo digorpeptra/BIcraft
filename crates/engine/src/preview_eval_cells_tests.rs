@@ -104,6 +104,17 @@ const MEASURES: &[(&str, &str, bool)] = &[
         "[CA YTD] - CALCULATE([CA YTD], DATEADD(Calendrier[Date], -1, YEAR))",
         true,
     ),
+    ("Rang produit", "RANKX(ALL(Produit), [CA])", true),
+    (
+        "Rang serré",
+        "RANKX(ALL(Produit[Categorie], Produit[ProduitKey]), [Qte], , ASC, DENSE)",
+        true,
+    ),
+    (
+        "Rang N-1",
+        "RANKX(ALL(Produit), [CA], CALCULATE([CA], SAMEPERIODLASTYEAR(Calendrier[Date])), DESC, SKIP)",
+        true,
+    ),
     // what a cell needs depends on the cell itself
     (
         "Grandes ventes",
@@ -173,6 +184,12 @@ fn expr(r: &mut Rng, depth: u32) -> String {
         3 => format!("DIVIDE({a}, {b}, {c})"),
         4 => format!("IF({a} > 2, {b}, {c})"),
         5 => format!("(VAR x = {a} VAR y = {b} RETURN IF(ISBLANK(x), y, x {op} y))"),
+        6 if depth == 1 => {
+            let g = pick(r, GROUPS);
+            pick(r, &["IF(HASONEVALUE(#), @)", "(SELECTEDVALUE(#, 3) & @)"])
+                .replace('#', g)
+                .replace('@', &a)
+        }
         6 => format!("COALESCE({a}, {b})"),
         _ => format!("CALCULATE({a}, {filter})"),
     }
@@ -285,12 +302,43 @@ fn the_measures_of_a_report_are_computed_at_once() {
     }
 }
 
+/// The usual form of a ranking, by the ranked column alone.
+#[test]
+fn a_ranking_by_its_only_column_is_computed_at_once() {
+    let mut r = Rng(31);
+    let sp = Spec {
+        both: false,
+        orphans: true,
+        rows: 2000,
+        ..spec(&mut r)
+    };
+    let mut s = star(&sp, 8);
+    for key in ["Produit[ProduitKey]", "Produit[Categorie]", "Magasin[Region]"] {
+        for filter in ["", "TREATAS({\"C01\", \"C03\"}, Produit[Categorie]), "] {
+            for item in [
+                format!("IF(HASONEVALUE({key}), RANKX(ALL({key}), [CA]))"),
+                format!("SELECTEDVALUE({key}, \"-\") & [Qte]"),
+                format!("CALCULATE(SELECTEDVALUE({key}, \"-\"), Magasin[Region] = \"R1\") & [Qte]"),
+                // no row of the other categories is left
+                format!(
+                    "CALCULATE(SELECTEDVALUE({key}, \"-\"), KEEPFILTERS(Produit[Categorie] = \"C01\")) & [Qte]"
+                ),
+            ] {
+                let q = format!("EVALUATE SUMMARIZECOLUMNS({key}, {filter}\"n\", [Lignes], \"v\", {item})");
+                let before = cells_hits().0;
+                assert!(agree(&mut s, &q), "{q}");
+                assert!(cells_hits().0 > before, "{q}");
+            }
+        }
+    }
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
 
 /// The values a table of `fields` shows, with the candidates of a visual capped at `cap`.
-fn shown(s: &mut Session, fields: &Value, cap: Option<usize>, off: bool) -> Value {
+pub(super) fn shown(s: &mut Session, fields: &Value, cap: Option<usize>, off: bool) -> Value {
     let v = run(
         s,
         "visual.add",
@@ -348,4 +396,21 @@ fn a_visual_past_the_cap_shows_what_its_cells_give() {
             assert_eq!(want, past, "[{name}]");
         }
     }
+}
+
+/// Among 1, 2, 2, 5: a tie shares the place of its first value, `SKIP` counts the values before it
+/// and `DENSE` the different ones.
+#[test]
+fn a_tie_shares_its_place() {
+    let among = (vec![1.0, 2.0, 2.0, 5.0], vec![1.0, 2.0, 5.0]);
+    let places = |asc, dense| {
+        [1.0, 2.0, 5.0].map(|x| match super::rank_among(&among, x, asc, dense) {
+            super::V::Num(n) => n,
+            _ => 0.0,
+        })
+    };
+    assert_eq!(places(true, false), [1.0, 2.0, 4.0]);
+    assert_eq!(places(true, true), [1.0, 2.0, 3.0]);
+    assert_eq!(places(false, false), [4.0, 2.0, 1.0]);
+    assert_eq!(places(false, true), [3.0, 2.0, 1.0]);
 }

@@ -314,7 +314,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.set_width(860.0);
-            body(app, ui, &mut e, l, &mut close);
+            let mut action = widgets::dialog_body(ui, "bicraft-viscalc-body", |ui| body(app, ui, &mut e, l));
+            footer(ui, &mut e, l, &mut action, &mut close);
+            if let Some(c) = action {
+                let applying = c.id == ADD || (c.id == SET && c.params.get("expression").is_some());
+                app.run(c, if applying { Then::VisualCalc } else { Then::Nothing });
+            } else if let Some(c) = live(ui.ctx(), &mut e) {
+                app.run(c, Then::VisualCalcPreview(e.live.asked.clone()));
+            }
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -322,7 +329,35 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     app.cmd.viscalc = (open && !close).then_some(e);
 }
 
-fn body(app: &mut App, ui: &mut Ui, e: &mut Editor, l: Lang, close: &mut bool) {
+/// What is edited at the left; at the right Apply and Back to report.
+fn footer(ui: &mut Ui, e: &mut Editor, l: Lang, action: &mut Option<Call>, close: &mut bool) {
+    let t = Tokens::get(ui.ctx());
+    let apply = widgets::Primary {
+        label: l.t("Apply", "Appliquer"),
+        enabled: !e.expression.trim().is_empty() && !e.name.trim().is_empty(),
+        why: l.t(
+            "Type a name and an expression.",
+            "Saisissez un nom et une expression.",
+        ),
+    };
+    let back = l.t("Back to report", "Retour au rapport");
+    let footer = widgets::dialog_footer(ui, Some(apply), back, |ui| {
+        let state = match &e.editing {
+            Some(n) => crate::tr!(l, "Editing [{n}]", "Modification de [{n}]", n),
+            None => l.t("New calculation", "Nouveau calcul").to_string(),
+        };
+        ui.label(RichText::new(state).color(t.text_dim));
+    });
+    if footer.ok() {
+        *action = Some(apply_call(e));
+        // the visual shows the applied state from now on
+        e.live = settled(e);
+    }
+    *close |= footer.cancel.clicked();
+}
+
+/// The fields, the formula bar and the matrix; the call a click in them asks for.
+fn body(app: &mut App, ui: &mut Ui, e: &mut Editor, l: Lang) -> Option<Call> {
     let t = Tokens::of(app.prefs.theme);
     let v = visual_json(app, &e.page, &e.visual).cloned();
     let fs = fields(v.as_ref());
@@ -337,21 +372,14 @@ fn body(app: &mut App, ui: &mut Ui, e: &mut Editor, l: Lang, close: &mut bool) {
             }
         })
         .unwrap_or_default();
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(if title.is_empty() {
-                e.visual.clone()
-            } else {
-                clip(&title, 80)
-            })
-            .font(theme::bold(14.0)),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(l.t("Back to report", "Retour au rapport")).clicked() {
-                *close = true;
-            }
-        });
-    });
+    ui.label(
+        RichText::new(if title.is_empty() {
+            e.visual.clone()
+        } else {
+            clip(&title, 80)
+        })
+        .font(theme::bold(14.0)),
+    );
     ui.label(
         RichText::new(l.t(
             "A calculation on this visual's data: refer to its fields by name in brackets, to its axes as ROWS and COLUMNS.",
@@ -461,7 +489,7 @@ fn body(app: &mut App, ui: &mut Ui, e: &mut Editor, l: Lang, close: &mut bool) {
         });
         ui.add_space(8.0);
         ui.vertical(|ui| {
-            formula_bar(ui, e, &fs, l, &t, &mut action);
+            formula_bar(ui, e, &fs, l, &t);
             // the live preview: its error under the bar (nothing applied), announced politely
             let note = match &e.live.result {
                 Some(Err(why)) => Some((
@@ -492,12 +520,7 @@ fn body(app: &mut App, ui: &mut Ui, e: &mut Editor, l: Lang, close: &mut bool) {
             matrix(ui, shown, l, &t);
         });
     });
-    if let Some(c) = action {
-        let applying = c.id == ADD || (c.id == SET && c.params.get("expression").is_some());
-        app.run(c, if applying { Then::VisualCalc } else { Then::Nothing });
-    } else if let Some(c) = live(ui.ctx(), e) {
-        app.run(c, Then::VisualCalcPreview(e.live.asked.clone()));
-    }
+    action
 }
 
 /// Apply's answer: the calculation applied is the one edited now; an error goes to the error
@@ -517,7 +540,7 @@ pub fn answer(app: &mut App, r: Result<Value, String>) {
     }
 }
 
-fn formula_bar(ui: &mut Ui, e: &mut Editor, fs: &[Value], l: Lang, t: &Tokens, action: &mut Option<Call>) {
+fn formula_bar(ui: &mut Ui, e: &mut Editor, fs: &[Value], l: Lang, t: &Tokens) {
     ui.horizontal(|ui| {
         let r = ui.label(l.t("Name", "Nom"));
         let n = ui
@@ -591,24 +614,6 @@ fn formula_bar(ui: &mut Ui, e: &mut Editor, fs: &[Value], l: Lang, t: &Tokens, a
         let at = ui.ctx().pointer_interact_pos().map(at_pointer);
         insert_field(e, at, &drag.0);
     }
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let ok = !e.expression.trim().is_empty() && !e.name.trim().is_empty();
-        let why = l.t(
-            "Type a name and an expression.",
-            "Saisissez un nom et une expression.",
-        );
-        if widgets::primary(ui, l.t("Apply", "Appliquer"), ok, why).clicked() {
-            *action = Some(apply_call(e));
-            // the visual shows the applied state from now on
-            e.live = settled(e);
-        }
-        let state = match &e.editing {
-            Some(n) => crate::tr!(l, "Editing [{n}]", "Modification de [{n}]", n),
-            None => l.t("New calculation", "Nouveau calcul").to_string(),
-        };
-        ui.label(RichText::new(state).color(t.text_dim));
-    });
 }
 
 /// A number as the matrix shows it (the UI language's decimal separator).

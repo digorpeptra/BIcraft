@@ -354,9 +354,10 @@ fn buttons_their_action_and_ctrl_click_navigation() {
         )
     );
     steps(&mut h, 3);
-    // the Format tab's Action button opens the editor
-    tab(&mut h, "Format");
-    h.get_by_label("Action").click();
+    // the Format pane's Action button opens the editor
+    crate::ribbon::invoke(h.state_mut(), "visual.format", json!({}));
+    steps(&mut h, 3);
+    h.get_by_label("Action…").click();
     steps(&mut h, 3);
     assert!(h.state().cmd.rich.action.is_some());
     let p2 = h.state().page_names()[1].0.clone();
@@ -369,10 +370,11 @@ fn buttons_their_action_and_ctrl_click_navigation() {
     h.get_by_label("Apply action").click();
     steps(&mut h, 3);
     until(&mut h, "the action", |a| {
-        a.sent.last().is_some_and(|c| c.id == "visual.set_action") && a.calls_pending() == 0
+        a.sent.iter().any(|c| c.id == "visual.set_action") && a.calls_pending() == 0
     });
+    let action = h.state().sent.iter().find(|c| c.id == "visual.set_action");
     assert_eq!(
-        last_sent(&h).1,
+        action.unwrap().params,
         json!({"page": h.state().page_names()[0].0, "visual": h.state().cmd.visual.as_ref().unwrap().visual,
                "type": "page_navigation", "destination": p2})
     );
@@ -385,10 +387,10 @@ fn buttons_their_action_and_ctrl_click_navigation() {
     steps(&mut h, 2);
     h.get_by_label("Apply style").click();
     steps(&mut h, 3);
-    let (id, p) = last_sent(&h);
-    assert_eq!(id, "visual.format");
+    // (the Format pane then reads the properties again)
+    let styled = h.state().sent.iter().rfind(|c| c.id == "visual.format");
     assert_eq!(
-        p["objects"][1],
+        styled.unwrap().params["objects"][1],
         json!({"object": "text", "property": "text", "value": "Next", "state": "hover"})
     );
     until(&mut h, "the button's action in the snapshot", |a| {

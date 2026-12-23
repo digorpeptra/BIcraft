@@ -207,7 +207,7 @@ fn kernel_matches_a_naive_loop_on_random_shapes() {
         let clean: Vec<bool> = (0..max_id).map(|i| i >= 3).collect();
         let holes: Vec<bool> = (0..max_id).map(|i| i >= 3 && i % 11 != 5).collect();
         let lut: Vec<u32> = (0..=card as u32).map(|c| c % 4).collect();
-        let key_shape = r(10) % 4;
+        let key_shape = r(10) % 6;
         type Group<'k> = Box<dyn Fn(usize) -> usize + 'k>;
         let (key, group): (Key<'_>, Group<'_>) = match key_shape {
             0 => (
@@ -244,7 +244,7 @@ fn kernel_matches_a_naive_loop_on_random_shapes() {
                 .unwrap(),
                 Box::new(|i| runs[i] as usize * 4 + lut[key_codes[i] as usize] as usize),
             ),
-            _ => (
+            3 => (
                 Key::new(vec![KeyPart {
                     codes: Col::Packed(&pr),
                     lut: None,
@@ -253,26 +253,68 @@ fn kernel_matches_a_naive_loop_on_random_shapes() {
                 .unwrap(),
                 Box::new(|i| runs[i] as usize),
             ),
+            4 => (Key::single(), Box::new(|_| 0)),
+            // two parts read from one column
+            _ => (
+                Key::new(vec![
+                    KeyPart {
+                        codes: Col::Packed(&pk),
+                        lut: Some(&lut),
+                        card: 4,
+                    },
+                    KeyPart {
+                        codes: Col::Packed(&pk),
+                        lut: None,
+                        card: card + 1,
+                    },
+                ])
+                .unwrap(),
+                Box::new(|i| lut[key_codes[i] as usize] as usize * (card + 1) + key_codes[i] as usize),
+            ),
         };
-        let allowed: Vec<bool> = (0..=card).map(|c| c % 3 != 1).collect();
+        // the allowed codes: with gaps, one range of them, all of them, or none
+        let allowed: Vec<bool> = (0..=card)
+            .map(|c| match r(13) % 6 {
+                0 => c > card / 3 && c <= card / 3 * 2 + 1,
+                1 => c == card / 2,
+                2 => true,
+                3 => false,
+                _ => c % 3 != 1,
+            })
+            .collect();
         let mask: Vec<bool> = (0..n)
             .map(|i| !splitmix(i as u64 ^ r(11)).is_multiple_of(4))
             .collect();
-        let filter = r(12) % 3;
+        // (3: few rows left, by a predicate on another column after the first)
+        let filter = r(12) % 4;
+        let rare: Vec<u32> = (0..n)
+            .map(|i| 1 + (splitmix(i as u64 ^ r(14)) % 40) as u32)
+            .collect();
+        let prare = pack_as(&rare, seg, layout);
+        let rare_allowed: Vec<bool> = (0..41).map(|c| c == 7 || c == 30).collect();
         let sel = Selection {
             rows: n,
-            preds: if filter >= 1 {
-                vec![Pred {
+            preds: [
+                (filter >= 1).then_some(Pred {
                     codes: Col::Packed(&pk),
                     allowed: &allowed,
-                }]
-            } else {
-                Vec::new()
-            },
+                }),
+                (filter == 3).then_some(Pred {
+                    codes: Col::Packed(&prare),
+                    allowed: &rare_allowed,
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             masks: if filter == 2 { vec![&mask[..]] } else { Vec::new() },
             none: false,
         };
-        let selected = |i: usize| (filter < 1 || allowed[key_codes[i] as usize]) && (filter < 2 || mask[i]);
+        let selected = |i: usize| {
+            (filter < 1 || allowed[key_codes[i] as usize])
+                && (filter != 2 || mask[i])
+                && (filter != 3 || rare_allowed[rare[i] as usize])
+        };
         let spec: Vec<(&Packed, &[u32], IdValues<'_>)> = vec![
             (&pv, &vals, IdValues::Affine { first: 3 }),
             (&pr, &runs, IdValues::Affine { first: 3 }),
@@ -591,7 +633,11 @@ fn id_sums_by_many_groups_match_a_naive_loop() {
 ///   times a product attribute);
 /// - Q08-like: Q03 filtered on a column at ~67 % selectivity;
 /// - table: Q03 with a hash-encoded column (60,000 values) read through a table (Currency-like
-///   sums in an i64).
+///   sums in an i64);
+/// - Q15-like: one group under a filter that keeps a range of values, 30 % of the rows, the column
+///   value-encoded, then read through a table;
+/// - Q09-like: two columns by a foreign key under two filters that keep 1 row in 15 together;
+/// - Q10-like: one column by the days of one year, the filter and the grouping on one column.
 #[test]
 #[ignore]
 fn kernel_micro() {
@@ -616,6 +662,11 @@ fn kernel_micro() {
     let price: Vec<u32> = (0..n)
         .map(|i| 1 + (splitmix(i as u64 ^ 0x3C) % 60_000) as u32)
         .collect();
+    // a quantity in no order (4 bits a row)
+    let basket: Vec<u32> = (0..n)
+        .map(|i| 1 + (splitmix(i as u64 ^ 0xA5) % 10) as u32)
+        .collect();
+    let pbasket = pack_as(&basket, seg, Layout::Plain);
     let (pfk, pdate, pstore, pamount, pqty, pprice) = (
         pack_as(&fk, seg, Layout::Plain),
         pack_as(&date, seg, Layout::Plain),
@@ -624,7 +675,7 @@ fn kernel_micro() {
         pack_as(&qty, seg, Layout::Rle),
         pack_as(&price, seg, Layout::Plain),
     );
-    drop((fk, date, store, amount, qty, price));
+    drop((fk, date, store, amount, qty, price, basket));
     println!("rows {n}, built in {:?}", t0.elapsed());
     let cat_lut: Vec<u32> = (0..1001u32).map(|c| c % 10).collect();
     let month_lut: Vec<u32> = (0..1097u32).map(|c| (c / 31) % 36).collect();
@@ -672,6 +723,40 @@ fn kernel_micro() {
         masks: Vec::new(),
         none: false,
     };
+    let pred = |codes, allowed| Pred { codes, allowed };
+    let of = |preds| Selection {
+        rows: n,
+        preds,
+        masks: Vec::new(),
+        none: false,
+    };
+    // 3 baskets of 10; a year of three; that year and 2 categories of 10
+    let big_basket: Vec<bool> = (0..11).map(|c| c >= 8).collect();
+    let year: Vec<bool> = (0..1097).map(|c| (366..731).contains(&c)).collect();
+    let two_cats: Vec<bool> = (0..1001).map(|c| c % 10 == 1 || c % 10 == 2).collect();
+    let baskets = of(vec![pred(Col::Packed(&pbasket), &big_basket[..])]);
+    let one_year = of(vec![pred(Col::Packed(&pdate), &year[..])]);
+    let year_cats = of(vec![
+        pred(Col::Packed(&pdate), &year[..]),
+        pred(Col::Packed(&pfk), &two_cats[..]),
+    ]);
+    let none = Key::single();
+    let region_lut: Vec<u32> = (0..51u32).map(|c| c % 5).collect();
+    let by_region = Key::new(vec![KeyPart {
+        codes: Col::Packed(&pstore),
+        lut: Some(&region_lut),
+        card: 5,
+    }])
+    .unwrap();
+    let day_lut: Vec<u32> = (0..1097u32)
+        .map(|c| if (366..731).contains(&c) { c - 365 } else { 0 })
+        .collect();
+    let by_day = Key::new(vec![KeyPart {
+        codes: Col::Packed(&pdate),
+        lut: Some(&day_lut),
+        card: 366,
+    }])
+    .unwrap();
     let affine = IdValues::Affine { first: 3 };
     let table = IdValues::Table {
         values: &values,
@@ -710,6 +795,25 @@ fn kernel_micro() {
             &by_product,
             vec![(&pqty, affine)],
         ),
+        (
+            "Q15-like filtered, one group",
+            &baskets,
+            &none,
+            vec![(&pamount, affine)],
+        ),
+        ("Q15-like, table values", &baskets, &none, vec![(&pprice, table)]),
+        (
+            "Q09-like 2 filters, 2 sums by region",
+            &year_cats,
+            &by_region,
+            vec![(&pamount, affine), (&pbasket, affine)],
+        ),
+        (
+            "Q10-like a year, by day",
+            &one_year,
+            &by_day,
+            vec![(&pamount, affine)],
+        ),
     ];
     let max = configured_threads();
     let time = |f: &mut dyn FnMut()| {
@@ -738,7 +842,7 @@ fn kernel_micro() {
                 let _ = sum_by_id_multi(sel, key, cols, t);
             });
             println!(
-                "threads {t:>2}  {name:<34} {:>8.2} ms  {:>7.0} M rows/s",
+                "threads {t:>2}  {name:<36} {:>8.2} ms  {:>7.0} M rows/s",
                 s * 1e3,
                 n as f64 / s / 1e6
             );

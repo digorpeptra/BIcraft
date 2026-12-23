@@ -25,7 +25,8 @@
 //! file's order whatever order the threads finish in. A sink that takes packed chunks
 //! (`super::load_m_chunks`) gets a column whose rows all load straight packed (`pack`): a text
 //! column read as a dictionary as its distinct values and codes, whole numbers, doubles, dates
-//! and exact currency as one number per row. With a sink, each row group goes to the sink and is
+//! and exact currency as one number per row, or as distinct values and codes too when the file
+//! has a small dictionary of them. With a sink, each row group goes to the sink and is
 //! dropped, so the file is never held whole (at most one row group per worker and the one the
 //! sink takes are held); without one, the rows are kept, one group at a time,
 //! under the evaluator's row and cell caps.
@@ -421,7 +422,12 @@ fn decode_group(
     budget: &mut Budget,
 ) -> Ready {
     let jobs = work.jobs;
-    let group = match reader.read_group_typed(index, rows, budget) {
+    let read = if work.packed {
+        reader.read_group_coded(index, rows, budget)
+    } else {
+        reader.read_group_typed(index, rows, budget)
+    };
+    let group = match read {
         Ok(group) => group,
         Err(e) => {
             return match pq::pq_err::<()>(e) {
@@ -567,6 +573,7 @@ fn convert_column(
     culture: &CultureInfo,
     nulls: bool,
 ) -> Converted {
+    let column = column.decode();
     let rows = column.rows();
     let mut cells = match Cells::new(rows, c, ty, culture, nulls) {
         Ok(cells) => cells,
@@ -577,6 +584,8 @@ fn convert_column(
     let texts = c.declared == Some(DataType::String) && c.to.is_none();
     let dates = c.declared == Some(DataType::DateTime) && c.to.is_none();
     let done = match column {
+        // decoded above
+        ColumnValues::Coded { .. } => None,
         ColumnValues::Null { .. } => {
             for _ in 0..rows {
                 cells.blank();
@@ -923,14 +932,27 @@ fn column_values(
 /// A column packed for the chunk when every row takes a branch of [`convert_column`] that loads
 /// the value straight, with the same cells: whole numbers, doubles and dates of a column
 /// loaded as they are, a currency's exact ten-thousandths, and a text column read as a
-/// dictionary as its distinct values and one code per row. The column back when a row would go
-/// through the general path (or the evaluator); `Err` inside when the rows cannot be held.
+/// dictionary, or a column of these numbers left as one, as its distinct values and one code per
+/// row. The column back when a row would go through the general path (or the evaluator); `Err`
+/// inside when the rows cannot be held.
 fn pack(column: ColumnValues, c: &Conv) -> Result<Result<Values, Error>, ColumnValues> {
     let plain = |t: DataType| c.declared == Some(t) && c.to.is_none();
     let rows = column.rows();
     // the compact values are enough for the valid rows (else the general path reports it)
     let enough = |len: usize, valid: &Validity| len >= rows.saturating_sub(valid.nulls());
     match column {
+        ColumnValues::Coded { entries, codes } => match pack(*entries, c) {
+            Ok(Ok(entries)) => Ok(
+                bicraft_vertipaq::CodedColumn::from_codes(entries.into_cells(), codes)
+                    .map(Values::Coded)
+                    .map_err(|e| Error::LimitExceeded(e.to_string())),
+            ),
+            Ok(Err(e)) => Ok(Err(e)),
+            Err(entries) => Err(ColumnValues::Coded {
+                entries: Box::new(entries),
+                codes,
+            }),
+        },
         ColumnValues::Int { values, valid } if plain(DataType::Int64) && enough(values.len(), &valid) => {
             Ok(spread(values, &valid, rows).map(|(values, blank)| Values::Int { values, blank }))
         }

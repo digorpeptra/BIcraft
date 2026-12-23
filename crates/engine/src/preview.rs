@@ -83,6 +83,9 @@ pub(crate) mod perf;
 #[path = "preview_rows.rs"]
 pub(crate) mod rows;
 
+#[path = "preview_columns.rs"]
+pub(crate) mod columns;
+
 #[path = "preview_dq.rs"]
 mod dq;
 
@@ -99,7 +102,7 @@ pub(crate) use general::query::{DATA_UNAVAILABLE, dax_evaluate};
 pub(crate) use general::structural::StructEval;
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -518,6 +521,8 @@ struct State {
     /// The column store's requests of the evaluations running now, recorded while a caller asks
     /// for the query detail (`preview_eval_trace.rs`); `None` otherwise.
     trace: Option<general::trace::Trace>,
+    /// Whether the evaluation of a whole result keeps its rows as columns (`preview_columns.rs`).
+    as_columns: columns::AsColumns,
 }
 
 fn hash_of(parts: &[&[u8]]) -> u64 {
@@ -589,6 +594,60 @@ pub(crate) fn open_streamed<'a>(
     open: &mut dyn FnMut() -> Result<Box<dyn std::io::Read + Send + 'a>, String>,
 ) -> Result<(VertipaqStore, Vec<u8>), String> {
     VertipaqStore::open_streamed(open, &memory::spill_dir(), MAX_BACKUP_BYTES)
+}
+
+/// A compressed `DataModel` smaller than this is decompressed whole when it is opened: it takes a
+/// few milliseconds.
+const RANGED_FROM: usize = 2 << 20;
+
+/// Threads that copy a large part.
+const COPY_THREADS: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests lower [`RANGED_FROM`], so small files take the path of the large ones.
+    static RANGED_MIN: std::cell::Cell<usize> = const { std::cell::Cell::new(RANGED_FROM) };
+}
+
+/// Tests: opens files of `min` bytes and more by ranges on this thread.
+#[cfg(test)]
+pub(crate) fn set_ranged_min(min: usize) {
+    RANGED_MIN.with(|m| m.set(min));
+}
+
+fn ranged_from() -> usize {
+    #[cfg(test)]
+    {
+        RANGED_MIN.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RANGED_FROM
+    }
+}
+
+/// A store that keeps the large `DataModel` part `data` compressed and decompresses what is read
+/// from it, and the backup's `metadata.sqlitedb`; `None`: the part is decompressed whole.
+pub(crate) fn open_ranged(data: &[u8]) -> Option<(VertipaqStore, Vec<u8>)> {
+    if data.len() < ranged_from() {
+        return None;
+    }
+    let mut part: Vec<u8> = Vec::new();
+    part.try_reserve_exact(data.len()).ok()?;
+    drop(part);
+    // on several threads: most of a copy this large is the new pages
+    let mut part = vec![0u8; data.len()];
+    let n = data.len().div_ceil(COPY_THREADS).max(1);
+    let copied = std::thread::scope(|scope| {
+        part.chunks_mut(n).zip(data.chunks(n)).all(|(to, from)| {
+            let copy = move || to.copy_from_slice(from);
+            std::thread::Builder::new().spawn_scoped(scope, copy).is_ok()
+        })
+    });
+    if !copied {
+        return None;
+    }
+    VertipaqStore::open_ranged(part, MAX_BACKUP_BYTES).ok()
 }
 
 /// The stored data of the open file (a PBIX's `DataModel`, a PBIP's `cache.abf`) for the DAX
@@ -1619,6 +1678,16 @@ pub(crate) struct Pause<'a> {
     /// The (page, visual) whose own Refresh was asked for (`visual.refresh`): evaluated once
     /// even while paused.
     pub only: &'a std::collections::HashSet<(String, String)>,
+    /// Only the shown page's visuals are evaluated: the others wait for a later call, as past
+    /// the time budget (`SnapshotLimits::shown_page_only`).
+    pub shown_page: bool,
+}
+
+/// The page the reader sees, among the first `pages`: the report's active page, else the first.
+fn shown_page(report: &Report, pages: usize) -> usize {
+    let mut names = report.pages.iter().take(pages).map(|p| Some(p.name.as_str()));
+    let active = report.active_page.as_deref();
+    names.position(|n| active.is_some() && n == active).unwrap_or(0)
 }
 
 impl Pause<'_> {
@@ -1655,11 +1724,7 @@ pub(crate) fn report_data(
             hash_of(&[&h.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()])
         })
     };
-    let active = report
-        .active_page
-        .as_deref()
-        .and_then(|a| pages.iter().position(|p| p.name == a))
-        .unwrap_or(0);
+    let active = shown_page(report, pages.len());
     let mut order: Vec<usize> = vec![active];
     order.extend((0..pages.len()).filter(|i| {
         *i != active
@@ -1757,7 +1822,7 @@ pub(crate) fn report_data(
                     out.insert(id, d);
                     continue;
                 }
-                None if start.elapsed() < limits.budget => {
+                None if start.elapsed() < limits.budget && (i == active || !pause.shown_page) => {
                     // a hierarchical axis is queried at its displayed level
                     let drilled = at_drill_level(v);
                     let v = drilled.as_ref().unwrap_or(v);
@@ -1773,6 +1838,10 @@ pub(crate) fn report_data(
                         Err(_) => status("error", "internal error while computing the preview"),
                     };
                     let elapsed = t0.elapsed();
+                    if bicraft_env::timings::on() {
+                        let ty = v.visual_type.as_deref().unwrap_or("visual");
+                        bicraft_env::timings::mark(&format!("page {i}: {ty} evaluated in {elapsed:.1?}"));
+                    }
                     let detail = st.trace.take().map(|t| t.to_json(Some(elapsed)));
                     if recorded {
                         perf::viewed(s, page, v, &applied, &d, elapsed, detail);
@@ -2127,7 +2196,12 @@ pub(crate) fn visual_window(
                     st.trace = Some(general::trace::Trace::capped(perf::MAX_REQUESTS));
                 }
                 let t0 = Instant::now();
+                // the rows of a table or a slicer as columns, when nothing reads every row
+                if by_rows && !exact && sparks::split(v).is_none() {
+                    st.as_columns = columns::AsColumns::wanted();
+                }
                 let d = compute(s, &mut st, v, &applied, &whole_limits);
+                let columns = st.as_columns.take();
                 if recorded {
                     let elapsed = t0.elapsed();
                     let detail = st.trace.take().map(|t| t.to_json(Some(elapsed)));
@@ -2145,7 +2219,7 @@ pub(crate) fn visual_window(
                     (None, Some(c)) => Cut::Chart(c),
                     (None, None) => Cut::Rows,
                 };
-                let held = Arc::new(Held::of(d, cut));
+                let held = Arc::new(Held::of(d, cut, columns));
                 if whole && !st.wholes.insert(whole_key, Arc::clone(&held)) && matrix.is_some() {
                     // a matrix's body rows are laid out from its whole result only: past the
                     // memory its windows may keep, they stay the snapshot's
@@ -2380,7 +2454,11 @@ pub(crate) fn report_bound(
     let (generation, model_hash) = (st.generation, st.model_hash(s));
     let now = limits.now;
     let clock = clock_key(s, limits);
-    for page in report.pages.iter().take(pages) {
+    let shown = shown_page(report, pages);
+    for (i, page) in report.pages.iter().take(pages).enumerate() {
+        if pause.shown_page && i != shown {
+            continue;
+        }
         for v in page.visuals.iter().take(visuals_per_page) {
             let bound = crate::bound_values::fields(v);
             if bound.is_empty() {
@@ -2427,11 +2505,19 @@ pub(crate) fn report_bound(
                     d
                 }
                 None if start.elapsed() < limits.budget => {
+                    let t0 = Instant::now();
                     let d =
                         match catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, &sv, &applied, limits))) {
                             Ok(d) => d,
                             Err(_) => status("error", "internal error while computing the preview"),
                         };
+                    if bicraft_env::timings::on() {
+                        let (ty, n) = (v.visual_type.as_deref().unwrap_or("visual"), bound.len());
+                        let took = t0.elapsed();
+                        bicraft_env::timings::mark(&format!(
+                            "page {i}: {ty}, {n} bound values in {took:.1?}"
+                        ));
+                    }
                     st.results.insert(key, d.clone());
                     d
                 }
@@ -2939,6 +3025,9 @@ fn compute_inner(
     } else {
         None
     };
+    if !table || row_reader.is_some() || !extra.is_empty() || ctx.limits.offset > 0 {
+        ctx.st.as_columns = columns::AsColumns::No;
+    }
     let mut result = match axis_codes::first(&mut ctx, v, &full, row_reader) {
         Some(g) => Ok(g),
         None => run(&mut ctx, &full, row_reader),
@@ -3172,7 +3261,7 @@ impl Ctx<'_> {
             };
             // under a memory budget a backup still in memory goes to a temporary file once this
             // query is answered (background work, else the next evaluation)
-            if budget.is_some() && opened.as_ref().is_ok_and(|s| s.backing().0 == "memory") {
+            if budget.is_some() && opened.as_ref().is_ok_and(|s| s.backing().0 != "file") {
                 self.st.memory.spill_pending = true;
                 self.s.preview.set_pending();
             }
@@ -3339,6 +3428,7 @@ impl Ctx<'_> {
             }
             return data;
         }
+        self.s.tell_loading(&t.name);
         let data = load_literal(
             t,
             self.model,
@@ -5518,7 +5608,7 @@ impl Eval<'_, '_> {
             .ok()
             .filter(|n| *n <= MAX_DENSE_KEYS)
             .map(|n| vec![NO_GROUP; n]);
-        let mut index: HashMap<u128, u32> = HashMap::new();
+        let mut index: HashMap<u128, u32, BuildHasherDefault<dq::codes::Mix>> = HashMap::default();
         let mut keys = Vec::new();
         let mut row_group = Vec::with_capacity(rows);
         // the rows a block at a time: the keys of one block are kept, not one per row
@@ -6758,6 +6848,7 @@ fn evaluator_key() -> u8 {
         | (u8::from(reduce_once_written()) << 1)
         | (u8::from(!reduce_by_codes()) << 2)
         | (FIRST_ROWS.with(|f| f.get().map_or(0, |always| 1 + u8::from(always))) << 3)
+        | (u8::from(columns::columns_off()) << 5)
 }
 
 /// Outside tests nothing picks the order: it follows from the visual, the model and the limits.
@@ -6925,7 +7016,9 @@ fn first_rows(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail
         && let Some(g) = first(ctx, held)?
     {
         // rows that can be counted are all read, for a search
-        let counted = held < wanted && matches!(g.total, Total::Counted(_));
+        // (all of them already, as columns)
+        let all = matches!(ctx.st.as_columns, columns::AsColumns::Made(_));
+        let counted = held < wanted && matches!(g.total, Total::Counted(_)) && !all;
         return match counted {
             true => first(ctx, wanted)?.map_or_else(|| grid(ctx, v, q), Ok),
             false => Ok(g),
@@ -7251,6 +7344,26 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, codes: bool) -> Result
                 _ => None,
             })
             .collect();
+        // a whole result kept as columns
+        if matches!(ev.ctx.st.as_columns, columns::AsColumns::Wanted) {
+            let of = fields.iter().filter_map(|f| match f {
+                Field::Group(g) => Some(*g),
+                Field::Value(_) => None,
+            });
+            let cap = crate::visual_rows::TABLE_SOURCE_ROWS;
+            if let Some((made, n)) = ev.all_rows(base, &spec, &of.collect::<Vec<_>>(), cap)? {
+                ev.ctx.st.as_columns = columns::AsColumns::Made(made);
+                return Ok(Grid {
+                    columns: columns_json,
+                    is_group,
+                    groups: group_names,
+                    rows: Vec::new(),
+                    ignored,
+                    total: Total::Counted(n),
+                    reduced: None,
+                });
+            }
+        }
         let n = ev.ctx.limits.rows_per_visual;
         if let Some((kept, total)) = ev.top_rows(base, &spec, n)? {
             let rows = kept
@@ -7406,6 +7519,29 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, codes: bool) -> Result
         }
     }
 
+    let is_group: Vec<bool> = fields.iter().map(|f| matches!(f, Field::Group(_))).collect();
+    // a whole result kept as columns
+    if matches!(ev.ctx.st.as_columns, columns::AsColumns::Wanted)
+        && has_values
+        && !ev.groups.is_empty()
+        && let Some((made, n)) = {
+            let order = (v, is_group.as_slice(), group_names.as_slice());
+            let cap = ev.ctx.limits.rows_per_visual;
+            ev.groups_as_columns(order, &fields, (&rows, &kinds), cap)
+        }
+    {
+        ev.ctx.st.as_columns = columns::AsColumns::Made(made);
+        return Ok(Grid {
+            columns: columns_json,
+            is_group,
+            groups: group_names,
+            rows: Vec::new(),
+            ignored,
+            total: Total::Counted(n),
+            reduced: None,
+        });
+    }
+
     // evaluate rows
     let mut table: Vec<Vec<Out>> = Vec::with_capacity(rows.keys.len());
     let mut group_values = Vec::new();
@@ -7432,7 +7568,6 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, codes: bool) -> Result
         table.push(row);
     }
 
-    let is_group: Vec<bool> = fields.iter().map(|f| matches!(f, Field::Group(_))).collect();
     Ok(Grid {
         columns: columns_json,
         is_group,

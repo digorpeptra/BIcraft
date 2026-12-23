@@ -107,20 +107,42 @@ fn watched(path: &Path) -> bool {
             .is_some_and(|e| WATCHED_EXTENSIONS.iter().any(|w| e.eq_ignore_ascii_case(w)))
 }
 
-/// Whether a visual with bound fields has no `data` yet (left over by the snapshot's time
-/// budget): front ends take another snapshot until none is left.
+/// Whether a snapshot left something to a later one: a visual has no `data` yet for its fields, or
+/// no value for a text bound to a measure (left over by the snapshot's time budget, or on a page
+/// not shown), or the model and the report are not checked yet. Front ends take another snapshot
+/// until nothing is left.
 pub fn data_pending(snap: &serde_json::Value) -> bool {
     let pages = snap.pointer("/report/pages").and_then(|p| p.as_array());
-    pages.into_iter().flatten().any(|p| {
-        let visuals = p.get("visuals").and_then(|v| v.as_array());
-        visuals.into_iter().flatten().any(|v| {
-            let bound = v
-                .get("fields")
-                .and_then(|f| f.as_array())
-                .is_some_and(|f| !f.is_empty());
-            bound && v.get("data").is_none_or(serde_json::Value::is_null)
-        })
-    })
+    pages.into_iter().flatten().any(|p| waiting(p) > 0) || unchecked(snap)
+}
+
+/// Whether the snapshot leaves the validations to a later one (`SnapshotLimits::validate`).
+pub fn unchecked(snap: &serde_json::Value) -> bool {
+    let pending = snap.pointer("/validation/pending");
+    pending.and_then(serde_json::Value::as_bool) == Some(true)
+}
+
+/// The visuals still without their data, on the page shown and in all the pages.
+pub fn visuals_waiting(snap: &serde_json::Value) -> (usize, usize) {
+    let shown = snap.pointer("/report/active_page");
+    let pages = snap.pointer("/report/pages").and_then(|p| p.as_array());
+    let pages = pages.map(Vec::as_slice).unwrap_or_default();
+    let all = pages.iter().map(waiting).fold(0, usize::saturating_add);
+    let page = pages.iter().find(|p| p.get("name") == shown).or(pages.first());
+    (page.map_or(0, waiting), all)
+}
+
+/// The visuals of `page` with bound fields and no `data`, or bound values not computed.
+fn waiting(page: &serde_json::Value) -> usize {
+    let visuals = page.get("visuals").and_then(|v| v.as_array());
+    let waits = |v: &&serde_json::Value| {
+        let bound = v
+            .get("fields")
+            .and_then(|f| f.as_array())
+            .is_some_and(|f| !f.is_empty());
+        (bound && v.get("data").is_none_or(serde_json::Value::is_null)) || v.get("bound_pending").is_some()
+    };
+    visuals.into_iter().flatten().filter(waits).count()
 }
 
 /// Waits for the watched files to change and settle: call [`Watcher::poll`] every [`POLL`];

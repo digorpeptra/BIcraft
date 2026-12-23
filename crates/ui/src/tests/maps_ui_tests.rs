@@ -215,7 +215,7 @@ fn map_settings_add_a_map_type_opens_its_form_and_draws_the_map() {
             i.text = TOPO.to_string();
         }
     }
-    h.get_by_label("Run").click();
+    h.get_by_label(super::form_verb(&h)).click();
     settle(&mut h);
     let shot = snap_visual(&h, &sm.visual)["shape_map"].clone();
     assert_eq!(shot["source"], "custom", "{shot}");

@@ -505,9 +505,9 @@ fn copy_match(
 /// `back` bytes before it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pending {
-    at: u32,
-    back: u32,
-    len: u32,
+    pub at: u32,
+    pub back: u32,
+    pub len: u32,
 }
 
 /// Replays the matches a deferred decode recorded, in order, once the history is final.

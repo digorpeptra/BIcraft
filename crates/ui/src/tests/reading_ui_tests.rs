@@ -24,7 +24,7 @@ use crate::source::{Running, Update};
 
 /// The shop with a slicer and a card on its first page, a second page "Detail", and a bookmark
 /// "On detail" that shows the second page.
-fn reading_session() -> Session {
+pub(super) fn reading_session() -> Session {
     let mut s = slicer_session();
     let pages: Vec<String> = s
         .report

@@ -341,7 +341,8 @@ translated to safe Rust and adapted (guards against non-finite input, bounded lo
 ## Rust crates used by the renderer
 
 `bicraft-render` uses tiny-skia (BSD-3-Clause), skrifa and read-fonts (MIT OR Apache-2.0),
-harfrust (MIT; a Rust port of HarfBuzz, copyright the HarfBuzz developers), subsetter (MIT OR
+harfrust (MIT; a Rust port of HarfBuzz, copyright the HarfBuzz developers), unicode-bidi (MIT OR
+Apache-2.0, copyright the Servo project developers; the order of right-to-left text), subsetter (MIT OR
 Apache-2.0, the fonts a server sends the browser app), resvg/usvg
 (Apache-2.0 OR MIT), zune-jpeg (MIT OR Apache-2.0 OR Zlib), gif (MIT OR Apache-2.0) and
 image-webp (MIT OR Apache-2.0), all pure Rust, through Cargo.

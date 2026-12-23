@@ -1952,94 +1952,95 @@ pub fn run_menu_item(app: &mut App, c: &'static crate::registry::Cmd, to: &str) 
 /// report"): Gridlines, Snap to grid, Smart guides and Lock objects, independent of each
 /// other. Pure view state of the author's window, kept in the preferences: the report's
 /// published schemas have no property for them, and readers are not affected.
-pub fn view_group(app: &mut App, ui: &mut Ui) {
+pub fn page_options(app: &mut App, ui: &mut Ui) {
     use crate::icons::Icon;
     let l = app.lang;
-    crate::widgets::group(ui, |ui| {
-        let p = &app.prefs;
-        let items: [(Icon, &str, &str, bool); 4] = [
-                (
-                    Icon::Grid,
-                    l.t("Gridlines", "Quadrillage"),
-                    l.t(
-                        "Show the canvas grid (8 px) to line visuals up",
-                        "Afficher la grille du canevas (8 px) pour aligner les visuels",
-                    ),
-                    p.show_gridlines,
+    let p = &app.prefs;
+    let items: [(Icon, &str, &str, bool); 4] = [
+            (
+                Icon::Grid,
+                l.t("Gridlines", "Quadrillage"),
+                l.t(
+                    "Show the canvas grid (8 px) to line visuals up",
+                    "Afficher la grille du canevas (8 px) pour aligner les visuels",
                 ),
-                (
-                    Icon::Align,
-                    l.t("Snap to grid", "Aimanter à la grille"),
-                    l.t(
-                        "Moved and resized visuals snap to the 8 px grid where no smart guide is near (Alt: no snapping)",
-                        "Les visuels déplacés ou redimensionnés s'aimantent à la grille de 8 px quand aucun repère n'est proche (Alt : sans aimantation)",
-                    ),
-                    p.snap_grid,
+                p.show_gridlines,
+            ),
+            (
+                Icon::Align,
+                l.t("Snap to grid", "Aimanter à la grille"),
+                l.t(
+                    "Moved and resized visuals snap to the 8 px grid where no smart guide is near (Alt: no snapping)",
+                    "Les visuels déplacés ou redimensionnés s'aimantent à la grille de 8 px quand aucun repère n'est proche (Alt : sans aimantation)",
                 ),
-                (
-                    Icon::Move,
-                    l.t("Smart guides", "Repères intelligents"),
-                    l.t(
-                        "Moved and resized visuals snap to the other visuals' and the page's edges and centres, shown by dashed guides",
-                        "Les visuels déplacés ou redimensionnés s'aimantent aux bords et aux centres des autres visuels et de la page, signalés par des repères en pointillés",
-                    ),
-                    !p.hide_guides,
+                p.snap_grid,
+            ),
+            (
+                Icon::Move,
+                l.t("Smart guides", "Repères intelligents"),
+                l.t(
+                    "Moved and resized visuals snap to the other visuals' and the page's edges and centres, shown by dashed guides",
+                    "Les visuels déplacés ou redimensionnés s'aimantent aux bords et aux centres des autres visuels et de la page, signalés par des repères en pointillés",
                 ),
-                (
-                    Icon::Lock,
-                    l.t("Lock objects", "Verrouiller les objets"),
-                    l.t(
-                        "Visuals cannot be moved or resized on the canvas; selecting, formatting and the menus still work",
-                        "Les visuels ne peuvent plus être déplacés ni redimensionnés sur le canevas ; la sélection, la mise en forme et les menus restent possibles",
-                    ),
-                    p.lock_objects,
+                !p.hide_guides,
+            ),
+            (
+                Icon::Lock,
+                l.t("Lock objects", "Verrouiller les objets"),
+                l.t(
+                    "Visuals cannot be moved or resized on the canvas; selecting, formatting and the menus still work",
+                    "Les visuels ne peuvent plus être déplacés ni redimensionnés sur le canevas ; la sélection, la mise en forme et les menus restent possibles",
                 ),
-            ];
-        // three rows a column: Gridlines, Snap to grid and Lock objects, then Smart guides
-        for column in [&[0usize, 1, 3][..], &[2]] {
-            crate::widgets::rows(ui, |ui| {
-                for &i in column {
-                    let Some(&(icon, label, tip, on)) = items.get(i) else {
-                        continue;
-                    };
-                    let r = crate::widgets::small_button(ui, icon, label, true, on).on_hover_text(tip);
-                    if r.clicked() {
-                        let p = &mut app.prefs;
-                        match i {
-                            0 => p.show_gridlines = !on,
-                            1 => p.snap_grid = !on,
-                            2 => p.hide_guides = on,
-                            _ => {
-                                p.lock_objects = !on;
-                                app.canvas.gesture = None;
-                            }
+                p.lock_objects,
+            ),
+        ];
+    // three rows a column: Gridlines, Snap to grid and Lock objects, then Smart guides
+    for column in [&[0usize, 1, 3][..], &[2]] {
+        crate::widgets::rows(ui, |ui| {
+            for &i in column {
+                let Some(&(icon, label, tip, on)) = items.get(i) else {
+                    continue;
+                };
+                let r = crate::widgets::small_button(ui, icon, label, true, on).on_hover_text(tip);
+                if r.clicked() {
+                    let p = &mut app.prefs;
+                    match i {
+                        0 => p.show_gridlines = !on,
+                        1 => p.snap_grid = !on,
+                        2 => p.hide_guides = on,
+                        _ => {
+                            p.lock_objects = !on;
+                            app.canvas.gesture = None;
                         }
-                        app.save_prefs();
                     }
+                    app.save_prefs();
                 }
-            });
-        }
-    });
-    // the report pages in high contrast: a view option of this window, never written to the file
-    crate::widgets::group(ui, |ui| {
-        let on = app.prefs.report_contrast;
-        let r = crate::widgets::toggle_button(
-            ui,
-            crate::icons::Icon::Contrast,
-            l.t("High-contrast colours", "Couleurs à contraste élevé"),
-            true,
-            on,
-            true,
-        )
-        .on_hover_text(l.t(
-            "Draw the report pages in high contrast (white text on black, bright series colours); the file does not change",
-            "Afficher les pages du rapport en contraste élevé (texte blanc sur noir, séries en couleurs vives) ; le fichier ne change pas",
-        ));
-        if r.clicked() {
-            app.prefs.report_contrast = !on;
-            app.save_prefs();
-        }
-    });
+            }
+        });
+    }
+}
+
+/// The View tab's High-contrast colours: the report pages in high contrast, a view option of
+/// this window, never written to the file.
+pub fn contrast(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let on = app.prefs.report_contrast;
+    let r = crate::widgets::toggle_button(
+        ui,
+        crate::icons::Icon::Contrast,
+        l.t("High-contrast colours", "Couleurs à contraste élevé"),
+        true,
+        on,
+        true,
+    )
+    .on_hover_text(l.t(
+        "Draw the report pages in high contrast (white text on black, bright series colours); the file does not change",
+        "Afficher les pages du rapport en contraste élevé (texte blanc sur noir, séries en couleurs vives) ; le fichier ne change pas",
+    ));
+    if r.clicked() {
+        app.prefs.report_contrast = !on;
+        app.save_prefs();
+    }
 }
 
 /// `v` within [`lo`, `hi`] (`hi` wins when they cross; never panics, unlike `f32::clamp`).

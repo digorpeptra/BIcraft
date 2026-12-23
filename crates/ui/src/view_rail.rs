@@ -24,24 +24,23 @@ const ICON: f32 = 20.0;
 const BAR: (f32, f32) = (3.0, 20.0);
 
 /// The views, top to bottom, with their icons.
-pub const VIEWS: [(Tab, Icon); 6] = [
+pub const VIEWS: [(Tab, Icon); 5] = [
     (Tab::Report, Icon::Chart),
     (Tab::Data, Icon::Table),
     (Tab::Model, Icon::Model),
     (Tab::Query, Icon::Measure),
     (Tab::Tmdl, Icon::File),
-    (Tab::Validation, Icon::Validate),
 ];
 
 /// The name of `view`'s button: its tooltip and accessible name.
 pub fn name(view: Tab, l: Lang) -> &'static str {
     match view {
-        Tab::Report => l.t("Report view", "Vue rapport"),
+        // (the Validation view is the Problems pane now, and is never shown)
+        Tab::Report | Tab::Validation => l.t("Report view", "Vue rapport"),
         Tab::Data => l.t("Data view", "Vue données"),
         Tab::Model => l.t("Model view", "Vue modèle"),
         Tab::Query => l.t("DAX query view", "Vue de requête DAX"),
         Tab::Tmdl => l.t("TMDL view", "Vue TMDL"),
-        Tab::Validation => l.t("Validation view", "Vue validation"),
     }
 }
 
