@@ -362,7 +362,7 @@ impl OpenSearchSource {
                 })
                 .collect::<Result<_, _>>()?,
         };
-        if let Some(f) = read.iter().flatten().find(|f| f.column.ty == RemoteType::Any) {
+        if let Some(f) = read.iter().flatten().find(|f| crate::answer::unread(&f.column)) {
             return Err(crate::unread(product, f));
         }
         let columns: Vec<RemoteColumn> = read

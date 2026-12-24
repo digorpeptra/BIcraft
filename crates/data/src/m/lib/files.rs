@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::{Builtin, arg, b, text};
-use crate::m::eval::{Interp, MS_PER_DAY};
+use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MINUTE};
 use crate::m::lib::table::make;
 use crate::m::value::{Bin, Column, Kind, LazyFile, MType, Res, Value, err, fatal, unsupported};
 
@@ -114,12 +114,30 @@ pub(crate) fn file_contents(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     lazy_contents(interp, path, full)
 }
 
-/// A file that belongs to a source the query already reached (a DuckDB database's `.wal`), read
-/// as `File.Contents` reads one (the sandbox, the byte cap) but without a privacy source of its
-/// own: the privacy firewall sees the database file only.
-pub(crate) fn companion_contents(interp: &mut Interp, path: &str) -> Res<Value> {
-    let (_, full) = sandboxed(interp, "File.Contents", path)?;
-    lazy_contents(interp, path, full)
+/// [`file_contents`] of a database file (DuckDB, SQLite), whose tables are read from its bytes: it
+/// is held whole for the evaluation, so it counts against the memory a load may take
+/// (`Limits::max_load_bytes`, the process-wide limit) rather than the cap of a text source.
+pub(crate) fn database_contents(interp: &mut Interp, path: &str) -> Res<Value> {
+    let (shown, _) = sandboxed(interp, "File.Contents", path)?;
+    interp.fw_access("file", &shown.to_string_lossy())?;
+    database_companion(interp, path)
+}
+
+/// [`database_contents`] of a file that belongs to a database already read (the log or the journal
+/// beside it), without a privacy source of its own: the privacy firewall sees the database only.
+pub(crate) fn database_companion(interp: &mut Interp, path: &str) -> Res<Value> {
+    let (full, len) = file_to_stream(interp, path)?;
+    let mut budget = crate::csvscan::Budget::new(&interp.limits);
+    let bytes = usize::try_from(len).unwrap_or(usize::MAX);
+    if let Err(e) = budget.need(bytes, &format!("reading the database file `{path}`")) {
+        return fatal(e);
+    }
+    interp.held.push(budget);
+    interp.tick(len / 64)?;
+    Ok(Value::Binary(Rc::new(Bin::file(LazyFile {
+        path: full,
+        max: bytes,
+    }))))
 }
 
 /// The file at `full` (shown as `path` in errors), read when its bytes are used.
@@ -215,18 +233,18 @@ fn entries(interp: &mut Interp, roots: &[PathBuf], dir: &Path, shown: &Path) -> 
 /// it gives none).
 fn file_time(t: std::io::Result<std::time::SystemTime>, offset_min: i32) -> Value {
     let Ok(t) = t else { return Value::Null };
-    let ms = match t.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_millis()).ok(),
-        Err(e) => i64::try_from(e.duration().as_millis()).ok().map(|m| -m),
+    let ticks = match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos() / 100).ok(),
+        Err(e) => i64::try_from(e.duration().as_nanos() / 100).ok().map(|t| -t),
     };
-    let local = |m: i64| {
+    let local = |t: i64| {
         UNIX_EPOCH_DAYS
-            .checked_mul(MS_PER_DAY)?
-            .checked_add(m)?
-            .checked_add(i64::from(offset_min).checked_mul(60_000)?)
+            .checked_mul(TICKS_PER_DAY)?
+            .checked_add(t)?
+            .checked_add(i64::from(offset_min).checked_mul(TICKS_PER_MINUTE)?)
     };
-    match ms.and_then(local) {
-        Some(ms) => Value::DateTime(ms),
+    match ticks.and_then(local) {
+        Some(t) => Value::DateTime(t),
         None => Value::Null,
     }
 }
@@ -353,6 +371,8 @@ fn attributes(e: &Entry, offset_min: i32) -> Value {
     Value::record(fields)
 }
 
+/// The columns of a listing. A model load leaves out `Content` (binary) and `Attributes`, a
+/// record on every row.
 fn folder_columns() -> Vec<Column> {
     let col = |name: &str, k: Kind| Column {
         name: Rc::from(name),
@@ -365,7 +385,10 @@ fn folder_columns() -> Vec<Column> {
         col("Date accessed", Kind::DateTime),
         col("Date modified", Kind::DateTime),
         col("Date created", Kind::DateTime),
-        col("Attributes", Kind::Record),
+        Column {
+            name: Rc::from("Attributes"),
+            ty: MType::prim(Kind::Record).with_ext(|e| e.structured = true),
+        },
         col("Folder Path", Kind::Text),
     ]
 }

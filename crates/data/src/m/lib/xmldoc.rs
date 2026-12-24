@@ -5,6 +5,8 @@
 //! shapes are BIcraft's reading of the public Power Query M reference, written in our words in
 //! `docs/formats/data-sources.md` ("Added in G108"); none was compared with Desktop.
 
+use std::collections::HashMap;
+
 use roxmltree::{Node, NodeType, ParsingOptions};
 
 use super::source::source_text;
@@ -42,7 +44,13 @@ fn with_document(
         nodes_limit,
         ..ParsingOptions::default()
     };
-    let doc = match roxmltree::Document::parse_with_options(text.trim_start_matches('\u{feff}'), opts) {
+    let text = text.trim_start_matches('\u{feff}');
+    if !bicraft_opc::xml_fits(text) {
+        return fatal(crate::Error::LimitExceeded(
+            "the XML document has too many attributes or namespaces".into(),
+        ));
+    }
+    let doc = match roxmltree::Document::parse_with_options(text, opts) {
         Ok(d) => d,
         Err(roxmltree::Error::NodesLimitReached) => {
             return fatal(crate::Error::LimitExceeded(format!(
@@ -114,18 +122,23 @@ fn elements_table(interp: &mut Interp, els: &[Node], depth: usize) -> Res<Value>
     let mut children: Vec<&str> = Vec::new();
     let mut attributes: Vec<&str> = Vec::new();
     let mut has_text = false;
+    // the place of each name in `children` and in `attributes`
+    let mut child_at: HashMap<&str, usize> = HashMap::new();
+    let mut attribute_at: HashMap<&str, usize> = HashMap::new();
     for e in els {
         interp.tick(1)?;
         for c in elements(*e) {
             let name = c.tag_name().name();
-            if !children.contains(&name) {
+            child_at.entry(name).or_insert_with(|| {
                 children.push(name);
-            }
+                children.len() - 1
+            });
         }
         for at in e.attributes() {
-            if !attributes.contains(&at.name()) {
+            attribute_at.entry(at.name()).or_insert_with(|| {
                 attributes.push(at.name());
-            }
+                attributes.len() - 1
+            });
         }
         has_text |= own_text(*e).is_some();
     }
@@ -142,17 +155,25 @@ fn elements_table(interp: &mut Interp, els: &[Node], depth: usize) -> Res<Value>
     }
     let mut rows = Vec::with_capacity(els.len());
     for e in els {
+        interp.tick(columns.len() as u64)?;
         let mut row = Vec::with_capacity(columns.len());
-        for name in &children {
-            let same: Vec<Node> = elements(*e).filter(|c| c.tag_name().name() == *name).collect();
-            row.push(cell(interp, &same, depth)?);
+        let mut same: Vec<Vec<Node>> = vec![Vec::new(); children.len()];
+        for c in elements(*e) {
+            if let Some(group) = child_at.get(c.tag_name().name()).and_then(|i| same.get_mut(*i)) {
+                group.push(c);
+            }
         }
-        for name in &attributes {
-            row.push(match e.attributes().find(|at| at.name() == *name) {
-                Some(at) => Value::text(at.value()),
-                None => Value::Null,
-            });
+        for group in &same {
+            row.push(cell(interp, group, depth)?);
         }
+        let mut texts = vec![Value::Null; attributes.len()];
+        // the first of two attributes of one local name
+        for at in e.attributes().rev() {
+            if let Some(slot) = attribute_at.get(at.name()).and_then(|i| texts.get_mut(*i)) {
+                *slot = Value::text(at.value());
+            }
+        }
+        row.append(&mut texts);
         if text_column {
             row.push(own_text(*e).map_or(Value::Null, Value::text));
         }

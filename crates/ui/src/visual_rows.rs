@@ -25,7 +25,8 @@
 //! engine evaluates them in every window). A dropdown slicer whose list is open reads its values
 //! past the snapshot's as a list slicer does (its list's first row in view is its scroll
 //! position), and a search typed in that list reads the windows of the values that match it,
-//! among all of them ([`search_of`]).
+//! among all of them ([`search_of`]). The table of Show as a table (`crate::focus`) reads the rows
+//! of its visual, whatever its type, as a table lists them (`visual.rows` `as_table`).
 //! Role: load row visual (ui)
 
 use std::collections::{HashMap, HashSet};
@@ -109,9 +110,21 @@ impl Rows {
         self.held.get(visual).map(|h| h.offset)
     }
 
+    /// The rows read past the snapshot's for visual `visual`, when they hold its row `from`: the
+    /// place of the first and their `data`.
+    pub fn window_with(&self, visual: &str, from: usize) -> Option<(usize, Arc<Value>)> {
+        let h = self.held.get(visual).filter(|h| h.search.is_empty())?;
+        (h.offset <= from && from < h.offset.saturating_add(h.rows)).then(|| (h.offset, Arc::clone(&h.data)))
+    }
+
     /// The visuals whose rows could not be read further, with why.
     pub fn refused(&self, visual: &str) -> Option<&str> {
         self.refused.get(visual).map(|(_, _, why)| why.as_str())
+    }
+
+    /// How many visuals' rows could not be read further.
+    pub fn refusals(&self) -> usize {
+        self.refused.len()
     }
 
     /// Why visual `visual`'s rows that match `search` (empty: every row) could not be read.
@@ -174,6 +187,25 @@ struct Table {
     name: String,
     reads: bicraft_render::further::Further,
     stamp: u64,
+    /// The visual whose rows it lists, as a table does: the table of Show as a table
+    /// (`crate::focus`), else none.
+    lists: Option<String>,
+}
+
+/// What the data table `v` of Show as a table reads past the snapshot's rows of its visual: every
+/// row from the first, a chart's rows in the snapshot being those it draws first.
+fn table_reads(v: &Value) -> Option<bicraft_render::further::Further> {
+    let d = v.get("data")?;
+    let given = d.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
+    let all = d.get("total_rows").and_then(Value::as_u64);
+    let more = d.get("truncated").and_then(Value::as_bool) == Some(true)
+        || all.is_some_and(|n| usize::try_from(n).unwrap_or(usize::MAX) > given);
+    (d.get("status").and_then(Value::as_str) == Some("ok") && more).then_some(
+        bicraft_render::further::Further {
+            given: 0,
+            multiples: false,
+        },
+    )
 }
 
 /// What identifies visual data `d`: the window read for it is dropped when it changes.
@@ -199,11 +231,20 @@ fn tables(snap: &Value, page: usize) -> (String, Vec<Table>) {
         .into_iter()
         .flatten()
         .filter_map(|v| {
-            let reads = bicraft_render::further::further(v)?;
+            let lists = v.get("points_of").and_then(Value::as_str).map(str::to_string);
+            let reads = match lists {
+                Some(_) => table_reads(v)?,
+                None => bicraft_render::further::further(v)?,
+            };
             Some(Table {
                 name: v.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
                 reads,
-                stamp: stamp(v.get("data")?),
+                // (sorted by one more field, the first rows can stay as they were)
+                stamp: stamp(v.get("data")?)
+                    ^ v.pointer("/format/table/sort")
+                        .filter(|_| lists.is_some())
+                        .map_or(0, stamp),
+                lists,
             })
         })
         .filter(|t| !t.name.is_empty())
@@ -297,7 +338,11 @@ pub fn update(app: &mut App, page: usize) -> Further {
             stamp: t.stamp,
             search: q.to_string(),
         };
-        let mut params = json!({"page": page_name, "visual": t.name, "offset": offset, "limit": WINDOW});
+        let mut params = json!({"page": page_name, "visual": t.lists.as_ref().unwrap_or(&t.name),
+                                "offset": offset, "limit": WINDOW});
+        if t.lists.is_some() {
+            params["as_table"] = json!(true);
+        }
         if !q.is_empty() {
             params["search"] = json!(q);
         }
@@ -351,13 +396,19 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 // a matrix's window: its body rows; a chart's: its categories, a waterfall's
                 // steps (from its first category's first step), its small multiples
                 let (offset, rows) = bicraft_render::further::window_span(d, step.offset);
+                let listed = step.visual == crate::focus::TABLE_VISUAL;
+                let data = if listed {
+                    crate::focus::table_data(d.clone())
+                } else {
+                    d.clone()
+                };
                 app.rows.held.insert(
                     step.visual.clone(),
                     Held {
                         offset,
                         rows,
                         asked: step.offset,
-                        data: Arc::new(d.clone()),
+                        data: Arc::new(data),
                         stamp: step.stamp,
                         search: step.search.clone(),
                     },

@@ -4,16 +4,19 @@
 "use strict";
 
 export { Interactions } from "./interactions";
-export { contrastOf, contrastPrim } from "./contrast";
-export { boundRoles, missingRoles, objectValue, tableOf } from "./data";
+export { contrastOf, contrastPrim, inked } from "./contrast";
+export { boundRoles, missingRoles, objectValue, ownFormat, rowFormat, tableOf } from "./data";
+export { DIRECTIONS, baseDirection, mirror, rtlLocale, turned } from "./direction";
 export { MAX_FILLS, fillsFromJson, fillsOf, fillsOfView, rowColorIn } from "./fills";
 export { dateLabel, formatDate, formatNumber, formatValue, isDateFormat, roundDigits, sections } from "./format";
 export { card, color, group, model, number, textArea, textInput, toggle } from "./formatting";
 export { landingText } from "./landing";
+export { LegendScroll, legendFirst, legendRowOf, mirrorLegend } from "./legend";
 export { keyAction, moveFocus } from "./keys";
 export { categoryIds, clickPlan, dimmed, multiIds, rowsOf } from "./selection";
-export { joinNames, langOf, pick, t } from "./strings";
+export { cultureOf, joinNames, langOf, word } from "./strings";
 export { cornerPath, decorate, freshData, motionAllowed } from "./paint";
 export { BICRAFT_PALETTE, PALETTES, PRESETS, lookFlat, lookOf } from "./style";
 export { TEXT_PROPS, mergeText, textCards, textOf } from "./textsettings";
 export { tooltipItems, tooltipText } from "./tooltips";
+export { Unchanged } from "./unchanged";

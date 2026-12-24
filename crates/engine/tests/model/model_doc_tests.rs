@@ -424,6 +424,48 @@ fn the_same_model_gives_the_same_bytes_and_no_local_path() {
 }
 
 #[test]
+fn the_usage_in_other_reports_is_listed_too() {
+    let dir = TempDir::new("engine-modeldoc-reports");
+    // another file's report shows a measure the open one does not
+    let mut other = shop();
+    if let Some(FieldRef::Measure { measure, .. }) = other
+        .report
+        .as_mut()
+        .map(|r| &mut r.pages[0].visuals[0].fields[0].field)
+    {
+        *measure = "Hidden one".into();
+    }
+    run(
+        &mut other,
+        "file.save_as",
+        json!({"path": dir.join("Regional.pbip")}),
+    );
+    let mut s = shop();
+    let doc = |s: &mut Session, name: &str, reports: Value| {
+        let out = dir.join(name);
+        run(s, "model.document", json!({"out": out, "reports": reports}));
+        read(&out)
+    };
+    let alone = doc(&mut s, "alone.md", Value::Null);
+    assert!(!alone.contains("Regional.pbip"));
+    let both = doc(&mut s, "both.md", json!([dir.join("Regional.pbip")]));
+    let line = both
+        .lines()
+        .find(|l| l.contains("Regional.pbip"))
+        .unwrap_or_else(|| panic!("{both}"));
+    assert!(line.contains("visual"), "{line}");
+    // named by its file, never by its folder
+    assert!(!both.contains(&dir.path().display().to_string()));
+    let e = s
+        .execute(
+            "model.document",
+            &json!({"include_usage": false, "reports": [dir.join("Regional.pbip")]}),
+        )
+        .unwrap_err();
+    assert!(e.contains("include_usage"), "{e}");
+}
+
+#[test]
 fn invalid_requests_are_refused() {
     let mut s = shop();
     for p in [

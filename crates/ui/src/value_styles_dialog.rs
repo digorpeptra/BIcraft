@@ -22,7 +22,7 @@ use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const SET: &str = "column.set_value_styles";
 pub const READ: &str = "column.value_styles";
@@ -480,7 +480,7 @@ pub fn call(d: &Dialog, l: Lang) -> Result<Call, String> {
 
 /// Draws the open dialog.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.value_styles.clone() else {
+    let Some(mut d) = app.cmd.value_styles.take() else {
         return;
     };
     let l = app.lang;
@@ -497,28 +497,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             widgets::dialog_body(ui, "bicraft-value-styles-body", |ui| body(app, ui, &mut d, l));
             footer(app, ui, &mut d, l, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
-    }
-    // an answer may have come while the clone was drawn: keep what it set
-    if let Some(cur) = &app.cmd.value_styles {
-        if !d.loaded && cur.loaded {
-            d.kind.clone_from(&cur.kind);
-            d.rows.clone_from(&cur.rows);
-            d.fallback.clone_from(&cur.fallback);
-            d.use_fallback = cur.use_fallback;
-            d.auto = cur.auto;
-            d.loaded = true;
-        }
-        if cur.preview != d.preview && cur.previewed == d.previewed {
-            d.preview.clone_from(&cur.preview);
-        }
-        if cur.problem.is_some() && d.problem.is_none() {
-            d.problem.clone_from(&cur.problem);
-        }
-    } else if !close {
-        // saved: the answer closed the dialog
-        return;
     }
     // a preview of the rules as they are now
     if d.loaded
@@ -531,7 +511,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             id: READ,
             params: json!({"table": d.table, "column": d.column, "limit": PREVIEW, "styles": st}),
         };
-        app.cmd.value_styles = Some(d.clone());
         app.run(call, Then::ValueStyles(Step::Preview));
     }
     app.cmd.value_styles = (open && !close).then_some(d);
@@ -563,7 +542,7 @@ fn ops(kind: &str) -> &'static [Op] {
 }
 
 /// The theme's data colours and the neutrals.
-fn swatches(app: &App) -> Vec<String> {
+pub(crate) fn swatches(app: &App) -> Vec<String> {
     let mut out: Vec<String> = app
         .loaded
         .as_ref()
@@ -581,7 +560,7 @@ fn swatches(app: &App) -> Vec<String> {
 }
 
 /// A colour slot: the picker and a clear button.
-fn color_slot(
+pub(crate) fn color_slot(
     ui: &mut Ui,
     l: Lang,
     sw: &[String],
@@ -629,7 +608,7 @@ fn icon_slot(
     let name = crate::tr!(l, "{prefix}: icon", "{prefix} : icône", prefix);
     ui.label(l.t("Icon", "Icône"));
     let r = ui.add(
-        egui::TextEdit::singleline(&mut row.icon)
+        crate::text_box::TextEdit::singleline(&mut row.icon)
             .desired_width(110.0)
             .hint_text(l.t("Lucide name", "nom Lucide")),
     );
@@ -666,7 +645,7 @@ fn image_slot(ui: &mut Ui, l: Lang, row: &mut Row, prefix: &str, can_pick: bool)
     let name = crate::tr!(l, "{prefix}: image URL", "{prefix} : URL de l'image", prefix);
     ui.label(l.t("Image", "Image"));
     let r = ui.add(
-        egui::TextEdit::singleline(&mut row.image)
+        crate::text_box::TextEdit::singleline(&mut row.image)
             .desired_width(140.0)
             .hint_text("https://… / data:image/png;base64,…"),
     );
@@ -734,6 +713,7 @@ fn footer(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool)
                 loaded,
                 egui::Button::new(l.t("Remove styles", "Supprimer les styles")),
             )
+            .why(loaded, l.t("Loading…", "Chargement…"))
             .on_hover_text(l.t(
                 "Remove the column's value styles and the colours they wrote",
                 "Supprimer les styles des valeurs de la colonne et les couleurs qu'ils ont écrites",
@@ -744,14 +724,12 @@ fn footer(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool)
         match call(d, l) {
             Ok(c) => {
                 d.problem = None;
-                app.cmd.value_styles = Some(d.clone());
                 app.run(c, Then::ValueStyles(Step::Save));
             }
             Err(e) => d.problem = Some(e),
         }
     }
     if remove {
-        app.cmd.value_styles = Some(d.clone());
         app.run(
             Call {
                 id: SET,
@@ -859,7 +837,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
                                         n
                                     );
                                     let e = ui.add(
-                                        egui::TextEdit::multiline(&mut r.text)
+                                        crate::text_box::TextEdit::multiline(&mut r.text)
                                             .desired_rows(2)
                                             .desired_width(200.0)
                                             .hint_text(l.t("one value per line", "une valeur par ligne")),
@@ -870,8 +848,10 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
                                 }
                                 Op::StartsWith | Op::Contains => {
                                     let a = crate::tr!(l, "Rule {n}: text", "Règle {n} : texte", n);
-                                    let e =
-                                        ui.add(egui::TextEdit::singleline(&mut r.text).desired_width(160.0));
+                                    let e = ui.add(
+                                        crate::text_box::TextEdit::singleline(&mut r.text)
+                                            .desired_width(160.0),
+                                    );
                                     e.widget_info(|| {
                                         egui::WidgetInfo::labeled(egui::Role::TextInput, true, &a)
                                     });
@@ -888,7 +868,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
                                     let lo = crate::tr!(l, "Rule {n}: from", "Règle {n} : de", n);
                                     widgets::words(ui, from);
                                     ui.add(
-                                        egui::TextEdit::singleline(&mut r.low)
+                                        crate::text_box::TextEdit::singleline(&mut r.low)
                                             .desired_width(90.0)
                                             .hint_text(hint),
                                     )
@@ -899,7 +879,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
                                     let hi = crate::tr!(l, "Rule {n}: to", "Règle {n} : à", n);
                                     widgets::words(ui, to);
                                     ui.add(
-                                        egui::TextEdit::singleline(&mut r.high)
+                                        crate::text_box::TextEdit::singleline(&mut r.high)
                                             .desired_width(90.0)
                                             .hint_text(hint),
                                     )
@@ -958,6 +938,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
                                 .add_enabled(i > 0, egui::Button::new("↑"))
                                 .on_hover_text(&up_name);
                             ur.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, i > 0, &up_name));
+                            let ur = ur.why(i > 0, l.t("Already the first rule.", "Déjà la première règle."));
                             if ur.clicked() {
                                 up = Some(i);
                             }
@@ -987,6 +968,14 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
             .add_enabled(
                 d.loaded && d.rows.len() < MAX_ROWS,
                 egui::Button::new(l.t("Add rule", "Ajouter une règle")),
+            )
+            .why(
+                d.loaded && d.rows.len() < MAX_ROWS,
+                if d.loaded {
+                    crate::tr!(l, "At most {max} rules.", "Au plus {max} règles.", max = MAX_ROWS)
+                } else {
+                    l.t("Loading…", "Chargement…").to_string()
+                },
             )
             .clicked()
         {

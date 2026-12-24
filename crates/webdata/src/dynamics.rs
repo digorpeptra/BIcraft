@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, ConnectError, ConnectErrorKind, NavEntry, RemoteColumn, RemoteQuery, RemoteRows, Source,
+    Arg, ConnectError, ConnectErrorKind, NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows, Source,
 };
 use serde_json::Value;
 
@@ -123,6 +123,7 @@ fn feed_options(url: String, headers: Vec<(String, String)>, timeout: Option<Dur
         headers,
         query: Vec::new(),
         timeout,
+        more_columns: false,
     }
 }
 
@@ -345,6 +346,10 @@ impl Source for Cds {
 
     fn folds_sort(&self) -> bool {
         true
+    }
+
+    fn folds_filter(&self, pred: &Pred) -> bool {
+        self.feed.as_ref().is_none_or(|f| f.folds_filter(pred))
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
@@ -706,6 +711,10 @@ impl Source for BusinessCentral {
         true
     }
 
+    fn folds_filter(&self, pred: &Pred) -> bool {
+        self.feeds.values().all(|f| f.folds_filter(pred))
+    }
+
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
         let (feed, set) = self.table(&q.table)?;
         let q = in_feed(q, &set);
@@ -880,6 +889,10 @@ impl Source for Nav {
 
     fn folds_sort(&self) -> bool {
         true
+    }
+
+    fn folds_filter(&self, pred: &Pred) -> bool {
+        self.feed.as_ref().is_none_or(|f| f.folds_filter(pred))
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {

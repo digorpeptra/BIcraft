@@ -9,6 +9,7 @@
 //!
 //! The palette and the ribbon open it the same way: [`open`].
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use egui::{Color32, Key, RichText, Vec2};
@@ -17,6 +18,7 @@ use serde_json::{Map, Value, json};
 use crate::App;
 use crate::actions::Call;
 use crate::app::Then;
+use crate::bidi_code::Code;
 use crate::i18n::Lang;
 use crate::registry::{self, Cmd, Kind, Obj, Param};
 use crate::theme::Tokens;
@@ -35,6 +37,8 @@ pub struct Input {
     pub text: String,
     /// A boolean's value; `None`: not set (the command's default).
     pub flag: Option<bool>,
+    /// The hex typed in a colour's popup.
+    pub drafts: BTreeMap<String, (String, String)>,
 }
 
 /// Names a picker fetched with a read command when the form opened (environment profiles live
@@ -143,6 +147,7 @@ pub fn open(app: &mut App, cmd_id: &str, prefill: Value) {
                     (Kind::Bool, Some(v)) => v.as_bool(),
                     _ => None,
                 },
+                drafts: BTreeMap::new(),
             }
         })
         .collect();
@@ -952,8 +957,9 @@ fn fields(
             );
             ui.vertical(|ui| {
                 ui.add(
-                    egui::TextEdit::multiline(extra)
+                    crate::text_box::TextEdit::multiline(extra)
                         .code_editor()
+                        .lock_focus(false)
                         .desired_rows(3)
                         .desired_width(300.0)
                         .hint_text("{\"key\": \"value\"}"),
@@ -1068,9 +1074,15 @@ fn widget(
                 .labelled_by(label);
         }
         Kind::Dax | Kind::M | Kind::Code => {
+            let code = match f.kind {
+                Kind::M => Code::M,
+                _ => Code::Dax,
+            };
             ui.add(
-                egui::TextEdit::multiline(&mut input.text)
+                crate::text_box::TextEdit::multiline(&mut input.text)
                     .code_editor()
+                    .code(code)
+                    .lock_focus(false)
                     .desired_rows(4)
                     .desired_width(w),
             )
@@ -1083,8 +1095,9 @@ fn widget(
                 _ => "",
             };
             ui.add(
-                egui::TextEdit::multiline(&mut input.text)
+                crate::text_box::TextEdit::multiline(&mut input.text)
                     .code_editor()
+                    .lock_focus(false)
                     .desired_rows(3)
                     .desired_width(w)
                     .hint_text(hint),
@@ -1095,17 +1108,12 @@ fn widget(
             }
         }
         Kind::Color => {
+            let name = field_label(f.name, l);
+            let key = format!("{}#{}", salt.0, salt.1);
             ui.horizontal(|ui| {
-                let mut c = color(input.text.trim()).unwrap_or(Color32::BLACK);
-                if ui.color_edit_button_srgba(&mut c).changed() {
-                    input.text = format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut input.text)
-                        .desired_width(w - 50.0)
-                        .hint_text("#118DFF"),
-                )
-                .labelled_by(label);
+                let drafts = &mut input.drafts;
+                let sw = crate::value_styles_dialog::swatches(app);
+                crate::value_styles_dialog::color_slot(ui, l, &sw, drafts, &key, &mut input.text, &name);
             });
         }
         _ => {
@@ -1121,7 +1129,7 @@ fn widget(
                 _ => "",
             };
             ui.add(
-                egui::TextEdit::singleline(&mut input.text)
+                crate::text_box::TextEdit::singleline(&mut input.text)
                     .desired_width(w)
                     .hint_text(hint),
             )
@@ -1136,7 +1144,14 @@ fn widget(
                                 ui.selectable_value(&mut input.text, v.clone(), crate::app::clip(lab, 80));
                             }
                         });
-                    });
+                    })
+                    .response
+                    .accessible_name(crate::tr!(
+                        l,
+                        "Pick… {field}",
+                        "Choisir… {field}",
+                        field = field_label(f.name, l)
+                    ));
             }
             if matches!(f.kind, Kind::Path) {
                 browse(app, ui, input, id, salt, acts);

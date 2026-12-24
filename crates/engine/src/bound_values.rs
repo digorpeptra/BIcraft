@@ -313,7 +313,8 @@ fn format_string(model: Option<&SemanticModel>, f: &FieldRef) -> Option<String> 
     find(Some(table)).or_else(|| find(None))?.format_string.clone()
 }
 
-/// A bound value as display text, formatted with the measure's format string.
+/// A bound value as display text, formatted with the measure's format string (its dynamic one
+/// evaluated in the visual's filter context).
 fn display(v: &Value, fmt: Option<&str>, loc: &bicraft_locale::Locale) -> String {
     use bicraft_locale::vb;
     let f = fmt.unwrap_or("");
@@ -378,7 +379,11 @@ pub(crate) fn apply(
     };
     for (slot, f) in &bound {
         let raw = value_of(f);
-        let fs = format_string(model, f);
+        let own = data.zip(columns.iter().position(|c| c == f));
+        let fs = own
+            .and_then(|(d, i)| crate::preview::own_format(d, 0, i))
+            .map(str::to_string)
+            .or_else(|| format_string(model, f));
         let text = display(&raw, fs.as_deref(), loc);
         match slot {
             Slot::Run(id) => {

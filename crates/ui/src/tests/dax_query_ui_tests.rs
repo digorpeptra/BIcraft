@@ -31,7 +31,7 @@ fn press(h: &mut Harness<'_, App>, key: Key, modifiers: Modifiers) {
 }
 
 /// The view, opened from the status bar's view icons.
-fn view(lang: &str) -> Harness<'static, App> {
+pub(super) fn view(lang: &str) -> Harness<'static, App> {
     let mut h = app_with(lang, session);
     let label = if lang == "fr-FR" {
         "Vue de requête DAX"
@@ -61,7 +61,7 @@ fn view(lang: &str) -> Harness<'static, App> {
 }
 
 /// Types `text` into the editor (a click in it first).
-fn type_query(h: &mut Harness<'_, App>, text: &str) {
+pub(super) fn type_query(h: &mut Harness<'_, App>, text: &str) {
     let label = if h.state().lang == crate::i18n::Lang::Fr {
         "Requête DAX"
     } else {
@@ -945,4 +945,43 @@ fn query_detail_shows_the_two_parts_in_words_and_the_requests() {
         h.get_by_label_contains(summary);
         h.get_by_label(scanned);
     }
+}
+
+/// G97: a function the query defines has its signature under the cursor, with the doc comment of
+/// the argument being typed, and its description on hover.
+#[test]
+fn a_querys_function_is_described_as_it_is_called() {
+    let mut h = view("en-US");
+    type_query(
+        &mut h,
+        "DEFINE\n/// Adds the tax\n/// @param {NUMERIC} rate - its rate\nFUNCTION Tax = (amount, rate = 0.1) => amount * rate\nEVALUATE { Tax(1, ",
+    );
+    assert!(
+        h.query_by_label("Tax(amount[, rate = 0.1])").is_some(),
+        "the signature"
+    );
+    assert!(
+        h.query_by_label("rate: its rate").is_some(),
+        "the parameter's text"
+    );
+    assert!(h.query_by_label_contains("Adds the tax").is_none());
+    // the pointer on the name in FUNCTION Tax, the fourth line: about character 11 of it
+    let r = h.get_by_label("DAX query").rect();
+    let (w, line) = h.ctx.fonts_mut(|f| {
+        let font = crate::formula::mono();
+        (f.glyph_width(&font, 'a'), f.row_height(&font))
+    });
+    let mut found = false;
+    for y in 0..12 {
+        let at = r.min + egui::vec2(10.0 * w + 2.0, line * (3.0 + y as f32 * 0.25));
+        h.hover_at(at);
+        for _ in 0..40 {
+            h.step();
+        }
+        if h.query_by_label_contains("Adds the tax").is_some() {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "the hover describes the function");
 }

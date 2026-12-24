@@ -334,6 +334,7 @@ const fn text(page: Page, section: EnFr, words: EnFr) -> Item {
     it(page, section, words, None, Control::Text)
 }
 
+use crate::widgets::Why;
 use Page as P;
 
 const DEVELOPERS: EnFr = ("Developers", "Développeurs");
@@ -805,7 +806,7 @@ pub const ITEMS: &[Item] = &[
         ),
         Some((
             "Saved with the report: the culture of the dates and numbers its format strings write; Automatic follows each reader's language.",
-            "Enregistré avec le rapport : la culture des dates et des nombres qu'écrivent ses chaînes de format ; Automatique suit la langue de chaque lecteur. Son effet sur le dessin de BIcraft n'est pas encore comparé à Power BI Desktop.",
+            "Enregistré avec le rapport : la culture des dates et des nombres qu'écrivent ses chaînes de format ; Automatique suit la langue de chaque lecteur.",
         )),
         Control::Culture {
             target: Target::Report("locale"),
@@ -1671,7 +1672,7 @@ fn nav(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, results: &[usize], has_
     ui.spacing_mut().item_spacing.y = 1.0;
     let name = l.t("Search settings", "Rechercher un paramètre");
     let r = ui.add(
-        egui::TextEdit::singleline(&mut d.query)
+        crate::text_box::TextEdit::singleline(&mut d.query)
             .id(search_id())
             .char_limit(200)
             .hint_text(format!("🔍 {name}"))
@@ -1948,7 +1949,9 @@ fn item_ui(
     open_sources: &mut bool,
 ) -> Option<Response> {
     let label = l.t(item.label.0, item.label.1);
-    let enabled = item_target(item).is_none_or(|tg| state(app, tg).is_ok());
+    let st = item_target(item).map_or(Ok(()), |tg| state(app, tg));
+    let enabled = st.is_ok();
+    let why = |r: Response| crate::panes::reason(r, l, &st);
     let r = match item.control {
         Control::Check { target, on, off } => {
             let cur = value(app, d, target)?;
@@ -1959,6 +1962,7 @@ fn item_ui(
             };
             let mut checked = cur == on.json();
             let r = ui.add_enabled(enabled, egui::Checkbox::new(&mut checked, label));
+            let r = why(r);
             if r.changed() {
                 let v = if checked { on } else { off };
                 set(app, d, target, v.json());
@@ -1968,7 +1972,7 @@ fn item_ui(
         Control::Radio { target, value: v } => {
             let cur = value(app, d, target)?;
             let on = radio_on(target, &cur, v);
-            let r = ui.add_enabled(enabled, egui::RadioButton::new(on, label));
+            let r = why(ui.add_enabled(enabled, egui::RadioButton::new(on, label)));
             if r.clicked() && !on {
                 set(app, d, target, v.json());
             }
@@ -2011,6 +2015,7 @@ fn item_ui(
                     .inner
                 })
                 .inner;
+            let r = why(r);
             if let Some(v) = picked {
                 set(app, d, target, v);
             }
@@ -2042,6 +2047,14 @@ fn item_ui(
                     .inner
                 })
                 .inner;
+            let r = if enabled {
+                r.why(
+                    custom,
+                    l.t("Choose Custom first.", "Choisissez d'abord Personnalisé."),
+                )
+            } else {
+                why(r)
+            };
             if let Some(v) = pick {
                 set(app, d, target, json!(v));
             }
@@ -2083,6 +2096,7 @@ fn item_ui(
         Control::SourceSettings => {
             let can = crate::ribbon::state(app, crate::source_settings::LIST);
             let r = ui.add_enabled(can.is_ok(), egui::Button::new(label));
+            let r = crate::panes::reason(r, l, &can);
             if r.clicked() {
                 *open_sources = true;
             }

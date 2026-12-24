@@ -27,14 +27,18 @@ every `bicraft-cli` binary. The layout exists twice, in `crates/render/src/spec.
 |---|---|
 | guid (visual type) | `bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D` |
 | display name | BIcraft Spec |
-| version | 1.7.0.0 (raised with every change of its TypeScript, of the runtime it bundles or of its package icon; 1.4.1.0 changed only the icon, G111; 1.5.0.0 adds the text cards, a series for every bound measure and numbers in the report's language, G119; 1.5.1.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.5.2.0, 2026-12-02, only the runtime it bundles, whose text cards now join a visual's own cards, G119; 1.6.0.0, 2026-12-02, stacked bars and sorted bands, G105; 1.7.0.0, 2026-12-02, small multiples, the right axis, 100 % stacks and sorting by the stack, G105) |
+| version | 1.12.0.0 (1.12.0.0, each value's own dynamic format string (G345), 2026-12-23; 1.11.0.0, G315, a legend that scrolls and says how many entries are out of view; stacked areas and lines, G105, a broken spec explained in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.10.0.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.9.0.0 adds the Y axis card's range and gridlines and the legend's position, G151, 2026-12-23; 1.8.0.0 adds the reading direction, `style.direction`, G274, 2026-12-23; raised with every change of its TypeScript, of the runtime it bundles or of its package icon; 1.4.1.0 changed only the icon, G111; 1.5.0.0 adds the text cards, a series for every bound measure and numbers in the report's language, G119; 1.5.1.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.5.2.0, 2026-12-02, only the runtime it bundles, whose text cards now join a visual's own cards, G119; 1.6.0.0, 2026-12-02, stacked bars and sorted bands, G105; 1.7.0.0, 2026-12-02, small multiples, the right axis, 100 % stacks and sorting by the stack, G105) |
 | data roles | `category` (Grouping, at most 1), `values` (Measure, at most 16) and, since 1.7.0.0, `facet` (Grouping, at most 1; Small multiples, Petits multiples) |
 | data view | categorical: categories from `category` and `facet` (one `select`, top 1,000 rows), values bound to `values`; the visual finds each categories column by its role |
 | format objects | `spec`, property `json` (text): the spec; since 1.5.0.0 the text cards `labels`, `categoryAxis`, `valueAxis`, `legend` ("Text" below); `style` (the look) |
 | sources | `src/visual.ts` (the `IVisual` class: data view in, SVG out), `src/spec.ts` (parsing and layout), `src/runtime/*.ts` (BIcraft's visual runtime, [community-visuals.md](../community-visuals.md) "Runtime"), `style/visual.css` (with the runtime's styles) |
 | capabilities | also `privileges: []`, `tooltips` (default, canvas), `supportsLandingPage`, `supportsEmptyDataView`, `supportsKeyboardFocus`; `supportsHighlight` since 1.4.0.0 |
 
-`visual.set_spec` builds the package from these sources once per process and embeds it as
+`visual.set_spec` turns the visual it is given into this one: its first grouping field goes to
+`category`, its second one to `facet` (since 2026-12-23; it was dropped before), its measures to
+`values`, and what is left, or a field given twice, is listed in `dropped`.
+
+It builds the package from these sources once per process and embeds it as
 `visual.import_custom` does (`CustomVisuals/<guid>/…` and a `CustomVisual` resource package);
 a report that holds another build of it gets this one. `visual.scaffold {template: "spec"}` writes
 the same sources as a project to edit (then a new guid, so it is another visual).
@@ -43,8 +47,8 @@ The spec is written as the PBIR text literal of `objects.spec[0].properties.json
 JSON the command was given, at most 32 KB). Power BI hands it to the visual as
 `dataView.metadata.objects.spec.json`. The format pane shows it in a text area (card Spec;
 Spécification in French since 1.1.3.0). Since 1.1.3.0 the roles and the format object carry a
-`displayNameKey` with English and French `stringResources` ([bicraft-visuals.md](bicraft-visuals.md)
-"Names in English and French"); `visual.scaffold {template: "spec"}` writes them as
+`displayNameKey` with `stringResources` in seven languages ([bicraft-visuals.md](bicraft-visuals.md)
+"Names in seven languages"); `visual.scaffold {template: "spec"}` writes them as
 `stringResources/en-US/resources.resjson` and `stringResources/fr-FR/resources.resjson`.
 
 ## The spec
@@ -74,7 +78,8 @@ Unknown keys are refused, with their place (`marks[1].colour: unknown key`). Top
 | `y` | axis object: `scale` `linear`, `axis`, `title`, `grid`, `min`, `max`, `zero` | axis, grid, zero |
 | `y2` | the right axis ("Right axis" below), keys as `y` | axis, no grid, zero |
 | `facet` | `columns` 1–12, `scales` `shared` \| `independent` ("Small multiples" below) | about a square grid, shared |
-| `legend` | `true` / `false` | shown when a mark has a `name` (else the categories of a mark coloured by category) |
+| `legend` | `true` / `false`; a row too long for the visual scrolls, "+7" saying how many are out of view (since 1.11.0.0) | shown when a mark has a `name` (else the categories of a mark coloured by category) |
+| `legendPosition` | `top` / `bottom` (since 1.9.0.0): the legend's row above the plot (or the grid of small multiples) or under it | `top` |
 | `text` | the text settings of `labels`, `x`, `y`, `xTitle`, `yTitle`, `legend` ("Text" below) | the look's sizes and inks |
 | `marks` | 1–16 marks, drawn in order | |
 
@@ -90,7 +95,7 @@ A mark:
 | `label` | a field written at each value (bar, line, area, point); the text of a `text` mark, which shows a measure returning text as it is (at its `y` when that is a number, else in the plot's middle) | |
 | `opacity` | 0–1 | 1 (area 0.35) |
 | `decimals` | 0–6, the label's decimals | none for whole numbers, else 2 |
-| `stack` | `true`: a bar stacked on the stacked bars before it ("Stacked bars" below); `"percent"`: in a 100 % stack | `false` |
+| `stack` | `true`: a bar, area or line stacked on the stacked marks of its kind before it ("Stacked bars", "Stacked areas and lines" below); `"percent"`: in a 100 % stack | `false` |
 
 Fields: `category` (the `category` role's value), `value` (the first field of `values`),
 `value.N` (the field at index N of `values`, N from 0 to 15).
@@ -98,11 +103,11 @@ Fields: `category` (the `category` role's value), `value` (the first field of `v
 Rules checked by both parsers: `y` and `y2` are measures or numbers; on a band x scale, x is
 `category` or a category's text; a measure on x needs the linear scale; text on a time scale is an
 ISO date (`2024-01-31`, optionally `T13:45[:10[.5]]`, a zone suffix ignored); bars need the band
-scale; a rect on a linear or time scale needs `x2`; only bars stack, and a stacked bar's `y` is
-a measure with no `y2`, on the left axis; every stacked bar of a spec stacks the same way (`true`
-or `"percent"`); beside a 100 % stack, a mark that reads a measure on y is on the right axis; a
+scale; a rect on a linear or time scale needs `x2`; only bars, areas and lines stack, and a stacked
+mark's `y` is a measure with no `y2`, on the left axis, its `x` the category (an area or a line);
+every stacked mark of a spec stacks the same way (`true` or `"percent"`); beside a 100 % stack, a mark that reads a measure on y is on the right axis; a
 spec with `y2` has a mark on the right axis; only the x axis sorts, and only on a band scale; a
-sort by `stack` needs a stacked bar; a rule has `x` (vertical) or `y` (horizontal),
+sort by `stack` needs a stacked mark; a rule has `x` (vertical) or `y` (horizontal),
 not both; a text mark has a `label`. Texts are at most 200 characters, without control
 characters; numbers stay within ±10¹⁵.
 
@@ -122,7 +127,7 @@ the visual's pixels, rounded half up to hundredths):
   share the band side by side; bars and areas stand on `y2`, else 0, kept inside the domain;
 - a missing value breaks a line or area; a line run of one point draws no line;
 - band labels skip rows so the estimated label widths fit; text widths are estimated as
-  `characters × size × 0.55` (no font is measured, so both drawers agree);
+  `characters × size × 0.55`, a Japanese or Chinese character counting two (no font is measured, so both drawers agree);
 - an x tick label (band, linear or time) stays centred on its tick unless its estimated width
   would pass an edge of the visual: then it moves inwards to touch that edge (a label wider than
   the visual starts at 0), so the first and last labels are never cut;
@@ -176,12 +181,43 @@ highlighted part from the segment's start over the dimmed segment, as for a bar 
 plain stacked bar is repeated for every bound measure ("Series"), the repeats are stacked too,
 which is a stacked column chart of the measures.
 
+## Stacked areas and lines
+
+Since 1.11.0.0 (2026-12-23, G105) `"stack": true` also stacks area and line marks, on every x scale:
+
+- **Each kind on its own.** Bars stack on bars, areas on areas, lines on lines, in the marks'
+  order. Lines stacked over the same measures as the areas run along the areas' edges
+  (`{"type": "area", "stack": true}, {"type": "line", "stack": true}`), and a plain area, repeated
+  for every bound measure ("Series"), is a stacked area chart of the measures.
+- **Positive and negative values apart.** Values of 0 or more pile up from 0, negative ones down
+  from 0. An area whose values change sign is drawn as a layer on the rises and one under the
+  falls: each comes down to no height at the neighbouring row of the other sign, so no two areas
+  cover each other. A line goes straight from one end to the other.
+- **Drawn together.** The stacked areas are drawn where the first one comes in the marks' order,
+  so an opaque layer (high contrast, `opacity` 1) never hides the line or the label of another.
+- **Missing values.** A missing value breaks its own area or line, as without `stack`, and adds
+  nothing: the marks above it come down by that much at its row, which has no data point or label
+  for it. A value alone between missing ones stays visible: an area draws it as an upright stroke
+  of its height (3 px), a line as a dot in every look. The row's tooltip and accessible name say
+  it: the field is listed as `(Blank)`.
+- **Inside the axis.** With a `min` or `max`, a layer's ends are kept inside the axis.
+- **Labels** of an area sit in the middle of its layer and write its own value, those of a line
+  above its point. A selection, a highlight and the keyboard take the data points at the layers'
+  ends; a highlighted row's area is not split into parts, only the other rows' points are dimmed.
+- **High contrast.** Stacked areas do not overlap, so they take the hatchings of the bars
+  (opaque), not the see-through ones of plain areas; lines keep their dashes.
+
+`"stack": "percent"` works as for bars ("100 % stacks"), each kind's shares worked out over its own
+marks: an area and a line of a same 100 % stack still meet. `x.sort {"field": "stack"}` sums the
+marks of the first stacked mark's kind, so an area and the line on its edge count once.
+
 ## 100 % stacks
 
 Since 1.7.0.0 (2026-12-02, G105) `"stack": "percent"` stacks bars as shares: at each row a
 segment's length is its value divided by the sum of the sizes (absolute values) of the row's
 stacked values, times 100, so positive and negative segments together span 100 and every row's
-stack is as tall (a row whose stacked values are all 0 draws flat segments). The left axis is then
+stack is as tall (a row whose stacked values are all 0 draws flat segments). Since 1.11.0.0 areas
+and lines stack as shares too. The left axis is then
 in percent: its ticks carry `%` (French: a no-break space and `%`), its display units are not
 applied, and a mark that reads a measure on y beside the stack must be on the right axis (a rule
 or a text at a number stays on the left, a number read as a share). Value labels still write their
@@ -197,7 +233,7 @@ too). Its domain holds the right marks' values as the left domain holds the left
 labels start 4 px right of the plot (`text.y` sets their font, units and decimals), its title is
 written top to bottom on the right edge (`text.yTitle` sets its font; `yTitle.show: false` hides
 both titles, `y.show` both axes), and its gridlines are drawn only with `y2.grid: true`. The plot
-gives up `36 × y.size / 11` px on the right for the ticks and 14 px for the title. Stacked bars
+gives up `36 × y.size / 11` px on the right for the ticks and 14 px for the title. Stacked marks
 stay on the left axis.
 
 ## Small multiples
@@ -304,6 +340,11 @@ and the card header's show switch) write the property names Power BI's own chart
 | Y axis | `valueAxis` | as X axis, with `labelDisplayUnits` and `labelPrecision` | `y`, `yTitle` |
 | Legend | `legend` | `show`, `labelColor`, `fontFamily`, `fontSize`, `bold`, `italic`, `underline` | `legend` |
 
+Since 1.9.0.0 (2026-12-23, G151) the Y axis card also holds `valueAxis.start` and `end` (the left
+axis's `min` and `max`) and `gridlineShow` (its `grid`), and the Legend card `legend.position`
+(`Top`, `Bottom`: `legendPosition`), each over the spec's own (`overSpec` in `visual.ts`,
+`over_spec` in `spec_visual.rs`).
+
 Their settings win over the spec's `text`, as the Style card's win over its `style`; a value the
 layout cannot draw (a size outside 6–60, units outside the list) is ignored by both readers
 (`runtime/textsettings.ts` and `crate::visual_runtime::text_of`). The objects and their reading
@@ -355,10 +396,11 @@ runtime that also selects units made of several category values, for BIcraft's c
 - **Keyboard.** Each row's first mark is a tab stop with an accessible name (its tooltip lines);
   Enter or Space selects, Ctrl+Enter adds, arrows, Home and End move between rows, Escape clears.
 - **High contrast.** With `host.colorPalette.isHighContrast`, everything is drawn in the
-  foreground colour over the background (areas as outlines), selected points take
+  foreground colour over the background, each series with its hatching, dashes or shape
+  ([visual-look.md](visual-look.md#high-contrast)), selected points take
   `foregroundSelected` and dimmed points become outlines.
 - **Landing page.** With no field in either role, the visual shows its name and which roles to
-  fill (in English or French); a visual with fields and no spec says so, and a spec it cannot
+  fill (in the host's language); a visual with fields and no spec says so, and a spec it cannot
   draw shows the reason. A Spec visual BIcraft adds (`visual.add`, `visual.set_type`,
   `report.apply`) starts with `visual.spec_template`'s `bar` (2026-11-24; from 2026-11-24 to
   1.5.0.0 two values or more took the `combo`, whose second measure, a line on the bars' scale,
@@ -396,7 +438,17 @@ BIcraft's renderer draws the visual unselected.
   highlight), a sort by the stack's total and twelve refused specs. Unit tests
   `small_multiples_draw_a_panel_per_facet_value`, `a_mark_on_the_right_axis_has_its_own_scale`,
   `a_percent_stack_fills_every_row_alike`, `sorting_by_the_stack_orders_rows_by_their_total`,
-  `small_multiples_axes_and_percent_stacks_are_checked`.
+  `small_multiples_axes_and_percent_stacks_are_checked`. 1.11.0.0 adds six cases of stacked areas
+  and lines (both signs with missing values and lines on the edges; lines in Minimal, French and
+  from right to left beside bars; a 100 % stack on a time scale with a row of zeros and a line on
+  the right axis; a repeated series sorted by the stack in Bold under a highlight; shared small
+  multiples; layers kept inside `min` and `max` on a linear scale) and four refused specs, with the
+  unit tests `stacked_areas_pile_up_and_their_lines_follow_the_edges`,
+  `a_missing_value_breaks_its_layer_only`,
+  `stacked_areas_are_drawn_under_every_line_and_label` and `percent_areas_fill_every_row_and_sort_by_their_total`;
+  the refused spec of a stacked line, now drawn, became one of a stacked point. Every case is also
+  drawn from right to left (`direction_tests.rs`) and compared in high contrast
+  (`visual_contrast_tests.rs`), TypeScript against Rust.
   Three label dates with their category's format string (since 1.1.3.0).
   The Rust layout is held to `spec_golden.json` (`BICRAFT_BLESS=1` rewrites it); the visual's
   `spec.ts`, compiled by `bicraft_tsbuild`, runs under Node when Node is on the PATH and must give

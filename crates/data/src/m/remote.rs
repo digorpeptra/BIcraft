@@ -27,14 +27,17 @@
 //!   `List.Sum({…})`, `if … then … else …` (conditions of comparisons, lists of whole numbers,
 //!   lists of texts of a text column the source compares as M does, `and`, `or`, `not`) and
 //!   divisions by a value that is null for 0 ([`crate::connect::AggFn::Row`]).
-//!   Nothing folds after it. The aggregates' types are the source's (the
+//!   After it, only `Table.SelectRows`, `Table.Sort` and `Table.FirstN` over the groups' columns
+//!   fold, by the rules above, when the source folds them there ([`Source::folds_having`]).
+//!   The aggregates' types are the source's (the
 //!   local evaluator gives them none). A sum of fractional numbers is the source's, whose last
 //!   digits may differ from the evaluator's own order of additions.
 //! - `Table.NestedJoin(left, keys, right, keys, name, JoinKind.LeftOuter)` of two remote tables
 //!   of the same connection (same connector function and arguments), followed by
 //!   `Table.ExpandTableColumn` of that column, into a left join ([`crate::connect::Join`]), when
 //!   the source folds joins ([`Source::folds_join`]): the right table only selected and
-//!   filtered, with a `<> null` condition on each of its keys (M matches null keys, SQL does not),
+//!   filtered (then cut by `Table.FirstN` when the source folds that, [`Source::folds_join_limit`]),
+//!   with a `<> null` condition on each of its keys (M matches null keys, SQL does not),
 //!   keys the source compares as M does. A nested join not expanded runs locally.
 //! - `Table.Combine({t1, t2, …})` of two remote tables or more of the same connection, each only
 //!   selected and filtered, with the same columns in the same order, each typed and compared
@@ -70,10 +73,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::ast::{BinOp, Expr, Handler, ListItem, TypeExpr, UnOp};
+use super::cols::{Cell, Joined, Rows};
 use super::decimal::Dec;
-use super::eval::{Env, Interp, MAX_DAY, MIN_DAY, MS_PER_DAY, whole};
+use super::eval::{Env, Interp, MAX_DAY, MIN_DAY, TICKS_PER_DAY, TICKS_PER_MS, whole};
 use super::firewall::Target;
 use super::folding::{Folding, Probe, SourceRequest};
+use super::lib::table::MANY_RECORDS;
 use super::value::{
     Bin, Column, Facet, Flow, Func, Kind, MError, MType, Num, Record, Res, Table, Value, err, fatal,
 };
@@ -82,7 +87,7 @@ use crate::connect::{
     AggFn, Aggregate, Arg, Branch, CmpOp, ColumnChunks, ConnectError, ConnectErrorKind, CubeColumn,
     CubeFields, CubeQuery, FnParam, Grouping, Handed, Join, JoinKey, ListFn, Literal, MAX_ROW_NODES,
     NativeQuery, NavData, NavEntry, Pred, RemoteColumn, RemoteFunction, RemoteQuery, RemoteRows, RemoteType,
-    RemoteValue, RowCond, RowExpr, SortKey, Source, UpperKey,
+    RemoteValue, RowCond, RowExpr, RowKind, SortKey, Source, UpperKey,
 };
 
 /// Largest whole number a folded comparison uses (exact in a double).
@@ -138,8 +143,12 @@ struct Plan {
     filter: Vec<Pred>,
     sort: Vec<SortKey>,
     limit: Option<u64>,
-    /// A folded `Table.Group`: nothing folds after it.
+    /// A folded `Table.Group`: only conditions on its groups (`having`), `sort` and `limit` fold
+    /// after it.
     group: Option<Grouping>,
+    having: Vec<Pred>,
+    /// The most rows of the joined table at an index ([`RemoteQuery::join_limits`]).
+    join_limits: Vec<(usize, u64)>,
     /// Folded left outer joins (`Table.NestedJoin` then `Table.ExpandTableColumn`).
     joins: Vec<Join>,
     /// A `Table.NestedJoin` waiting for its `Table.ExpandTableColumn`: only that folds.
@@ -249,6 +258,7 @@ pub(crate) fn flow(e: ConnectError) -> Flow {
             parameters: Value::Null,
             code: Value::Null,
             view: false,
+            described: false,
         })),
         ConnectErrorKind::Limit => Flow::Fatal(Error::LimitExceeded(e.message)),
         ConnectErrorKind::Unsupported => Flow::Fatal(Error::UnsupportedSource(e.message)),
@@ -262,7 +272,7 @@ fn to_arg(v: &Value) -> Res<Arg> {
         Value::Logical(b) => Arg::Logical(*b),
         Value::Number(n) => Arg::Number(n.f()),
         Value::Text(t) => Arg::Text(t.to_string()),
-        Value::Duration(ms) => Arg::Duration(*ms),
+        Value::Duration(t) => Arg::Duration(t / TICKS_PER_MS),
         Value::Date(d) => {
             let (y, m, day) = bicraft_locale::calendar::civil_from_serial(*d);
             match (i32::try_from(y), u8::try_from(m), u8::try_from(day)) {
@@ -270,6 +280,12 @@ fn to_arg(v: &Value) -> Res<Arg> {
                 _ => Arg::Other("date"),
             }
         }
+        Value::Time(t) => time_millis(*t).map_or(Arg::Other("time"), Arg::Time),
+        Value::DateTime(t) => datetime_arg(*t, None).unwrap_or(Arg::Other("datetime")),
+        Value::DateTimeZone(t, offset) => i16::try_from(*offset)
+            .ok()
+            .and_then(|o| datetime_arg(*t, Some(o)))
+            .unwrap_or(Arg::Other("datetimezone")),
         Value::Binary(_) => Arg::Binary(super::lib::misc::binary(v)?.to_vec()),
         Value::Record(r) => Arg::Record(
             r.names
@@ -285,6 +301,26 @@ fn to_arg(v: &Value) -> Res<Arg> {
         ),
         other => Arg::Other(other.type_name()),
     })
+}
+
+/// A `datetime` or `datetimezone` ([`datetime_literal`]) as an argument.
+fn datetime_arg(t: i64, offset_minutes: Option<i16>) -> Option<Arg> {
+    match datetime_literal(t, offset_minutes)? {
+        Literal::DateTime {
+            year,
+            month,
+            day,
+            millis,
+            offset_minutes,
+        } => Some(Arg::DateTime {
+            year,
+            month,
+            day,
+            millis,
+            offset_minutes,
+        }),
+        _ => None,
+    }
 }
 
 /// Calls connector function `name`: a navigation root.
@@ -315,8 +351,8 @@ pub(crate) fn open(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Value
     let carried = interp.fw_carried();
     if connector.returns_binary(name) {
         interp.fw_request(target.as_ref(), carried)?;
-        let bytes = connector
-            .contents(name, &checked, interp.limits.max_bytes)
+        let crate::connect::Contents { bytes, metadata } = connector
+            .described_contents(name, &checked, interp.limits.max_bytes)
             .map_err(flow)?;
         if bytes.len() > interp.limits.max_bytes {
             return fatal(Error::LimitExceeded(format!(
@@ -327,9 +363,17 @@ pub(crate) fn open(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Value
         if connector.returns_workbook(name) {
             return super::lib::source::workbook(interp, Value::bytes(bytes));
         }
-        return Ok(Value::bytes(bytes));
+        let metadata = m_value(interp, connector.name(), RemoteValue::Record(metadata))?;
+        return Ok(Value::described_bytes(bytes, metadata));
     }
-    let source = connector.open(name, &checked).map_err(flow)?;
+    if connector.opens_online() {
+        interp.fw_check(target.as_ref(), carried)?;
+    }
+    let mut source = connector.open(name, &checked).map_err(flow)?;
+    if let Some(v) = source.root_value().map_err(flow)? {
+        interp.fw_request(target.as_ref(), carried)?;
+        return m_value(interp, connector.name(), v);
+    }
     let node = if source.root_is_table() {
         Node::Table(Box::new(Plan {
             fixed: !source.root_folds(),
@@ -1013,7 +1057,9 @@ pub(crate) fn m_value(interp: &Interp, connector: &'static str, v: RemoteValue) 
             day: d,
             millis,
         } => match day(year, month, d) {
-            Ok(n) if millis < 86_400_000 => Value::DateTime(n * MS_PER_DAY + i64::from(millis)),
+            Ok(n) if millis < 86_400_000 => {
+                Value::DateTime(n * TICKS_PER_DAY + i64::from(millis) * TICKS_PER_MS)
+            }
             Ok(_) => return err("DataFormat.Error", "Invalid time of day."),
             Err(e) => return err("DataFormat.Error", e),
         },
@@ -1025,12 +1071,15 @@ pub(crate) fn m_value(interp: &Interp, connector: &'static str, v: RemoteValue) 
             offset_minutes,
         } => match day(year, month, d) {
             Ok(n) if millis < 86_400_000 && (-14 * 60..=14 * 60).contains(&offset_minutes) => {
-                Value::DateTimeZone(n * MS_PER_DAY + i64::from(millis), i32::from(offset_minutes))
+                Value::DateTimeZone(
+                    n * TICKS_PER_DAY + i64::from(millis) * TICKS_PER_MS,
+                    i32::from(offset_minutes),
+                )
             }
             Ok(_) => return err("DataFormat.Error", "Invalid time of day or offset."),
             Err(e) => return err("DataFormat.Error", e),
         },
-        RemoteValue::Time { millis } if millis < 86_400_000 => Value::Time(i64::from(millis)),
+        RemoteValue::Time { millis } if millis < 86_400_000 => Value::Time(i64::from(millis) * TICKS_PER_MS),
         RemoteValue::Time { .. } => return err("DataFormat.Error", "Invalid time of day."),
         RemoteValue::Binary(b) => {
             interp.check_text(b.len())?;
@@ -1072,7 +1121,10 @@ pub(crate) fn m_value(interp: &Interp, connector: &'static str, v: RemoteValue) 
             }))
         }
         RemoteValue::Entity(e) => Value::Deferred(Rc::new(super::value::DeferredRecord::new(e.0, connector))),
-        RemoteValue::Duration { millis } => Value::Duration(millis),
+        RemoteValue::Duration { millis } => match millis.checked_mul(TICKS_PER_MS) {
+            Some(t) => Value::Duration(t),
+            None => return err("DataFormat.Error", "The duration is out of range."),
+        },
         RemoteValue::List(items) => {
             interp.check_rows(items.len())?;
             let mut values = Vec::with_capacity(items.len());
@@ -1131,6 +1183,8 @@ fn query_of(r: &Remote, plan: &Plan) -> RemoteQuery {
         group: plan.group.clone(),
         joins: plan.joins.clone(),
         union: plan.union.clone(),
+        having: plan.having.clone(),
+        join_limits: plan.join_limits.clone(),
     }
 }
 
@@ -1164,6 +1218,26 @@ pub(crate) fn describe(r: &Remote) -> Probe {
     p
 }
 
+/// The number of rows of a remote table not read yet, when its source counts them itself
+/// ([`Source::count`]); `None`: the rows are read, here or already.
+pub(crate) fn count(interp: &mut Interp, v: &Value) -> Res<Option<u64>> {
+    let Some(r) = streamable(v) else {
+        return Ok(None);
+    };
+    let Node::Table(plan) = &r.node else {
+        return Ok(None);
+    };
+    let plain =
+        plan.group.is_none() && plan.joins.is_empty() && plan.union.is_empty() && plan.cube.is_empty();
+    if interp.probe || !plain {
+        return Ok(None);
+    }
+    r.request(interp, 0)?;
+    let q = query_of(&r, plan);
+    let n = r.source.borrow_mut().count(&q).map_err(flow)?;
+    Ok(n)
+}
+
 /// Runs a remote table's query and converts the rows.
 fn fetch(interp: &mut Interp, r: &Remote, plan: &Plan) -> Res<Table> {
     if !plan.computed.is_empty() {
@@ -1174,24 +1248,39 @@ fn fetch(interp: &mut Interp, r: &Remote, plan: &Plan) -> Res<Table> {
         let t = fetch(interp, r, &read)?;
         return with_computed(interp, t, &plan.computed);
     }
-    let mut rows: Vec<Vec<Value>> = Vec::new();
+    // each value written into its column as it comes
+    let mut made: Vec<Joined> = Vec::new();
+    let mut count = 0usize;
     let columns = fetch_chunks(interp, r, plan, false, &mut |interp, got| {
         let Handed::Rows(chunk) = got else {
             return fatal(Error::Connector("the source handed columns over unasked".into()));
         };
-        rows.reserve(chunk.rows.len());
+        if made.is_empty() {
+            made.resize_with(chunk.columns.len(), Joined::default);
+        }
+        count = count.saturating_add(chunk.rows.len());
         for row in chunk.rows {
-            let mut out = Vec::with_capacity(row.len());
-            for v in row {
-                out.push(Value::store(m_value(interp, r.connector, v))?);
+            for (v, out) in row.into_iter().zip(&mut made) {
+                match v {
+                    RemoteValue::Text(t) => {
+                        interp.check_text(t.len())?;
+                        out.push_cell(&Cell::Text(t.into()));
+                    }
+                    v => out.push(&Value::store(m_value(interp, r.connector, v))?),
+                }
             }
-            rows.push(out);
         }
         Ok(())
     })?;
+    let rows = Rows::of_joined(count, made);
     Ok(Table {
         columns,
-        rows: rows.into(),
+        // a small table is quicker as rows
+        rows: if count < MANY_RECORDS || interp.by_rows {
+            rows.to_vec().into()
+        } else {
+            rows
+        },
         keys: Vec::new(),
         partition: None,
         cube: None,
@@ -1426,39 +1515,55 @@ fn fetch_chunks(
     Ok(out)
 }
 
-/// The error of a model load whose columns all hold a source's structured values.
-pub(crate) fn only_structured(names: &[String]) -> Error {
+/// The error of a model load that leaves every column out.
+pub(crate) fn nothing_to_load(names: &[String]) -> Error {
     Error::UnsupportedSource(format!(
-        "every column of the query holds structured values that a model load leaves out ({}): \
-         expand one, or add a column built from it",
+        "every column of the query holds structured or binary values, which a model load leaves out \
+         ({}): expand or convert one, or add a column built from it",
         names.join(", ")
     ))
 }
 
-/// The streamable table `r` without the columns a model load leaves out
-/// ([`Source::structured`]), and their names: the source is not asked for them. `r` itself
-/// when it has none.
-pub(crate) fn without_structured(r: &Rc<Remote>) -> Res<(Rc<Remote>, Vec<String>)> {
+/// The streamable table `r` without the columns a model load leaves out (the source's
+/// [`Source::structured`] ones, and the binary ones), and their names: the source is not asked
+/// for them. `r` itself when it has none, or when its query is sent as it is (a grouping, a
+/// join, a native query: the load drops their binary columns once read).
+pub(crate) fn without_unloaded(r: &Rc<Remote>) -> Res<(Rc<Remote>, Vec<String>)> {
     let same = || Ok((Rc::clone(r), Vec::new()));
     let Node::Table(plan) = &r.node else {
         return same();
     };
-    if plan.group.is_some() || !plan.joins.is_empty() || plan.fixed || !plan.cube.is_empty() {
+    if plan.group.is_some() || !plan.joins.is_empty() || !plan.cube.is_empty() {
         return same();
     }
     let structured = r.source.borrow_mut().structured(&r.path).map_err(flow)?;
-    if structured.is_empty() {
+    let binary =
+        r.source.borrow().may_hold_binary() && !plan.fixed && !r.path.is_empty() && plan.computed.is_empty();
+    if structured.is_empty() && !binary {
         return same();
     }
-    let (left, kept): (Vec<RemoteColumn>, Vec<RemoteColumn>) = visible(r, plan)?
+    let shown = match visible(r, plan) {
+        // the read says it
+        Err(_) if structured.is_empty() => return same(),
+        shown => shown?,
+    };
+    // a column selected that the table does not have: the read says it
+    if plan
+        .columns
+        .as_ref()
+        .is_some_and(|names| names.len() != shown.len())
+    {
+        return same();
+    }
+    let (left, kept): (Vec<RemoteColumn>, Vec<RemoteColumn>) = shown
         .into_iter()
-        .partition(|c| structured.contains(&c.name));
+        .partition(|c| c.ty == RemoteType::Binary || structured.contains(&c.name));
     let left: Vec<String> = left.into_iter().map(|c| c.name).collect();
     if left.is_empty() {
         return same();
     }
     if kept.is_empty() {
-        return fatal(only_structured(&left));
+        return fatal(nothing_to_load(&left));
     }
     let narrowed = Plan {
         columns: Some(kept.into_iter().map(|c| c.name).collect()),
@@ -1495,6 +1600,10 @@ pub(crate) fn fold(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Optio
     if name == "Value.NativeQuery" {
         return native_query(interp, r, args).map(Some);
     }
+    if name == "Table.RowCount" {
+        let v = args.first().cloned().unwrap_or(Value::Null);
+        return Ok(count(interp, &v)?.map(|n| Value::num(n as f64)));
+    }
     let Node::Table(plan) = &r.node else {
         return Ok(None);
     };
@@ -1504,12 +1613,22 @@ pub(crate) fn fold(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Optio
         .enumerate()
         .skip(1)
         .any(|(i, a)| matches!(a, Value::Remote(_)) && !(name == "Table.NestedJoin" && i == 2));
-    if plan.fixed || plan.group.is_some() || r.forced.borrow().is_some() || others {
+    if plan.fixed || r.forced.borrow().is_some() || others {
         return Ok(None);
     }
-    if r.source.borrow().folds_cube() {
+    // folding asks the source for the table's columns, which sends it what the steps before hold (a
+    // native query's parameters)
+    interp.fw_check(r.target.as_ref(), r.carried)?;
+    if let Some(g) = &plan.group {
+        let next = fold_groups(interp, r, plan, g, name, args)?;
+        // (read once the step's own values are evaluated, as below)
         let carried = interp.fw_carried();
-        return Ok(fold_cube(interp, r, plan, name, args)?.map(|p| r.with_plan(p, carried)));
+        return Ok(next.map(|p| r.with_plan(p, carried)));
+    }
+    if r.source.borrow().folds_cube() {
+        let next = fold_cube(interp, r, plan, name, args)?;
+        let carried = interp.fw_carried();
+        return Ok(next.map(|p| r.with_plan(p, carried)));
     }
     // with a computed key, only the steps that keep it where it is
     if !plan.computed.is_empty()
@@ -1539,7 +1658,10 @@ pub(crate) fn fold(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Optio
         "Table.RemoveColumns" if !joined => fold_remove(r, plan, args)?,
         "Table.FirstN" if !joined => fold_first(plan, args),
         "Table.SelectRows" => fold_rows(interp, r, plan, args)?,
-        "Table.Sort" if !joined => fold_sort(r, plan, args)?,
+        "Table.Sort" if !joined => {
+            let columns = visible(r, plan)?;
+            fold_sort(r, plan, args, &columns)
+        }
         "Table.Group" => fold_group(interp, r, plan, args)?,
         "Table.NestedJoin" => fold_nested_join(r, plan, args, interp.stored_text)?,
         "Table.AddColumn" => fold_add_column(interp, r, plan, args)?,
@@ -1873,7 +1995,7 @@ fn fold_nested_join(r: &Remote, plan: &Plan, args: &[Value], stored_text: bool) 
     if !r.same_connection(right)
         || rp.fixed
         || rp.group.is_some()
-        || rp.limit.is_some()
+        || (rp.limit.is_some() && !r.source.borrow().folds_join_limit())
         || !rp.sort.is_empty()
         || !rp.joins.is_empty()
         || !rp.union.is_empty()
@@ -2009,6 +2131,9 @@ fn fold_expand(r: &Remote, plan: &Plan, p: &Pending, args: &[Value]) -> Res<Opti
         });
     }
     let mut next = before;
+    if let Some(n) = p.right_plan.limit {
+        next.join_limits.push((next.joins.len(), n));
+    }
     next.joins.push(Join {
         table: p.right.path.clone(),
         filter: p.right_plan.filter.clone(),
@@ -2025,7 +2150,7 @@ fn fold_expand(r: &Remote, plan: &Plan, p: &Pending, args: &[Value]) -> Res<Opti
 fn fold_add_column(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> Res<Option<Plan>> {
     if !interp.stored_text
         || !r.source.borrow().folds_upper_key()
-        || plan.limit.is_some()
+        || (plan.limit.is_some() && !r.source.borrow().folds_join_limit())
         || !plan.sort.is_empty()
         || plan.pending.is_some()
         || !plan.cube.is_empty()
@@ -2156,21 +2281,19 @@ fn sort_keys(v: Option<&Value>) -> Option<Vec<SortKey>> {
     (!keys.is_empty()).then_some(keys)
 }
 
-fn fold_sort(r: &Remote, plan: &Plan, args: &[Value]) -> Res<Option<Plan>> {
+/// `Table.Sort` by some of `columns`, those of the rows so far.
+fn fold_sort(r: &Remote, plan: &Plan, args: &[Value], columns: &[RemoteColumn]) -> Option<Plan> {
     if plan.limit.is_some() || !r.source.borrow().folds_sort() {
-        return Ok(None);
+        return None;
     }
-    let Some(keys) = sort_keys(args.get(1)) else {
-        return Ok(None);
-    };
-    let columns = visible(r, plan)?;
+    let keys = sort_keys(args.get(1))?;
     let sortable = |k: &SortKey| {
         columns.iter().find(|c| c.name == k.column).is_some_and(|c| {
             c.comparable && !matches!(c.ty, RemoteType::Text | RemoteType::Any | RemoteType::Binary)
         })
     };
     if !keys.iter().all(sortable) {
-        return Ok(None);
+        return None;
     }
     // the new keys first, then the earlier ones (a stable sort keeps their order among ties)
     let mut sort: Vec<SortKey> = Vec::with_capacity(keys.len() + plan.sort.len());
@@ -2179,7 +2302,71 @@ fn fold_sort(r: &Remote, plan: &Plan, args: &[Value]) -> Res<Option<Plan>> {
             sort.push(k);
         }
     }
-    Ok(Some(Plan { sort, ..plan.clone() }))
+    Some(Plan { sort, ..plan.clone() })
+}
+
+/// `name(args)` over the groups of the folded grouping `g` of `plan`, when the source filters,
+/// sorts and cuts them ([`Source::folds_having`]): a condition on the groups' columns before any
+/// limit, a sort, a row limit.
+fn fold_groups(
+    interp: &mut Interp,
+    r: &Remote,
+    plan: &Plan,
+    g: &Grouping,
+    name: &str,
+    args: &[Value],
+) -> Res<Option<Plan>> {
+    if !r.source.borrow().folds_having() {
+        return Ok(None);
+    }
+    Ok(match name {
+        "Table.SelectRows" if plan.limit.is_none() => {
+            let pred = rows_pred(interp, r, args, false, || group_columns(r, plan, g))?;
+            pred.filter(|p| r.source.borrow().folds_filter(p)).map(|p| {
+                let mut next = plan.clone();
+                next.having.push(p);
+                next
+            })
+        }
+        "Table.Sort" => {
+            let columns = group_columns(r, plan, g)?;
+            fold_sort(r, plan, args, &columns)
+        }
+        "Table.FirstN" => fold_first(plan, args),
+        _ => None,
+    })
+}
+
+/// The columns of the groups of `g`: its keys, then its aggregates, typed as the source computes
+/// them (an aggregate it types otherwise compares with nothing).
+fn group_columns(r: &Remote, plan: &Plan, g: &Grouping) -> Res<Vec<RemoteColumn>> {
+    let rows = visible(r, plan)?;
+    let find = |n: &str| rows.iter().find(|c| c.name == n);
+    let whole = |t: RemoteType| match t {
+        RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 => RemoteType::Int64,
+        t => t,
+    };
+    let mut out: Vec<RemoteColumn> = g.keys.iter().filter_map(|k| find(k).cloned()).collect();
+    for a in &g.aggregates {
+        let ty = match &a.function {
+            AggFn::Sum(c) => find(c).map(|c| whole(c.ty)),
+            AggFn::Min(c) | AggFn::Max(c) => find(c).map(|c| c.ty),
+            AggFn::Count(_) | AggFn::Rows | AggFn::Row(ListFn::Count, _) => Some(RemoteType::Int64),
+            AggFn::Row(_, e) => e.kind(&|c| find(c).map(|c| c.ty)).map(|k| match k {
+                RowKind::Whole => RemoteType::Int64,
+                RowKind::Double => RemoteType::Double,
+                RowKind::Decimal => RemoteType::Decimal,
+            }),
+        };
+        out.push(RemoteColumn {
+            name: a.name.clone(),
+            ty: ty.unwrap_or(RemoteType::Any),
+            comparable: ty.is_some(),
+            padded_text: false,
+            binary_collation: None,
+        });
+    }
+    Ok(out)
 }
 
 /// Whether the source groups and compares the values of `c` as M does (a grouping key); with
@@ -2918,10 +3105,13 @@ fn atom(col: &RemoteColumn, op: CmpOp, value: &Value, stored_text: bool, text_or
         }
         // a `datetime` against a `datetime` column, a `datetimezone` against a `datetimezone`
         // one (M compares the other pairs as never equal, or fails): [`Source::folds_datetime`]
-        (RemoteType::DateTime, Value::DateTime(ms)) => datetime_literal(*ms, None)?,
-        (RemoteType::DateTimeZone, Value::DateTimeZone(ms, offset)) => {
-            datetime_literal(*ms, Some(i16::try_from(*offset).ok()?))?
+        (RemoteType::DateTime, Value::DateTime(t)) => datetime_literal(*t, None)?,
+        (RemoteType::DateTimeZone, Value::DateTimeZone(t, offset)) => {
+            datetime_literal(*t, Some(i16::try_from(*offset).ok()?))?
         }
+        (RemoteType::Time, Value::Time(t)) => Literal::Time(time_millis(*t)?),
+        // a comparable column of no type is a duration one ([`Source::durations`])
+        (RemoteType::Any, Value::Duration(t)) => Literal::Duration(whole_millis(*t)?),
         _ => return None,
     };
     let pred = Pred::Compare {
@@ -2938,11 +3128,25 @@ fn atom(col: &RemoteColumn, op: CmpOp, value: &Value, stored_text: bool, text_or
     })
 }
 
-/// A `datetime` (milliseconds since 1899-12-30T00:00, local for a `datetimezone` of offset
-/// `offset_minutes`) as a [`Literal::DateTime`].
-fn datetime_literal(ms: i64, offset_minutes: Option<i16>) -> Option<Literal> {
-    let day = ms.div_euclid(86_400_000);
-    let millis = u32::try_from(ms.rem_euclid(86_400_000)).ok()?;
+/// Ticks as milliseconds; `None` when there are digits below one.
+fn whole_millis(t: i64) -> Option<i64> {
+    (t % TICKS_PER_MS == 0).then_some(t / TICKS_PER_MS)
+}
+
+/// A `time` (ticks since midnight) in milliseconds; `None` when there are digits below one.
+fn time_millis(t: i64) -> Option<u32> {
+    u32::try_from(whole_millis(t)?).ok()
+}
+
+/// A `datetime` (ticks since 1899-12-30T00:00, local for a `datetimezone` of offset
+/// `offset_minutes`) as a [`Literal::DateTime`]; `None` for digits below the millisecond, which the literal
+/// has no place for.
+fn datetime_literal(t: i64, offset_minutes: Option<i16>) -> Option<Literal> {
+    if t % TICKS_PER_MS != 0 {
+        return None;
+    }
+    let day = t.div_euclid(TICKS_PER_DAY);
+    let millis = u32::try_from(t.rem_euclid(TICKS_PER_DAY) / TICKS_PER_MS).ok()?;
     let (y, m, d) = crate::value::civil_from_days(day.checked_add(crate::value::OLE_EPOCH)?);
     Some(Literal::DateTime {
         year: i32::try_from(y).ok()?,

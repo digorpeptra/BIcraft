@@ -548,7 +548,7 @@ mod tests {
             .collect();
         assert_eq!(st, vec!["drawn", "drawn"], "{r}");
 
-        let dir = std::env::temp_dir().join(format!("bicraft-render-{}", std::process::id()));
+        let dir = crate::tempdir::TempDir::new("render");
         let r = s
             .execute(
                 "report.render",
@@ -560,7 +560,6 @@ mod tests {
         assert!(bytes.starts_with(b"\x89PNG"));
         assert_eq!(r["pages"][0]["width"], 640);
         assert!(r["pages"][0].get("text_path").is_none());
-        std::fs::remove_dir_all(&dir).ok();
 
         // text_dump: inline runs, or a .json beside each PNG
         let r = s
@@ -588,7 +587,6 @@ mod tests {
         assert_eq!(doc["texts"].as_array().map(Vec::len), Some(texts.len()));
         assert!(s.execute("report.render", &json!({"text_dump": "yes"})).is_err());
         assert!(s.execute("report.render", &json!({"lcd_text": 1})).is_err());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Characters no bundled font has (CJK) are listed once per render; Greek is drawn.

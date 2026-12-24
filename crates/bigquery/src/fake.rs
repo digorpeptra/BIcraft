@@ -230,6 +230,8 @@ pub fn start(script: Script) -> std::io::Result<FakeServer> {
     let script = Arc::new(script);
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
+            // no wait for the client's delayed acknowledgement between the parts of a reply
+            let _ = conn.set_nodelay(true);
             let (script, state) = (Arc::clone(&script), Arc::clone(&s2));
             std::thread::spawn(move || {
                 let _ = serve(conn, &script, &state);

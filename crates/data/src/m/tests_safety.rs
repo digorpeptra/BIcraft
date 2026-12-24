@@ -231,6 +231,10 @@ fn folder_files_combine_and_laziness() {
         "let S = Folder.Files({dir}) in Table.SelectColumns(S, {{\"Name\", \"Extension\", \"Folder Path\"}})"
     );
     let t = load_m_with(&listing, &opts).unwrap();
+    // the listing loads as it is, but for the contents (binary) and the attributes (records)
+    let whole = load_m_with(&format!("Folder.Files({dir})"), &opts).unwrap();
+    assert_eq!(whole.left_out(), ["Content", "Attributes"]);
+    assert_eq!(whole.row_count(), t.row_count());
     // Files of a folder (by name) before its subfolders; extensions in lower case.
     assert_eq!(texts(&t, 0), ["b.csv", "big.txt", "a.csv", "C.CSV"]);
     assert_eq!(texts(&t, 1), [".csv", ".txt", ".csv", ".csv"]);

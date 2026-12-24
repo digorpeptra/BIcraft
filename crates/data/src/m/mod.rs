@@ -24,9 +24,11 @@ mod coltypes;
 mod convert;
 mod csvrows;
 mod decimal;
+mod described;
 pub mod entered;
 mod eval;
 mod fastcsv;
+mod fastdb;
 pub use fastcsv::Sink;
 mod fastexcel;
 mod fastjson;
@@ -36,6 +38,7 @@ mod fastremote;
 mod firewall;
 pub mod folding;
 mod format;
+mod hijri;
 mod json;
 mod lexer;
 mod lib;
@@ -44,6 +47,7 @@ pub mod local_sql;
 pub mod navigate;
 pub mod odbc_drivers;
 pub mod oledb_providers;
+mod packed;
 mod parser;
 mod remote;
 pub mod scan;
@@ -211,7 +215,9 @@ pub enum Chunked {
 /// (`docs/formats/parquet.md`, *Large files*), so a large file is never held whole; other
 /// queries are evaluated whole. The result, errors included, is [`load_m_with`]'s: an
 /// error found after some chunks (a value error, a limit) fails the whole load, and the caller
-/// drops what its sink kept. An error the sink returns stops the load.
+/// drops what its sink kept. An error the sink returns stops the load, unless the rows it refused
+/// lacked a column that later rows of a sheet add: the query is then evaluated
+/// ([`Chunked::Whole`]).
 pub fn load_m_chunked(
     expression: &str,
     opts: &SourceOptions,
@@ -394,10 +400,11 @@ fn without_rows(d: &TableData) -> Result<TableData, Error> {
         .collect();
     let mut out = TableData::new(columns)?;
     out.set_date_kinds((0..d.columns().len()).map(|i| d.date_kind(i)).collect());
+    out.set_left_out(d.left_out().to_vec());
     Ok(out)
 }
 
-/// The error values of each column of `t`.
+/// The error values of each column of `t` that a load keeps.
 fn error_counts(t: &Table) -> Vec<usize> {
     if let Some(cols) = t.rows.held_cols() {
         let errors = |c: &cols::Cells| {
@@ -406,10 +413,18 @@ fn error_counts(t: &Table) -> Vec<usize> {
                 .map(|(_, n)| n)
                 .sum()
         };
-        return cols.iter().map(|c| c.cells().map_or(0, |c| errors(&c))).collect();
+        return cols
+            .iter()
+            .zip(&t.columns)
+            .filter(|(_, c)| !unloaded(c))
+            .map(|(c, _)| c.cells().map_or(0, |c| errors(&c)))
+            .collect();
     }
-    (0..t.columns.len())
-        .map(|ci| {
+    t.columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !unloaded(c))
+        .map(|(ci, _)| {
             t.rows
                 .iter()
                 .filter(|r| matches!(r.get(ci), Some(Value::Error(_))))
@@ -426,7 +441,7 @@ type FastPath = fn(
     Option<fastcsv::CountSink<'_>>,
 ) -> Option<Result<(TableData, usize), Error>>;
 
-/// The fast paths (CSV, Parquet, Excel, JSON) for `main`, when one has its shape. `packed`:
+/// The fast paths (CSV, Parquet, Excel, JSON, database files) for `main`, when one has its shape. `packed`:
 /// whether the Parquet one may hand packed columns ([`load_m_chunks`]).
 fn try_fast(
     main: &ast::Expr,
@@ -455,7 +470,11 @@ fn try_fast(
     if parquet.is_some() {
         return parquet;
     }
-    let paths: [FastPath; 2] = [fastexcel::try_load_into, fastjson::try_load_into];
+    let paths: [FastPath; 3] = [
+        fastexcel::try_load_into,
+        fastjson::try_load_into,
+        fastdb::try_load_into,
+    ];
     paths.iter().find_map(|path| {
         let sink = sink.as_mut().map(|s| &mut **s as fastcsv::CountSink<'_>);
         path(main, interp, opts, sink)
@@ -750,7 +769,7 @@ fn column_type(t: &MType) -> Result<Option<DataType>, String> {
         Kind::Date | Kind::DateTime | Kind::DateTimeZone | Kind::Time => DataType::DateTime,
         Kind::Logical => DataType::Boolean,
         Kind::Duration => DataType::Double,
-        Kind::Binary => DataType::Binary,
+        // a binary column too: a load leaves it out before asking ([`unloaded`])
         other => {
             return Err(format!(
                 "columns of type `{}` cannot be loaded",
@@ -840,17 +859,17 @@ fn cell(v: &Value, declared: Option<DataType>, errors_as_null: bool) -> Result<C
         }
         Value::Text(t) => CellValue::Text(t.to_string()),
         Value::Date(d) => CellValue::DateTime(*d as f64),
-        Value::DateTime(ms) => {
-            let (d, t) = convert::split_ms(*ms);
-            CellValue::DateTime(cv::ole_value(d, t))
+        Value::DateTime(t) => {
+            let (d, t) = convert::split_ticks(*t);
+            CellValue::DateTime(convert::ticks_to_ole(d, t))
         }
         // Desktop loads the local clock time and drops the offset.
-        Value::DateTimeZone(ms, _) => {
-            let (d, t) = convert::split_ms(*ms);
-            CellValue::DateTime(cv::ole_value(d, t))
+        Value::DateTimeZone(t, _) => {
+            let (d, t) = convert::split_ticks(*t);
+            CellValue::DateTime(convert::ticks_to_ole(d, t))
         }
-        Value::Time(ms) => CellValue::DateTime(cv::ole_value(0, *ms)),
-        Value::Duration(ms) => CellValue::Real(*ms as f64 / eval::MS_PER_DAY as f64),
+        Value::Time(t) => CellValue::DateTime(convert::ticks_to_ole(0, *t)),
+        Value::Duration(t) => CellValue::Real(convert::ticks_to_days(*t)),
         Value::Error(e) => return Err(format!("{}: {}", e.reason, e.message)),
         Value::QueryRef(_) => {
             return Err(
@@ -869,7 +888,7 @@ fn cell(v: &Value, declared: Option<DataType>, errors_as_null: bool) -> Result<C
 fn to_table_data(t: &Table, errors_as_null: bool) -> Result<TableData, Error> {
     let shape = Shape::of(t)?;
     let mut columns = Vec::with_capacity(t.columns.len());
-    for (ci, c) in t.columns.iter().enumerate().filter(|(_, c)| !structured(c)) {
+    for (ci, c) in t.columns.iter().enumerate().filter(|(_, c)| !unloaded(c)) {
         let declared = column_type(&c.ty).map_err(Error::UnsupportedSource)?;
         columns.push(column_data(t, ci, c, declared, errors_as_null)?);
     }
@@ -889,13 +908,13 @@ fn to_chunk(t: &Table, errors_as_null: bool, coded: bool) -> Result<crate::Chunk
     let types: Vec<_> = t
         .columns
         .iter()
-        .map(|c| column_type(&c.ty).ok().filter(|_| !structured(c)))
+        .map(|c| column_type(&c.ty).ok().filter(|_| !unloaded(c)))
         .collect();
     let mut done = coded::columns(t, &types, errors_as_null).into_iter();
     let mut columns = Vec::with_capacity(t.columns.len());
     for (ci, c) in t.columns.iter().enumerate() {
         let done = done.next().flatten();
-        if structured(c) {
+        if unloaded(c) {
             continue;
         }
         let declared = column_type(&c.ty).map_err(Error::UnsupportedSource)?;
@@ -903,7 +922,7 @@ fn to_chunk(t: &Table, errors_as_null: bool, coded: bool) -> Result<crate::Chunk
             Some((data_type, values)) => crate::ChunkColumn {
                 name: c.name.to_string(),
                 data_type,
-                values: crate::Values::Coded(values),
+                values,
             },
             None => {
                 let c = column_data(t, ci, c, declared, errors_as_null)?;
@@ -917,13 +936,15 @@ fn to_chunk(t: &Table, errors_as_null: bool, coded: bool) -> Result<crate::Chunk
     }
     let mut data = crate::Chunk::new(columns)?;
     data.set_date_kinds(shape.kinds);
+    data.set_left_out(shape.left_out);
     Ok(data)
 }
 
-/// Whether `c` holds a connector's structured values (OData navigation, complex, collection,
-/// duration properties): it is left out of the load, unread.
-fn structured(c: &value::Column) -> bool {
-    c.ty.ext.as_ref().is_some_and(|e| e.structured)
+/// Whether the load leaves `c` out, unread: a connector's structured values (OData navigation,
+/// complex and collection properties), or a binary column, which a Power BI model does not hold
+/// (Microsoft Learn, *Data types in Power BI*, "Binary type").
+fn unloaded(c: &value::Column) -> bool {
+    c.ty.kind == Kind::Binary || c.ty.ext.as_ref().is_some_and(|e| e.structured)
 }
 
 /// What a loaded table says beside its values: the M type of its date and time columns, and the
@@ -939,16 +960,16 @@ impl Shape {
         let left_out: Vec<String> = t
             .columns
             .iter()
-            .filter(|c| structured(c))
+            .filter(|c| unloaded(c))
             .map(|c| c.name.to_string())
             .collect();
         if !left_out.is_empty() && left_out.len() == t.columns.len() {
-            return Err(remote::only_structured(&left_out));
+            return Err(remote::nothing_to_load(&left_out));
         }
         let kinds = t
             .columns
             .iter()
-            .filter(|c| !structured(c))
+            .filter(|c| !unloaded(c))
             .map(|c| match c.ty.kind {
                 Kind::Date => Some(crate::DateKind::Date),
                 Kind::Time => Some(crate::DateKind::Time),
@@ -1025,13 +1046,19 @@ mod tests_columns;
 #[cfg(test)]
 mod tests_connect;
 #[cfg(test)]
+mod tests_criteria;
+#[cfg(test)]
 mod tests_cube_connect;
+#[cfg(test)]
+mod tests_delta;
 #[cfg(test)]
 mod tests_desktop;
 #[cfg(test)]
 mod tests_duckdb;
 #[cfg(test)]
 mod tests_fastcsv;
+#[cfg(test)]
+mod tests_fastdb;
 #[cfg(test)]
 mod tests_fastexcel;
 #[cfg(test)]
@@ -1040,6 +1067,8 @@ mod tests_fastjson;
 mod tests_firewall;
 #[cfg(test)]
 mod tests_format;
+#[cfg(test)]
+mod tests_forms;
 #[cfg(test)]
 mod tests_large;
 #[cfg(test)]
@@ -1067,6 +1096,8 @@ mod tests_lineage;
 #[cfg(test)]
 mod tests_local_sql;
 #[cfg(test)]
+mod tests_metadata;
+#[cfg(test)]
 mod tests_navigate;
 #[cfg(test)]
 mod tests_parquet;
@@ -1075,9 +1106,13 @@ mod tests_prefix;
 #[cfg(test)]
 mod tests_rdata;
 #[cfg(test)]
+mod tests_reference;
+#[cfg(test)]
 mod tests_reuse;
 #[cfg(test)]
 mod tests_safety;
+#[cfg(test)]
+mod tests_same;
 #[cfg(test)]
 mod tests_scan;
 #[cfg(test)]
@@ -1090,6 +1125,10 @@ mod tests_sources;
 mod tests_sqlite;
 #[cfg(test)]
 mod tests_steps;
+#[cfg(test)]
+mod tests_table_args;
+#[cfg(test)]
+mod tests_text_args;
 #[cfg(test)]
 mod tests_transform_more;
 #[cfg(test)]

@@ -33,18 +33,22 @@
 )]
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 
+mod blocks;
 mod btree;
 mod database;
 mod header;
+mod journal;
 mod record;
 mod schema;
 mod wal;
 mod write;
 
+pub use blocks::Blocks;
 pub use btree::Rows;
 pub use database::{Database, SchemaEntry};
 pub use header::{Header, TextEncoding};
-pub use record::{Row, Value};
+pub use journal::apply_journal;
+pub use record::{Row, Value, ValueRef};
 pub use schema::{Affinity, ColumnInfo, Generated, TableInfo, TableKind};
 pub use wal::apply_wal;
 pub use write::{DatabaseBuilder, rewrite};

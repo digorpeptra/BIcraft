@@ -379,6 +379,8 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         "commands": {"disabled": disabled_commands(s)},
         "bookmarks": crate::bookmarks::bookmarks_view(s),
         "recovery": crate::recovery::snapshot_json(s),
+        // under a server's model roles nothing names what the roles may hide
+        "import": s.import_notes.as_ref().filter(|_| !served),
     });
     // the Performance analyzer's recording (perf.rs), after the visuals it may have recorded
     if let (Some(perf), Some(o)) = (s.perf.snapshot_json(), snap.as_object_mut()) {
@@ -395,6 +397,18 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         if let Some(h) = hidden {
             crate::role_metadata::conceal_annotations(&mut snap, r, h);
         }
+    }
+    // the orders and spellings the web page cannot compute, of the values as the reader is shown them
+    let culture = s.model.as_ref().and_then(|m| m.culture.as_deref());
+    for v in snap
+        .pointer_mut("/report/pages")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.get_mut("visuals")?.as_array_mut())
+        .flatten()
+    {
+        bicraft_render::mark_texts(v, culture);
     }
     if served && let Some(o) = snap.as_object_mut() {
         for key in ["dax_queries", "tmdl_scripts"] {
@@ -721,6 +735,10 @@ fn table_json(
         "range_filtered".into(),
         json!(crate::refresh_policy::range_filtered(m, t)),
     );
+    // Mark as date table: the table is marked
+    if crate::date_table::data_category(t).is_some_and(|c| c.eq_ignore_ascii_case(crate::date_table::TIME)) {
+        o.insert("date_table".into(), json!(true));
+    }
     // Manage aggregations: the aggregation table's precedence
     if let Some(n) = t.extra.get("alternateSourcePrecedence").and_then(Value::as_i64) {
         o.insert("aggregation_precedence".into(), json!(n));
@@ -1293,6 +1311,10 @@ fn report_json(
         "export_data_mode".into(),
         json!(crate::export_data::mode_of(r).as_str()),
     );
+    // the file is written turned for Desktop (`report.turn_for_desktop`); absent when it is not
+    if crate::turn::on(r) {
+        settings.insert("turn_for_desktop".into(), json!(true));
+    }
     o.insert("settings".into(), Value::Object(settings));
     o.insert(
         "export_data_mode".into(),
@@ -1352,10 +1374,24 @@ fn page_json(
                 extras.captions.as_ref(),
                 extras.model,
             );
+            if let Some(o) = o.as_object_mut()
+                && !o.contains_key("roles")
+                && let Some(roles) = images::custom_roles(v, extras.images.as_deref(), extras.ui.tag())
+            {
+                o.insert("roles".into(), roles);
+            }
             if let (Some(h), Some(o)) = (extras.hidden, o.as_object_mut()) {
                 o.insert("filters".into(), filter_cards(v.filter_config.as_ref(), Some(h)));
             }
             if let Some(o) = o.as_object_mut() {
+                let culture = extras.model.and_then(|m| m.culture.as_deref());
+                crate::direction::put_visual(o, v, p, culture);
+                if crate::turn::on(r)
+                    && crate::direction::visual_rtl(v, p, culture)
+                    && crate::turn_left::body_stays(v)
+                {
+                    o.insert("desktop_ltr".into(), json!(true));
+                }
                 // series formats index the fields of the displayed drill level, as the data
                 let drilled = preview::at_drill_level(v);
                 let fv = drilled.as_ref().unwrap_or(v);
@@ -1451,6 +1487,7 @@ fn page_json(
     if let Some(a) = crate::rich::vertical_alignment(p) {
         o.insert("vertical_alignment".into(), json!(a));
     }
+    crate::direction::put_page(&mut o, p, extras.model.and_then(|m| m.culture.as_deref()));
     // View › Page view (page.set_display_option): how the canvas scales the page
     if let Some(d) = &p.display_option {
         o.insert("display_option".into(), json!(d));
@@ -1721,7 +1758,8 @@ fn concealed_visual(v: &Visual, hidden: &Result<Hidden, String>, data: Option<&V
 /// The data roles of a built-in visual type whose roles are known, in Desktop's order (the
 /// Build pane's wells): `[{name, kind: grouping|measure|grouping_or_measure, max, drill}]`.
 /// BIcraft's own visuals (custom visuals to Power BI) give the roles their package declares.
-/// `None` for groups, other custom visuals and types whose roles are not known.
+/// `None` for groups, other custom visuals (`images::custom_roles` reads theirs) and types whose
+/// roles are not known.
 fn visual_roles(visual_type: Option<&str>) -> Option<Value> {
     let name = visual_type?;
     let own;
@@ -1842,7 +1880,7 @@ fn report_validation_json(v: Result<Value, String>, limits: &SnapshotLimits) -> 
 
 #[path = "snapshot_visual.rs"]
 mod details;
-pub(crate) use details::small_multiples;
+pub(crate) use details::{reference_lines, small_multiples};
 
 #[cfg(test)]
 #[path = "snapshot_tests.rs"]

@@ -281,7 +281,7 @@ fn session(
     query: &str,
     setup: impl FnOnce(&mut Session),
 ) -> (Session, Vec<String>) {
-    let mut s = Session::new();
+    let mut s = joining();
     run(&mut s, "model.new", json!({"name": "Iter"}));
     setup(&mut s);
     run(

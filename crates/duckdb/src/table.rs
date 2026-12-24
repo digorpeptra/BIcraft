@@ -6,10 +6,12 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::block::{Image, MetaReader, VECTOR_SIZE};
 use crate::catalog::TableInfo;
-use crate::compress::{self, Segment};
+use crate::compress::{self, Entries, Segment};
+use crate::geometry::{self, Layout};
 use crate::serial::{C, De, K, Node};
 use crate::value::{Phys, Ty, Type, Value, string_cell};
 use crate::wal::{Changes, Slot, convert, patched, text_bytes};
@@ -69,6 +71,14 @@ fn unknown(id: u16, what: &str) -> crate::Error {
     unsupported(format!("field {id} of {what} (a newer DuckDB feature)"))
 }
 
+/// An INTERVAL statistic: {1 months, 2 days, 3 microseconds}, as the raw bits a segment holds.
+fn interval_value(de: &mut De) -> Result<u128> {
+    let v = de.object(C::Interval)?;
+    let part = |id: u16| v.field(id).and_then(Node::i).unwrap_or(0);
+    let (months, days, micros) = (part(1) as u32, part(2) as u32, part(3) as u64);
+    Ok(u128::from(months) | u128::from(days) << 32 | u128::from(micros) << 64)
+}
+
 /// BaseStatistics: {100 has_null, 101 has_no_null, 102 distinct count, 103 typed statistics}.
 /// `ty` is `None` for a NULL mask, whose statistics have no typed part.
 fn stats(de: &mut De, ty: Option<&Ty>, depth: u32) -> Result<Stats> {
@@ -100,14 +110,18 @@ fn typed_stats(de: &mut De, ty: Option<&Ty>, out: &mut Stats, depth: u32) -> Res
     while let Some(id) = de.field_id()? {
         match (phys, id) {
             // numeric: 200 holds the minimum, 201 the maximum, each {100 has_value, 101 value}
-            (Some(p), 200 | 201) if p.is_numeric() => {
+            // (INTERVAL's from storage version 69 on)
+            (Some(p), 200 | 201) if p.is_numeric() || p == Phys::Interval => {
                 while let Some(f) = de.field_id()? {
                     match f {
                         100 => {
                             de.r.u8()?;
                         }
                         101 => {
-                            let v = phys_value(de, p)?;
+                            let v = match p {
+                                Phys::Interval => interval_value(de)?,
+                                p => phys_value(de, p)?,
+                            };
                             if id == 200 {
                                 out.min = Some(v);
                             }
@@ -124,6 +138,15 @@ fn typed_stats(de: &mut De, ty: Option<&Ty>, out: &mut Stats, depth: u32) -> Res
                 de.r.u8()?;
             }
             (Some(Phys::Varchar | Phys::Geometry), 204) => {
+                de.varint()?;
+            }
+            // from storage version 69 on (`string_stats.cpp`): the minimum and maximum in one
+            // blob, the flags and lengths packed in one number, the total length
+            (Some(Phys::Varchar), 205) => {
+                let n = de.varint()?;
+                de.r.bytes(n)?;
+            }
+            (Some(Phys::Varchar), 206 | 207) => {
                 de.varint()?;
             }
             (Some(Phys::List | Phys::Array), 200) => {
@@ -212,7 +235,7 @@ fn skip_table_stats(de: &mut De, stored: &[&Ty]) -> Result<()> {
 }
 
 /// DataPointer: {100 row start, 101 rows, 102 block pointer, 103 compression, 104 statistics,
-/// 105 segment state}.
+/// 105 segment state, 106 its size in bytes (storage version 69)}.
 fn pointer(de: &mut De, ty: Option<&Ty>) -> Result<Pointer> {
     let mut p = Pointer {
         count: 0,
@@ -250,6 +273,11 @@ fn pointer(de: &mut De, ty: Option<&Ty>) -> Result<Pointer> {
                     }
                 }
             }
+            106 => {
+                if de.r.u8()? != 0 {
+                    de.varint()?;
+                }
+            }
             _ => return Err(unknown(id, "a segment pointer")),
         }
     }
@@ -262,9 +290,26 @@ pub(crate) struct ColumnData {
     data: Vec<Pointer>,
     validity: Vec<Pointer>,
     children: Vec<ColumnData>,
+    /// How a GEOMETRY column's values are stored.
+    layout: Option<Layout>,
 }
 
-/// PersistentColumnData: {99 extra data, 100 segments, 101 the NULL mask's column data, 102 a
+/// A GEOMETRY column's extra data: {100 its kind, 2, 101 the layout, well-known binary when left
+/// out}.
+fn geometry_layout(de: &mut De, what: &str) -> Result<Layout> {
+    let mut layout = Layout::Wkb;
+    while let Some(f) = de.field_id()? {
+        let v = de.varint()?;
+        match f {
+            100 if v == 2 => {}
+            101 => layout = Layout::of(v)?,
+            _ => return Err(unknown(f, &format!("the extra data of {what}"))),
+        }
+    }
+    Ok(layout)
+}
+
+/// PersistentColumnData: {99 extra data (a GEOMETRY's layout), 100 segments, 101 the NULL mask's column data, 102 a
 /// LIST's or ARRAY's element column, or a STRUCT's field columns}. `ty` is `None` for a NULL
 /// mask.
 pub(crate) fn column_data(de: &mut De, ty: Option<&Ty>, what: &str, depth: u32) -> Result<ColumnData> {
@@ -275,12 +320,23 @@ pub(crate) fn column_data(de: &mut De, ty: Option<&Ty>, what: &str, depth: u32) 
         data: Vec::new(),
         validity: Vec::new(),
         children: Vec::new(),
+        layout: ty.filter(|t| t.phys == Phys::Geometry).map(|_| Layout::Spatial),
     };
+    // the coordinates' type, when a GEOMETRY is stored as columns of them
+    let mut stored = None;
     while let Some(id) = de.field_id()? {
+        let ty = stored.as_ref().or(ty);
         match id {
             99 => {
                 if de.r.u8()? != 0 {
-                    return Err(unsupported(format!("extra column data in {what}")));
+                    if out.layout.is_none() {
+                        return Err(unsupported(format!("extra column data in {what}")));
+                    }
+                    let layout = geometry_layout(de, what)?;
+                    if let Layout::Coordinates { ty, .. } = &layout {
+                        stored = Some(ty.clone());
+                    }
+                    out.layout = Some(layout);
                 }
             }
             100 => {
@@ -328,13 +384,12 @@ pub(crate) fn column_data(de: &mut De, ty: Option<&Ty>, what: &str, depth: u32) 
 }
 
 /// The rows of one row group that were deleted, from its delete information.
-fn deleted_rows(img: &Image, at: &Node, rows: usize) -> Result<Vec<bool>> {
-    let mut deleted = vec![false; rows];
-    let ptr = at.fu(100);
+fn deleted_rows(img: &Image, (ptr, offset): (u64, u64), rows: usize) -> Result<Vec<bool>> {
     if ptr == u64::MAX {
-        return Ok(deleted);
+        return Ok(Vec::new());
     }
-    let mut r = MetaReader::new(img, ptr, at.fu(101))?;
+    let mut deleted = vec![false; rows];
+    let mut r = MetaReader::new(img, ptr, offset)?;
     let chunks = r.u64()?;
     let vector = usize::try_from(VECTOR_SIZE).unwrap_or(2048);
     if chunks > MAX_ROW_GROUP_ROWS / VECTOR_SIZE + 1 {
@@ -449,6 +504,7 @@ pub(crate) fn cell(ty: &Ty, raw: u128, what: &str) -> Result<Value> {
         }
         Type::TimestampTz => Value::TimestampTz(signed as i64),
         Type::TimestampNs => Value::TimestampNs(signed as i64),
+        Type::TimestampTzNs => Value::TimestampTzNs(signed as i64),
         // months, days, then microseconds
         Type::Interval => Value::Interval {
             months: raw as u32 as i32,
@@ -473,6 +529,7 @@ pub(crate) fn cell(ty: &Ty, raw: u128, what: &str) -> Result<Value> {
         | Type::Blob
         | Type::Bit
         | Type::BigNum
+        | Type::Geometry
         | Type::List(_)
         | Type::Array(..)
         | Type::Struct(_)
@@ -509,18 +566,7 @@ pub(crate) fn decode_column(
     what: &str,
     rows: usize,
 ) -> Result<Vec<Value>> {
-    let reader = Rows {
-        img,
-        r: MetaReader::empty(img),
-        columns: Vec::new(),
-        stored: 0,
-        groups_left: 0,
-        ready: VecDeque::new(),
-        changes: Arc::default(),
-        next_id: 0,
-        appended: 0,
-        base: 0,
-    };
+    let reader = Decode { img };
     let mut budget = Budget {
         values: MAX_VALUES,
         text: MAX_TEXT_BYTES,
@@ -546,22 +592,98 @@ enum Source {
     Fill(Value),
 }
 
+/// What to read of a table: the requested columns, and what a `.wal` changed.
+pub(crate) struct Plan {
+    columns: Vec<Wanted>,
+    /// The file's stored columns.
+    stored: usize,
+    /// The rows a `.wal` deleted, updated or added.
+    pub(crate) changes: Arc<Changes>,
+    /// The row id of the first added row.
+    base: u64,
+}
+
+/// A row group as the table's data names it.
+pub(crate) struct Group {
+    /// The row id of its first row: past the rows before it when some were vacuumed.
+    start: u64,
+    pub(crate) rows: usize,
+    /// Where each stored column's data is: a metadata pointer and an offset.
+    columns: Vec<(u64, u64)>,
+    /// Where its delete information is.
+    deleted: Option<(u64, u64)>,
+}
+
+impl Group {
+    /// Its rows' ids.
+    fn ids(&self) -> std::ops::Range<u64> {
+        self.start..self.start.saturating_add(self.rows as u64)
+    }
+}
+
 /// The rows of a table, read one row group at a time, then the rows a `.wal` added.
 pub struct Rows<'a> {
     img: &'a Image,
     r: MetaReader<'a>,
-    columns: Vec<Wanted>,
-    stored: usize,
+    plan: Plan,
     groups_left: u64,
     ready: VecDeque<Vec<Value>>,
-    /// The rows a `.wal` deleted, updated or added.
-    changes: Arc<Changes>,
-    /// The row id of the next row read from the file.
-    next_id: u64,
     /// The next added row to yield.
     appended: usize,
-    /// The row id of the first added row.
-    base: u64,
+}
+
+/// Values of a row group from which its columns are read on several threads (few in tests).
+const PARALLEL_VALUES: usize = if cfg!(test) { 2 } else { 1 << 16 };
+
+/// The threads that read a row group's columns when its groups are read one after the other.
+fn column_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(32))
+}
+
+/// `one(i)` for each `i` in `0..n`, on at most `threads` threads: the results in order, or the error
+/// of the lowest `i` that gives one.
+fn by_thread<T: Send>(threads: usize, n: usize, one: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    let workers = threads.min(n);
+    if workers <= 1 {
+        return (0..n).map(one).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                return done;
+            }
+            let out = one(i);
+            if out.is_err() {
+                // the columns after it are not needed; those before it were taken already
+                next.store(n, Ordering::Relaxed);
+            }
+            done.push((i, out));
+        }
+    };
+    let mut out: Vec<Option<Result<T>>> = (0..n).map(|_| None).collect();
+    std::thread::scope(|s| {
+        // (a thread that does not start leaves its columns to the others)
+        let handles: Vec<_> = (1..workers)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(s, work).ok())
+            .collect();
+        let mut done = work();
+        for h in handles {
+            done.extend(h.join().unwrap_or_default());
+        }
+        for (i, r) in done {
+            if let Some(slot) = out.get_mut(i) {
+                *slot = Some(r);
+            }
+        }
+    });
+    // (a column a thread stopped in the middle of is read again)
+    out.into_iter()
+        .enumerate()
+        .map(|(i, r)| r.unwrap_or_else(|| one(i)))
+        .collect()
 }
 
 impl<'a> Rows<'a> {
@@ -615,21 +737,22 @@ impl<'a> Rows<'a> {
                 .map(|c| &c.ty_full)
                 .collect(),
         };
-        let base = table.rows.saturating_sub(table.changes.appended.len() as u64);
+        let plan = Plan {
+            columns: wanted,
+            stored: stored.len(),
+            changes: table.changes.clone(),
+            base: table.next_row_id,
+        };
         let (ptr, offset) = table.pointer;
         if ptr == u64::MAX {
             // a table that never held rows
             return Ok(Rows {
                 img,
                 r: MetaReader::empty(img),
-                columns: wanted,
-                stored: stored.len(),
+                plan,
                 groups_left: 0,
                 ready: VecDeque::new(),
-                changes: table.changes.clone(),
-                next_id: 0,
                 appended: 0,
-                base,
             });
         }
         let mut r = MetaReader::new(img, ptr, offset)?;
@@ -644,72 +767,145 @@ impl<'a> Rows<'a> {
         Ok(Rows {
             img,
             r,
-            columns: wanted,
-            stored: stored.len(),
+            plan,
             groups_left: groups,
             ready: VecDeque::new(),
-            changes: table.changes.clone(),
-            next_id: 0,
             appended: 0,
-            base,
         })
     }
 
-    fn next_group(&mut self) -> Result<()> {
-        self.groups_left -= 1;
+    /// The table's next row group, not decoded; `None` after the last.
+    pub(crate) fn next_pointer(&mut self) -> Result<Option<Group>> {
+        let Some(left) = self.groups_left.checked_sub(1) else {
+            return Ok(None);
+        };
+        self.groups_left = left;
         let group = De::new(&mut self.r).object(C::RowGroup)?;
         let count = group.fu(101);
         if count > MAX_ROW_GROUP_ROWS {
             return Err(corrupt(format!("a row group of {count} rows")));
         }
         let rows = usize::try_from(count).map_err(|_| corrupt("a row group size"))?;
-        let pointers = group.fl(102);
-        if pointers.len() != self.stored {
+        let at = |n: &Node| (n.fu(100), n.fu(101));
+        let columns: Vec<(u64, u64)> = group.fl(102).iter().map(at).collect();
+        if columns.len() != self.plan.stored {
             return Err(corrupt(
                 "a row group with a different number of columns than its table",
             ));
         }
-        let deleted = match group.fl(103).first() {
-            Some(at) => deleted_rows(self.img, at, rows)?,
-            None => vec![false; rows],
+        Ok(Some(Group {
+            start: group.fu(100),
+            rows,
+            columns,
+            deleted: group.fl(103).first().map(at),
+        }))
+    }
+
+    /// The plan, once the row groups are read.
+    pub(crate) fn into_plan(self) -> Plan {
+        self.plan
+    }
+}
+
+impl Plan {
+    /// How many columns are requested.
+    pub(crate) fn width(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Which rows of a row group are gone: deleted in the file or by the `.wal`; empty when none
+    /// is.
+    pub(crate) fn gone(&self, img: &Image, g: &Group) -> Result<Vec<bool>> {
+        let mut gone = match g.deleted {
+            Some(at) => deleted_rows(img, at, g.rows)?,
+            None => Vec::new(),
         };
-        let mut cols: Vec<Vec<Value>> = Vec::with_capacity(self.columns.len());
-        for w in &self.columns {
-            match &w.source {
-                Source::File { at, ty, casts } => {
-                    let p = pointers.get(*at).ok_or_else(|| corrupt("a column pointer"))?;
-                    let mut values = self.column(p, ty, &w.name, rows)?;
-                    for to in casts {
-                        for v in &mut values {
-                            *v = convert(std::mem::take(v), to)?;
-                        }
-                    }
-                    cols.push(values);
-                }
-                Source::Fill(v) => {
-                    if text_bytes(v).saturating_mul(rows) > MAX_TEXT_BYTES {
-                        return Err(corrupt(format!(
-                            "column {} added by the .wal decodes to more text than BIcraft reads in a row group",
-                            w.name
-                        )));
-                    }
-                    cols.push(vec![v.clone(); rows]);
+        let mut drop = |id: u64| {
+            if let Some(row) = id.checked_sub(g.start).and_then(|r| usize::try_from(r).ok())
+                && row < g.rows
+            {
+                gone.resize(g.rows, false);
+                if let Some(d) = gone.get_mut(row) {
+                    *d = true;
                 }
             }
+        };
+        // the shorter of the two: the log's rows, or the row group's
+        let deleted = &self.changes.deleted;
+        if deleted.len() < g.rows {
+            deleted.iter().for_each(|id| drop(*id));
+        } else {
+            g.ids().filter(|id| deleted.contains(id)).for_each(drop);
         }
+        Ok(gone)
+    }
+
+    /// Whether the row group's cells are not simply the file's: a `.wal` changed the table's
+    /// columns or some of its rows.
+    pub(crate) fn changed(&self, g: &Group) -> bool {
+        let updated = &self.changes.updated;
+        self.changes.layout.is_some()
+            || if updated.len() < g.rows {
+                updated.keys().any(|id| g.ids().contains(id))
+            } else {
+                g.ids().any(|id| updated.contains_key(&id))
+            }
+    }
+
+    /// The file's column a requested one is read from, with its type and name, where its data is;
+    /// for a row group that is not [`Plan::changed`].
+    pub(crate) fn sources<'p>(&'p self, g: &'p Group) -> impl Iterator<Item = Result<ColumnSource<'p>>> {
+        self.columns.iter().map(|w| match &w.source {
+            Source::File { at, ty, .. } => Ok(ColumnSource {
+                at: *g.columns.get(*at).ok_or_else(|| corrupt("a column pointer"))?,
+                ty,
+                name: &w.name,
+            }),
+            Source::Fill(_) => Err(corrupt("a .wal column without its layout")),
+        })
+    }
+
+    /// A row group's rows, the deleted ones left out, the `.wal`'s updates applied; its columns read
+    /// on at most `threads` threads.
+    pub(crate) fn rows(&self, img: &Image, g: &Group, threads: usize) -> Result<Vec<Vec<Value>>> {
+        let (rows, pointers) = (g.rows, &g.columns);
+        let gone = self.gone(img, g)?;
+        let decode = Decode { img };
+        let threads = if rows.saturating_mul(self.columns.len()) < PARALLEL_VALUES {
+            1
+        } else {
+            threads
+        };
+        let mut cols = by_thread(threads, self.columns.len(), |i| {
+            let w = self.columns.get(i).ok_or_else(|| corrupt("a column"))?;
+            decode.wanted(w, pointers, rows)
+        })?;
+        let mut kept = Vec::with_capacity(rows);
         for row in 0..rows {
-            let id = self.next_id + row as u64;
-            if deleted.get(row).copied().unwrap_or(false) || self.changes.deleted.contains(&id) {
+            if gone.get(row).copied().unwrap_or(false) {
                 continue;
             }
+            let id = g.start.saturating_add(row as u64);
             let out = cols
                 .iter_mut()
                 .map(|col| col.get_mut(row).map(std::mem::take).unwrap_or(Value::Null))
                 .collect();
-            self.ready.push_back(self.updated(id, out));
+            kept.push(self.updated(id, out));
         }
-        self.next_id += rows as u64;
-        Ok(())
+        Ok(kept)
+    }
+
+    /// The rows a `.wal` added, `None` for one it deleted since.
+    pub(crate) fn added(&self, i: usize) -> Option<Option<Vec<Value>>> {
+        let row = self.changes.appended.get(i)?;
+        Some(row.as_ref().map(|row| {
+            let out = self
+                .columns
+                .iter()
+                .map(|w| row.get(w.stored).cloned().unwrap_or_default())
+                .collect();
+            self.updated(self.base.saturating_add(i as u64), out)
+        }))
     }
 
     /// A row's wanted cells with the `.wal`'s updates to them applied.
@@ -728,16 +924,113 @@ impl<'a> Rows<'a> {
         }
         out
     }
+}
 
-    fn column(&self, at: &Node, ty: &Ty, name: &str, rows: usize) -> Result<Vec<Value>> {
+/// A requested column of a row group: where its data is, its type and its name.
+pub(crate) struct ColumnSource<'p> {
+    pub(crate) at: (u64, u64),
+    pub(crate) ty: &'p Ty,
+    pub(crate) name: &'p str,
+}
+
+/// `values`, which must be one per row.
+fn whole<T>(values: Vec<T>, what: &str, rows: usize) -> Result<Vec<T>> {
+    if values.len() != rows {
+        return Err(corrupt(format!(
+            "{what} holds {} values where {rows} are expected",
+            values.len()
+        )));
+    }
+    Ok(values)
+}
+
+/// The columns of a row group decoded from the file's blocks.
+#[derive(Clone, Copy)]
+pub(crate) struct Decode<'a> {
+    pub(crate) img: &'a Image,
+}
+
+impl<'a> Decode<'a> {
+    /// A column's stored parts, from where its row group says they are.
+    pub(crate) fn data(&self, (ptr, offset): (u64, u64), ty: &Ty, what: &str) -> Result<ColumnData> {
+        let mut r = MetaReader::new(self.img, ptr, offset)?;
+        column_data(&mut De::new(&mut r), Some(ty), what, 0)
+    }
+
+    /// The values of column `w` in a row group of `rows` rows whose columns are at `pointers`.
+    fn wanted(&self, w: &Wanted, pointers: &[(u64, u64)], rows: usize) -> Result<Vec<Value>> {
+        match &w.source {
+            Source::File { at, ty, casts } => {
+                let p = pointers.get(*at).ok_or_else(|| corrupt("a column pointer"))?;
+                let mut values = self.column(*p, ty, &w.name, rows)?;
+                for to in casts {
+                    for v in &mut values {
+                        *v = convert(std::mem::take(v), to)?;
+                    }
+                }
+                Ok(values)
+            }
+            Source::Fill(v) => {
+                if text_bytes(v).saturating_mul(rows) > MAX_TEXT_BYTES {
+                    return Err(corrupt(format!(
+                        "column {} added by the .wal decodes to more text than BIcraft reads in a row group",
+                        w.name
+                    )));
+                }
+                Ok(vec![v.clone(); rows])
+            }
+        }
+    }
+
+    pub(crate) fn column(&self, at: (u64, u64), ty: &Ty, name: &str, rows: usize) -> Result<Vec<Value>> {
         let what = format!("column {name}");
-        let mut r = MetaReader::new(self.img, at.fu(100), at.fu(101))?;
-        let data = column_data(&mut De::new(&mut r), Some(ty), &what, 0)?;
+        let data = self.data(at, ty, &what)?;
         let mut budget = Budget {
             values: MAX_VALUES,
             text: MAX_TEXT_BYTES,
         };
         self.values(&data, ty, &what, rows, &mut budget, 0)
+    }
+
+    /// Fixed-size values of at most 8 bytes, their upper bits zero.
+    pub(crate) fn words(&self, data: &ColumnData, phys: Phys, what: &str, rows: usize) -> Result<Vec<u64>> {
+        let mut out = Vec::with_capacity(rows);
+        for p in &data.data {
+            let seg = self.segment(p, rows, out.len())?;
+            out.extend(
+                compress::fixed(&seg, phys, p.stats.min, what)?
+                    .into_iter()
+                    .map(|v| v as u64),
+            );
+        }
+        whole(out, what, rows)
+    }
+
+    /// A string column's distinct strings and each row's, segment by segment.
+    pub(crate) fn coded(&self, data: &ColumnData, what: &str, rows: usize) -> Result<(Entries, Vec<u32>)> {
+        let mut budget = MAX_TEXT_BYTES;
+        let (mut entries, mut codes) = (Entries::new(), Vec::with_capacity(rows));
+        for p in &data.data {
+            let seg = self.segment(p, rows, codes.len())?;
+            let (e, c) = compress::coded_strings(&seg, what, &mut budget)?;
+            let base = u32::try_from(entries.len()).map_err(|_| corrupt("a dictionary index"))?;
+            entries.extend(e);
+            codes.extend(c.into_iter().map(|c| c.saturating_add(base)));
+        }
+        Ok((entries, whole(codes, what, rows)?))
+    }
+
+    /// Which rows hold a value by the column's NULL mask; empty when all do.
+    pub(crate) fn mask(&self, data: &ColumnData, what: &str, rows: usize) -> Result<Vec<bool>> {
+        // a Constant mask says so without its rows being written out
+        if data
+            .validity
+            .iter()
+            .all(|p| p.compression == 2 && !p.stats.has_null)
+        {
+            return Ok(Vec::new());
+        }
+        self.validity(&data.validity, what, rows)
     }
 
     /// The `rows` values of a column (or of a nested column's elements or fields), NULL where
@@ -760,12 +1053,21 @@ impl<'a> Rows<'a> {
             ))
         })?;
         let valid = self.validity(&data.validity, what, rows)?;
-        let values = match ty.phys {
+        let (ty, geometry) = match &data.layout {
+            Some(Layout::Coordinates { name, ty }) => (ty, Some(name)),
+            _ => (ty, None),
+        };
+        let mut values = match ty.phys {
             Phys::List => self.lists(data, ty, what, &valid, budget, depth)?,
             Phys::Array => self.arrays(data, ty, what, &valid, budget, depth)?,
             Phys::Struct => self.structs(data, ty, what, &valid, budget, depth)?,
-            _ => self.flat(&data.data, ty, what, &valid, budget)?,
+            _ => self.flat(data, ty, what, &valid, budget)?,
         };
+        if let Some(name) = geometry {
+            for v in &mut values {
+                *v = geometry::coordinates_cell(name, v, what, &mut budget.text)?;
+            }
+        }
         if values.len() != rows {
             return Err(corrupt(format!(
                 "{what} holds {} values where {rows} are expected",
@@ -807,7 +1109,7 @@ impl<'a> Rows<'a> {
     /// A column of strings or of fixed-size values.
     fn flat(
         &self,
-        pointers: &[Pointer],
+        data: &ColumnData,
         ty: &Ty,
         what: &str,
         valid: &[bool],
@@ -815,8 +1117,8 @@ impl<'a> Rows<'a> {
     ) -> Result<Vec<Value>> {
         let rows = valid.len();
         let mut values: Vec<Value> = Vec::with_capacity(rows);
-        if ty.phys == Phys::Varchar {
-            for p in pointers {
+        if matches!(ty.phys, Phys::Varchar | Phys::Geometry) {
+            for p in &data.data {
                 let seg = self.segment(p, rows, values.len())?;
                 for s in compress::strings(&seg, what, &mut budget.text)? {
                     let s = match s {
@@ -826,11 +1128,14 @@ impl<'a> Rows<'a> {
                             continue;
                         }
                     };
-                    values.push(string_cell(&ty.ty, s, what, &mut budget.text)?);
+                    values.push(match &data.layout {
+                        Some(layout) => geometry::cell(layout, &s, what, &mut budget.text)?,
+                        None => string_cell(&ty.ty, s, what, &mut budget.text)?,
+                    });
                 }
             }
         } else {
-            for (i, raw) in self.raw(pointers, ty.phys, what, rows)?.into_iter().enumerate() {
+            for (i, raw) in self.raw(&data.data, ty.phys, what, rows)?.into_iter().enumerate() {
                 values.push(if valid.get(i).copied().unwrap_or(true) {
                     cell(ty, raw, what)?
                 } else {
@@ -996,28 +1301,57 @@ impl Iterator for Rows<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while self.ready.is_empty() {
-            if self.groups_left == 0 {
+            let group = self.next_pointer().and_then(|g| match g {
+                Some(g) => self.plan.rows(self.img, &g, column_threads()).map(Some),
+                None => Ok(None),
+            });
+            match group {
+                Ok(Some(rows)) => self.ready.extend(rows),
                 // then the rows the `.wal` added and did not delete
-                while let Some(row) = self.changes.appended.get(self.appended) {
-                    self.appended += 1;
-                    if let Some(row) = row {
-                        let out = self
-                            .columns
-                            .iter()
-                            .map(|w| row.get(w.stored).cloned().unwrap_or_default())
-                            .collect();
-                        let id = self.base.saturating_add((self.appended as u64).saturating_sub(1));
-                        return Some(Ok(self.updated(id, out)));
+                Ok(None) => {
+                    while let Some(row) = self.plan.added(self.appended) {
+                        self.appended += 1;
+                        if let Some(row) = row {
+                            return Some(Ok(row));
+                        }
                     }
+                    return None;
                 }
-                return None;
-            }
-            if let Err(e) = self.next_group() {
-                self.groups_left = 0;
-                self.appended = usize::MAX;
-                return Some(Err(e));
+                Err(e) => {
+                    self.groups_left = 0;
+                    self.appended = usize::MAX;
+                    return Some(Err(e));
+                }
             }
         }
         self.ready.pop_front().map(Ok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Columns read on several threads come in order, and the first column that fails gives the
+    /// error, as when they are read one after the other.
+    #[test]
+    fn columns_read_by_threads_are_those_read_in_order() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..500 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // one column in eight fails
+            let one = |i: usize| match seed.rotate_right(i as u32 * 3) % 8 {
+                0 => Err(corrupt(format!("column {i}"))),
+                _ => Ok(i * 7),
+            };
+            let n = (seed >> 40) as usize % 12;
+            let shown = |r: Result<Vec<usize>>| format!("{r:?}");
+            let in_order = shown((0..n).map(one).collect());
+            for threads in [1, 2, 5] {
+                assert_eq!(shown(by_thread(threads, n, one)), in_order);
+            }
+        }
     }
 }

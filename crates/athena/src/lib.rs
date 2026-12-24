@@ -616,6 +616,10 @@ impl Source for AthenaSource {
         Ok(out)
     }
 
+    fn may_hold_binary(&self) -> bool {
+        true
+    }
+
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.table(path).map(|(_, c)| c)
     }

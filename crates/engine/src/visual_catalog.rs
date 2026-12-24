@@ -242,7 +242,7 @@ pub(crate) fn visual_options(_s: &Session, p: &Value) -> Result<Value, String> {
             .map(|s| format!("; did you mean `{s}`?"))
             .unwrap_or_default();
         return Err(format!(
-            "`{t}` is not in the catalog of built-in visual types{hint} (custom visuals have no catalog; visual.options without visual_type lists the types)"
+            "`{t}` is not in the catalog of built-in visual types{hint} (custom visuals have no catalog: report.custom_visuals lists their data roles; visual.options without visual_type lists the types)"
         ));
     };
     match object {

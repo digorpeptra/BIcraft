@@ -12,9 +12,7 @@
 //! deadline passed are dropped on load; an unreadable or malformed file starts with no login
 //! (the server logs why) rather than refusing to start.
 //!
-//! The same folder keeps `embed-revoked.json`, the ids of the embed tokens an owner revoked
-//! (docs/embedding.md, "Revoking a token"), each until its token's expiry
-//! ([`bicraft_auth::embed::RevokedIds`]): written owner-only at each revocation, read at start.
+//! The same folder keeps the embed tokens' lists ([`super::embedlists`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -106,34 +104,6 @@ pub(super) fn load(dir: &Path, max: usize) -> Result<Vec<([u8; 32], Login)>, Str
         }
     }
     Ok(out)
-}
-
-/// The revoked embed tokens' file in the folder.
-const REVOKED_FILE: &str = "embed-revoked.json";
-
-/// The revoked embed token ids kept in `dir`, the expired ones dropped. A missing file is none; a
-/// broken one is an error (the caller starts with none).
-pub(super) fn load_revoked(dir: &Path) -> Result<bicraft_auth::embed::RevokedIds, String> {
-    let file = dir.join(REVOKED_FILE);
-    let meta = match std::fs::metadata(&file) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(e) => return Err(format!("{}: {e}", file.display())),
-    };
-    if meta.len() > MAX_FILE {
-        return Err(format!("{}: larger than 16 MiB", file.display()));
-    }
-    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| format!("{}: not JSON", file.display()))?;
-    bicraft_auth::embed::RevokedIds::from_json(&doc, unix_now())
-        .ok_or_else(|| format!("{}: no `revoked` list", file.display()))
-}
-
-/// Writes the revoked embed token ids (owner-only, replacing the file).
-pub(super) fn save_revoked(dir: &Path, revoked: &bicraft_auth::embed::RevokedIds) -> Result<(), String> {
-    let file = dir.join(REVOKED_FILE);
-    bicraft_http::write_owner_only(&file, revoked.to_json().to_string().as_bytes())
-        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// Writes the logins (owner-only, replacing the file).

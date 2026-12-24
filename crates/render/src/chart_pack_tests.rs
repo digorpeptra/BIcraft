@@ -620,6 +620,9 @@ fn hostile_input_never_panics() {
         json!({"rows": [["-271821-04-20", 1], [8.64e15, 1], [-8.64e15, 2], ["9999-12-31", 1e308]], "options": []}),
         json!({"rows": [["-271821-04-20", 1], ["275760-09-13", 1], ["b", "b"], ["a", "b"]], "options": {"compact": true, "proportional": true, "monthsOnly": true, "sundayFirst": true, "sortColumns": true, "widthAxis": true}}),
         json!({"rows": [["a", "b"], ["b", "a"], ["c", "a"], ["d", "c"]], "options": {"compact": false, "proportional": true}}),
+        // a tree far larger than its visual, moved to places that are none
+        json!({"rows": (0..200).map(|i| json!([i, i / 9, "x", i, "data:image/png;base64,AAAA"])).collect::<Vec<_>>(), "first": 1e300, "firstAcross": -7.5}),
+        json!({"rows": (0..200).map(|i| json!([i, i - 1])).collect::<Vec<_>>(), "first": "x", "firstAcross": [1], "options": {"leftToRight": true, "styleDirection": "rtl"}}),
     ];
     for kind in KINDS {
         for input in &odd {
@@ -1171,4 +1174,51 @@ fn line_highlight_of_a_lone_point_draws_a_dot() {
             .map(Prim::json)
             .any(|p| p["t"] == "circle" && p["opacity"] == 1.0)
     );
+}
+
+/// G369: a value an option names is found by the model's language, whatever its spelling, and a
+/// value the language keeps apart is not taken for it.
+#[test]
+fn a_value_an_option_names_is_spelled_as_the_rows() {
+    for (culture, word, named, other) in [
+        ("tr-TR", "ILIK", "ılık", "ilik"),
+        ("en-US", "Nord", "NORD", "Nörd"),
+        ("fr-FR", "École", "école", "Ecole"),
+    ] {
+        let same = TextIdentity::for_culture(Some(culture));
+        let spelled = |kind: &str, mut input: Value| {
+            spell(&mut input, kind, same);
+            input
+        };
+        let rows = json!([[other, word, 1], [word, other, 2]]);
+        let org = spelled(
+            "org",
+            json!({"rows": rows, "options": {"toggled": [named, "gone"]}}),
+        );
+        assert_eq!(org["options"]["toggled"], json!([word, "gone"]), "{culture}");
+        let line = spelled("linearea", json!({"rows": rows, "options": {"emphasize": named}}));
+        assert_eq!(line["options"]["emphasize"], json!(word), "{culture}");
+        // the node takes the colour of its value, a text named itself its own
+        let colors = json!([[named, "#010203"], [other, "#040506"], [7.0, "#070809"]]);
+        let sankey = spelled("sankey", json!({"rows": rows, "options": {"nodeColors": colors}}));
+        let of = sankey::named_colors(&sankey["options"]);
+        assert_eq!(of.get(word).map(String::as_str), Some("#010203"), "{culture}");
+        assert_eq!(of.get(other).map(String::as_str), Some("#040506"), "{culture}");
+        // a choice no row holds ticks nothing, though ASCII case alone would tell it apart
+        let slicer = spelled(
+            "slicer",
+            json!({"rows": [[word], [other]], "selected": [named, 3]}),
+        );
+        assert_eq!(slicer["selected"], json!([word, 3]), "{culture}");
+    }
+    let mut input = json!({"rows": [["ilik"], ["x"]], "selected": ["ILIK"]});
+    spell(&mut input, "slicer", TextIdentity::for_culture(Some("tr-TR")));
+    let on = |input: &Value| {
+        let out = layout("slicer", input, 200.0, 200.0);
+        out.hits
+            .iter()
+            .filter(|h| h.get("state") == Some(&json!(1)))
+            .count()
+    };
+    assert_eq!(on(&input), 0, "two values in Turkish");
 }

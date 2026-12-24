@@ -1029,27 +1029,32 @@ pub(crate) fn theme_get(s: &Session, p: &Value) -> Result<Value, String> {
     }))
 }
 
-pub(crate) fn theme_set(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["theme", "builtin", "force"])?;
-    let force = force(p)?;
-    let doc = match (p.get("theme"), p.get("builtin")) {
-        (Some(_), Some(_)) => return Err("pass `theme` or `builtin`, not both".into()),
+/// The theme `theme` (a JSON object or its text) or `builtin` (a built-in theme id) names;
+/// `None` without either.
+pub(crate) fn theme_param(p: &Value) -> Result<Option<Map<String, Value>>, String> {
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+    match (given("theme"), given("builtin")) {
+        (Some(_), Some(_)) => Err("pass `theme` or `builtin`, not both".into()),
         (None, Some(b)) => {
             let id = b.as_str().ok_or("`builtin` is a built-in theme id (a string)")?;
             let t = bicraft_visuals::builtin_theme(id).ok_or_else(|| {
                 let ids: Vec<&str> = bicraft_visuals::BUILTIN_THEMES.iter().map(|t| t.id).collect();
                 format!("no built-in theme `{id}` (built-in themes: {})", ids.join(", "))
             })?;
-            parse_doc(t.json.as_bytes())?
+            parse_doc(t.json.as_bytes()).map(Some)
         }
-        (Some(Value::Object(o)), None) => o.clone(),
-        (Some(Value::String(text)), None) => parse_doc(text.as_bytes())?,
-        _ => {
-            return Err(
-                "missing parameter `theme`: the theme JSON object (or `builtin`: a built-in theme id)".into(),
-            );
-        }
-    };
+        (Some(Value::Object(o)), None) => Ok(Some(o.clone())),
+        (Some(Value::String(text)), None) => parse_doc(text.as_bytes()).map(Some),
+        (Some(_), None) => Err("`theme` is the theme JSON object (or its text)".into()),
+        (None, None) => Ok(None),
+    }
+}
+
+pub(crate) fn theme_set(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["theme", "builtin", "force"])?;
+    let force = force(p)?;
+    let doc = theme_param(p)?
+        .ok_or("missing parameter `theme`: the theme JSON object (or `builtin`: a built-in theme id)")?;
     report_ref(s)?;
     install(s, doc, force, &[], Vec::new()).map(Value::Object)
 }

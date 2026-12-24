@@ -463,6 +463,39 @@ fn cells_are_copied_as_tab_separated_text() {
     }
 }
 
+/// The grid from the keyboard: the arrows move the cell and the focus with it, past the rows
+/// shown too, Shift extends the selection, Ctrl+C copies it, and the live region says the cell.
+#[test]
+fn the_arrows_walk_the_grid() {
+    use egui::Key as K;
+    let mut h = open(Caps::DESKTOP);
+    data_view(&mut h);
+    h.get_by_role_and_label(egui::Role::Row, "1").focus();
+    h.state_mut().keyboard.keyboard = true;
+    steps(&mut h, 2);
+    let end = |h: &Harness<'_, App>| h.state().cmd.data.sel.map(|(_, e)| e);
+    assert_eq!(end(&h), Some((0, 0)));
+    key(&mut h, K::ArrowRight, Modifiers::NONE);
+    steps(&mut h, 2);
+    assert_eq!(end(&h), Some((0, 1)));
+    assert_eq!(h.state().status, "Name: Item 1");
+    let shown = h.state().cmd.data.visible.end;
+    for _ in 0..shown + 5 {
+        key(&mut h, K::ArrowDown, Modifiers::NONE);
+        steps(&mut h, 3);
+    }
+    assert_eq!(end(&h), Some((shown + 5, 1)), "past the rows first shown");
+    assert!(h.state().cmd.data.visible.contains(&(shown + 5)));
+    key(&mut h, K::ArrowUp, Modifiers::SHIFT);
+    steps(&mut h, 3);
+    let r = shown + 5;
+    assert_eq!(h.state().cmd.data.sel, Some(((r, 1), (r - 1, 1))));
+    h.state_mut().status.clear();
+    h.event(Event::Copy);
+    steps(&mut h, 1);
+    assert!(h.state().status.contains("Copied"), "{}", h.state().status);
+}
+
 fn click_at(h: &mut Harness<'_, App>, pos: Pos2, modifiers: Modifiers) {
     h.hover_at(pos);
     h.step();
@@ -484,7 +517,7 @@ fn click_at(h: &mut Harness<'_, App>, pos: Pos2, modifiers: Modifiers) {
 fn a_query_preview_shows_in_the_grid() {
     let mut h = open(Caps::DESKTOP);
     data_view(&mut h);
-    h.get_by_label("Preview query Small").click();
+    h.get_by_label("Small, preview the query").click();
     until(&mut h, "the preview", |a| a.cmd.data.stat.is_some());
     let s = h.state().cmd.data.stat.clone().unwrap();
     assert!(s.title.contains("Small"), "{}", s.title);
@@ -629,6 +662,30 @@ fn see_records_rows_sort_from_a_headers_menu() {
     sort(&mut h, "Clear sort");
     assert_eq!(amount(&h), read);
     assert_eq!(reads(&h), calls, "a sort sent a request");
+}
+
+/// The rows the app holds are sorted by the engine's order of texts, in the model's language, as
+/// the Data view of the same values is.
+#[test]
+fn a_previews_texts_sort_in_the_models_language() {
+    fn turkish() -> Session {
+        let mut s = session();
+        let words =
+            "#table({\"W\"}, {{\"ilik\"}, {\"\u{131}\u{15f}\u{131}k\"}, {\"ILIK\"}, {\"zil\"}, {\"çay\"}})";
+        s.execute("model.set", &json!({"culture": "tr-TR"})).unwrap();
+        s.execute("expression.add", &json!({"name": "Words", "expression": words}))
+            .unwrap();
+        s
+    }
+    let mut h = open_with(Caps::DESKTOP, turkish);
+    data_view(&mut h);
+    h.get_by_label("Words, preview the query").click();
+    until(&mut h, "the preview", |a| a.cmd.data.stat.is_some());
+    steps(&mut h, 2);
+    crate::data_view::set_sort(h.state_mut(), Some(("W".into(), false)));
+    let dv = &h.state().cmd.data;
+    let got: Vec<&str> = (0..5).filter_map(|r| dv.cell(r, 0)?.as_str()).collect();
+    assert_eq!(got, ["çay", "ILIK", "ışık", "ilik", "zil"]);
 }
 
 /// A preview of more rows than were read sorts over the whole source: a header's sort reads
@@ -1466,7 +1523,7 @@ fn the_headers_and_the_data_panes_menus_hide_group_and_edit_the_query() {
         (Some("Sales"), Some("Name"))
     );
     // the Data pane's column row, from the keyboard
-    h.get_by_label("Column Sales[Amount]").focus();
+    h.get_by_label("Amount, column of Sales").focus();
     steps(&mut h, 2);
     key(&mut h, egui::Key::F10, Modifiers::SHIFT);
     steps(&mut h, 3);
@@ -1627,7 +1684,7 @@ fn the_data_views_menus_unhide_all_and_show_the_properties() {
 fn the_data_panes_column_menu_has_quick_measure_rename_and_delete() {
     let mut h = open_with(Caps::DESKTOP, two_tables);
     data_view(&mut h);
-    h.get_by_label("Column Sales[Amount]").click_secondary();
+    h.get_by_label("Amount, column of Sales").click_secondary();
     steps(&mut h, 3);
     click_last(&mut h, "New quick measure");
     let q = h
@@ -1643,7 +1700,7 @@ fn the_data_panes_column_menu_has_quick_measure_rename_and_delete() {
         ("Rename", "column.rename"),
         ("Delete from model", "column.remove"),
     ] {
-        h.get_by_label("Column Sales[Amount]").focus();
+        h.get_by_label("Amount, column of Sales").focus();
         steps(&mut h, 2);
         key(&mut h, egui::Key::F10, Modifiers::SHIFT);
         steps(&mut h, 3);
@@ -1660,5 +1717,39 @@ fn the_data_panes_column_menu_has_quick_measure_rename_and_delete() {
         );
         h.state_mut().form = None;
         steps(&mut h, 2);
+    }
+}
+
+/// In a table read from right to left (G256) the second column is at the left: Shift+Left adds it to
+/// the selection.
+#[test]
+fn shift_left_selects_the_next_column_from_right_to_left() {
+    let mut h = open_with(Caps::DESKTOP, tables_session);
+    let table = visual_of(&h, "tableEx");
+    let page = h.state().page_names()[0].0.clone();
+    let before = cell_hit(&mut h, &table, Some(0), 1).0;
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "page.set_direction",
+            params: json!({"page": page, "direction": "rtl"}),
+        },
+        crate::app::Then::Nothing,
+    );
+    steps(&mut h, 8);
+    let (first, hit) = cell_hit(&mut h, &table, Some(0), 0);
+    let (second, next) = cell_hit(&mut h, &table, Some(0), 1);
+    assert!(second.x < first.x && second != before);
+    h.state_mut().cmd.visual = Some(crate::ribbon::VisualSel {
+        page,
+        visual: table.clone(),
+    });
+    steps(&mut h, 3);
+    key(&mut h, egui::Key::ArrowRight, Modifiers::COMMAND);
+    assert_eq!(crate::point_keys::focus(&h.ctx), Some((table, 0)));
+    key(&mut h, egui::Key::ArrowLeft, Modifiers::SHIFT);
+    steps(&mut h, 2);
+    let named = selected_cells(&h);
+    for cell in [hit, next] {
+        assert!(named.contains(&cell.cell.unwrap().text), "{named:?}");
     }
 }

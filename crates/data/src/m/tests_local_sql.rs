@@ -7,7 +7,7 @@
 
 use super::eval::Interp;
 use super::local_sql::exec::Rel;
-use super::local_sql::val::{Val, parse_date, parse_decimal, parse_timestamp};
+use super::local_sql::val::{Val, duck_text, parse_date, parse_decimal, parse_timestamp};
 use super::value::Flow;
 use crate::{CellValue, SourceOptions};
 
@@ -68,6 +68,10 @@ const SQLITE_DB: &str = "
     CREATE VIEW ranked AS SELECT id, row_number() OVER (ORDER BY id) AS r FROM people;
     CREATE VIEW loop_a AS SELECT * FROM loop_b;
     CREATE VIEW loop_b AS SELECT * FROM people;
+    CREATE TABLE coll (id INTEGER, a TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM, b TEXT, n INT);
+    INSERT INTO coll VALUES (1, 'ann', 'x', 'ann', 1), (2, 'Ann', 'x  ', 'Ann', 2), (3, 'Bob', 'X', 'ann ', 4),
+        (4, 'bob', ' x', 'É', 8), (5, 'Éva', 'x ', 'é', 16), (6, NULL, NULL, NULL, 32), (7, 'ANN', 'y', 'ann', 64);
+    CREATE VIEW named AS SELECT id, a AS who FROM coll;
 ";
 
 /// Statements BIcraft runs over a SQLite file; each must give what SQLite gives.
@@ -78,6 +82,10 @@ const SQLITE_QUERIES: &[&str] = &[
     "SELECT DISTINCT city FROM people ORDER BY city",
     "SELECT DISTINCT city FROM people ORDER BY city DESC",
     "SELECT age FROM people ORDER BY age",
+    "SELECT p.name, o.id FROM people p, orders o WHERE o.person = p.id ORDER BY o.id",
+    "SELECT a.id, b.id AS other FROM people a CROSS JOIN people b WHERE a.id < b.id ORDER BY 1, 2",
+    "SELECT a.id, b.id AS other, o.id AS o FROM people a, people b LEFT JOIN orders o ON o.person = b.id ORDER BY 1, 2, 3",
+    "SELECT id, iif(age > 18, 'adult', 'other') AS k, iif(score, 1, NULL) AS s FROM people ORDER BY id",
     "SELECT age FROM people ORDER BY age DESC",
     "SELECT id FROM people ORDER BY age NULLS LAST, id",
     "SELECT id FROM people ORDER BY age DESC NULLS FIRST, id",
@@ -282,6 +290,104 @@ const SQLITE_QUERIES: &[&str] = &[
     "SELECT id, date('2024-01-01', '+' || id || ' days') AS d, \
      strftime('%Y-%m', '2024-01-31', id || ' months') AS m, typeof(date('2024-01-01')) AS t \
      FROM people ORDER BY id",
+    // set operators: from left to right, each row once, sorted when nothing orders them
+    "SELECT city FROM people UNION SELECT note FROM orders",
+    "SELECT age, city FROM people UNION SELECT qty, note FROM orders ORDER BY 2 DESC, 1",
+    "SELECT person FROM orders INTERSECT SELECT id FROM people",
+    "SELECT id FROM people EXCEPT SELECT person FROM orders",
+    "SELECT person FROM orders EXCEPT SELECT id FROM people ORDER BY person DESC",
+    "SELECT 1 AS x UNION SELECT 1.0 UNION SELECT '1' UNION SELECT NULL UNION SELECT NULL",
+    "SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 2 INTERSECT SELECT 2",
+    "SELECT 3 AS x UNION SELECT 1 UNION ALL SELECT 1 UNION ALL SELECT 0",
+    "SELECT 2 AS x EXCEPT SELECT 3 UNION SELECT 1 ORDER BY x LIMIT 1",
+    "SELECT count(*) AS n FROM (SELECT city FROM people UNION SELECT city FROM people)",
+    "SELECT id FROM people WHERE city IN (SELECT 'Paris' UNION SELECT 'Nice') ORDER BY id",
+    "WITH u AS (SELECT id FROM people INTERSECT SELECT person FROM orders) SELECT * FROM u",
+    // USING: the left side's column stands for both
+    "SELECT * FROM people p JOIN (SELECT person AS id, qty, note FROM orders) o USING (id) ORDER BY id, qty",
+    "SELECT id, p.id AS a, o.id AS b, o.* FROM people p LEFT JOIN (SELECT person AS id, qty FROM orders) o \
+     USING (id) ORDER BY id, qty",
+    "SELECT * FROM (SELECT id, city FROM people) a JOIN (SELECT city, id, age FROM people) b USING (id, city) \
+     LEFT JOIN (SELECT person AS id, sum(qty) AS q FROM orders GROUP BY person) c USING (id) ORDER BY id",
+    "SELECT a.id, c.age FROM people a JOIN people b ON a.id = b.id - 1 JOIN people c USING (id) ORDER BY a.id",
+    "SELECT id FROM people a JOIN (SELECT '2' AS id UNION ALL SELECT 'x') b USING (id)",
+    // DISTINCT, FILTER and ORDER BY of aggregates, GROUP_CONCAT
+    "SELECT count(DISTINCT city) AS a, sum(DISTINCT age) AS b, avg(DISTINCT age) AS c, count(DISTINCT misc) AS d, \
+     max(DISTINCT name) AS e, total FROM people, (SELECT 1 AS total) GROUP BY total",
+    "SELECT city, count(DISTINCT age), sum(age) FILTER (WHERE id > 1), count(*) FILTER (WHERE age > 30) \
+     FROM people GROUP BY city ORDER BY city",
+    "SELECT sum(age) FILTER (WHERE id > 100) AS a, count(*) FILTER (WHERE NULL) AS b, \
+     count(DISTINCT city) FILTER (WHERE id < 5) AS c, min(name) FILTER (WHERE name > 'B') AS d FROM people",
+    "SELECT group_concat(name) AS a, group_concat(id, '-') AS b, group_concat(name, city) AS c, \
+     group_concat(name, NULL) AS d, string_agg(id, '') AS e, group_concat(NULL) AS f, \
+     group_concat(DISTINCT age) AS g FROM people",
+    "SELECT city, group_concat(id, ' ') FROM people GROUP BY city ORDER BY city",
+    "SELECT group_concat(name, '|' ORDER BY age DESC, id) AS a, group_concat(id ORDER BY city) AS b, \
+     group_concat(name ORDER BY age NULLS LAST) FILTER (WHERE id <> 4) AS c, \
+     group_concat(DISTINCT city ORDER BY city DESC) AS d, sum(score ORDER BY id DESC) AS e FROM people",
+    "SELECT id, sum(age) FILTER (WHERE id > 2) OVER (ORDER BY id) AS a, \
+     count(*) FILTER (WHERE city = 'Paris') OVER () AS b, group_concat(name, '-') OVER (ORDER BY id) AS c, \
+     group_concat(id, name) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS d, \
+     sum(age) FILTER (WHERE id <> 3) OVER (ORDER BY id ROWS 1 PRECEDING) AS e FROM people ORDER BY id",
+    // groups come in the order of their GROUP BY, and of equal values the first is shown
+    "SELECT r, count(*) AS n, group_concat(id) AS g FROM coll GROUP BY r ORDER BY n",
+    "SELECT city FROM people GROUP BY city LIMIT 2",
+    "SELECT a FROM coll GROUP BY a HAVING a = 'ANN'",
+    // collations: a column's own, then the statement's; the left side's first
+    "SELECT id, a = 'ANN' AS a1, 'ANN' = a AS a2, b = 'ANN' AS b1, a = b AS ab, b = a AS ba, r = 'x' AS r1, \
+     r = b AS rb, a = 'ann' COLLATE BINARY AS a3, b = 'ann' COLLATE NOCASE AS b3, +a = 'ANN' AS a4, \
+     CAST(a AS TEXT) = 'ANN' AS a5, a || '' = 'ANN' AS a6, (b COLLATE NOCASE || '') = 'ANN' AS b4, \
+     lower(b COLLATE NOCASE) = 'ANN' AS b5, a < 'b' AS a7, a > 'B' AS a8 FROM coll ORDER BY id",
+    "SELECT id, a IN ('ANN', 'x') AS a1, b IN ('ANN' COLLATE NOCASE) AS b1, b COLLATE NOCASE IN ('ANN') AS b2, \
+     a BETWEEN 'ANN' AND 'ANN' AS a2, b BETWEEN 'ANN' COLLATE NOCASE AND 'ann' AS b3, a IN (SELECT 'ANN') AS a3, \
+     'ANN' IN (SELECT a FROM coll) AS a4, 'ANN' IN (SELECT b FROM coll) AS b4, \
+     b IN (SELECT b COLLATE NOCASE FROM coll WHERE id = 2) AS b5, CASE a WHEN 'ANN' THEN 1 END AS a5, \
+     nullif(a, 'ANN') AS a6, nullif('ANN', a) AS a7, nullif(b, 'ANN') AS b6, a LIKE 'ann' AS a9 FROM coll ORDER BY id",
+    "SELECT id, a FROM coll ORDER BY a, id",
+    "SELECT id, a FROM coll ORDER BY a COLLATE BINARY, id",
+    "SELECT id, b AS x FROM coll ORDER BY x COLLATE NOCASE DESC, id",
+    "SELECT id, b FROM coll ORDER BY 2 COLLATE NOCASE, id",
+    "SELECT id, b COLLATE NOCASE AS x FROM coll ORDER BY x, id",
+    "SELECT id FROM coll ORDER BY r, id",
+    "SELECT DISTINCT a FROM coll ORDER BY a",
+    "SELECT DISTINCT r, b FROM coll ORDER BY r, b",
+    "SELECT DISTINCT b COLLATE NOCASE AS x FROM coll ORDER BY 1",
+    "SELECT min(a) AS a1, max(a) AS a2, min(b) AS b1, max(b COLLATE NOCASE) AS b2, count(DISTINCT a) AS n, \
+     count(DISTINCT b) AS m, count(DISTINCT b COLLATE NOCASE) AS o FROM coll",
+    "SELECT max(a, 'B') AS x, max('B', a) AS y, min(b, 'B') AS z, min(b COLLATE NOCASE, 'B') AS w FROM coll ORDER BY id",
+    "SELECT count(*) AS n, sum(n) AS s FROM coll GROUP BY a ORDER BY n, s",
+    "SELECT upper(a) AS u, count(*) AS n FROM coll GROUP BY u, a ORDER BY u",
+    "SELECT count(*) AS n FROM coll GROUP BY b COLLATE NOCASE ORDER BY n",
+    "SELECT id, rank() OVER (ORDER BY a) AS r, count(*) OVER (PARTITION BY a) AS n, \
+     max(a) OVER (PARTITION BY r) AS m, dense_rank() OVER (ORDER BY b COLLATE NOCASE) AS d FROM coll ORDER BY id",
+    "SELECT a FROM coll UNION SELECT 'ANN' UNION SELECT 'zed'",
+    "SELECT 'ANN' AS x UNION SELECT a FROM coll",
+    "SELECT b FROM coll UNION SELECT a FROM coll ORDER BY 1 COLLATE NOCASE, 1",
+    "SELECT a FROM coll EXCEPT SELECT 'ANN'",
+    "SELECT x.id, y.id AS other FROM coll x JOIN coll y USING (a) ORDER BY 1, 2",
+    "SELECT x.id FROM coll x JOIN (SELECT 'ANN' AS a) y USING (a) ORDER BY 1",
+    "SELECT * FROM named WHERE who = 'ANN' ORDER BY id",
+    "SELECT t.x FROM (SELECT b COLLATE NOCASE AS x, id FROM coll) t WHERE t.x = 'ANN' ORDER BY t.id",
+    "SELECT id, b COLLATE NOCASE FROM coll WHERE id < 3 ORDER BY id",
+    // a REAL cast to NUMERIC stays one, a text becomes the number it reads as
+    "SELECT id, CAST(score AS NUMERIC) / 2 AS a, CAST(score * 2 AS DECIMAL(9, 2)) / 4 AS b, \
+     CAST('7.0' AS NUMERIC) / 2 AS c, CAST(age AS NUMERIC) / 5 AS d FROM people ORDER BY id",
+    // texts that are whole numbers are summed as such
+    "SELECT sum(k) / 2 AS a, sum(k) AS b, avg(k) AS c FROM (SELECT '6' AS k UNION ALL SELECT ' 7 ')",
+    "SELECT sum(k) / 2 AS a FROM (SELECT '6' AS k UNION ALL SELECT '7.0')",
+    "SELECT sum(k) / 2 AS a FROM (SELECT 6 AS k UNION ALL SELECT '7x')",
+    // two numeric columns put together are one
+    "SELECT v, i IN ('1', '100') AS a FROM (SELECT id AS i, name AS v FROM people \
+     UNION ALL SELECT price, name FROM people) WHERE i > '5' OR i = '3' ORDER BY v, i",
+    // the values of a list have no affinity
+    "SELECT id, name IN (id, age) AS a, '7' IN (age, misc) AS b, age IN (name, '7') AS c, \
+     CAST(id AS TEXT) IN (id, 2) AS d, '05' IN (id) AS e, id IN ('5', '6') AS f FROM people ORDER BY id",
+    "SELECT date('2024-05-01 10:00:00.123456') AS a, strftime('%f', '2024-05-01 10:00:00.1236') AS b, \
+     strftime('%f', '2024-05-01 10:00:00.9999') AS c, datetime('2024-05-01 24:00:00') AS d, \
+     datetime('2024-05-01  10:00') AS e, datetime('2024-05-01T 10:00') AS f, datetime('2024-05-01T') AS g, \
+     datetime('2024-05-01 24:01') AS h, datetime('24:00') AS i, datetime('2024-05-01 10:00:00.') AS j, \
+     datetime('2024-05-01 10:00:00.12345678901234567890 ') AS k, datetime('2024-05-01 25:00') AS l, \
+     datetime('2024-05-01x10:00') AS m, datetime('2024-05-01 ') AS n",
 ];
 
 /// One SQLite value as SQLite itself gives it: its storage class and value.
@@ -450,16 +556,48 @@ fn sqlite_constructs_outside_the_subset_are_refused_by_name() {
             "SELECT sum(score) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM people",
             "start moves",
         ),
-        ("SELECT max(age) FILTER (WHERE id > 1) AS m FROM people", "FILTER"),
+        (
+            "SELECT lower(name) FILTER (WHERE id > 1) AS m FROM people",
+            "FILTER",
+        ),
+        (
+            "SELECT rank() FILTER (WHERE id > 1) OVER () AS m FROM people",
+            "FILTER",
+        ),
+        ("SELECT count(DISTINCT id) OVER () AS m FROM people", "DISTINCT"),
+        (
+            "SELECT group_concat(DISTINCT name, '-') AS m FROM people",
+            "with a separator",
+        ),
+        ("SELECT group_concat(score) AS m FROM people", "REAL"),
+        ("SELECT listagg(name, '-') AS m FROM people", "LISTAGG"),
         ("SELECT ntile(0) OVER () AS n FROM people", "NTILE"),
         ("SELECT lag(id, -1) OVER () AS n FROM people", "LAG"),
-        ("SELECT id FROM people UNION SELECT id FROM orders", "UNION"),
-        ("SELECT id FROM people EXCEPT SELECT id FROM orders", "EXCEPT"),
-        ("SELECT * FROM people, orders", "comma"),
+        (
+            "SELECT id FROM people EXCEPT ALL SELECT id FROM orders",
+            "EXCEPT ALL",
+        ),
+        (
+            "SELECT id FROM people UNION SELECT id, age FROM people",
+            "columns",
+        ),
+        (
+            "SELECT id FROM people UNION SELECT id FROM orders ORDER BY id + 1",
+            "ORDER BY an expression",
+        ),
+        ("SELECT * FROM people, orders ON true", "comma"),
+        ("SELECT * FROM people CROSS JOIN orders USING (id)", "CROSS"),
         ("SELECT * FROM people RIGHT JOIN orders ON 1", "RIGHT"),
-        ("SELECT * FROM people p JOIN orders o USING (id)", "USING"),
-        ("SELECT count(DISTINCT city) AS n FROM people", "DISTINCT"),
-        ("SELECT name FROM people ORDER BY name COLLATE NOCASE", "COLLATE"),
+        (
+            "SELECT * FROM people p JOIN orders o USING (city)",
+            "USING (city)",
+        ),
+        ("SELECT count(DISTINCT id, city) AS n FROM people", "COUNT()"),
+        ("SELECT name FROM people ORDER BY name COLLATE french", "french"),
+        (
+            "SELECT a, max(n) AS n FROM coll GROUP BY a",
+            "written differently",
+        ),
         ("SELECT name FROM people WHERE name GLOB 'A*'", "GLOB"),
         ("SELECT total(age) AS t FROM people", "TOTAL()"),
         ("SELECT id FROM people LIMIT 1, 2", "LIMIT"),
@@ -478,6 +616,10 @@ fn sqlite_constructs_outside_the_subset_are_refused_by_name() {
         ("SELECT date('2024-01-01', 'localtime') AS d", "'localtime'"),
         ("SELECT date('2024-01-01', '+1.5 days') AS d", "'+1.5 days'"),
         ("SELECT date('2024-01-01T10:00Z') AS d", "time zone"),
+        (
+            "SELECT date('2024-01-01 10:00:00.123456 +02:00') AS d",
+            "time zone",
+        ),
         ("SELECT strftime('%G', '2024-01-01') AS d", "%G"),
         ("SELECT greatest(1, 2) AS g", "GREATEST()"),
         ("SELECT strpos('ab', 'b') AS p", "STRPOS()"),
@@ -590,11 +732,16 @@ fn sqlite_views_that_name_each_other_stop_at_the_nesting_bound() {
 // DuckDB
 
 fn duck_setup(label: &str) -> (crate::tempdir::TempDir, SourceOptions, std::path::PathBuf) {
+    duck_file(label, "localsql")
+}
+
+/// A folder the evaluator may read, holding the DuckDB fixture `name`.
+fn duck_file(label: &str, name: &str) -> (crate::tempdir::TempDir, SourceOptions, std::path::PathBuf) {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duckdb/tests/fixtures");
-    let gz = std::fs::read(fixtures.join("localsql.duckdb.gz")).unwrap();
+    let gz = std::fs::read(fixtures.join(format!("{name}.duckdb.gz"))).unwrap();
     let bytes = miniz_oxide::inflate::decompress_to_vec(&gz[10..gz.len() - 8]).unwrap();
     let dir = crate::tempdir::TempDir::new(label);
-    let path = dir.join("localsql.duckdb");
+    let path = dir.join(format!("{name}.duckdb"));
     std::fs::write(&path, bytes).unwrap();
     let o = opts(&dir);
     (dir, o, path)
@@ -634,6 +781,8 @@ fn duck_matches(v: &Val, json: &serde_json::Value, ty: &str) -> bool {
         (Val::Text(t), J::String(j)) => ty == "VARCHAR" && **t == **j,
         (Val::Date(d), J::String(j)) => ty == "DATE" && parse_date(j) == Some(*d),
         (Val::Ts(us), J::String(j)) => ty == "TIMESTAMP" && parse_timestamp(j) == Some(*us),
+        (Val::Interval(_), J::String(j)) => ty == "INTERVAL" && duck_text(v).unwrap().as_deref() == Some(j),
+        (Val::Time(_), J::String(j)) => ty == "TIME" && duck_text(v).unwrap().as_deref() == Some(j),
         (Val::Other(super::value::Value::Text(t), _), J::String(j)) => ty.starts_with("ENUM(") && **t == **j,
         _ => false,
     }
@@ -641,8 +790,11 @@ fn duck_matches(v: &Val, json: &serde_json::Value, ty: &str) -> bool {
 
 /// DuckDB's recorded answers: stage 1 (`localsql-answers.json`), stage 2 (subqueries, `WITH`,
 /// window functions: `localsql-answers2.json`), stage 3 (names and functions:
-/// `localsql-answers3.json`) and `INTERVAL` arithmetic with `GREATEST`/`LEAST` over NULL columns
-/// (`localsql-answers4.json`).
+/// `localsql-answers3.json`), `INTERVAL` arithmetic with `GREATEST`/`LEAST` over NULL columns
+/// (`localsql-answers4.json`), set operators, `USING`, `QUALIFY`, `EXCLUDE` and what an aggregate
+/// takes (`localsql-answers6.json`), `INTERVAL` results with typed literals
+/// (`localsql-answers7.json`), and decimals of several scales in an aggregate with `ROUND`'s extremes
+/// (`localsql-answers8.json`).
 fn duck_answers() -> Vec<serde_json::Value> {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duckdb/tests/fixtures");
     let mut all = Vec::new();
@@ -651,6 +803,10 @@ fn duck_answers() -> Vec<serde_json::Value> {
         ("localsql-answers2.json", 25),
         ("localsql-answers3.json", 9),
         ("localsql-answers4.json", 0),
+        ("localsql-answers5.json", 0),
+        ("localsql-answers6.json", 0),
+        ("localsql-answers7.json", 0),
+        ("localsql-answers8.json", 0),
     ] {
         let text = std::fs::read_to_string(fixtures.join(file)).unwrap();
         let answers: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
@@ -768,10 +924,66 @@ fn duckdb_views_load_in_the_navigator_and_odbc_query_runs_statements() {
 }
 
 #[test]
+fn duckdb_views_run_as_typed_with_the_names_of_their_database() {
+    // make-v2.0.1.sql: views made while the file was attached as `wh`, and what DuckDB v2.0.1
+    // answers to `FROM <view>`; the file's own name is localsql2
+    let (_dir, o, path) = duck_file("mq-localsql-duckdb-typed", "localsql2");
+    let c = super::sources::text_literal(&super::navigate::duckdb_connection(path.to_str().unwrap()));
+    let view = |schema: &str, name: &str| {
+        format!("Odbc.DataSource({c}){{[Schema = \"{schema}\", Item = \"{name}\", Kind = \"View\"]}}[Data]")
+    };
+    let all = "{{0, \"n0\"}, {1, \"n1\"}, {2, \"n0\"}, {3, \"n1\"}, {4, \"n0\"}}";
+    for (schema, name, columns, rows) in [
+        ("main", "whole", "\"i\", \"s\"", all),
+        ("main", "from_first", "\"i\", \"s\"", all),
+        (
+            "main",
+            "renamed",
+            "\"i\", \"The Name\"",
+            "{{3, \"n1\"}, {4, \"n0\"}}",
+        ),
+        ("mart", "listed", "\"a\", \"v\"", "{{0, 0}, {1, 10}, {2, 20}}"),
+        ("main", "from_select", "\"j\"", "{{1}, {2}}"),
+        (
+            "main",
+            "by_all",
+            "\"s\", \"n\", \"total\"",
+            "{{\"n0\", 3, 6}, {\"n1\", 2, 4}}",
+        ),
+        ("main", "all_rows", "\"n\"", "{{5}}"),
+        ("main", "kinds", "\"s\"", "{{\"n0\"}, {\"n1\"}}"),
+    ] {
+        let v = view(schema, name);
+        eq(&o, &format!("Table.ColumnNames({v})"), &format!("{{{columns}}}"));
+        eq(&o, &format!("Table.ToRows({v})"), rows);
+    }
+    // another database's table is not this file's table of the same name
+    let e = fails(&o, &view("main", "elsewhere"));
+    assert!(
+        e.contains("other.main.t") && e.contains("another database"),
+        "{e}"
+    );
+    // a statement may name the file's own database
+    eq(
+        &o,
+        &format!("Odbc.Query({c}, \"SELECT v FROM localsql2.mart.u WHERE k = 1\")[v]"),
+        "{10}",
+    );
+}
+
+#[test]
 fn duckdb_constructs_outside_the_subset_are_refused_by_name() {
     let (_dir, o, path) = duck_setup("mq-localsql-duckdb-refused");
     for (sql, named) in [
         ("SELECT DISTINCT ON (city) city FROM people", "DISTINCT ON"),
+        // (the word is no alias of `people`, which would make it an inner join)
+        ("SELECT name FROM people ANTI JOIN orders USING (id)", "ANTI JOIN"),
+        ("SELECT name FROM people SEMI JOIN orders USING (id)", "SEMI JOIN"),
+        ("SELECT name FROM people ASOF JOIN orders USING (id)", "ASOF JOIN"),
+        (
+            "SELECT name FROM people POSITIONAL JOIN orders",
+            "POSITIONAL JOIN",
+        ),
         (
             "WITH RECURSIVE t AS (SELECT 1 AS n) SELECT * FROM t",
             "WITH RECURSIVE",
@@ -788,11 +1000,34 @@ fn duckdb_constructs_outside_the_subset_are_refused_by_name() {
             "SELECT id FROM people WHERE id IN (SELECT name FROM people)",
             "VARCHAR",
         ),
-        (
-            "SELECT city, count(*) AS n FROM people GROUP BY ALL",
-            "GROUP BY ALL",
-        ),
+        ("SELECT *, 1 AS n FROM people GROUP BY ALL", "GROUP BY ALL with *"),
         ("SELECT id FROM people QUALIFY id > 1", "QUALIFY"),
+        (
+            "SELECT city FROM people GROUP BY city QUALIFY rank() OVER (ORDER BY city) = 1",
+            "QUALIFY in an aggregate",
+        ),
+        ("SELECT * EXCLUDE (id, zz) FROM people", "`zz` to EXCLUDE"),
+        ("SELECT * EXCLUDE (code, name) FROM sales.regions", "no column"),
+        ("SELECT * REPLACE (1 AS id) FROM people", "REPLACE"),
+        (
+            "SELECT p.id FROM people p JOIN people q ON p.id = q.id JOIN orders o USING (id)",
+            "ambiguous",
+        ),
+        (
+            "SELECT id FROM people UNION BY NAME SELECT id FROM orders",
+            "BY NAME",
+        ),
+        ("SELECT id FROM people UNION SELECT name FROM people", "VARCHAR"),
+        ("SELECT string_agg(name, city) AS s FROM people", "separator"),
+        (
+            "SELECT string_agg(DISTINCT city, ',' ORDER BY id) AS s FROM people",
+            "ordered by",
+        ),
+        (
+            "SELECT string_agg(name ORDER BY ALL) AS s FROM people",
+            "ORDER BY ALL",
+        ),
+        ("SELECT name FROM people ORDER BY name COLLATE NOCASE", "COLLATE"),
         ("SELECT * FROM read_csv('x.csv')", "table function"),
         (
             "SELECT * FROM people p FULL JOIN orders o ON o.person = p.id",
@@ -802,15 +1037,21 @@ fn duckdb_constructs_outside_the_subset_are_refused_by_name() {
         ("SELECT id FROM people WHERE id IN ()", "IN ()"),
         ("SELECT id FROM people WHERE name = 1", "VARCHAR"),
         ("SELECT list_value(1, 2) AS l", "LIST_VALUE()"),
-        ("SELECT id FROM people WHERE born > DATE '2000-01-01'", "DATE '…'"),
-        // INTERVAL runs only added to or subtracted from a DATE or TIMESTAMP, by whole amounts
-        ("SELECT INTERVAL 1 DAY AS i", "INTERVAL value outside"),
-        ("SELECT seen - seen AS s FROM people", "arithmetic on TIMESTAMP"),
-        ("SELECT born + INTERVAL '1.5 days' AS s FROM people", "'1.5 days'"),
+        ("SELECT TIMESTAMPTZ '2000-01-01' AS t", "TIMESTAMPTZ '…'"),
         (
-            "SELECT born + INTERVAL (score) DAY AS s FROM people",
-            "amount of DOUBLE",
+            "SELECT born + INTERVAL '1.5 months' AS s FROM people",
+            "'1.5 months'",
         ),
+        (
+            "SELECT born + INTERVAL (active) DAY AS s FROM people",
+            "amount of BOOLEAN",
+        ),
+        (
+            "SELECT INTERVAL 1 DAY * 1.5 AS s",
+            "INTERVAL arithmetic on DECIMAL",
+        ),
+        ("SELECT seen + 1 AS s FROM people", "arithmetic on TIMESTAMP"),
+        ("SELECT sum(seen - born) AS s FROM people", "SUM of INTERVAL"),
         (
             "SELECT name + INTERVAL 1 DAY AS s FROM people",
             "INTERVAL arithmetic on VARCHAR",
@@ -853,4 +1094,30 @@ fn duckdb_statements_stay_within_the_caps() {
     .unwrap_err();
     assert!(e.contains("rows"), "{e}");
     assert!(bicraft_duck(&o, &path, "SELECT a.id FROM people a JOIN people b ON true").is_ok());
+}
+
+#[test]
+fn duckdb_columns_with_a_collation_are_not_compared_by_their_bytes() {
+    // `n VARCHAR COLLATE NOCASE`: DuckDB finds two rows where n = 'ANN'
+    let (_dir, o, path) = duck_file("mq-localsql-duckdb-collated", "collated");
+    for sql in [
+        "SELECT k FROM t WHERE n = 'ANN'",
+        "SELECT k FROM t WHERE n IN ('ANN')",
+        "SELECT k FROM t ORDER BY n",
+        "SELECT n, count(*) AS c FROM t GROUP BY n",
+        "SELECT DISTINCT n FROM t",
+        "SELECT max(n) AS m FROM t",
+        "SELECT p FROM t UNION SELECT n FROM t",
+        "SELECT rank() OVER (ORDER BY n) AS r FROM t",
+        "SELECT a.k FROM t a JOIN t b USING (n)",
+    ] {
+        let e = bicraft_duck(&o, &path, sql).unwrap_err();
+        assert!(e.contains("collation"), "{sql}: {e}");
+    }
+    for (sql, rows) in [
+        ("SELECT n FROM t WHERE p <> 'ann'", 2),
+        ("SELECT upper(n) AS u FROM t", 3),
+    ] {
+        assert_eq!(bicraft_duck(&o, &path, sql).unwrap().rows.len(), rows, "{sql}");
+    }
 }

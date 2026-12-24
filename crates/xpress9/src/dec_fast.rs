@@ -93,39 +93,44 @@ impl Job {
     }
 }
 
+/// A block's place: (output offset, offset of its session's first byte, session parameters).
+pub(crate) type Place = (usize, usize, SessionParams);
+
 /// The blocks of a whole input, checked, with their place in the output.
 pub(crate) struct Plan<'a> {
     pub blocks: Vec<BlockRef<'a>>,
-    /// Per block: (output offset, offset of its session's first byte, session parameters).
-    places: Vec<(usize, usize, SessionParams)>,
+    places: Vec<Place>,
     pub total: usize,
 }
 
 impl Plan<'_> {
-    /// Groups consecutive blocks of one session into jobs of at least `target` bytes (a job
-    /// ends after the block that reaches the target, or at a session boundary).
+    /// [`jobs_of`] its blocks.
     pub fn jobs(&self, target: usize) -> Vec<Job> {
-        let mut jobs: Vec<Job> = Vec::new();
-        for (index, (block, &(out_start, session_start, params))) in
-            self.blocks.iter().zip(&self.places).enumerate()
-        {
-            let len = block.header.original_size as usize;
-            match jobs.last_mut() {
-                Some(j) if j.session_start == session_start && j.out_len < target => {
-                    j.blocks.end = index + 1;
-                    j.out_len += len;
-                }
-                _ => jobs.push(Job {
-                    blocks: index..index + 1,
-                    out_start,
-                    out_len: len,
-                    session_start,
-                    params,
-                }),
-            }
-        }
-        jobs
+        let sizes = self.blocks.iter().map(|b| b.header.original_size as usize);
+        jobs_of(sizes.zip(self.places.iter().copied()), target)
     }
+}
+
+/// Groups consecutive blocks (their decoded sizes and places) of one session into jobs of at least
+/// `target` bytes (a job ends after the block that reaches the target, or at a session boundary).
+pub(crate) fn jobs_of(blocks: impl Iterator<Item = (usize, Place)>, target: usize) -> Vec<Job> {
+    let mut jobs: Vec<Job> = Vec::new();
+    for (index, (len, (out_start, session_start, params))) in blocks.enumerate() {
+        match jobs.last_mut() {
+            Some(j) if j.session_start == session_start && j.out_len < target => {
+                j.blocks.end = index + 1;
+                j.out_len += len;
+            }
+            _ => jobs.push(Job {
+                blocks: index..index + 1,
+                out_start,
+                out_len: len,
+                session_start,
+                params,
+            }),
+        }
+    }
+    jobs
 }
 
 /// One unit of the input as the framing presents it: `(session, payload, expected size)`.
@@ -162,6 +167,39 @@ impl Default for PlanState {
     }
 }
 
+impl PlanState {
+    /// The next unit is of session `id`.
+    pub(crate) fn unit(&mut self, id: usize) {
+        if id != self.current_session {
+            self.current_session = id;
+            self.session = None;
+            self.session_start = self.out_pos;
+        }
+    }
+
+    /// The next block's place; `None` when its header does not follow the ones before it.
+    pub(crate) fn block(&mut self, header: &BlockHeader, max_window_log2: u32) -> Option<Place> {
+        let params = SessionParams::of(header);
+        match &mut self.session {
+            None => {
+                if header.block_index != 0 || params.window_size_log2 > max_window_log2 {
+                    return None;
+                }
+                self.session = Some((header.session_signature, 1, params));
+            }
+            Some((signature, next, p)) => {
+                if header.block_index != *next || header.session_signature != *signature || params != *p {
+                    return None;
+                }
+                *next = next.wrapping_add(1);
+            }
+        }
+        let place = (self.out_pos, self.session_start, params);
+        self.out_pos = self.out_pos.checked_add(header.original_size as usize)?;
+        Some(place)
+    }
+}
+
 /// [`plan`] of one piece of an input whose earlier pieces ended at `state`: output offsets count
 /// from the start of the whole input. Returns the plan and where it ends.
 pub(crate) fn plan_from<'a>(
@@ -169,20 +207,11 @@ pub(crate) fn plan_from<'a>(
     max_window_log2: u32,
     state: PlanState,
 ) -> Option<(Plan<'a>, PlanState)> {
+    let mut state = state;
     let mut blocks: Vec<BlockRef<'a>> = Vec::new();
-    let mut places: Vec<(usize, usize, SessionParams)> = Vec::new();
-    let mut out_pos: usize = state.out_pos;
-    let mut current_session = state.current_session;
-    // (signature, next block index, params) once the session's first block was seen
-    let mut session: Option<(u32, u32, SessionParams)> = state.session;
-    let mut session_start = state.session_start;
-
+    let mut places: Vec<Place> = Vec::new();
     for &(session_id, payload, expected) in units {
-        if session_id != current_session {
-            current_session = session_id;
-            session = None;
-            session_start = out_pos;
-        }
+        state.unit(session_id);
         let mut at = 0usize;
         let mut produced = 0usize;
         while at < payload.len() {
@@ -190,28 +219,11 @@ pub(crate) fn plan_from<'a>(
             let header = BlockHeader::parse(rest).ok()?;
             let size = header.block_size();
             let bytes = rest.get(..size)?;
-            let params = SessionParams::of(&header);
-            match &mut session {
-                None => {
-                    if header.block_index != 0 || params.window_size_log2 > max_window_log2 {
-                        return None;
-                    }
-                    session = Some((header.session_signature, 1, params));
-                }
-                Some((signature, next, p)) => {
-                    if header.block_index != *next || header.session_signature != *signature || params != *p {
-                        return None;
-                    }
-                    *next = next.wrapping_add(1);
-                }
-            }
-            let orig = header.original_size as usize;
-            produced = produced.checked_add(orig)?;
+            produced = produced.checked_add(header.original_size as usize)?;
             if produced > expected {
                 return None;
             }
-            places.push((out_pos, session_start, params));
-            out_pos = out_pos.checked_add(orig)?;
+            places.push(state.block(&header, max_window_log2)?);
             blocks.push(BlockRef { bytes, header });
             at = at.checked_add(size).filter(|_| size > 0)?;
         }
@@ -219,19 +231,13 @@ pub(crate) fn plan_from<'a>(
             return None;
         }
     }
-    Some((
-        Plan {
-            blocks,
-            places,
-            total: out_pos,
-        },
-        PlanState {
-            out_pos,
-            current_session,
-            session,
-            session_start,
-        },
-    ))
+    let total = state.out_pos;
+    let plan = Plan {
+        blocks,
+        places,
+        total,
+    };
+    Some((plan, state))
 }
 
 // ------------------------------------------------------------------------------------ history

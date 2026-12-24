@@ -107,6 +107,58 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "binary(fuzz_smoke)",
         env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "100000")],
     },
+    // What a server, a file or a person hands the readers added on 2026-12-23. `data` and `engine` hold
+    // several targets of unlike cost: ten times the slowest one's count.
+    LongRun {
+        package: "bicraft-auth",
+        filter: "binary(fuzz_smoke)",
+        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "300000")],
+    },
+    LongRun {
+        package: "bicraft-bpa",
+        filter: "binary(fuzz_smoke)",
+        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "60000")],
+    },
+    LongRun {
+        package: "bicraft-controller",
+        filter: "binary(fuzz_smoke)",
+        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "100000")],
+    },
+    LongRun {
+        package: "bicraft-data",
+        filter: "binary(fuzz_smoke)",
+        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "30000")],
+    },
+    LongRun {
+        package: "bicraft-engine",
+        filter: "binary(fuzz_smoke)",
+        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "6000")],
+    },
+    LongRun {
+        package: "bicraft-locale",
+        filter: "binary(fuzz_smoke)",
+        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "400000")],
+    },
+    LongRun {
+        package: "bicraft-render",
+        filter: "binary(fuzz_smoke)",
+        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "15000")],
+    },
+    LongRun {
+        package: "bicraft-scripts",
+        filter: "binary(fuzz_smoke)",
+        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "300000")],
+    },
+    LongRun {
+        package: "bicraft-tsbuild",
+        filter: "binary(fuzz_smoke)",
+        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "15000")],
+    },
+    LongRun {
+        package: "bicraft-web",
+        filter: "binary(fuzz_smoke)",
+        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")],
+    },
     // The storage engine and aggregations against the reference evaluator on random models
     // (gate: 240 and 120 cases).
     LongRun {
@@ -114,6 +166,32 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "test(=preview::general::storage_fuzz::storage_fuzz_matches_the_reference_evaluator) \
                  | test(=preview::general::aggs_tests::aggregations_fuzz_matches_the_fact)",
         env: &[("BICRAFT_FUZZ_CASES", "2400")],
+    },
+    // Every fast path against the general evaluator, saved and opened again, and a visual's rows
+    // made every way (gate: 240, 96 and 60 cases).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/^preview::general::same_tests::/)",
+        env: &[("BICRAFT_FUZZ_CASES", "2400")],
+    },
+    // CSV and Parquet files read into packed columns against the value-by-value load (gate: 200
+    // and 150 files).
+    LongRun {
+        package: "bicraft-data",
+        filter: "test(/^m::tests_same::/)",
+        env: &[("BICRAFT_FUZZ_CASES", "6000")],
+    },
+    // The storage engine, the TOPN paths and a sorted export at full size (gate: 300 products for
+    // the rankings, 10,000 sales for the TOPN tests, 6,000 rows exported).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/^preview::general::(storage_tests::storage_engine_matches_the_reference_|mem_tests::topn_over_a_grouping_)/) \
+                 | test(=export_data::tests::an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows)",
+        env: &[
+            ("BICRAFT_RANK_PRODUCTS", "1000"),
+            ("BICRAFT_TOPN_ROWS", "30000"),
+            ("BICRAFT_EXPORT_ROWS", "30000"),
+        ],
     },
     // The scan kernel against a naive loop on random shapes (gate: 64 cases).
     LongRun {
@@ -188,7 +266,8 @@ mod tests {
             assert!(!r.env.is_empty() && !r.filter.is_empty(), "{r:?}");
             let dir = r.package.trim_start_matches("bicraft-");
             let dir = if dir == "layout" { "layout-bb" } else { dir };
-            assert!(root.join("crates").join(dir).is_dir(), "{r:?}");
+            let app = root.join("apps").join(r.package);
+            assert!(root.join("crates").join(dir).is_dir() || app.is_dir(), "{r:?}");
         }
     }
 

@@ -30,7 +30,7 @@ use crate::get_data::{CubeAuth, SearchAuth, Secret, Source, StorageAuth, WebAuth
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const LIST: &str = "source.settings";
 pub const CREDENTIALS: &str = "source.credentials";
@@ -410,7 +410,7 @@ fn signed_in(r: &Row) -> bool {
 
 /// Draws the open dialog.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.source_settings.clone() else {
+    let Some(mut d) = app.cmd.source_settings.take() else {
         return;
     };
     let l = app.lang;
@@ -431,7 +431,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             footer(ui, &d, l, &mut acts, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     // the sign-in page opens in the system browser
@@ -672,7 +672,14 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
             ui,
             l.t("Edit Permissions…", "Modifier les autorisations…"),
             sel.is_some(),
-            "",
+            if d.edit.is_some() || d.sign_in.is_some() {
+                l.t(
+                    "Finish the change above first.",
+                    "Terminez d'abord la modification ci-dessus.",
+                )
+            } else {
+                l.t("Select a source first.", "Sélectionnez d'abord une source.")
+            },
         )
         .clicked()
             && let Some(i) = sel
@@ -686,6 +693,17 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
             .add_enabled(
                 clearable,
                 egui::Button::new(l.t("Clear Permissions", "Effacer les autorisations")),
+            )
+            .why(
+                clearable,
+                if sel.is_none() {
+                    l.t("Select a source first.", "Sélectionnez d'abord une source.")
+                } else {
+                    l.t(
+                        "Nothing is kept for this source.",
+                        "Rien n'est gardé pour cette source.",
+                    )
+                },
             )
             .clicked()
             && let Some(i) = sel
@@ -711,6 +729,17 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
             .add_enabled(
                 row.is_some_and(signed_in),
                 egui::Button::new(l.t("Sign out", "Se déconnecter")),
+            )
+            .why(
+                row.is_some_and(signed_in),
+                if row.is_none() {
+                    l.t("Select a source first.", "Sélectionnez d'abord une source.")
+                } else {
+                    l.t(
+                        "Not signed in to this source.",
+                        "Pas de connexion à cette source.",
+                    )
+                },
             )
             .clicked()
             && let Some(i) = sel
@@ -829,7 +858,7 @@ fn salesforce_sign_in_ui(ui: &mut Ui, f: &mut SignInForm, l: Lang, t: &Tokens) {
     ] {
         ui.horizontal(|ui| {
             let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
-            ui.add(egui::TextEdit::singleline(value).char_limit(512).desired_width(330.0))
+            ui.add(crate::text_box::TextEdit::singleline(value).char_limit(512).desired_width(330.0))
                 .labelled_by(lb.id)
                 .on_hover_text(hint);
         });
@@ -898,7 +927,7 @@ fn entra_sign_in_ui(ui: &mut Ui, f: &mut SignInForm, l: Lang) {
     ] {
         ui.horizontal(|ui| {
             let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
-            ui.add(egui::TextEdit::singleline(value).char_limit(512).desired_width(330.0))
+            ui.add(crate::text_box::TextEdit::singleline(value).char_limit(512).desired_width(330.0))
                 .labelled_by(lb.id)
                 .on_hover_text(hint);
         });
@@ -947,7 +976,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                         }),
                     );
                     ui.add(
-                        egui::TextEdit::singleline(&mut e.sql_user)
+                        crate::text_box::TextEdit::singleline(&mut e.sql_user)
                             .char_limit(128)
                             .desired_width(330.0),
                     )
@@ -956,7 +985,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                 ui.horizontal(|ui| {
                     let lb = ui.add_sized([110.0, 20.0], egui::Label::new(l.t("Password", "Mot de passe")));
                     ui.add(
-                        egui::TextEdit::singleline(&mut e.sql_password.0)
+                        crate::text_box::TextEdit::singleline(&mut e.sql_password.0)
                             .password(true)
                             .char_limit(128)
                             .desired_width(330.0),
@@ -986,7 +1015,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                     egui::Label::new(l.t("Account key", "Clé de compte")),
                 );
                 ui.add(
-                    egui::TextEdit::singleline(&mut e.token.0)
+                    crate::text_box::TextEdit::singleline(&mut e.token.0)
                         .password(true)
                         .char_limit(16 * 1024)
                         .desired_width(330.0),
@@ -1009,7 +1038,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                     egui::Label::new(l.t("Access token", "Jeton d'accès")),
                 );
                 ui.add(
-                    egui::TextEdit::singleline(&mut e.token.0)
+                    crate::text_box::TextEdit::singleline(&mut e.token.0)
                         .password(true)
                         .char_limit(16 * 1024)
                         .desired_width(330.0),
@@ -1122,7 +1151,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                     egui::Label::new(l.t("User name", "Nom d'utilisateur")),
                 );
                 ui.add(
-                    egui::TextEdit::singleline(&mut e.sql_user)
+                    crate::text_box::TextEdit::singleline(&mut e.sql_user)
                         .char_limit(if db2 || hana || hive || clickhouse || starburst {
                             255
                         } else if vertica || datavirtuality || exasol || netezza || oracle {
@@ -1139,7 +1168,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
             ui.horizontal(|ui| {
                 let lb = ui.add_sized([110.0, 20.0], egui::Label::new(l.t("Password", "Mot de passe")));
                 ui.add(
-                    egui::TextEdit::singleline(&mut e.sql_password.0)
+                    crate::text_box::TextEdit::singleline(&mut e.sql_password.0)
                         .password(true)
                         .char_limit(1024)
                         .desired_width(330.0),
@@ -1284,7 +1313,7 @@ fn storage_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
         ui.horizontal(|ui| {
             let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
             ui.add(
-                egui::TextEdit::singleline(&mut e.token.0)
+                crate::text_box::TextEdit::singleline(&mut e.token.0)
                     .password(true)
                     .char_limit(16 * 1024)
                     .desired_width(330.0),
@@ -1319,7 +1348,7 @@ fn text_line(ui: &mut Ui, label: &str, value: &mut String, limit: usize) {
     ui.horizontal(|ui| {
         let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
         ui.add(
-            egui::TextEdit::singleline(value)
+            crate::text_box::TextEdit::singleline(value)
                 .char_limit(limit)
                 .desired_width(330.0),
         )
@@ -1332,7 +1361,7 @@ fn secret_line(ui: &mut Ui, label: &str, s: &mut Secret) {
     ui.horizontal(|ui| {
         let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
         ui.add(
-            egui::TextEdit::singleline(&mut s.0)
+            crate::text_box::TextEdit::singleline(&mut s.0)
                 .password(true)
                 .char_limit(16 * 1024)
                 .desired_width(330.0),

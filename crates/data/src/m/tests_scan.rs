@@ -1,6 +1,6 @@
 //! Section documents and text literal scans (`scan.rs`).
 
-use super::scan::{map_literal_data, section_members, text_literals};
+use super::scan::{Around, comments, is_section, map_literal_data, placed, section_members, text_literals};
 use crate::Limits;
 
 #[test]
@@ -19,6 +19,24 @@ fn section_members_split_on_top_level_semicolons() {
     assert_eq!(members[1].expression, "1 + (2; 3)");
     assert_eq!(members[2].name, "Helper");
     assert!(!members[2].shared);
+}
+
+/// G103: a Dataflow Gen2's `mashup.pq` starts with the section's attributes (Microsoft Learn,
+/// "Dataflow definition"), and a member's attributes are kept.
+#[test]
+fn a_section_and_its_members_may_have_attributes() {
+    let l = Limits::default();
+    let doc = "// exported\r\n[StagingDefinition = [Kind = \"FastCopy\"]]\r\nsection Section1;\r\n\
+               shared A = 1;\r\n[ItemType = \"MDF\"]\r\nshared B = \"x\";";
+    assert!(is_section(doc, &l));
+    let (name, members) = section_members(doc, &l).unwrap();
+    assert_eq!(name, "Section1");
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].attributes, None);
+    assert_eq!(members[1].attributes.as_deref(), Some("[ItemType = \"MDF\"]"));
+    assert!(!is_section("[section = 1]", &l));
+    assert!(!is_section("let section = 1 in section", &l));
+    assert!(section_members("[section S; shared A = 1;", &l).is_err());
 }
 
 #[test]
@@ -115,4 +133,44 @@ fn literal_data_of_entered_and_table_literals_is_rewritten() {
     );
     let bad = "Binary.Decompress(Binary.FromText(\"!!!\", BinaryEncoding.Base64), Compression.Deflate)";
     assert!(map_literal_data(bad, &l, &mut |_| None).is_err());
+}
+
+#[test]
+fn placed_literals_know_what_is_around_them() {
+    let m = "section S; shared Key = \"k1\" meta [Type = \"Text\"]; shared Q = let pwd = \"p1\", \
+             Source = Web.Contents(\"u\" & Base, [Headers = [Authorization = \"Basic \" & \
+             Binary.ToText(Text.ToBinary(\"a:b\"))]]), T = Table.SelectRows(Source, each [Token] = \"no\") in T;";
+    let list = placed(m, &Limits::default()).unwrap();
+    let around = |v: &str| {
+        let p = list.iter().find(|p| p.value == v).unwrap();
+        p.around.clone()
+    };
+    let b = |n: &str| Around::Binding(n.into());
+    let f = |n: &str| Around::Field(n.into());
+    let c = |n: &str| Around::Call(n.into());
+    assert_eq!(around("k1"), [b("Key")]);
+    assert_eq!(around("Text"), [b("Key"), f("Type")]);
+    assert_eq!(around("p1"), [b("pwd")]);
+    assert_eq!(around("Base"), [b("Source"), c("Web.Contents")]);
+    assert_eq!(
+        around("a:b"),
+        [
+            b("Source"),
+            c("Web.Contents"),
+            f("Headers"),
+            f("Authorization"),
+            c("Binary.ToText"),
+            c("Text.ToBinary")
+        ]
+    );
+    assert_eq!(around("no"), [b("T"), c("Table.SelectRows")]);
+    assert!(placed(&"(".repeat(100_000), &Limits::default()).is_err());
+    assert_eq!(
+        comments(
+            "// a \"x\"\nlet /* b\n c */ s = \"// no\" in s // end",
+            &Limits::default()
+        ),
+        ["a \"x\"", "b\nc", "end"]
+    );
+    assert!(placed(")]}", &Limits::default()).unwrap().is_empty());
 }

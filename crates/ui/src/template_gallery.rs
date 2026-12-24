@@ -98,7 +98,7 @@ pub fn section(app: &mut App, ui: &mut Ui, category: &mut Option<&'static str>) 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
         for tpl in &list {
-            let r = card(ui, tpl, &t);
+            let r = card(ui, tpl, &t, tlang(l));
             if r.clicked() {
                 picked = Some(tpl.clone());
             }
@@ -138,7 +138,12 @@ pub fn section(app: &mut App, ui: &mut Ui, category: &mut Option<&'static str>) 
 
 /// One template's card: its first page, its name and description; its accessible name is its
 /// name then its description.
-fn card(ui: &mut Ui, tpl: &bicraft_templates::Template, t: &Tokens) -> egui::Response {
+fn card(
+    ui: &mut Ui,
+    tpl: &bicraft_templates::Template,
+    t: &Tokens,
+    lang: bicraft_templates::Lang,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H), Sense::click());
     let label = format!("{}. {}", tpl.name, tpl.description);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
@@ -151,7 +156,7 @@ fn card(ui: &mut Ui, tpl: &bicraft_templates::Template, t: &Tokens) -> egui::Res
         p.rect_filled(rect, CornerRadius::same(6), t.hover);
     }
     let thumb = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(THUMB_W, THUMB_H));
-    match texture(ui.ctx(), &tpl.id) {
+    match texture(ui.ctx(), &tpl.id, lang) {
         Some(tex) => {
             p.image(
                 tex.id(),
@@ -188,13 +193,13 @@ fn card(ui: &mut Ui, tpl: &bicraft_templates::Template, t: &Tokens) -> egui::Res
     resp.on_hover_text(tpl.pages.join(" · "))
 }
 
-/// Template `id`'s thumbnail as a texture (made once, kept in the context's memory).
-fn texture(ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
-    let key = egui::Id::unique(("bicraft-template-thumb", id));
+/// Template `id`'s thumbnail in `lang` as a texture (made once, kept in the context's memory).
+fn texture(ctx: &egui::Context, id: &str, lang: bicraft_templates::Lang) -> Option<egui::TextureHandle> {
+    let key = egui::Id::unique(("bicraft-template-thumb", id, lang.code()));
     if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
         return Some(t);
     }
-    let png = bicraft_templates::thumbnail(id)?;
+    let png = bicraft_templates::thumbnail(id, lang)?;
     let pm = tiny_skia::Pixmap::decode_png(&png).ok()?;
     if pm.width() > 2048 || pm.height() > 2048 {
         return None;
@@ -202,7 +207,7 @@ fn texture(ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
     let img =
         egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
     let t = ctx.load_texture(
-        format!("bicraft-template-{id}"),
+        format!("bicraft-template-{id}-{}", lang.code()),
         img,
         egui::TextureOptions::LINEAR,
     );
@@ -250,6 +255,8 @@ pub fn create(app: &mut App, id: &str) {
         params: json!({"id": id, "lang": lang}),
     };
     if app.run(call, Then::Nothing) {
+        // the unsaved-changes question answers outside the File view, which then sees no flag
+        app.backstage = None;
         app.close_backstage_now = true;
     }
 }

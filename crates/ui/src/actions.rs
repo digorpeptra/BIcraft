@@ -85,8 +85,18 @@ pub fn file_redact(from: &str, to: &str, data: bool) -> Call {
     call("file.redact", json!({"path": from, "out": to, "data": data}))
 }
 
+/// What a redacted copy of the saved file `from` would replace and where, nothing written
+/// (`file.redact {dry_run}`).
+pub fn file_redact_preview(from: &str, data: bool) -> Call {
+    call(
+        "file.redact",
+        json!({"path": from, "data": data, "dry_run": true}),
+    )
+}
+
 /// Documents the open model into `out` (`model.document`): `format` markdown, html or xlsx;
-/// `split` writes Markdown as a folder; `m_source` full, redact or omit.
+/// `split` writes Markdown as a folder; `m_source` full, redact or omit; `reports` are the other
+/// reports whose usage is listed.
 pub fn model_document(
     out: &str,
     format: &str,
@@ -94,12 +104,14 @@ pub fn model_document(
     usage: bool,
     hidden: bool,
     m_source: &str,
+    reports: &[String],
 ) -> Call {
-    call(
-        "model.document",
-        json!({"out": out, "format": format, "split": split, "include_usage": usage,
-               "include_hidden": hidden, "m_source": m_source}),
-    )
+    let mut p = json!({"out": out, "format": format, "split": split, "include_usage": usage,
+                       "include_hidden": hidden, "m_source": m_source});
+    if usage && !reports.is_empty() {
+        p["reports"] = json!(reports);
+    }
+    call("model.document", p)
 }
 
 /// Compares the open file (`a`) with another file (`b`), as text.
@@ -164,8 +176,8 @@ pub fn view_export_data(page: &str, visual: &str, kind: &str, format: &str) -> V
 }
 
 /// A viewer's Export to PDF (the browser on a server, [`crate::App::export_view`]): `pages` as
-/// [`report_export_pdf`] takes them from the page choice ("all", a range, or the name of the
-/// current page), the file downloaded.
+/// [`report_export_pdf`] takes them from the page choice ("all", "current", a range, or the name of
+/// the current page), the file downloaded.
 pub fn view_export_pdf(pages: Value, hidden: bool, archive: bool, high_contrast: bool) -> Value {
     let mut a = json!({"action": "export_pdf", "hidden": hidden});
     match pages.as_str() {
@@ -178,6 +190,8 @@ pub fn view_export_pdf(pages: Value, hidden: bool, archive: bool, high_contrast:
         {
             a["pages"] = json!(s);
         }
+        // the page the view shows, which the server knows
+        Some("current") => a["pages"] = json!("current"),
         // the current page, by name
         Some(name) => {
             a["pages"] = json!("current");

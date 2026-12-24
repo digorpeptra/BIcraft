@@ -42,11 +42,15 @@ pub enum Type {
     TimestampTz,
     /// TIMESTAMP_NS, nanoseconds since 1970.
     TimestampNs,
+    /// TIMESTAMPTZ_NS (DuckDB 2.0), nanoseconds since 1970 in UTC.
+    TimestampTzNs,
     /// INTERVAL: months, days and microseconds.
     Interval,
     Uuid,
     /// BIT, a string of bits.
     Bit,
+    /// A GEOMETRY, read as its well-known text.
+    Geometry,
     /// BIGNUM, an integer of any size.
     BigNum,
     /// ENUM, with its values in dictionary order.
@@ -92,9 +96,11 @@ impl Type {
             Type::Timestamp => "TIMESTAMP".into(),
             Type::TimestampTz => "TIMESTAMP WITH TIME ZONE".into(),
             Type::TimestampNs => "TIMESTAMP_NS".into(),
+            Type::TimestampTzNs => "TIMESTAMPTZ_NS".into(),
             Type::Interval => "INTERVAL".into(),
             Type::Uuid => "UUID".into(),
             Type::Bit => "BIT".into(),
+            Type::Geometry => "GEOMETRY".into(),
             Type::BigNum => "BIGNUM".into(),
             Type::Enum(values) => {
                 let quoted: Vec<String> = values
@@ -168,6 +174,8 @@ pub enum Value {
     TimestampTz(i64),
     /// Nanoseconds since 1970-01-01 00:00:00 (±infinity as `i64::MAX` and `-i64::MAX`).
     TimestampNs(i64),
+    /// Nanoseconds since 1970-01-01 00:00:00 UTC (±infinity as `i64::MAX` and `-i64::MAX`).
+    TimestampTzNs(i64),
     /// An INTERVAL: DuckDB keeps months, days and microseconds apart.
     Interval {
         months: i32,
@@ -213,7 +221,7 @@ pub(crate) enum Phys {
     List,
     Struct,
     Array,
-    /// GEOMETRY, whose values this reader does not decode but whose statistics it skips.
+    /// GEOMETRY: strings of bytes or columns of coordinates (`geometry.rs`).
     Geometry,
     /// A layout this reader cannot even skip (variant statistics).
     Other,
@@ -261,7 +269,6 @@ pub(crate) struct Ty {
 
 fn unsupported_name(id: u64) -> String {
     match id {
-        60 => "GEOMETRY",
         100 => "STRUCT",
         101 => "LIST",
         102 => "MAP",
@@ -355,6 +362,8 @@ fn ty_at(node: &Node, depth: u32) -> Ty {
         22 => plain(Type::Float, Phys::F32),
         23 => plain(Type::Double, Phys::F64),
         24 | 25 => plain(Type::Varchar, Phys::Varchar),
+        // GEOMETRY before storage version 1.5's: a BLOB by that name
+        26 if extra.is_some_and(|e| e.fs(101) == "GEOMETRY") => plain(Type::Geometry, Phys::Geometry),
         26 => plain(Type::Blob, Phys::Varchar),
         28 => plain(Type::UTinyInt, Phys::U8),
         29 => plain(Type::USmallInt, Phys::U16),
@@ -367,6 +376,7 @@ fn ty_at(node: &Node, depth: u32) -> Ty {
             ty: Type::TimestampNs,
             ..plain(Type::Timestamp, Phys::I64)
         },
+        33 => plain(Type::TimestampTzNs, Phys::I64),
         27 => plain(Type::Interval, Phys::Interval),
         54 => plain(Type::Uuid, Phys::I128),
         104 => {
@@ -445,7 +455,7 @@ fn ty_at(node: &Node, depth: u32) -> Ty {
         35 => plain(Type::TimeNs, Phys::I64),
         36 => plain(Type::Bit, Phys::Varchar),
         39 => plain(Type::BigNum, Phys::Varchar),
-        60 => other(Phys::Geometry, Vec::new()),
+        60 => plain(Type::Geometry, Phys::Geometry),
         _ => other(Phys::Other, Vec::new()),
     }
 }

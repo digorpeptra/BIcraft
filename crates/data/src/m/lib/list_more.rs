@@ -9,8 +9,10 @@
 //! reference page (`docs/formats/data-sources.md`, *Library*); the logic is DashCraft's,
 //! adapted to `data::m` values.
 
-use super::list::{count_or_while, eq_ci, ignore_case, numeric, sort_values};
+use super::criteria::Equation;
+use super::list::{count_or_while, numeric, sort_values};
 use super::{Builtin, arg, b, conv_err, count, items, list, opt_number, record};
+use crate::m::described::Meta;
 use crate::m::eval::Interp;
 use crate::m::lib::table::hash_key;
 use crate::m::value::{Res, Value, expr_err};
@@ -25,21 +27,32 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("List.Positions", 1, 1, positions),
     b("List.IsDistinct", 1, 2, is_distinct),
     b("List.RemoveMatchingItems", 2, 3, remove_matching_items),
-    b("List.RemoveRange", 2, 3, remove_range),
+    b("List.RemoveRange", 2, 3, remove_range).with(Meta::Items(&[])),
     b("List.ReplaceMatchingItems", 2, 3, replace_matching_items),
-    b("List.ReplaceRange", 4, 4, replace_range),
+    b("List.ReplaceRange", 4, 4, replace_range).with(Meta::Items(&[])),
     b("List.DateTimeZones", 3, 3, datetimezones),
 ];
 
 const NOT_ENOUGH: &str = "There weren't enough elements in the enumeration to complete the operation.";
 
-/// The distinct values of `values` (in order of first appearance) with their counts.
-pub(crate) fn value_counts(interp: &mut Interp, values: Vec<Value>, ci: bool) -> Res<Vec<(Value, usize)>> {
+/// The distinct values of `values` (in order of first appearance, told apart by `by`) with their
+/// counts.
+pub(crate) fn value_counts(
+    interp: &mut Interp,
+    values: Vec<Value>,
+    by: &Equation,
+) -> Res<Vec<(Value, usize)>> {
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut out: Vec<(Value, usize)> = Vec::new();
+    let mut keys: Vec<Value> = Vec::new();
     for v in values {
         interp.tick(1)?;
-        let slot = match hash_key(&[&v], ci) {
+        let k = by.key(interp, &v)?;
+        let hash = by
+            .by_equality()
+            .then(|| hash_key(&[&k], by.ignores_case()))
+            .flatten();
+        let slot = match hash {
             Some(h) => match index.get(&h) {
                 Some(&i) => Some(i),
                 None => {
@@ -47,21 +60,30 @@ pub(crate) fn value_counts(interp: &mut Interp, values: Vec<Value>, ci: bool) ->
                     None
                 }
             },
-            // lists, records, tables: compared one by one
-            None => out.iter().position(|(w, _)| eq_ci(w, &v, ci)),
+            // lists, records, tables, and a comparer's matches: compared one by one
+            None => {
+                interp.tick(keys.len() as u64)?;
+                by.find(interp, &keys, &k)?
+            }
         };
         match slot.and_then(|i| out.get_mut(i)) {
             Some(e) => e.1 = e.1.saturating_add(1),
-            None => out.push((v, 1)),
+            None => {
+                out.push((v, 1));
+                keys.push(k);
+            }
         }
     }
     Ok(out)
 }
 
-/// `List.Modes`: every value that appears most often, in order of first appearance.
+/// `List.Modes`: every value that appears most often, in order of first appearance; an empty list
+/// is an error, as its page says.
 fn modes(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let counts = value_counts(interp, items(arg(a, 0))?, ignore_case(arg(a, 1)))?;
-    let max = counts.iter().map(|(_, c)| *c).max().unwrap_or(0);
+    let counts = value_counts(interp, items(arg(a, 0))?, &Equation::parse(arg(a, 1))?)?;
+    let Some(max) = counts.iter().map(|(_, c)| *c).max() else {
+        return expr_err("The list has no items.");
+    };
     Ok(Value::list(
         counts
             .into_iter()
@@ -200,11 +222,12 @@ fn percentile(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 /// `List.MaxN` / `List.MinN`: the list sorted (largest first for `MaxN`), then the first
-/// `count` items or the leading items that match the condition; nulls are left out unless
-/// `includeNulls`.
+/// `count` items or the leading items that match the condition. `List.MaxN` counts nulls, the
+/// smallest values, unless `includeNulls` is false, as its page says; `List.MinN`'s page does not
+/// say, and leaves them out unless it is true. A null count is one item for `List.MinN`.
 fn extreme_n(interp: &mut Interp, a: &[Value], largest: bool) -> Res<Value> {
     let include_nulls = match arg(a, 3) {
-        Value::Null => false,
+        Value::Null => largest,
         Value::Logical(b) => *b,
         other => return conv_err(other, "Logical"),
     };
@@ -217,7 +240,7 @@ fn extreme_n(interp: &mut Interp, a: &[Value], largest: bool) -> Res<Value> {
         sorted.reverse();
     }
     let n = match arg(a, 1) {
-        Value::Null => 0,
+        Value::Null => usize::from(!largest),
         v => count_or_while(interp, &sorted, v, false)?,
     }
     .min(sorted.len());
@@ -244,17 +267,27 @@ pub(crate) fn occurrence(v: &Value, hits: Vec<usize>) -> Res<Value> {
     })
 }
 
-fn position_of_any(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let l = items(arg(a, 0))?;
-    let wanted = items(arg(a, 1))?;
+/// The positions of the items of the list `l` that match one of `wanted`, by the equation criteria.
+pub(crate) fn matching(interp: &mut Interp, l: &Value, wanted: &[Value], by: &Value) -> Res<Vec<usize>> {
+    let l = items(l)?;
     interp.tick((l.len() as u64).saturating_mul(wanted.len() as u64))?;
-    let ci = ignore_case(arg(a, 3));
-    let hits: Vec<usize> = l
-        .iter()
-        .enumerate()
-        .filter(|(_, x)| wanted.iter().any(|w| eq_ci(x, w, ci)))
-        .map(|(i, _)| i)
-        .collect();
+    let by = Equation::parse(by)?;
+    let wanted = by.keys(interp, wanted)?;
+    let mut hits = Vec::new();
+    for (i, x) in l.iter().enumerate() {
+        let k = by.key(interp, x)?;
+        for w in &wanted {
+            if by.same(interp, &k, w)? {
+                hits.push(i);
+                break;
+            }
+        }
+    }
+    Ok(hits)
+}
+
+fn position_of_any(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    let hits = matching(interp, arg(a, 0), &items(arg(a, 1))?, arg(a, 3))?;
     occurrence(arg(a, 2), hits)
 }
 
@@ -268,20 +301,20 @@ fn is_distinct(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let xs = items(arg(a, 0))?;
     let n = xs.len();
     Ok(Value::Logical(
-        value_counts(interp, xs, ignore_case(arg(a, 1)))?.len() == n,
+        value_counts(interp, xs, &Equation::parse(arg(a, 1))?)?.len() == n,
     ))
 }
 
 fn remove_matching_items(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let l = items(arg(a, 0))?;
-    let remove = items(arg(a, 1))?;
-    interp.tick((l.len() as u64).saturating_mul(remove.len() as u64))?;
-    let ci = ignore_case(arg(a, 2));
-    Ok(Value::list(
-        l.into_iter()
-            .filter(|x| !remove.iter().any(|r| eq_ci(x, r, ci)))
-            .collect(),
-    ))
+    let hits = matching(interp, arg(a, 0), &items(arg(a, 1))?, arg(a, 2))?;
+    let mut hits = hits.into_iter().peekable();
+    let mut out = Vec::new();
+    for (i, x) in items(arg(a, 0))?.into_iter().enumerate() {
+        if hits.next_if_eq(&i).is_none() {
+            out.push(x);
+        }
+    }
+    Ok(Value::list(out))
 }
 
 /// `l` with `remove` items from `index` replaced by `insert`.
@@ -326,17 +359,20 @@ fn replace_matching_items(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             _ => return expr_err("A replacement must be a list of an old and a new value."),
         }
     }
-    let ci = ignore_case(arg(a, 2));
+    let by = Equation::parse(arg(a, 2))?;
     let l = items(arg(a, 0))?;
     interp.tick((l.len() as u64).saturating_mul(pairs.len().max(1) as u64))?;
-    Ok(Value::list(
-        l.into_iter()
-            .map(|v| match pairs.iter().find(|(old, _)| eq_ci(&v, old, ci)) {
-                Some((_, new)) => new.clone(),
-                None => v,
-            })
-            .collect(),
-    ))
+    let olds: Vec<Value> = pairs
+        .iter()
+        .map(|(old, _)| by.key(interp, old))
+        .collect::<Res<_>>()?;
+    let mut out = Vec::with_capacity(l.len());
+    for v in l {
+        let k = by.key(interp, &v)?;
+        let hit = by.find(interp, &olds, &k)?.and_then(|i| pairs.get(i));
+        out.push(hit.map_or(v, |(_, new)| new.clone()));
+    }
+    Ok(Value::list(out))
 }
 
 /// `List.DateTimeZones(start, count, step)`.
@@ -354,12 +390,12 @@ fn datetimezones(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     interp.tick(n as u64)?;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let ms = i64::try_from(i)
+        let ticks = i64::try_from(i)
             .ok()
             .and_then(|i| step.checked_mul(i))
             .and_then(|x| x.checked_add(start));
-        match ms {
-            Some(ms) => out.push(crate::m::eval::in_range(Value::DateTimeZone(ms, offset))?),
+        match ticks {
+            Some(ticks) => out.push(crate::m::eval::in_range(Value::DateTimeZone(ticks, offset))?),
             None => return expr_err("The datetimezone is out of range."),
         }
     }

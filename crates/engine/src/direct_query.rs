@@ -32,6 +32,12 @@ pub(crate) struct Settings {
     /// Visuals read the tables' rows even when their source could group them
     /// (`preview_dq_agg.rs`): tests compare both paths with it.
     pub rows_only: bool,
+    /// A visual's one dimension is joined at the source, not read whole beside the fact's groups
+    /// (`preview_dq_agg.rs`): tests check the join with it.
+    pub joined: bool,
+    /// A top N filter is asked of the source however few values its column has
+    /// (`preview_dq_having.rs`): tests check the query with it.
+    pub sent: bool,
     /// Visuals read every column of the tables' rows, not only those they may need
     /// (`preview_dq.rs`, G141): tests compare both with it.
     pub every_column: bool,

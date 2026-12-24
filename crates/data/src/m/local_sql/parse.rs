@@ -7,9 +7,10 @@
 use std::rc::Rc;
 
 use super::ast::{
-    BinOp, Cte, Expr, Frame, FrameBound, From, IntervalUnit, Item, Join, OrderItem, Query, Select, TableRef,
-    TypeName, Window,
+    AggMods, BinOp, Cte, Expr, Frame, FrameBound, From, IntervalUnit, Item, Join, OrderItem, Query, Select,
+    SetOp, TableRef, TypeName, Window,
 };
+use super::collate::Coll;
 use super::lex::{Tok, Token, tokens};
 use super::{Dialect, SqlError, refused};
 
@@ -32,21 +33,7 @@ pub fn parse(sql: &str, dialect: Dialect) -> Result<Query, SqlError> {
 /// Parses a view's `CREATE VIEW` statement: its column names when it lists them, and its query.
 pub fn parse_view(sql: &str, dialect: Dialect) -> Result<(Vec<String>, Query), SqlError> {
     let mut p = Parser::new(sql, dialect)?;
-    p.expect_word("CREATE")?;
-    if p.word_is("TEMP") || p.word_is("TEMPORARY") {
-        p.pos += 1;
-    }
-    p.expect_word("VIEW")?;
-    if p.word_is("IF") {
-        p.pos += 1;
-        p.expect_word("NOT")?;
-        p.expect_word("EXISTS")?;
-    }
-    p.name()?;
-    if p.op_is(".") {
-        p.pos += 1;
-        p.name()?;
-    }
+    p.view_path()?;
     let mut columns = Vec::new();
     if p.op_is("(") {
         p.pos += 1;
@@ -64,6 +51,14 @@ pub fn parse_view(sql: &str, dialect: Dialect) -> Result<(Vec<String>, Query), S
     let q = p.query()?;
     p.end()?;
     Ok((columns, q))
+}
+
+/// The parts of the name a `CREATE VIEW` statement gives its view, as written; empty when the
+/// statement does not start as one.
+pub fn view_path(sql: &str, dialect: Dialect) -> Vec<String> {
+    Parser::new(sql, dialect)
+        .and_then(|mut p| p.view_path())
+        .unwrap_or_default()
 }
 
 const RESERVED: &[&str] = &[
@@ -136,6 +131,7 @@ enum Infix {
     Between(bool),
     Like(bool, bool),
     Cast,
+    Collate,
 }
 
 struct Parser<'a> {
@@ -263,6 +259,31 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `CREATE … VIEW name`, up to the name, whose parts are given: DuckDB records the statement
+    /// as typed, `OR REPLACE` and the names of the database and schema included.
+    fn view_path(&mut self) -> Result<Vec<String>, SqlError> {
+        self.expect_word("CREATE")?;
+        if self.dialect == Dialect::Duckdb && self.word_is("OR") {
+            self.pos += 1;
+            self.expect_word("REPLACE")?;
+        }
+        if self.word_is("TEMP") || self.word_is("TEMPORARY") {
+            self.pos += 1;
+        }
+        self.expect_word("VIEW")?;
+        if self.word_is("IF") {
+            self.pos += 1;
+            self.expect_word("NOT")?;
+            self.expect_word("EXISTS")?;
+        }
+        let mut path = vec![self.name()?];
+        while self.op_is(".") {
+            self.pos += 1;
+            path.push(self.name()?);
+        }
+        Ok(path)
+    }
+
     fn query(&mut self) -> Result<Query, SqlError> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -275,25 +296,43 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let mut parts = vec![self.part()?];
-        loop {
-            if self.word_is("UNION") {
-                self.pos += 1;
-                if !self.word_is("ALL") {
-                    return Err(refused("UNION without ALL"));
-                }
-                self.pos += 1;
-                parts.push(self.part()?);
-            } else if self.word_is("EXCEPT") || self.word_is("INTERSECT") {
-                return self.unexpected();
-            } else {
-                break;
+        let mut ops = Vec::new();
+        while let Some(op) = [SetOp::Union, SetOp::Intersect, SetOp::Except]
+            .into_iter()
+            .find(|op| self.word_is(op.word()))
+        {
+            self.pos += 1;
+            let all = self.word_is("ALL");
+            if all && op != SetOp::Union && self.dialect == Dialect::Sqlite {
+                return Err(refused(format!("{} ALL", op.word())));
             }
+            if all || (self.word_is("DISTINCT") && self.dialect == Dialect::Duckdb) {
+                self.pos += 1;
+            }
+            if self.word_is("BY") {
+                return Err(refused(format!("{} BY NAME", op.word())));
+            }
+            ops.push((op, all));
+            parts.push(self.part()?);
         }
         let mut order = Vec::new();
         if self.word_is("ORDER") {
             self.pos += 1;
             self.expect_word("BY")?;
-            order = self.order_items()?;
+            if self.word_is("ALL") && self.dialect == Dialect::Duckdb {
+                self.pos += 1;
+                let asc = self.word_is("ASC");
+                let (desc, nulls_first) = self.direction()?;
+                order.push(OrderItem {
+                    expr: Expr::Null,
+                    desc,
+                    asc,
+                    nulls_first,
+                    all: true,
+                });
+            } else {
+                order = self.order_items()?;
+            }
         }
         let (mut limit, mut offset) = (None, None);
         if self.word_is("LIMIT") {
@@ -311,50 +350,57 @@ impl<'a> Parser<'a> {
         Ok(Query {
             ctes,
             parts,
+            ops,
             order,
             limit,
             offset,
         })
     }
 
+    /// `[ASC | DESC] [NULLS FIRST | LAST]`: whether it descends, and where NULLs go when said.
+    fn direction(&mut self) -> Result<(bool, Option<bool>), SqlError> {
+        let mut desc = false;
+        if self.word_is("ASC") {
+            self.pos += 1;
+        } else if self.word_is("DESC") {
+            self.pos += 1;
+            desc = true;
+        }
+        let mut nulls_first = None;
+        if self.word_is("NULLS") {
+            self.pos += 1;
+            if self.word_is("FIRST") {
+                nulls_first = Some(true);
+            } else if self.word_is("LAST") {
+                nulls_first = Some(false);
+            } else {
+                return self.unexpected();
+            }
+            self.pos += 1;
+        }
+        Ok((desc, nulls_first))
+    }
+
     /// The items of an `ORDER BY`, after `BY`.
     fn order_items(&mut self) -> Result<Vec<OrderItem>, SqlError> {
         let mut order = Vec::new();
-        {
-            loop {
-                let expr = self.expr(0)?;
-                let mut desc = false;
-                if self.word_is("ASC") {
-                    self.pos += 1;
-                } else if self.word_is("DESC") {
-                    self.pos += 1;
-                    desc = true;
-                }
-                let mut nulls_first = None;
-                if self.word_is("NULLS") {
-                    self.pos += 1;
-                    if self.word_is("FIRST") {
-                        nulls_first = Some(true);
-                    } else if self.word_is("LAST") {
-                        nulls_first = Some(false);
-                    } else {
-                        return self.unexpected();
-                    }
-                    self.pos += 1;
-                }
-                order.push(OrderItem {
-                    expr,
-                    desc,
-                    nulls_first,
-                });
-                if self.op_is(",") {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
+        loop {
+            let expr = self.expr(0)?;
+            let asc = self.word_is("ASC");
+            let (desc, nulls_first) = self.direction()?;
+            order.push(OrderItem {
+                expr,
+                desc,
+                asc,
+                nulls_first,
+                all: false,
+            });
+            if self.op_is(",") {
+                self.pos += 1;
+            } else {
+                return Ok(order);
             }
         }
-        Ok(order)
     }
 
     /// The queries of a `WITH`, after the word.
@@ -405,7 +451,12 @@ impl<'a> Parser<'a> {
 
     /// A query in parentheses, the `(` read: `SELECT` or `WITH` next.
     fn starts_query(&self) -> bool {
-        self.word_is("SELECT") || self.word_is("WITH")
+        self.word_is("SELECT") || self.word_is("WITH") || (self.leads_with_from() && !self.word_at(1, "."))
+    }
+
+    /// DuckDB's `FROM t [SELECT …]`, a `SELECT` with its `FROM` first (`*` when it has no list).
+    fn leads_with_from(&self) -> bool {
+        self.dialect == Dialect::Duckdb && self.word_is("FROM")
     }
 
     /// `(query)`, the `(` read.
@@ -421,57 +472,83 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let q = self.query()?;
             self.expect_op(")")?;
-            let Query {
-                ctes,
-                mut parts,
-                order,
-                limit,
-                offset,
-            } = q;
-            if parts.len() != 1
-                || !order.is_empty()
-                || limit.is_some()
-                || offset.is_some()
-                || !ctes.is_empty()
-            {
-                return Err(refused(
-                    "a parenthesized query with WITH, UNION, ORDER BY or LIMIT inside a union",
-                ));
+            let plain = q.ctes.is_empty() && q.order.is_empty() && q.limit.is_none() && q.offset.is_none();
+            if plain && q.parts.len() == 1 {
+                return q
+                    .parts
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| refused("an empty query"));
             }
-            return parts.pop().ok_or_else(|| refused("an empty query"));
+            // `(a UNION b) EXCEPT c`: the part is every row of the query in parentheses
+            return Ok(Select {
+                distinct: false,
+                items: vec![Item::Star {
+                    table: None,
+                    exclude: Vec::new(),
+                }],
+                from: Some(From {
+                    first: TableRef {
+                        catalog: None,
+                        schema: None,
+                        name: String::new(),
+                        alias: None,
+                        query: Some(Rc::new(q)),
+                    },
+                    joins: Vec::new(),
+                }),
+                filter: None,
+                group: Vec::new(),
+                group_all: false,
+                having: None,
+                qualify: None,
+            });
         }
-        if !self.word_is("SELECT") {
+        let mut from = None;
+        if self.leads_with_from() {
+            self.pos += 1;
+            from = Some(self.from()?);
+        }
+        let listed = self.word_is("SELECT");
+        if !listed && from.is_none() {
             return match self.peek() {
                 Some(Tok::Word(w)) => Err(refused(format!("{} statements", w.to_ascii_uppercase()))),
                 _ => self.unexpected(),
             };
         }
-        self.pos += 1;
+        if listed {
+            self.pos += 1;
+        }
         let mut distinct = false;
-        if self.word_is("DISTINCT") {
+        if listed && self.word_is("DISTINCT") {
             self.pos += 1;
             if self.word_is("ON") {
                 return Err(refused("DISTINCT ON"));
             }
             distinct = true;
-        } else if self.word_is("ALL") {
+        } else if listed && self.word_is("ALL") {
             self.pos += 1;
         }
         let mut items = Vec::new();
-        loop {
-            items.push(self.item()?);
-            if self.op_is(",") {
-                self.pos += 1;
-            } else {
-                break;
+        if !listed {
+            items.push(Item::Star {
+                table: None,
+                exclude: Vec::new(),
+            });
+        } else {
+            loop {
+                items.push(self.item()?);
+                if self.op_is(",") {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
             }
         }
-        let from = if self.word_is("FROM") {
+        if from.is_none() && self.word_is("FROM") {
             self.pos += 1;
-            Some(self.from()?)
-        } else {
-            None
-        };
+            from = Some(self.from()?);
+        }
         let filter = if self.word_is("WHERE") {
             self.pos += 1;
             Some(self.expr(0)?)
@@ -479,18 +556,24 @@ impl<'a> Parser<'a> {
             None
         };
         let mut group = Vec::new();
+        let mut group_all = false;
         if self.word_is("GROUP") {
             self.pos += 1;
             self.expect_word("BY")?;
             if self.word_is("ALL") {
-                return Err(refused("GROUP BY ALL"));
-            }
-            loop {
-                group.push(self.expr(0)?);
-                if self.op_is(",") {
-                    self.pos += 1;
-                } else {
-                    break;
+                if self.dialect != Dialect::Duckdb {
+                    return Err(refused("GROUP BY ALL"));
+                }
+                self.pos += 1;
+                group_all = true;
+            } else {
+                loop {
+                    group.push(self.expr(0)?);
+                    if self.op_is(",") {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -500,25 +583,75 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        for w in ["WINDOW", "QUALIFY"] {
-            if self.word_is(w) {
-                return Err(refused(w));
-            }
+        if self.word_is("WINDOW") {
+            return Err(refused("WINDOW"));
         }
+        let qualify = if self.dialect == Dialect::Duckdb && self.word_is("QUALIFY") {
+            self.pos += 1;
+            Some(self.expr(0)?)
+        } else {
+            None
+        };
         Ok(Select {
             distinct,
             items,
             from,
             filter,
             group,
+            group_all,
             having,
+            qualify,
         })
+    }
+
+    /// What follows `*` or `t.*`: DuckDB's `EXCLUDE (a, b)` or `EXCLUDE a`.
+    fn star(&mut self, table: Option<String>) -> Result<Item, SqlError> {
+        let mut exclude: Vec<String> = Vec::new();
+        if self.dialect == Dialect::Duckdb {
+            for w in ["REPLACE", "RENAME", "LIKE", "ILIKE", "SIMILAR"] {
+                if self.word_is(w) {
+                    return Err(refused(format!("* {w}")));
+                }
+            }
+            if self.word_is("EXCLUDE") {
+                self.pos += 1;
+                let listed = self.op_is("(");
+                if listed {
+                    self.pos += 1;
+                }
+                loop {
+                    let name = self.name()?;
+                    if self.op_is(".") {
+                        return Err(refused("EXCLUDE of a column named with its table"));
+                    }
+                    if exclude.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
+                        return Err(SqlError(format!("EXCLUDE names `{name}` twice")));
+                    }
+                    exclude.push(name);
+                    if !listed {
+                        break;
+                    }
+                    if self.op_is(",") {
+                        self.pos += 1;
+                        continue;
+                    }
+                    self.expect_op(")")?;
+                    break;
+                }
+                for w in ["REPLACE", "RENAME"] {
+                    if self.word_is(w) {
+                        return Err(refused(format!("* {w}")));
+                    }
+                }
+            }
+        }
+        Ok(Item::Star { table, exclude })
     }
 
     fn item(&mut self) -> Result<Item, SqlError> {
         if self.op_is("*") {
             self.pos += 1;
-            return Ok(Item::Star(None));
+            return self.star(None);
         }
         if matches!(self.peek(), Some(Tok::Word(_) | Tok::Quoted(_)))
             && matches!(self.peek_at(1), Some(Tok::Op(".")))
@@ -526,7 +659,7 @@ impl<'a> Parser<'a> {
         {
             let q = self.name()?;
             self.pos += 2;
-            return Ok(Item::Star(Some(q)));
+            return self.star(Some(q));
         }
         let start = self.toks.get(self.pos).map_or(self.sql.len(), |t| t.start);
         let expr = self.expr(0)?;
@@ -542,6 +675,11 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             return self.name().map(Some);
         }
+        // DuckDB's joins of these names, which are no alias there
+        let joins = ["SEMI", "ANTI", "ASOF", "POSITIONAL"];
+        if self.dialect == Dialect::Duckdb && joins.iter().any(|w| self.word_is(w)) {
+            return Ok(None);
+        }
         match self.peek() {
             Some(Tok::Word(w)) if !reserved(w) => self.name().map(Some),
             Some(Tok::Quoted(_)) => self.name().map(Some),
@@ -553,8 +691,21 @@ impl<'a> Parser<'a> {
         let first = self.table_ref()?;
         let mut joins = Vec::new();
         loop {
-            if self.op_is(",") {
-                return Err(refused("a comma join (write JOIN … ON)"));
+            // every row of one side with every row of the other; what they match on is in WHERE
+            let comma = self.op_is(",");
+            if comma || (self.word_is("CROSS") && self.word_at(1, "JOIN")) {
+                self.pos += if comma { 1 } else { 2 };
+                let table = self.table_ref()?;
+                if self.word_is("ON") || self.word_is("USING") {
+                    return Err(refused("a comma or CROSS join with ON or USING"));
+                }
+                joins.push(Join {
+                    left: false,
+                    table,
+                    on: Expr::Bool(true),
+                    using: Vec::new(),
+                });
+                continue;
             }
             let left = if self.word_is("LEFT") {
                 self.pos += 1;
@@ -586,12 +737,32 @@ impl<'a> Parser<'a> {
             };
             self.expect_word("JOIN")?;
             let table = self.table_ref()?;
-            if self.word_is("USING") {
-                return Err(refused("JOIN … USING (write JOIN … ON)"));
-            }
-            self.expect_word("ON")?;
-            let on = self.expr(0)?;
-            joins.push(Join { left, table, on });
+            let mut using: Vec<String> = Vec::new();
+            let on = if self.word_is("USING") {
+                self.pos += 1;
+                self.expect_op("(")?;
+                loop {
+                    let name = self.name()?;
+                    if !using.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+                        using.push(name);
+                    }
+                    if !self.op_is(",") {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                self.expect_op(")")?;
+                Expr::Bool(true)
+            } else {
+                self.expect_word("ON")?;
+                self.expr(0)?
+            };
+            joins.push(Join {
+                left,
+                table,
+                on,
+                using,
+            });
         }
         Ok(From { first, joins })
     }
@@ -608,6 +779,7 @@ impl<'a> Parser<'a> {
             let query = Some(self.subquery()?);
             let alias = self.alias()?;
             return Ok(TableRef {
+                catalog: None,
                 schema: None,
                 name: String::new(),
                 alias,
@@ -615,13 +787,18 @@ impl<'a> Parser<'a> {
             });
         }
         let mut name = self.name()?;
-        let mut schema = None;
+        let (mut catalog, mut schema) = (None, None);
         if self.op_is(".") {
             self.pos += 1;
             schema = Some(name);
             name = self.name()?;
             if self.op_is(".") {
-                return Err(refused("a table named with its database (catalog.schema.table)"));
+                if self.dialect != Dialect::Duckdb {
+                    return Err(refused("a table named with its database (catalog.schema.table)"));
+                }
+                self.pos += 1;
+                catalog = schema.replace(name);
+                name = self.name()?;
             }
         }
         if self.op_is("(") {
@@ -629,6 +806,7 @@ impl<'a> Parser<'a> {
         }
         let alias = self.alias()?;
         Ok(TableRef {
+            catalog,
             schema,
             name,
             alias,
@@ -641,7 +819,7 @@ impl<'a> Parser<'a> {
     fn infix(&self) -> Result<Option<(u8, Infix, usize)>, SqlError> {
         let duck = self.dialect == Dialect::Duckdb;
         // SQLite: OR 1, AND 2, NOT 3, = IS IN LIKE BETWEEN 4, < <= > >= 5, + - 6, * / % 7,
-        // || 8, unary 9. DuckDB: OR 1, AND 2, NOT 3, IS 4, comparisons 5, BETWEEN IN LIKE 6,
+        // || 8, unary 9, COLLATE 10. DuckDB: OR 1, AND 2, NOT 3, IS 4, comparisons 5, BETWEEN IN LIKE 6,
         // || 7, + - 8, * / % // 9, unary 10, :: 11.
         let (eq, rel, inlike, is, concat, add, mul) = if duck {
             (5, 5, 6, 4, 7, 8, 9)
@@ -702,6 +880,7 @@ impl<'a> Parser<'a> {
                             Err(refused("NOT here"))
                         }
                     }
+                    "COLLATE" if !duck => Ok(Some((10, Infix::Collate, 1))),
                     "GLOB" | "REGEXP" | "MATCH" | "SIMILAR" | "ESCAPE" | "COLLATE" | "ISNULL" | "NOTNULL"
                     | "ILIKE" => Err(refused(w)),
                     _ => Ok(None),
@@ -791,6 +970,13 @@ impl<'a> Parser<'a> {
                 Infix::Cast => {
                     let ty = self.type_name()?;
                     Expr::Cast(Box::new(left), ty)
+                }
+                Infix::Collate => {
+                    let name = self.name()?;
+                    let Some(c) = Coll::named(&name) else {
+                        return Err(refused(format!("the collation `{name}`")));
+                    };
+                    Expr::Collate(Box::new(left), c)
                 }
             };
         }
@@ -929,7 +1115,16 @@ impl<'a> Parser<'a> {
                     "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMPTZ"
                         if matches!(self.peek_at(1), Some(Tok::Str(_))) =>
                     {
-                        Err(refused(format!("typed literals (`{up} '…'`)")))
+                        if self.dialect == Dialect::Sqlite || up == "TIMESTAMPTZ" {
+                            return Err(refused(format!("typed literals (`{up} '…'`)")));
+                        }
+                        self.pos += 1;
+                        let text = self.primary()?;
+                        let ty = TypeName {
+                            name: up,
+                            args: Vec::new(),
+                        };
+                        Ok(Expr::Cast(Box::new(text), ty))
                     }
                     _ if reserved(&up) => self.unexpected(),
                     _ => self.name_expr(),
@@ -959,13 +1154,19 @@ impl<'a> Parser<'a> {
             };
             let mut args = Vec::new();
             let mut star = false;
+            let mut mods = AggMods {
+                distinct: false,
+                order: Vec::new(),
+                filter: None,
+            };
             if self.op_is("*") {
                 self.pos += 1;
                 star = true;
-            } else if self.word_is("DISTINCT") {
-                return Err(refused(format!("{}(DISTINCT …)", name.to_ascii_uppercase())));
             } else if !self.op_is(")") {
-                if self.word_is("ALL") {
+                if self.word_is("DISTINCT") {
+                    self.pos += 1;
+                    mods.distinct = true;
+                } else if self.word_is("ALL") {
                     self.pos += 1;
                 }
                 loop {
@@ -977,11 +1178,16 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            if self.word_is("ORDER") {
-                return Err(refused(format!(
-                    "ORDER BY inside {}()",
-                    name.to_ascii_uppercase()
-                )));
+            if self.word_is("ORDER") && !star {
+                self.pos += 1;
+                self.expect_word("BY")?;
+                if self.word_is("ALL") {
+                    return Err(refused(format!(
+                        "ORDER BY ALL inside {}()",
+                        name.to_ascii_uppercase()
+                    )));
+                }
+                mods.order = self.order_items()?;
             }
             if self.word_is("IGNORE") || self.word_is("RESPECT") {
                 return Err(refused(format!(
@@ -990,6 +1196,17 @@ impl<'a> Parser<'a> {
                 )));
             }
             self.expect_op(")")?;
+            if self.word_is("FILTER") && matches!(self.peek_at(1), Some(Tok::Op("("))) {
+                self.pos += 2;
+                // DuckDB lets WHERE be left out
+                if self.dialect == Dialect::Sqlite || self.word_is("WHERE") {
+                    self.expect_word("WHERE")?;
+                }
+                mods.filter = Some(self.expr(0)?);
+                self.expect_op(")")?;
+            }
+            let plain = !mods.distinct && mods.order.is_empty() && mods.filter.is_none();
+            let mods = (!plain).then(|| Box::new(mods));
             for w in ["FILTER", "WITHIN", "IGNORE", "RESPECT"] {
                 if self.word_is(w) {
                     return Err(refused(format!("{w} after {}()", name.to_ascii_uppercase())));
@@ -1006,11 +1223,28 @@ impl<'a> Parser<'a> {
             } else {
                 (name, star)
             };
+            // `iif(a, b, c)`, DuckDB's `if(a, b, c)`: a CASE, as both engines run it
+            let iif = match self.dialect {
+                Dialect::Sqlite => name == "iif",
+                Dialect::Duckdb => name == "if",
+            };
+            if iif && !star && over.is_none() && mods.is_none() && args.len() == 3 {
+                let mut it = args.into_iter();
+                if let (Some(when), Some(then), otherwise) = (it.next(), it.next(), it.next()) {
+                    return Ok(Expr::Case {
+                        operand: None,
+                        whens: vec![(when, then)],
+                        otherwise: otherwise.map(Box::new),
+                    });
+                }
+                return Err(refused("IIF() without its values"));
+            }
             return Ok(Expr::Func {
                 name,
                 args,
                 star,
                 over,
+                mods,
             });
         }
         match parts.len() {
@@ -1221,7 +1455,9 @@ fn tree_depth(e: &Expr) -> usize {
         let d = d.saturating_add(1);
         match e {
             Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::Str(_) | Expr::Column { .. } => {}
-            Expr::Neg(x) | Expr::Pos(x) | Expr::Not(x) | Expr::Cast(x, _) => stack.push((x, d)),
+            Expr::Neg(x) | Expr::Pos(x) | Expr::Not(x) | Expr::Cast(x, _) | Expr::Collate(x, _) => {
+                stack.push((x, d));
+            }
             Expr::IsNull { expr, .. } | Expr::Interval { amount: expr, .. } => stack.push((expr, d)),
             Expr::Binary(_, a, b)
             | Expr::Like {
@@ -1246,8 +1482,9 @@ fn tree_depth(e: &Expr) -> usize {
                 stack.extend(whens.iter().flat_map(|(w, t)| [(w, d), (t, d)]));
                 stack.extend(otherwise.iter().map(|x| (&**x, d)));
             }
-            Expr::Func { args, over, .. } => {
+            Expr::Func { args, over, mods, .. } => {
                 stack.extend(args.iter().map(|x| (x, d)));
+                stack.extend(mods.iter().flat_map(|m| m.exprs()).map(|x| (x, d)));
                 if let Some(w) = over {
                     stack.extend(w.partition.iter().map(|x| (x, d)));
                     stack.extend(w.order.iter().map(|o| (&o.expr, d)));
@@ -1266,7 +1503,7 @@ fn tree_depth(e: &Expr) -> usize {
 
 /// Every expression of a query at its top: its `WITH` queries', its `SELECT`s' (and their
 /// subqueries' in `FROM`, without end), its `ORDER BY`, `LIMIT` and `OFFSET`.
-fn query_exprs(q: &Query) -> Vec<&Expr> {
+pub(super) fn query_exprs(q: &Query) -> Vec<&Expr> {
     let mut out = Vec::new();
     let mut queries = vec![q];
     while let Some(q) = queries.pop() {
@@ -1286,7 +1523,7 @@ fn query_exprs(q: &Query) -> Vec<&Expr> {
                     out.push(&j.on);
                 }
             }
-            out.extend(s.filter.iter().chain(&s.group).chain(&s.having));
+            out.extend(s.filter.iter().chain(&s.group).chain(&s.having).chain(&s.qualify));
         }
     }
     out

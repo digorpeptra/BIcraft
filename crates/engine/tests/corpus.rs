@@ -10,6 +10,9 @@
 //! Without the variable, or for an entry whose files are missing, the test prints a note and
 //! passes.
 
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -141,13 +144,6 @@ fn open(path: &Path) -> Session {
     s
 }
 
-fn temp_dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("bicraft-corpus-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
 #[test]
 fn corpus_files_open_and_round_trip() {
     let Some(dir) = bicraft_env::var_os("BICRAFT_CORPUS").map(PathBuf::from) else {
@@ -170,7 +166,7 @@ fn corpus_files_open_and_round_trip() {
             assert_eq!(&got[k], v, "{name}: `{k}` differs from the manifest");
         }
 
-        let out = temp_dir(name);
+        let out = tempdir::TempDir::new(&format!("corpus-{name}"));
         let pbix = out.join("rt.pbix");
         s.execute("file.save_as", &json!({"path": pbix}))
             .unwrap_or_else(|e| panic!("{name}: save as PBIX: {e}"));
@@ -182,7 +178,6 @@ fn corpus_files_open_and_round_trip() {
             .unwrap_or_else(|e| panic!("{name}: save as PBIP: {e}"));
         assert_eq!(summary(&mut open(&pbip)), got, "{name}: PBIP round trip");
 
-        let _ = std::fs::remove_dir_all(&out);
         checked += 1;
     }
     eprintln!("corpus: {checked} entr(y/ies) checked from {}", dir.display());

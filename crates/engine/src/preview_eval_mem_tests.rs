@@ -34,8 +34,8 @@ fn splitmix(mut x: u64) -> u64 {
 }
 
 /// `TOPN` over groupings by customer: ties, directions, several keys, `n` around the row count,
-/// filters, `IGNORE`, Desktop's variable form.
-fn topn_queries() -> Vec<String> {
+/// filters, `IGNORE`, Desktop's variable form, on a star of `customers` customers.
+fn topn_queries(customers: u64) -> Vec<String> {
     let sc = "SUMMARIZECOLUMNS(Ventes[ClientKey], \"CA\", [CA])";
     let ties = "SUMMARIZECOLUMNS(Ventes[ClientKey], \"M\", MAX(Ventes[Quantite]), \"CA\", [CA])";
     let order = "ORDER BY [CA] DESC, Ventes[ClientKey]";
@@ -67,7 +67,18 @@ fn topn_queries() -> Vec<String> {
     let mut seed = 11u64;
     for case in 0..24u64 {
         seed = splitmix(seed ^ case);
-        let n = [1u64, 2, 10, 100, 999, 1000, 1001, 2999, 3000, 3001][(seed % 10) as usize];
+        let n = [
+            1u64,
+            2,
+            10,
+            100,
+            999,
+            1000,
+            1001,
+            customers - 1,
+            customers,
+            customers + 1,
+        ][(seed % 10) as usize];
         let d1 = if (seed >> 8).is_multiple_of(2) {
             "DESC"
         } else {
@@ -92,35 +103,66 @@ fn topn_queries() -> Vec<String> {
     q
 }
 
+/// Sales of the star the two tests below group by customer (one customer for ten sales): 10,000,
+/// or `BICRAFT_TOPN_ROWS` (30,000 in the nightly run, `xtask/src/heavy.rs`). The caps, ranges and
+/// row counts are given for 30,000 sales and follow the size, so as many ranges and blocks are
+/// needed at any size, each over fewer rows.
+struct Size {
+    rows: u64,
+}
+
+impl Size {
+    fn get() -> Self {
+        Self {
+            rows: super::storage_tests::env_rows("BICRAFT_TOPN_ROWS", 10_000).clamp(3_000, 300_000),
+        }
+    }
+
+    fn customers(&self) -> u64 {
+        self.rows / 10
+    }
+
+    /// `n` at 30,000 sales, in proportion here.
+    fn scaled(&self, n: u64) -> u64 {
+        n * self.rows / 30_000
+    }
+
+    /// A cap of `kib` KiB at 30,000 sales, in proportion here.
+    fn cap(&self, kib: u64) -> Value {
+        json!(self.scaled(kib * 1024))
+    }
+}
+
 #[test]
 fn topn_over_a_grouping_under_small_caps_gives_the_same_rows() {
+    let size = Size::get();
     let blocks0 = super::topn::GROUPING_BLOCKS.with(std::cell::Cell::get);
     let mut failures = Vec::new();
     let mut answered_small = 0usize;
     for (dirty, packed) in [(false, true), (true, false)] {
-        let mut s = star_with(30_000, dirty, packed);
-        let queries = topn_queries();
+        let mut s = star_with(size.rows, dirty, packed);
+        let queries = topn_queries(size.customers());
         let reference: Vec<Result<Value, String>> =
             queries.iter().map(|q| evaluate(&mut s, q, true)).collect();
-        for cap in ["24K", "48K", "96K", "192K", "1M", "64M"] {
-            query_budget(&mut s, json!(cap));
+        for cap in [24, 48, 96, 192, 1024, 65_536] {
+            query_budget(&mut s, size.cap(cap));
             s.execute("dax.clear_cache", &json!({})).unwrap();
             for (q, r) in queries.iter().zip(&reference) {
                 let got = evaluate(&mut s, q, true);
                 match (r, &got) {
                     (Ok(a), Ok(b)) if same(a, b) => {
-                        if cap != "64M" {
+                        if cap != 65_536 {
                             answered_small += 1;
                         }
                     }
-                    (Ok(_), Err(e)) if e.contains("query's cap") && cap != "64M" => {}
+                    (Ok(_), Err(e)) if e.contains("query's cap") && cap != 65_536 => {}
                     (Err(a), Err(b)) if a == b => {}
                     _ => failures.push(format!(
-                        "cap {cap}, dirty {dirty}, packed {packed}: {q}\n  {r:?}\n  {got:?}"
+                        "cap {cap}K, dirty {dirty}, packed {packed}: {q}\n  {r:?}\n  {got:?}"
                     )),
                 }
             }
-            let m = query_budget(&mut s, json!(cap));
+            let m = query_budget(&mut s, size.cap(cap));
             assert!(m["query"]["peak_bytes"].as_u64().unwrap() > 0, "{m}");
         }
         query_budget(&mut s, Value::Null);
@@ -151,6 +193,8 @@ fn topn_over_a_grouping_under_small_caps_gives_the_same_rows() {
 /// histograms), and the ranges the room gives under small caps.
 #[test]
 fn topn_over_a_grouping_by_ranges_gives_the_same_rows() {
+    let size = Size::get();
+    let customers = size.customers();
     let ranges0 = super::topn::GROUPING_RANGES.with(std::cell::Cell::get);
     let set_len = |l: Option<usize>| super::topn::TEST_RANGE_LEN.with(|c| c.set(l));
     let mut failures = Vec::new();
@@ -164,14 +208,16 @@ fn topn_over_a_grouping_by_ranges_gives_the_same_rows() {
         "EVALUATE TOPN(6, SUMMARIZECOLUMNS(Ventes[ClientKey], Magasin[Region], \"CA\", [CA]), [CA], DESC, \
          Ventes[ClientKey], ASC, Magasin[Region], ASC) ORDER BY [CA] DESC, Ventes[ClientKey], Magasin[Region]"
             .to_string(),
-        "EVALUATE TOPN(3, SUMMARIZECOLUMNS(Ventes[ClientKey], FILTER(ALL(Ventes[ClientKey]), Ventes[ClientKey] > 2900), \
-         \"CA\", [CA]), [CA], ASC) ORDER BY [CA], Ventes[ClientKey]"
-            .to_string(),
+        format!(
+            "EVALUATE TOPN(3, SUMMARIZECOLUMNS(Ventes[ClientKey], FILTER(ALL(Ventes[ClientKey]), Ventes[ClientKey] > {}), \
+             \"CA\", [CA]), [CA], ASC) ORDER BY [CA], Ventes[ClientKey]",
+            size.scaled(2900)
+        ),
     ];
-    let mut queries = topn_queries();
+    let mut queries = topn_queries(customers);
     queries.append(&mut extra);
     for (dirty, packed) in [(false, true), (true, false)] {
-        let mut s = star_with(30_000, dirty, packed);
+        let mut s = star_with(size.rows, dirty, packed);
         let reference: Vec<Result<Value, String>> =
             queries.iter().map(|q| evaluate(&mut s, q, true)).collect();
         let orders: Vec<(&str, u64, Value)> = [
@@ -179,35 +225,39 @@ fn topn_over_a_grouping_by_ranges_gives_the_same_rows() {
             "EVALUATE SUMMARIZECOLUMNS(Ventes[ClientKey], \"M\", MAX(Ventes[Quantite]), \"CA\", [CA]) ORDER BY [M], [CA] DESC",
         ]
         .into_iter()
-        .flat_map(|q| [1u64, 10, 2999].map(|m| (q, m)))
+        .flat_map(|q| [1u64, 10, customers - 1].map(|m| (q, m)))
         .map(|(q, m)| (q, m, evaluate_rows(&mut s, q, m).unwrap()))
         .collect();
         // forced ranges (the cap only turns the block path on)
-        query_budget(&mut s, json!("64M"));
-        for len in [Some(700usize), Some(3001), None] {
+        query_budget(&mut s, size.cap(65_536));
+        for len in [
+            Some(size.scaled(700) as usize),
+            Some(customers as usize + 1),
+            None,
+        ] {
             set_len(len);
-            for cap in ["64M", "96K", "48K"] {
-                if len.is_some() && cap != "64M" {
+            for cap in [65_536, 96, 48] {
+                if len.is_some() && cap != 65_536 {
                     continue;
                 }
-                query_budget(&mut s, json!(cap));
+                query_budget(&mut s, size.cap(cap));
                 s.execute("dax.clear_cache", &json!({})).unwrap();
                 for (q, r) in queries.iter().zip(&reference) {
                     let got = evaluate(&mut s, q, true);
                     match (r, &got) {
                         (Ok(a), Ok(b)) if same(a, b) => {}
-                        (Ok(_), Err(e)) if e.contains("query's cap") && len.is_none() && cap != "64M" => {}
+                        (Ok(_), Err(e)) if e.contains("query's cap") && len.is_none() && cap != 65_536 => {}
                         (Err(a), Err(b)) if a == b => {}
                         _ => failures.push(format!(
-                            "len {len:?} cap {cap} dirty {dirty} packed {packed}: {q}\n  {r:?}\n  {got:?}"
+                            "len {len:?} cap {cap}K dirty {dirty} packed {packed}: {q}\n  {r:?}\n  {got:?}"
                         )),
                     }
                 }
                 for (q, m, r) in &orders {
                     match evaluate_rows(&mut s, q, *m) {
                         Ok(got) if same(r, &got) => {}
-                        Err(e) if e.contains("query's cap") && len.is_none() && cap != "64M" => {}
-                        got => failures.push(format!("len {len:?} cap {cap}: {q} max_rows {m}: {got:?}")),
+                        Err(e) if e.contains("query's cap") && len.is_none() && cap != 65_536 => {}
+                        got => failures.push(format!("len {len:?} cap {cap}K: {q} max_rows {m}: {got:?}")),
                     }
                 }
             }
@@ -217,7 +267,7 @@ fn topn_over_a_grouping_by_ranges_gives_the_same_rows() {
     }
     // ranges of one group each, on a smaller star (200 customers)
     let mut s = star_with(2_000, true, true);
-    let small: Vec<String> = topn_queries().into_iter().take(6).collect();
+    let small: Vec<String> = topn_queries(200).into_iter().take(6).collect();
     let reference: Vec<Result<Value, String>> = small.iter().map(|q| evaluate(&mut s, q, true)).collect();
     query_budget(&mut s, json!("64M"));
     set_len(Some(1));
@@ -425,12 +475,67 @@ fn a_grouping_past_its_limit_is_refused_before_its_rows_are_read() {
     for g in GROUPINGS.iter().filter(whole) {
         query_budget(&mut s, json!("1M"));
         let q = format!("EVALUATE {g}");
-        let e = evaluate(&mut s, &q, true).unwrap_err();
+        // the evaluator without the storage engine reads every row
+        let e = evaluate(&mut s, &q, false).unwrap_err();
         assert!(e.contains("as values"), "{g}: {e}");
         let e = capped(&mut s, &q, 100).unwrap_err();
         assert!(
             e.contains("SUMMARIZE() builds more than 2000000 rows"),
             "{g}: {e}"
         );
+    }
+}
+
+#[test]
+fn a_groupings_rows_are_grouped_by_their_codes_as_by_their_values() {
+    // in the same order, each group with the values of its first row
+    let same_groups = |s: &mut Session, g: &str| {
+        let q = format!("EVALUATE {g}");
+        let by_values = evaluate(s, &q, false).unwrap_or_else(|e| panic!("{g}: {e}"));
+        let by_codes = evaluate(s, &q, true).unwrap_or_else(|e| panic!("{g}: {e}"));
+        assert!(same(&by_values["results"], &by_codes["results"]), "{g}");
+    };
+    let rollups = [
+        "SUMMARIZE(Ventes, ROLLUP(Produit[Categorie], Magasin[Region]), Calendrier[Annee])",
+        "SUMMARIZE(Ventes, ROLLUP(ROLLUPGROUP(Magasin[Region], Produit[Categorie]), Ventes[Quantite]), \
+         \"n\", COUNTROWS(Ventes), \"t\", ISSUBTOTAL(Ventes[Quantite]))",
+        "SUMMARIZE(FILTER(Ventes, Ventes[Quantite] > 1000000), Produit[Categorie])",
+    ];
+    for (dirty, packed) in [(true, true), (false, false)] {
+        let mut s = star_with(4_000, dirty, packed);
+        for g in GROUPINGS.iter().chain(&rollups[..1]) {
+            same_groups(&mut s, g);
+        }
+        // with expressions over each group's rows
+        let mut s = star_with(200, dirty, packed);
+        for g in GROUPINGS.iter().filter(|g| !g.starts_with("CALCULATETABLE")) {
+            let g = g.strip_suffix(')').unwrap_or(g);
+            let g = format!("{g}, \"n\", COUNTROWS(Ventes), \"q\", SUM(Ventes[Quantite]))");
+            same_groups(&mut s, &g);
+        }
+        for g in rollups {
+            same_groups(&mut s, g);
+        }
+    }
+}
+
+#[test]
+fn a_grouping_within_its_limit_needs_no_room_for_its_rows() {
+    let mut s = star_with(20_000, true, true);
+    for g in [
+        "SUMMARIZE(Ventes, Produit[Categorie], Magasin[Region])",
+        "SUMMARIZE(Ventes, ROLLUP(Produit[Categorie], Calendrier[Annee]))",
+        "SUMMARIZE(Ventes, Produit[Categorie], \"n\", COUNTROWS(Ventes))",
+    ] {
+        query_budget(&mut s, json!(0));
+        let q = format!("EVALUATE {g}");
+        let all = evaluate(&mut s, &q, true).unwrap();
+        // the rows as values would not fit
+        query_budget(&mut s, json!("1M"));
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        let e = evaluate(&mut s, &q, false).unwrap_err();
+        assert!(e.contains("as values"), "{g}: {e}");
+        let r = evaluate(&mut s, &q, true).unwrap_or_else(|e| panic!("{g}: {e}"));
+        assert!(same(&all["results"], &r["results"]), "{g}");
     }
 }

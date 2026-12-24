@@ -45,8 +45,37 @@ createOrReplace
   changes; a parse error, an unknown `ref`, an object kind it cannot apply, or invalid DAX
   (unless `force`, which keeps it with warnings) changes nothing. Errors read `line L, column
   C: message`, positions in the script.
+- A script that would leave a relationship, a sort-by column, a hierarchy level or a role
+  without its table or column, or two objects of one name (ignoring case), changes nothing either,
+  `force` or not; what the model already lacked before the script is not held against it.
 - A successful Apply is one undo step and answers `{applied: [{kind, name, table?, action:
-  added|replaced|renamed, from?}], warnings}`.
+  added|replaced|renamed, from?}], removed?: [{kind, name, table?}], warnings}`; `removed` lists
+  what a replaced parent no longer has.
+
+### Compatibility level
+
+Learn: when a change needs a higher compatibility level, the TMDL view says which objects need it
+and asks whether to upgrade. `tmdl.apply {upgrade?}` raises the level in the script's own undo
+step and says so in `warnings`; with `upgrade: false` it refuses, naming the objects and the
+line of the first. The view applies with `upgrade: false`, then asks (**Upgrade and apply**,
+Cancel). `tmdl.check` answers `compatibility: {current, required, objects: [{object, level,
+line, column}]}`.
+
+The levels (`crates/tmdl/src/levels.rs`) are those the public Tabular Object Model reference
+gives in the remarks of each class or property ("only supported when the compatibility level of
+the database is at N or above"), read on 2026-12-23:
+
+| Object | Level | Object | Level |
+|---|---|---|---|
+| `function` | 1702 | `changedProperty` | 1567 |
+| `calendar` | 1701 | `disableAutoExists` | 1566 |
+| `bindingInfo` | 1608 | `queryGroup` | 1480 |
+| `valueFilterBehavior` | 1606 | `calculationGroup` | 1470 |
+| `noSelectionExpression`, `multipleOrEmptySelectionExpression` | 1605 | `alternateOf` | 1460 |
+| `dataCoverageDefinition` | 1603 | `refreshPolicy` | 1450 |
+| `formatStringDefinition` of a measure | 1601 | `detailRowsDefinition`, `defaultDetailRowsDefinition` | 1400 |
+
+Lineage tags (1540) are not in the table: BIcraft writes them at every level.
 
 ### Nested objects under `ref`
 
@@ -83,12 +112,13 @@ how Desktop's TMDL view detects renames was not observed.
 `tmdl.check {script}` (read-only, the TMDL view's **Preview** and its Problems pane, the
 Analyze ribbon's Preview TMDL script) runs what Apply would do on a copy of the model and answers
 `{problems: [{severity: error|warning, line, column, message, object?}], applies, changes:
-[{kind, name, table?, action, from?, before?, after?}], notes}`:
+[{kind, name, table?, action, from?, before?, after?, unchanged?}], notes, compatibility?}`:
 
 - `problems`: the parse error, an unknown `ref` or an object it cannot apply (one error at its
   line), else every DAX diagnostic of the objects the script touches, at their lines in the
   script; `applies` is false when Apply would refuse.
-- `changes`: what Apply would add, replace or rename, each with the object's TMDL before
+- `changes`: what Apply would add, replace, rename or remove (`unchanged` for an object replaced
+  by the same definition; the members of a removed table are not listed apart), each with the object's TMDL before
   (`before`, absent for an added object) and after (`after`), as `tmdl.script` writes them;
   the first 500 changes carry their text, each text capped at 256 KiB.
 
@@ -122,8 +152,8 @@ comments, and expressions (after `=`, on the line or indented below it, or betwe
 fences) as DAX. Half a second after the text stops changing the view runs `tmdl.check`: the
 first error is underlined in the editor and the tool bar's **Problems (n)** opens the Problems
 pane (each problem's severity with an icon and a word, line, column and message; a click puts
-the cursor there). **Preview** opens the pane on the changes: per object a title (Added,
-Replaced, Renamed, with the old name) and its lines before and after, kept lines dimmed, removed
+the cursor there). **Preview** opens the pane on the changes, their count first: per object a title (Added,
+Replaced, Renamed, with the old name, Removed, Unchanged) and its lines before and after, kept lines dimmed, removed
 lines prefixed `-` and struck through, added lines prefixed `+`.
 
 ## Script tabs in a project
@@ -153,6 +183,5 @@ new one; a PBIX, PBIT or model.bim keeps them for the session. The TMDL view sen
 `tmdl.set_scripts` after a pause in typing and before every save, and shows the project's tabs
 after `file.open`.
 
-Not done: the compatibility-level upgrade prompt (functions raise the level silently), a
-comparison with Desktop's Preview and Problems pane, and a `tmdlscripts.json` read from a project
+Not done: a comparison with Desktop's Preview and Problems pane, and a `tmdlscripts.json` read from a project
 Desktop saved ([docs/gaps.md](../gaps.md)).

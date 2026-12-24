@@ -400,3 +400,31 @@ fn group_data_on_selected_bars_makes_a_group_of_their_values() {
     assert_eq!(got, want, "{def}");
     assert_eq!(def["groups"].as_array().unwrap().len(), 1, "{def}");
 }
+
+/// G369: a group that lists `BIKE` holds the value `Bike`, which the engine takes for the same: the
+/// dialog lists it as grouped, and still offers the others.
+#[test]
+fn a_member_of_another_spelling_is_grouped() {
+    let mut h = app("en-US");
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "column.group",
+            params: json!({"table": "Sales", "column": "Product", "groups": [{"name": "Wheels", "values": ["BIKE", "Car"]}]}),
+        },
+        crate::app::Then::Nothing,
+    );
+    steps(&mut h, 6);
+    crate::ribbon::invoke(
+        h.state_mut(),
+        "column.group",
+        json!({"table": "Sales", "column": "Product (groups)"}),
+    );
+    steps(&mut h, 3);
+    values_read(&mut h);
+    h.get_by_label("BIKE");
+    h.get_by_label("Ball");
+    assert!(
+        h.query_by_label("Bike").is_none(),
+        "Bike is a member, not left to group"
+    );
+}

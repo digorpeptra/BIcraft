@@ -283,7 +283,8 @@ impl Conn {
     }
 
     /// Runs `sql` (a statement that returns no rows, e.g. `SELECT * FROM t LIMIT 0`): its
-    /// columns. A row is [`ConnectErrorKind::Limit`], so the answer is one reply at most.
+    /// columns, those of a type BIcraft does not read too (a query that leaves them out runs).
+    /// A row is [`ConnectErrorKind::Limit`], so the answer is one reply at most.
     pub fn describe(&mut self, sql: &str) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.query_each(sql, 0, &mut |_, _| Ok(()))
     }
@@ -331,7 +332,8 @@ impl Conn {
             .part(part::RESULT_SET_ID)
             .and_then(|p| <[u8; 8]>::try_from(p.data.as_slice()).ok())
             .ok_or_else(|| protocol("a result set without its id"))?;
-        for m in &meta {
+        // no row is asked for: only the columns are described (`Conn::describe`)
+        for m in meta.iter().filter(|_| max_rows > 0) {
             if let Some(why) = types::refused(m.code) {
                 // the result set stays open: the caller drops the connection on this error
                 return Err(ConnectError::new(

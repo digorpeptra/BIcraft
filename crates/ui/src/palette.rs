@@ -261,11 +261,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let before = p.query.clone();
             let name = l.t("Search commands", "Rechercher une commande");
             let edit = ui.add(
-                egui::TextEdit::singleline(&mut p.query)
+                crate::text_box::TextEdit::singleline(&mut p.query)
                     .hint_text(name)
                     .desired_width(f32::INFINITY),
             );
             edit.widget_info(|| egui::WidgetInfo::text_edit(true, &before, &p.query, name));
+            let edit = edit.accessible_name(name);
             if p.focus {
                 edit.request_focus();
                 p.focus = false;
@@ -339,7 +340,9 @@ fn row(ui: &mut egui::Ui, r: &Row, selected: bool, t: &Tokens, l: Lang) -> egui:
             .max_rect(rect.shrink2(Vec2::new(8.0, 3.0)))
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    let main = if enabled { t.text } else { t.text_faint };
+    let main = if enabled { t.text } else { t.disabled };
+    // the selected row's fill takes the lighter texts under their contrast
+    let side = |c: Color32| if selected && enabled { t.text } else { c };
     // the label is the row's own (accessibility) name: painted, not a second label node
     let (top, _) = child.allocate_exact_size(Vec2::new(child.available_width(), 17.0), Sense::hover());
     let p = child.painter();
@@ -356,7 +359,7 @@ fn row(ui: &mut egui::Ui, r: &Row, selected: bool, t: &Tokens, l: Lang) -> egui:
             Align2::LEFT_CENTER,
             l.t("recent", "récent"),
             theme::font(11.0),
-            t.text_faint,
+            side(t.text_faint),
         );
     }
     if let Some(s) = r.shortcut {
@@ -365,13 +368,13 @@ fn row(ui: &mut egui::Ui, r: &Row, selected: bool, t: &Tokens, l: Lang) -> egui:
             Align2::RIGHT_CENTER,
             crate::chord_label::label(s, ui.ctx().os()),
             theme::font(11.0),
-            t.text_faint,
+            side(t.text_faint),
         );
     }
     child.label(
         RichText::new(format!("{} · {}", r.path, r.id))
             .small()
-            .color(t.text_dim),
+            .color(side(t.text_dim)),
     );
     if let Err(why) = &r.state {
         child.label(
@@ -382,7 +385,7 @@ fn row(ui: &mut egui::Ui, r: &Row, selected: bool, t: &Tokens, l: Lang) -> egui:
     }
     let label = r.label;
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label));
-    resp
+    crate::panes::reason(resp, l, &r.state)
 }
 
 #[cfg(test)]

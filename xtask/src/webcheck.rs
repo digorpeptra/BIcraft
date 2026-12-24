@@ -1027,11 +1027,8 @@ mod tests {
     }
 
     /// A fresh empty folder under the system temp folder.
-    fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("xtask-webcheck-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn temp(name: &str) -> crate::tempdir::TempDir {
+        crate::tempdir::TempDir::new(&format!("xtask-webcheck-{name}"))
     }
 
     #[test]
@@ -1112,7 +1109,7 @@ mod tests {
         // an override naming no file, an empty PATH folder, no install folder
         assert_eq!(find_tool(Some(missing.clone().into()), None, None), None);
         assert_eq!(
-            find_tool(None, Some(empty.clone().into()), Some(empty.clone().into())),
+            find_tool(None, Some(empty.path().into()), Some(empty.path().into())),
             None
         );
         assert_eq!(find_tool(None, None, None), None);
@@ -1120,7 +1117,6 @@ mod tests {
         let o = parse_args(&args(&["check", "--dir", "never-used"])).unwrap();
         assert_eq!(run_with(&o, None), Ok(()));
         assert!(skip_note().starts_with("note: craft-anything-cli was not found"));
-        let _ = std::fs::remove_dir_all(empty);
     }
 
     #[test]
@@ -1145,7 +1141,6 @@ mod tests {
             find_tool(Some(other.clone().into()), Some(path_var), Some(pf)),
             Some(other)
         );
-        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

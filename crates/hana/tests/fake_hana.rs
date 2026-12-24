@@ -119,6 +119,9 @@ fn objects() -> Reply {
     )
 }
 
+/// A view with large objects, whose values BIcraft does not read.
+const RECENT: &str = "\"SHOP\".\"RECENT\"";
+
 /// The answers of the fake server.
 fn answer(q: &str) -> Reply {
     match q {
@@ -155,6 +158,17 @@ fn answer(q: &str) -> Reply {
                 .map(|i| vec![Some(format!("row {i:0>300}"))])
                 .collect(),
         },
+        s if s == sql::columns(RECENT) => Reply::rows(
+            &[
+                Col::new("ID", code::INT),
+                Col::new("DOC", code::BLOB),
+                Col::new("NOTE", code::NCLOB),
+            ],
+            &[],
+        ),
+        "SELECT \"ID\" FROM \"SHOP\".\"RECENT\"" => {
+            Reply::rows(&[Col::new("ID", code::INT)], &[&[Some("7")]])
+        }
         "SELECT LOB" => Reply::rows(&[Col::new("ID", code::INT), Col::new("DOC", code::NCLOB)], &[]),
         "SELECT SHAPE" => Reply::rows(&[Col::new("AREA", code::ST_GEOMETRY)], &[]),
         // a hostile answer: rows of no columns
@@ -646,4 +660,22 @@ fn odbc_connection_strings_of_the_hana_driver_run_through_the_connector() {
         assert!(e.contains(says) && !e.contains("Hunter2"), "{bad}: {e}");
     }
     assert_eq!(srv.seen().queries.len(), before);
+}
+
+/// A table with large objects is described, and loads once the text one is removed: the one of
+/// bytes is left out, said. The text one is refused by name, not left out in silence.
+#[test]
+fn a_table_with_large_objects_loads_its_other_columns() {
+    let srv = fake::start(script()).unwrap();
+    let load = |body: &str| {
+        let m = format!(
+            "let T = SapHana.Database(\"{}\", [Implementation=\"2.0\"]){{[Schema=\"SHOP\",Item=\"RECENT\"]}}[Data] in {body}",
+            srv.server()
+        );
+        load_m_with(&m, &options(&connector()))
+    };
+    let t = load("Table.RemoveColumns(T, {\"NOTE\"})").unwrap();
+    assert_eq!((t.row_count(), t.left_out()), (1, &["DOC".to_string()][..]));
+    assert_eq!(t.columns().len(), 1);
+    assert!(load("Table.SelectColumns(T, {\"ID\", \"NOTE\"})").is_err());
 }

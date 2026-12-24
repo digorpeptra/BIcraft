@@ -110,6 +110,8 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("Lines.FromBinary", &[Role::Content]),
     ("Access.Database", &[Role::Content]),
     ("RData.FromBinary", &[Role::Content]),
+    // a folder's listing: the folder is the source of the call that lists it
+    ("DeltaLake.Table", &[Role::Content]),
     ("Sql.Database", &[Role::Server, Role::Database]),
     ("Sql.Databases", &[Role::Server]),
     ("CommonDataService.Database", &[Role::Server]),

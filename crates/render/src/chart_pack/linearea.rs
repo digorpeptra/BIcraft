@@ -14,15 +14,18 @@ use serde_json::{Value, json};
 
 use super::{
     MS_PER_DAY, Out, PAD, axis_ink, cell_label, cell_num, cell_text, circle, compact, dashes, est, fit,
-    grid_line, highlighted, hl_num, is_fr, legend, legend_extra, line, look_of, opt_bool, opt_color,
-    opt_enum, opt_num, opt_num_or_none, opt_text, options_of, plot_back, poly, rows_of, text, text_in,
+    grid_line, highlighted, hl_num, lang_of, legend, legend_extra, line, look_of, names_of, opt_bool,
+    opt_color, opt_enum, opt_num, opt_num_or_none, opt_text, options_of, plot_back, poly, respelled, rows_of,
+    text, text_in, title_above, title_below, title_row,
 };
+use crate::inks::Ink;
 use crate::look::{dim, mix, text_w};
 use crate::spec::{
-    Domain, Prim, civil_from_days, date_text, domain, dressed, fmt_fixed, inside, local_num, parse_iso, r2,
-    tick_decimals, unit_text,
+    Domain, Prim, TextOpts, civil_from_days, date_text, domain, dressed, fmt_fixed, inside, local_num,
+    parse_iso, r2, tick_decimals, unit_text,
 };
 use crate::timeaxis::{MAX_TICKS, STEPS, Unit, approx_days, steps_of};
+use crate::visual_words;
 
 pub const MAX_ROWS: usize = 20_000;
 pub const MAX_SERIES: usize = 12;
@@ -43,43 +46,24 @@ const RULE_COLORS: [&str; MAX_RULES] = ["#E23D4F", "#BF8700", "#1C8FCC"];
 
 /// The OLE serial of 1970-01-01.
 const EPOCH: f64 = 25_569.0;
-const MONTHS_EN: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-const MONTHS_FR: [&str; 12] = [
-    "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.",
-];
 
 fn civil_of(serial: f64) -> (i64, i64, i64) {
     civil_from_days(serial as i64 - EPOCH as i64)
 }
 
-fn month(m: i64, fr: bool) -> &'static str {
-    let l = if fr { &MONTHS_FR } else { &MONTHS_EN };
-    usize::try_from(m - 1)
-        .ok()
-        .and_then(|i| l.get(i))
-        .copied()
-        .unwrap_or("")
-}
-
 /// A day tick: the column's date format when it writes at most 12 characters, else ISO;
 /// `short`, the day and the month's short name ("Jan 5", "5 janv.").
-fn day_text(x: f64, fmt: &str, fr: bool, short: bool) -> String {
+fn day_text(x: f64, fmt: &str, lang: &str, short: bool) -> String {
     let day = x.floor();
     if short {
         let (_, m, d) = civil_of(day);
-        return if fr {
-            format!("{d} {}", month(m, true))
-        } else {
-            format!("{} {d}", month(m, false))
-        };
+        return visual_words::month_with(lang, m, d, false);
     }
     let ms = (day - EPOCH) * MS_PER_DAY;
     let l = if fmt.is_empty() {
         None
     } else {
-        crate::fmt::date_label(ms, fmt, if fr { "fr" } else { "en" })
+        crate::fmt::date_label(ms, fmt, lang)
     };
     match l {
         Some(l) if l.chars().count() <= 12 => l,
@@ -87,16 +71,16 @@ fn day_text(x: f64, fmt: &str, fr: bool, short: bool) -> String {
     }
 }
 
-fn tick_label(u: Unit, x: f64, fmt: &str, fr: bool, short: bool) -> String {
+fn tick_label(u: Unit, x: f64, fmt: &str, lang: &str, short: bool) -> String {
     let (y, m, _) = civil_of(x.floor());
     match u {
         Unit::Year => y.to_string(),
-        Unit::Month => format!("{} {y}", month(m, fr)),
-        Unit::Day | Unit::Week => day_text(x, fmt, fr, short),
+        Unit::Month => visual_words::month_with(lang, m, y, true),
+        Unit::Day | Unit::Week => day_text(x, fmt, lang, short),
         Unit::Minute | Unit::Hour => {
             let whole = (x + 0.5).floor();
             if (x - whole).abs() < 1e-7 {
-                day_text(whole, fmt, fr, short)
+                day_text(whole, fmt, lang, short)
             } else {
                 date_text((x - EPOCH) * MS_PER_DAY, true)
                     .chars()
@@ -118,7 +102,7 @@ fn time_ticks(
     x1: f64,
     size: f64,
     fmt: &str,
-    fr: bool,
+    lang: &str,
 ) -> Vec<(f64, String)> {
     let s = (x1 - x0) / (hi - lo);
     let pos = |t: f64| x0 + (t - lo) * s;
@@ -140,7 +124,7 @@ fn time_ticks(
         for &short in shorts {
             let ticks: Vec<(f64, String)> = ts
                 .iter()
-                .map(|t| (pos(*t), tick_label(u, *t, fmt, fr, short)))
+                .map(|t| (pos(*t), tick_label(u, *t, fmt, lang, short)))
                 .collect();
             let mut widest: f64 = 0.0;
             let mut room = x1 - x0;
@@ -160,7 +144,7 @@ fn time_ticks(
     }
     match last.into_iter().next() {
         Some(t) => vec![t],
-        None => vec![(x0, day_text(lo, fmt, fr, false))],
+        None => vec![(x0, day_text(lo, fmt, lang, false))],
     }
 }
 
@@ -174,6 +158,8 @@ struct Lp {
     v2: Option<f64>,
     hl: Option<f64>,
     row: usize,
+    /// Its value written with its own dynamic format, when one row gives it.
+    text: Option<String>,
     /// The point's own value (`v` is its top when stacked).
     own: Option<f64>,
     /// Stacked: the top of the series below at this point (0 for the first).
@@ -220,14 +206,9 @@ fn rules_of(o: &Value, on: &dyn Fn(&str) -> Option<&'static str>, value: &str, c
     out
 }
 
-/// A share in percent with `d` decimals: `42%`, `42,5 %` in French.
-fn pct_text(v: f64, d: u32, fr: bool) -> String {
-    let s = fmt_fixed(v, d);
-    if fr {
-        format!("{} %", s.replacen('.', ",", 1))
-    } else {
-        format!("{s}%")
-    }
+/// A share in percent with `d` decimals: `42%`, `42,5 %` in French, with an ordinary space.
+fn pct_text(v: f64, d: u32, lang: &str) -> String {
+    visual_words::percent(&local_num(&fmt_fixed(v, d), lang), lang).replace("\u{a0}%", " %")
 }
 
 /// A share's decimals: none when it is within 0.05 of a whole number, else one.
@@ -240,6 +221,7 @@ fn path_p(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
         points: points.iter().map(|(x, y)| (r2(*x), r2(*y))).collect(),
         stroke: stroke.to_string(),
         width: r2(width),
+        ink: Ink::Plain,
     }
 }
 
@@ -249,7 +231,7 @@ fn add(a: Option<f64>, b: f64) -> Option<f64> {
 
 /// Shades between `a` and `b` (per point, `None` breaks a run) over the points' `xs`: each run
 /// where `a - b` keeps its sign is one polygon, split where the two cross, in `color_of(sign)`
-/// (`None`: not shaded).
+/// (`None`: not shaded); `signed`: high contrast hatches the two signs apart.
 fn shade(
     p: &mut Vec<Prim>,
     xs: &[f64],
@@ -258,6 +240,7 @@ fn shade(
     sy: &dyn Fn(f64) -> f64,
     color_of: &dyn Fn(i32) -> Option<String>,
     opacity: f64,
+    signed: bool,
 ) {
     let mut top: Vec<(f64, f64)> = Vec::new();
     let mut bot: Vec<(f64, f64)> = Vec::new();
@@ -271,7 +254,11 @@ fn shade(
         if let Some(c) = c {
             let mut shape = top.clone();
             shape.extend(bot.iter().rev().copied());
-            p.push(poly(&shape, &c, opacity));
+            let m = poly(&shape, &c, opacity);
+            p.push(match (signed, *sign > 0) {
+                (false, _) => m,
+                (true, up) => m.inked(Ink::Veil(if up { 1 } else { 2 })),
+            });
         }
         top.clear();
         bot.clear();
@@ -322,6 +309,7 @@ fn emit(
     pp: &[(f64, f64)],
     (dashed, ruled): (bool, Option<usize>),
     pens: (&str, &[String], f64),
+    ink: Ink,
 ) {
     if fp.is_none() {
         *fp = Some(p.len());
@@ -330,7 +318,7 @@ fn emit(
     if dashed {
         dashes(p, pp, stroke, pens.2, 6.0, 4.0);
     } else {
-        p.push(path_p(pp, stroke, pens.2));
+        p.push(path_p(pp, stroke, pens.2).inked(ink));
     }
 }
 
@@ -346,7 +334,7 @@ enum Kind {
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
     let k = look_of(input);
-    let fr = is_fr(input);
+    let lang = lang_of(input);
     let mut out = Out::default();
     let rows = rows_of(input, MAX_ROWS);
     // the axis: dates, numbers, else categories
@@ -436,6 +424,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     v2: None,
                     hl: None,
                     row: i,
+                    text: None,
                     own: None,
                     base: 0.0,
                 });
@@ -444,6 +433,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         };
         let Some(q) = l.get_mut(pi) else { continue };
         if let Some(v) = cell_num(r.get(2)) {
+            // a sum of several rows has no format of its own
+            q.text = q.v.is_none().then(|| super::own_text(input, 2, i, v)).flatten();
             q.v = add(q.v, v);
         }
         if let Some(v2) = cell_num(r.get(3)) {
@@ -534,8 +525,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Top") == "Top";
     let tx = text_in(input, "x", k.tick, k.text);
     let ty = text_in(input, "y", k.tick, k.text);
+    // the axis titles, drawn when their card's Title switch is on: the fields' names
+    let txt = text_in(input, "xTitle", k.tick, k.text);
+    let tyt = text_in(input, "yTitle", k.tick, k.text);
+    let titled = |t: &TextOpts, f: &[usize]| {
+        if t.shown(false) {
+            names_of(input, f)
+        } else {
+            String::new()
+        }
+    };
+    let (x_title, y_title) = (titled(&txt, &[0]), titled(&tyt, &[2, 3]));
     let (show_x, show_y) = (tx.shown(true), ty.shown(true));
-    let lang = if fr { "fr" } else { "en" };
     let band = opt_bool(o, "band", true);
     let band_up = opt_color(o, "bandUp", "#0E9F84");
     let band_down = opt_color(o, "bandDown", "#E23D4F");
@@ -594,23 +595,35 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         0.0
     };
     if legend_row > 0.0 && legend_top {
-        legend(&mut out.prims, &k, &series, &colors, PAD, PAD + 4.0, w - PAD, &tg);
+        legend(
+            &mut out,
+            input,
+            &k,
+            &series,
+            &colors,
+            PAD,
+            PAD + 4.0,
+            w - PAD,
+            &tg,
+            &Ink::Dash,
+        );
         top = PAD + legend_row;
     }
+    top += title_above(&mut out.prims, &k, &y_title, &tyt, top, w);
     top += if show_labels { font_size + 6.0 } else { 6.0 };
     let y_labels: Vec<String> = yd
         .ticks
         .iter()
         .map(|t| {
             if percent {
-                pct_text(*t, tick_decimals(yd.step), fr)
+                pct_text(*t, tick_decimals(yd.step), lang)
             } else {
                 unit_text(
                     &ty,
                     *t,
                     max_abs,
                     lang,
-                    local_num(&compact(*t, Some(tick_decimals(yd.step))), lang),
+                    compact(*t, Some(tick_decimals(yd.step)), lang),
                 )
             }
         })
@@ -640,7 +653,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     } else {
         4.0
     };
-    let y1 = h - PAD - x_row - if legend_top { 0.0 } else { legend_row };
+    let foot = h - PAD - if legend_top { 0.0 } else { legend_row };
+    let y1 = foot - x_row - title_row(&k, &x_title, &txt);
     if x1 - x0 < 20.0 || y1 - y0 < 20.0 {
         return out;
     }
@@ -709,12 +723,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 .chars()
                 .take(200)
                 .collect();
-            time_ticks(lo, hi, gap, x0, x1, tx.set.size, &fmt, fr)
+            time_ticks(lo, hi, gap, x0, x1, tx.set.size, &fmt, lang)
         }
         (_, Some(d)) => d
             .ticks
             .iter()
-            .map(|t| (sx(*t), local_num(&compact(*t, Some(tick_decimals(d.step))), lang)))
+            .map(|t| (sx(*t), compact(*t, Some(tick_decimals(d.step)), lang)))
             .collect(),
         _ => cats
             .iter()
@@ -762,9 +776,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         ));
     }
     p.push(line(x0, y1, x1, y1, &axis, 1.0));
+    title_below(p, &k, &x_title, &txt, x0, x1, foot);
     if legend_row > 0.0 && !legend_top {
         legend(
-            p,
+            &mut out,
+            input,
             &k,
             &series,
             &colors,
@@ -772,8 +788,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             h - PAD - legend_row + 4.0,
             w - PAD,
             &tg,
+            &Ink::Dash,
         );
     }
+    let p = &mut out.prims;
     // the forecast cutoff (dates only, inside the data's range)
     let mut cutoff: Option<f64> = None;
     if kind == Kind::Time && !forecast_from.is_empty() {
@@ -796,7 +814,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let hot: Option<usize> = if emphasize.is_empty() {
         None
     } else {
-        series.iter().position(|s| *s == emphasize)
+        // a name typed in another case is the same series (a measure's name too)
+        let name = respelled(&[emphasize], series.iter().map(String::as_str)).pop();
+        series.iter().position(|s| Some(s) == name.as_ref())
     };
     let xs: Vec<Vec<f64>> = pts
         .iter()
@@ -820,6 +840,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 &sy,
                 &|s| (if above { s > 0 } else { s < 0 }).then(|| tc.clone()),
                 0.25,
+                false,
             );
         }
     }
@@ -835,6 +856,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 &sy,
                 &|s| Some(if s > 0 { band_up.clone() } else { band_down.clone() }),
                 band_opacity,
+                true,
             );
         }
     }
@@ -860,7 +882,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                         shape.push((first.0, base));
                     }
                     let m = poly(&shape, &fill, area_opacity);
-                    p.push(if lit { dim(m) } else { m });
+                    p.push(if lit { dim(m) } else { m }.inked(Ink::Veil(if pts.len() > 1 {
+                        si % 4 + 1
+                    } else {
+                        0
+                    })));
                 }
                 run.clear();
                 low.clear();
@@ -888,7 +914,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 match q.v2 {
                     None => {
                         if run.len() >= 2 {
-                            p.push(path_p(&run, &c, wd));
+                            p.push(path_p(&run, &c, wd).inked(Ink::Dash(si)));
                         }
                         run.clear();
                     }
@@ -896,7 +922,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 }
             }
             if run.len() >= 2 {
-                p.push(path_p(&run, &c, wd));
+                p.push(path_p(&run, &c, wd).inked(Ink::Dash(si)));
             }
         }
     }
@@ -992,7 +1018,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     let pa = (ax + (bx - ax) * ta, sy(va + (vb - va) * ta));
                     let pb = (ax + (bx - ax) * tb, sy(va + (vb - va) * tb));
                     if !cur.is_empty() && (dashed != cur_dashed || ruled != cur_ruled) {
-                        emit(p, &mut fp, &cur, (cur_dashed, cur_ruled), pens);
+                        emit(p, &mut fp, &cur, (cur_dashed, cur_ruled), pens, Ink::Dash(si));
                         cur.clear();
                     }
                     if cur.is_empty() {
@@ -1004,7 +1030,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 }
             }
             if cur.len() >= 2 {
-                emit(p, &mut fp, &cur, (cur_dashed, cur_ruled), pens);
+                emit(p, &mut fp, &cur, (cur_dashed, cur_ruled), pens, Ink::Dash(si));
             }
         }
         if let Some(slot) = first_prim.get_mut(si) {
@@ -1015,7 +1041,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if lit {
             let hflush = |p: &mut Vec<Prim>, hr: &mut Vec<(f64, f64)>| {
                 if hr.len() >= 2 {
-                    p.push(path_p(hr, &base_c, wd));
+                    p.push(path_p(hr, &base_c, wd).inked(Ink::Dash(si)));
                 } else if let [(x, y)] = hr.as_slice()
                     && !markers
                 {
@@ -1037,22 +1063,23 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let ty = sy(t.v);
         dashes(p, &[(x0, ty), (x1, ty)], &t.color, 1.5, 6.0, 4.0);
         let s = if percent {
-            pct_text(t.v, pct_decimals(t.v), fr)
+            pct_text(t.v, pct_decimals(t.v), lang)
         } else {
-            local_num(&compact(t.v, None), lang)
+            compact(t.v, None, lang)
         };
         p.push(text(x1 - 2.0, (ty - 8.0).max(y0 + 4.0), s, k.tick, k.text, "end"));
     }
     if let Some(cx) = cutoff {
         let ink = opt_color(o, "forecastColor", k.axis);
         dashes(p, &[(cx, y0), (cx, y1)], &ink, 1.0, 4.0, 3.0);
-        let s = fit(if fr { "Prévision" } else { "Forecast" }, k.tick, x1 - cx - 6.0);
+        let s = fit(visual_words::word(lang, "Forecast"), k.tick, x1 - cx - 6.0);
         if !s.is_empty() {
             p.push(text(cx + 4.0, y0 + 6.0, s, k.tick, k.text, "start"));
         }
     }
     // the points' targets: markers (or invisible ones), else each line
     let hit_points = count <= MAX_HIT_POINTS;
+    out.plot = hit_points.then_some((x0, y0, x1 - x0, y1 - y0));
     let mut hits: Vec<(i64, usize, Value)> = Vec::new();
     for (si, l) in pts.iter().enumerate() {
         if !hit_points {
@@ -1124,9 +1151,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     continue;
                 };
                 let s = if percent {
-                    pct_text(v, pct_decimals(v), fr)
+                    pct_text(v, pct_decimals(v), lang)
                 } else {
-                    unit_text(&tl, v, max_abs, lang, local_num(&compact(v, None), lang))
+                    let own = l.get(i).and_then(|q| q.text.clone());
+                    unit_text(
+                        &tl,
+                        v,
+                        max_abs,
+                        lang,
+                        own.unwrap_or_else(|| compact(v, None, lang)),
+                    )
                 };
                 let half = est(&s, font_size) / 2.0 + if k.pills { 5.0 } else { 0.0 };
                 let x = xs_of(si).get(i).copied().unwrap_or(x0).min(w - half).max(half);
@@ -1188,4 +1222,91 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         out.hit_at(row, prim, extra);
     }
     out
+}
+
+/// Records the plot `area` of a drawn Line / Area+ whose points are `out`'s hits, one target
+/// each, so that any height of it reads the point nearest in x (G332, [`crate::hover`]): the axis
+/// value as the head, then each series' value there. Each target takes its stop.
+pub(super) fn stops(
+    cv: &mut crate::canvas::Canvas,
+    out: &Out,
+    area: (f64, f64, f64, f64),
+    targets: &mut [crate::own_hits::Target],
+    ds: &crate::data::Dataset,
+    ctx: &crate::data::Ctx<'_>,
+) {
+    use crate::hover::{MAX_ROWS as MAX_TIP, Plot, Stop};
+    use crate::own_hits::{role_col, tip_line};
+    let axis = role_col(ds, "axis");
+    let named = role_col(ds, "series").is_some();
+    let mut at: Vec<(f32, usize)> = Vec::new();
+    for (t, target) in targets.iter().enumerate() {
+        let point = target.prims.first().and_then(|p| out.prims.get(*p));
+        if let Some((x, _, _)) = point.and_then(mark_at) {
+            at.push((x, t));
+        }
+    }
+    at.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let Ok(plot) = u32::try_from(cv.plots.len()) else {
+        return;
+    };
+    let mut stops: Vec<Stop> = Vec::new();
+    for (x, t) in at {
+        let Some(target) = targets.get_mut(t) else {
+            continue;
+        };
+        let mark = target.prims.first().and_then(|p| out.prims.get(*p));
+        let (Some((_, y, color)), Some(row)) = (mark.and_then(mark_at), target.rows.first().copied()) else {
+            continue;
+        };
+        if stops.last().is_none_or(|s| (s.x - x).abs() > 0.05) {
+            stops.push(Stop {
+                x,
+                head: tip_line(ds, axis, row, ctx).pop().map(|l| l.1),
+                ..Stop::default()
+            });
+        }
+        let k = stops.len().saturating_sub(1);
+        let Some(stop) = stops.get_mut(k) else { continue };
+        target.stop = u32::try_from(k).ok().map(|k| (plot, k));
+        let painted = color.shown();
+        stop.dots.push((y, [painted.0, painted.1, painted.2]));
+        // the point's lines after its axis value; its series' name stands for the measure's
+        let mut lines: Vec<(String, String)> = target
+            .tip
+            .iter()
+            .skip(usize::from(axis.is_some()))
+            .cloned()
+            .collect();
+        if named && lines.len() > 1 {
+            let name = lines.remove(0).1;
+            if let Some(l) = lines.first_mut() {
+                l.0 = name;
+            }
+        }
+        for (n, l) in lines.into_iter().enumerate() {
+            if stop.rows.len() >= MAX_TIP {
+                break;
+            }
+            stop.rows.push(l);
+            stop.marks.push((n == 0).then_some([color.0, color.1, color.2]));
+        }
+    }
+    cv.plot(Plot {
+        visual: ctx.ix.page_visual().1,
+        area: (area.0 as f32, area.1 as f32, area.2 as f32, area.3 as f32),
+        guide: [0; 3],
+        stops,
+    });
+}
+
+/// A point's mark: its centre and its colour.
+fn mark_at(p: &Prim) -> Option<(f32, f32, crate::canvas::Rgb)> {
+    let fill = match p {
+        Prim::Circle { fill, .. } | Prim::Rect { fill, .. } | Prim::Poly { fill, .. } => fill,
+        _ => return None,
+    };
+    let (x, y, w, h) = crate::own_hits::shapes_of(p).first()?.bounds();
+    let color = crate::canvas::Rgb::from_value(&json!(fill))?;
+    Some((x + w / 2.0, y + h / 2.0, color))
 }

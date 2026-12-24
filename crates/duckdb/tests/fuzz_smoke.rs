@@ -15,7 +15,8 @@ use bicraft_duckdb::Database;
 /// `storage68`) storage version 68 with DictFSST strings in its three modes and Empty NULL masks,
 /// (in `roaring`) Roaring NULL masks and BOOLEANs in every container kind, and (in `moretypes`)
 /// TIME_NS, TIME WITH TIME ZONE, BIT and BIGNUM columns, alone and nested, and GEOMETRY
-/// statistics.
+/// statistics, (in `geometry`) GEOMETRY columns as well-known binary and as coordinates, and (in
+/// `storage69`) storage version 69, DuckDB 2.0's own.
 const FIXTURES: &[&str] = &[
     "newer",
     "constant",
@@ -27,9 +28,11 @@ const FIXTURES: &[&str] = &[
     "bitpacking128",
     "chimp",
     "storage68",
+    "storage69",
     "roaring",
     "zstd",
     "moretypes",
+    "geometry",
 ];
 
 /// Fixtures written without a checkpoint, or with one DuckDB was stopped in: a database and the
@@ -42,9 +45,11 @@ const WAL_FIXTURES: &[&str] = &[
     "walschema",
     "walstruct",
     "moretypes",
+    "geometry64",
     "wal",
     "cpheader",
     "cptruncate",
+    "v2",
 ];
 
 /// A fixture database, gunzipped.
@@ -122,6 +127,13 @@ fn read_database(db: &Database) {
         if let Ok(rows) = db.rows(table, &columns) {
             for row in rows {
                 if row.is_err() {
+                    break;
+                }
+            }
+        }
+        if let Ok(groups) = db.groups(table, &columns) {
+            for g in 0..groups.len() {
+                if groups.read(g).is_err() {
                     break;
                 }
             }

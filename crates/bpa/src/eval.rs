@@ -5,6 +5,7 @@
 //! reported as not evaluated for that object, never as "no violation".
 
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::rc::Rc;
 
 use bicraft_dax::ast::Expr;
@@ -19,8 +20,9 @@ use crate::objects::{
     ColumnKind, ModelView, Obj, Scope, bracket, calculation_items, column_kind, cultures, data_sources,
     hierarchies, is_calculated_table, levels, perspectives, quote_table,
 };
+use crate::pairs::{self, ByKey};
 use crate::tokens::{self, DaxToken};
-use crate::{Analysis, Finding, Rule, RuleOutcome, severity_name};
+use crate::{Analysis, Finding, Options, Rule, RuleOutcome, severity_name};
 
 /// Evaluation steps allowed for one object.
 #[cfg(not(test))]
@@ -40,6 +42,9 @@ type R<T> = Result<T, String>;
 
 /// `DependsOn` entries: each referenced object, and whether each reference is fully qualified.
 type DepList = Rc<Vec<(Obj, Vec<bool>)>>;
+
+/// Elements of a collection, `None` when they cannot be told from the others.
+type Elements = Option<Rc<Vec<V>>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum V {
@@ -115,8 +120,15 @@ const ENUM_TYPES: &[&str] = &[
     "DataSourceType",
 ];
 
-fn is_enum_type(n: &str) -> bool {
+pub(crate) fn is_enum_type(n: &str) -> bool {
     ENUM_TYPES.iter().any(|t| t.eq_ignore_ascii_case(n))
+}
+
+/// Types whose static methods rules call (`Convert.ToInt64(...)`).
+pub(crate) fn is_static_type(t: &str) -> bool {
+    ["string", "regex", "math", "convert", "char"]
+        .iter()
+        .any(|x| x.eq_ignore_ascii_case(t))
 }
 
 /// `camelCase` → `PascalCase` (TMSL enum spelling → TOM enum spelling).
@@ -264,6 +276,7 @@ fn walk(e: &Expr) -> Vec<&Expr> {
                 stack.push(rhs);
                 stack.push(lhs);
             }
+            Expr::Chain { operands, .. } => stack.extend(operands.iter().rev()),
             Expr::Var { bindings, body, .. } => {
                 stack.push(body);
                 stack.extend(bindings.iter().rev().map(|b| &b.value));
@@ -288,6 +301,22 @@ struct Env {
     params: Vec<(String, V)>,
 }
 
+impl Env {
+    /// The scope of `f`, a predicate or a lambda applied to `item` in this one.
+    fn inner(&self, f: &Ex, item: &V) -> Env {
+        let mut params = self.params.clone();
+        if let Ex::Lambda(p, _) = f {
+            params.push((p.clone(), item.clone()));
+        }
+        Env {
+            it: item.clone(),
+            outer: Some(self.it.clone()),
+            current: self.current.clone(),
+            params,
+        }
+    }
+}
+
 pub(crate) struct Interp<'a, 'm> {
     view: &'a ModelView<'m>,
     steps: u64,
@@ -300,6 +329,13 @@ pub(crate) struct Interp<'a, 'm> {
     validator: Option<Validator<'m>>,
     /// `DataType` of measures, inferred once each.
     measure_types: HashMap<Obj, R<V>>,
+    /// Per predicate of the rule being run (its address), the collection's elements by key; `None`
+    /// when they have no key to index.
+    by_key: HashMap<usize, Option<Rc<ByKey>>>,
+    hasher: std::hash::RandomState,
+    /// Per such predicate that starts with a pattern: its first word, and the elements whose text
+    /// may hold it.
+    by_word: HashMap<usize, (String, Elements)>,
 }
 
 impl<'a, 'm> Interp<'a, 'm> {
@@ -312,6 +348,9 @@ impl<'a, 'm> Interp<'a, 'm> {
             tokens: HashMap::new(),
             validator: None,
             measure_types: HashMap::new(),
+            by_key: HashMap::new(),
+            hasher: std::hash::RandomState::new(),
+            by_word: HashMap::new(),
         }
     }
 
@@ -447,7 +486,11 @@ impl<'a, 'm> Interp<'a, 'm> {
             BinOp::Add | BinOp::Concat
                 if op == BinOp::Concat || matches!(a, V::Str(_)) || matches!(b, V::Str(_)) =>
             {
-                Ok(V::Str(format!("{}{}", to_text(&a)?, to_text(&b)?)))
+                let (a, b) = (to_text(&a)?, to_text(&b)?);
+                made_text(a.len().saturating_add(b.len()))?;
+                // a long text costs as many steps as it has pieces of 64 bytes
+                self.steps = self.steps.saturating_add((a.len() / 64) as u64);
+                Ok(V::Str(a + &b))
             }
             _ => match (&a, &b) {
                 (V::Num(x), V::Num(y)) => {
@@ -1019,22 +1062,17 @@ impl<'a, 'm> Interp<'a, 'm> {
                     "iscalculated" | "iscalculatedtable" => Ok(V::Bool(is_calculated_table(t))),
                     "rowlevelsecurity" => Ok(self.table_rls(ti)),
                     "objectlevelsecurity" => Ok(self.ols(ti, None)),
-                    "usedinrelationships" => Ok(Self::objs(m.relationships.iter().enumerate().filter_map(
-                        |(ri, r)| {
-                            (r.from_table.eq_ignore_ascii_case(&t.name)
-                                || r.to_table.eq_ignore_ascii_case(&t.name))
-                            .then_some(Obj::Relationship(ri))
-                        },
-                    ))),
+                    "usedinrelationships" => Ok(Self::objs(
+                        view.names
+                            .relationships(&t.name, None)
+                            .iter()
+                            .map(|&ri| Obj::Relationship(ri)),
+                    )),
                     _ => fallback(&t.extra, serde_json::to_value(t).ok(), name),
                 }
             }
             Obj::Column(ti, ci) => {
                 let (t, c) = view.column(ti, ci).ok_or_else(unknown)?;
-                let names_this = |v: Option<&Value>| {
-                    v.and_then(Value::as_str)
-                        .is_some_and(|x| x.eq_ignore_ascii_case(&c.name))
-                };
                 match lower {
                     "description" => Ok(text(c.description.as_ref())),
                     "ishidden" => Ok(V::Bool(c.is_hidden)),
@@ -1064,62 +1102,39 @@ impl<'a, 'm> Interp<'a, 'm> {
                         }
                         .into(),
                     )),
-                    "usedinrelationships" => {
-                        let is = |tb: &str, cl: &str| {
-                            tb.eq_ignore_ascii_case(&t.name) && cl.eq_ignore_ascii_case(&c.name)
-                        };
-                        Ok(Self::objs(m.relationships.iter().enumerate().filter_map(
-                            |(ri, r)| {
-                                (is(&r.from_table, &r.from_column) || is(&r.to_table, &r.to_column))
-                                    .then_some(Obj::Relationship(ri))
-                            },
-                        )))
+                    "usedinrelationships" => Ok(Self::objs(
+                        view.names
+                            .relationships(&t.name, Some(&c.name))
+                            .iter()
+                            .map(|&ri| Obj::Relationship(ri)),
+                    )),
+                    "usedinsortby" => Ok(Self::objs(
+                        view.names
+                            .sorted_by(ti, &c.name)
+                            .iter()
+                            .map(|&k| Obj::Column(ti, k)),
+                    )),
+                    "usedinhierarchies" => {
+                        let mut his: Vec<usize> =
+                            view.names.levels_over(ti, &c.name).iter().map(|l| l.0).collect();
+                        his.dedup();
+                        Ok(Self::objs(his.into_iter().map(|hi| Obj::Hierarchy(ti, hi))))
                     }
-                    "usedinsortby" => Ok(Self::objs(t.columns.iter().enumerate().filter_map(
-                        |(k, other)| {
-                            other
-                                .sort_by_column
-                                .as_deref()
-                                .is_some_and(|s| s.eq_ignore_ascii_case(&c.name))
-                                .then_some(Obj::Column(ti, k))
-                        },
-                    ))),
-                    "usedinhierarchies" => Ok(Self::objs(hierarchies(t).iter().enumerate().filter_map(
-                        |(hi, h)| {
-                            levels(h)
-                                .iter()
-                                .any(|l| names_this(l.get("column")))
-                                .then_some(Obj::Hierarchy(ti, hi))
-                        },
-                    ))),
-                    "usedinlevels" => {
-                        let mut out = Vec::new();
-                        for (hi, h) in hierarchies(t).iter().enumerate() {
-                            for (li, l) in levels(h).iter().enumerate() {
-                                if names_this(l.get("column")) {
-                                    out.push(Obj::Level(ti, hi, li));
-                                }
-                            }
-                        }
-                        Ok(Self::objs(out))
-                    }
-                    "usedinvariations" => {
-                        // Variations (anywhere in the model) whose default column is this one.
-                        let mut out = Vec::new();
-                        for other in &m.tables {
-                            for col in &other.columns {
-                                for v in col.variations() {
-                                    if let Some((vt, vc)) = &v.default_column
-                                        && vt.eq_ignore_ascii_case(&t.name)
-                                        && vc.eq_ignore_ascii_case(&c.name)
-                                    {
-                                        out.push(V::Str(v.name.clone()));
-                                    }
-                                }
-                            }
-                        }
-                        Ok(V::List(out))
-                    }
+                    "usedinlevels" => Ok(Self::objs(
+                        view.names
+                            .levels_over(ti, &c.name)
+                            .iter()
+                            .map(|&(hi, li)| Obj::Level(ti, hi, li)),
+                    )),
+                    // variations anywhere in the model whose default column is this one
+                    "usedinvariations" => Ok(V::List(
+                        view.names
+                            .variations_on(&t.name, &c.name)
+                            .iter()
+                            .cloned()
+                            .map(V::Str)
+                            .collect(),
+                    )),
                     "objectlevelsecurity" => Ok(self.ols(ti, Some(&c.name))),
                     _ => fallback(&c.extra, serde_json::to_value(c).ok(), name),
                 }
@@ -1479,19 +1494,104 @@ impl<'a, 'm> Interp<'a, 'm> {
 
     /// Applies `f` (a lambda or an expression over `it`) to `item`.
     fn apply(&mut self, f: &Ex, item: &V, env: &Env) -> R<V> {
-        let mut inner = Env {
-            it: item.clone(),
-            outer: Some(env.it.clone()),
-            current: env.current.clone(),
-            params: env.params.clone(),
-        };
+        let inner = env.inner(f, item);
         match f {
-            Ex::Lambda(p, body) => {
-                inner.params.push((p.clone(), item.clone()));
-                self.eval(body, &inner)
-            }
+            Ex::Lambda(_, body) => self.eval(body, &inner),
             _ => self.eval(f, &inner),
         }
+    }
+
+    /// The hash of a value two of which are equal only when the values are, for the kinds
+    /// whose comparison never fails with one another: text and objects.
+    fn key_of(&self, v: &V) -> Option<u64> {
+        match v {
+            V::Str(s) => Some(self.hasher.hash_one(s)),
+            V::Obj(o) => Some(self.hasher.hash_one(o)),
+            _ => None,
+        }
+    }
+
+    /// The elements of `target` for which predicate `f` can be true, in order, without reading
+    /// the others: `None` when that cannot be told (see [`pairs`]), or when an element has no
+    /// text or object to compare, so that every element is evaluated and reports its error.
+    fn matching(&mut self, target: &Ex, f: &Ex, env: &Env) -> Option<Vec<V>> {
+        let is_param = |n: &str| env.params.iter().any(|(p, _)| p == n);
+        if !matches!(env.it, V::Obj(_)) || !pairs::of_the_model(target, is_param) {
+            return None;
+        }
+        let sides = pairs::sides(f, is_param)?;
+        if sides.regex {
+            return self.holding_word(target, f, &sides, env);
+        }
+        let at = std::ptr::from_ref(f) as usize;
+        let known = self.by_key.get(&at).cloned();
+        let by_key = match known {
+            Some(k) => k,
+            None => {
+                let k = self.index_by_key(target, f, sides.element, env).map(Rc::new);
+                self.by_key.insert(at, k.clone());
+                k
+            }
+        }?;
+        // any element will do: this side does not read it
+        let first = by_key.values().flatten().next()?;
+        let wanted = self.eval(sides.outer, &env.inner(f, first)).ok()?;
+        let same_kind = matches!(
+            (&wanted, self.eval(sides.element, &env.inner(f, first)).ok()?),
+            (V::Str(_), V::Str(_)) | (V::Obj(_), V::Obj(_))
+        );
+        let key = self.key_of(&wanted).filter(|_| same_kind)?;
+        Some(by_key.get(&key).cloned().unwrap_or_default())
+    }
+
+    /// [`Interp::matching`] for a predicate that starts with `RegEx.IsMatch(element, pattern)`.
+    fn holding_word(&mut self, target: &Ex, f: &Ex, sides: &pairs::Sides<'_>, env: &Env) -> Option<Vec<V>> {
+        // the pattern does not read the element: the rule's own object stands for it
+        let V::Str(pattern) = self.eval(sides.outer, &env.inner(f, &env.it)).ok()? else {
+            return None;
+        };
+        // a pattern that cannot be read is an error on the first element
+        self.is_match(&V::Str(String::new()), &pattern, None).ok()?;
+        let word = pairs::first_word(&inline_ignore_case(&pattern).ok()?.0)?;
+        let at = std::ptr::from_ref(f) as usize;
+        if self.by_word.get(&at).is_none_or(|(w, _)| *w != word) {
+            let found = self
+                .index_by_word(target, f, sides.element, &word, env)
+                .map(Rc::new);
+            self.by_word.insert(at, (word, found));
+        }
+        let found = self.by_word.get(&at)?.1.as_ref()?;
+        Some(found.to_vec())
+    }
+
+    /// The elements of `target` whose text may hold `word`; `None` unless each gives a text.
+    fn index_by_word(&mut self, target: &Ex, f: &Ex, element: &Ex, word: &str, env: &Env) -> Option<Vec<V>> {
+        let all = self.eval(target, env).ok()?;
+        let mut out = Vec::new();
+        for x in self.items(&all)? {
+            let V::Str(text) = self.eval(element, &env.inner(f, &x)).ok()? else {
+                return None;
+            };
+            if pairs::may_hold(&text, word) {
+                out.push(x);
+            }
+        }
+        Some(out)
+    }
+
+    /// The elements of `target` by the key `element` gives them; `None` unless each gives a
+    /// text, or each an object.
+    fn index_by_key(&mut self, target: &Ex, f: &Ex, element: &Ex, env: &Env) -> Option<ByKey> {
+        let all = self.eval(target, env).ok()?;
+        let items = self.items(&all)?;
+        let mut out = ByKey::new();
+        let mut texts = 0usize;
+        for x in &items {
+            let k = self.eval(element, &env.inner(f, x)).ok()?;
+            texts = texts.saturating_add(usize::from(matches!(k, V::Str(_))));
+            out.entry(self.key_of(&k)?).or_default().push(x.clone());
+        }
+        (texts == 0 || texts == items.len()).then_some(out)
     }
 
     fn predicate(&mut self, f: &Ex, item: &V, env: &Env) -> R<bool> {
@@ -1523,6 +1623,12 @@ impl<'a, 'm> Interp<'a, 'm> {
                 },
                 _ => Err("char() takes one argument".into()),
             };
+        }
+        if let (Some(t), [f]) = (target, args)
+            && pairs::narrows(&lower)
+            && let Some(items) = self.matching(t, f, env)
+        {
+            return self.collection_call(items, &lower, name, args, env);
         }
         let recv = match target {
             Some(t) => self.eval(t, env)?,
@@ -1697,10 +1803,10 @@ impl<'a, 'm> Interp<'a, 'm> {
 
     /// `Type.Method(args)` for the static types rules use; `None` when `t` is not one.
     fn static_call(&mut self, t: &str, lower: &str, name: &str, args: &[Ex], env: &Env) -> Option<R<V>> {
-        let ty = t.to_ascii_lowercase();
-        if !matches!(ty.as_str(), "string" | "regex" | "math" | "convert" | "char") {
+        if !is_static_type(t) {
             return None;
         }
+        let ty = t.to_ascii_lowercase();
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
             match self.eval(a, env) {
@@ -1727,7 +1833,11 @@ impl<'a, 'm> Interp<'a, 'm> {
                         other => vec![other.clone()],
                     };
                     for p in &parts {
-                        match to_text(p) {
+                        let x = to_text(p).and_then(|x| {
+                            made_text(s.len().saturating_add(x.len()))?;
+                            Ok(x)
+                        });
+                        match x {
                             Ok(x) => s.push_str(&x),
                             Err(e) => return Some(Err(e)),
                         }
@@ -1901,6 +2011,19 @@ fn utf16_pos(s: &str, at: usize) -> f64 {
     s.get(..at).map_or(0, |p| p.encode_utf16().count()) as f64
 }
 
+/// Longest text an expression may make, in bytes.
+const MAX_TEXT: usize = 4 << 20;
+
+/// Refuses a text of `len` bytes, before it is made.
+fn made_text(len: usize) -> R<()> {
+    if len > MAX_TEXT {
+        return Err(format!(
+            "the expression makes a text longer than {MAX_TEXT} bytes"
+        ));
+    }
+    Ok(())
+}
+
 fn string_method(s: &str, lower: &str, name: &str, vals: &[V]) -> R<V> {
     let arg_str = |i: usize| -> R<String> {
         match vals.get(i) {
@@ -1954,6 +2077,9 @@ fn string_method(s: &str, lower: &str, name: &str, vals: &[V]) -> R<V> {
                 Some(V::Null) => String::new(),
                 _ => arg_str(1)?,
             };
+            // the length before the text is made: chained calls multiply it each time
+            let grown = s.matches(from.as_str()).count().saturating_mul(to.len());
+            made_text(s.len().saturating_add(grown))?;
             Ok(V::Str(s.replace(&from, &to)))
         }
         "indexof" | "lastindexof" => {
@@ -2006,7 +2132,7 @@ fn string_method(s: &str, lower: &str, name: &str, vals: &[V]) -> R<V> {
 }
 
 /// Runs one rule and records its outcome and findings.
-pub(crate) fn run_rule(interp: &mut Interp<'_, '_>, rule: &Rule, max: usize, out: &mut Analysis) {
+pub(crate) fn run_rule(interp: &mut Interp<'_, '_>, rule: &Rule, opts: &Options, out: &mut Analysis) {
     let view = interp.view;
     let mut outcome = RuleOutcome {
         rule_id: rule.id.clone(),
@@ -2062,6 +2188,9 @@ pub(crate) fn run_rule(interp: &mut Interp<'_, '_>, rule: &Rule, max: usize, out
     let mut errors = 0usize;
     let mut first_error: Option<String> = None;
     let mut total_steps = 0u64;
+    // keyed by the addresses of the last rule's predicates
+    interp.by_key.clear();
+    interp.by_word.clear();
     let objects: Vec<Obj> = scopes.iter().flat_map(|s| view.objects(*s)).collect();
     for o in &objects {
         if total_steps > RULE_BUDGET {
@@ -2074,6 +2203,15 @@ pub(crate) fn run_rule(interp: &mut Interp<'_, '_>, rule: &Rule, max: usize, out
         match r {
             Ok(V::Bool(true)) => {
                 outcome.objects += 1;
+                let table = view
+                    .table_of(*o)
+                    .and_then(|ti| view.table(ti))
+                    .map(|t| t.name.clone());
+                if matches!(o, Obj::Measure(..))
+                    && opts.kept_for_report(&rule.id, table.as_deref().unwrap_or_default(), &view.name(*o))
+                {
+                    continue;
+                }
                 outcome.findings += 1;
                 out.push(
                     Finding {
@@ -2084,12 +2222,9 @@ pub(crate) fn run_rule(interp: &mut Interp<'_, '_>, rule: &Rule, max: usize, out
                         severity_level: rule.severity,
                         object_type: view.type_name(*o).into(),
                         object: view.display(*o),
-                        table: view
-                            .table_of(*o)
-                            .and_then(|ti| view.table(ti))
-                            .map(|t| t.name.clone()),
+                        table,
                     },
-                    max,
+                    opts.max_findings,
                 );
             }
             Ok(V::Bool(false)) => outcome.objects += 1,

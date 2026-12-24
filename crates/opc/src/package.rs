@@ -213,14 +213,14 @@ impl Package {
     /// Reads a package, refusing any part over `limits.max_part_bytes` and stopping as soon as
     /// the parts read so far exceed `limits.max_total_bytes`.
     pub fn read_with<R: Read + Seek>(reader: R, limits: &ReadLimits) -> Result<Self> {
-        read_parts(reader, limits, None, &|_| false)
+        read_parts(reader, limits, None, &|_, _| false)
     }
 
     /// Reads a package from a source that can be opened again: a part declared larger than
     /// `limits.max_part_bytes` (stored or deflated) is deferred, not read ([`Part::deferred`]).
     pub fn read_from(source: Arc<dyn ArchiveSource>, limits: &ReadLimits) -> Result<Self> {
         let reader = source.open()?;
-        read_parts(reader, limits, Some(source), &|_| false)
+        read_parts(reader, limits, Some(source), &|_, _| false)
     }
 
     /// [`Package::open_with`], also leaving in the file the parts named in `defer` (compared
@@ -230,8 +230,23 @@ impl Package {
     pub fn open_deferring(path: &std::path::Path, limits: &ReadLimits, defer: &[&str]) -> Result<Self> {
         let source: Arc<dyn ArchiveSource> = Arc::new(FileSource::new(path)?);
         let reader = source.open()?;
-        read_parts(reader, limits, Some(source), &|name| {
+        read_parts(reader, limits, Some(source), &|name, _| {
             defer.iter().any(|d| d.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// [`Package::open`] that leaves the part `name` in the file when it is stored as it is, in at least
+    /// `from` bytes.
+    pub fn open_deferring_large(
+        path: &std::path::Path,
+        limits: &ReadLimits,
+        name: &str,
+        from: u64,
+    ) -> Result<Self> {
+        let source: Arc<dyn ArchiveSource> = Arc::new(FileSource::new(path)?);
+        let reader = source.open()?;
+        read_parts(reader, limits, Some(source), &|part, stored| {
+            stored >= from.max(1) && part.eq_ignore_ascii_case(name)
         })
     }
 
@@ -245,7 +260,7 @@ impl Package {
     ) -> Result<Self> {
         let source: Arc<dyn ArchiveSource> = Arc::new(FileSource::new(path)?);
         let reader = source.open()?;
-        read_parts(reader, limits, Some(source), defer)
+        read_parts(reader, limits, Some(source), &|name, _| defer(name))
     }
 
     pub fn read_bytes(bytes: &[u8]) -> Result<Self> {
@@ -325,7 +340,11 @@ impl Package {
 
     /// [`Package::to_bytes`] with explicit [`WriteOptions`].
     pub fn to_bytes_with(&self, opts: &WriteOptions) -> Result<Vec<u8>> {
-        self.write_with(Vec::new(), opts)
+        // room for the stored parts, copied as they are
+        let stored = self.parts.iter().filter(|p| p.stored).map(|p| p.data.len());
+        let mut out = Vec::new();
+        let _ = out.try_reserve(stored.fold(1 << 16, usize::saturating_add));
+        self.write_with(out, opts)
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
@@ -399,7 +418,7 @@ fn read_parts<R: Read + Seek>(
     reader: R,
     limits: &ReadLimits,
     source: Option<Arc<dyn ArchiveSource>>,
-    defer: &dyn Fn(&str) -> bool,
+    defer: &dyn Fn(&str, u64) -> bool,
 ) -> Result<Package> {
     let mut zip = ZipArchive::new(reader)?;
     let mut parts = Vec::with_capacity(zip.len().min(4096));
@@ -420,7 +439,7 @@ fn read_parts<R: Read + Seek>(
         let method = file.compression();
         let stored = method == CompressionMethod::Stored;
         // The declared size is checked first; it may lie, so the read is bounded too.
-        let chosen = defer(&name);
+        let chosen = defer(&name, if stored { file.size() } else { 0 });
         if file.size() > limits.max_part_bytes || (chosen && source.is_some()) {
             let deferrable = stored || method == CompressionMethod::Deflated;
             match &source {
@@ -812,8 +831,7 @@ mod tests {
     /// same archive.
     #[test]
     fn parts_deferred_by_choice_read_and_write_the_same() {
-        let dir = std::env::temp_dir().join(format!("bicraft-opc-defer-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new("opc-defer");
         let path = dir.join("a.pbix");
         let mut pkg = sample();
         pkg.put("Report/Layout", vec![9; 5000], false);
@@ -838,15 +856,13 @@ mod tests {
         // the file changed under the package: an error, not other bytes
         std::fs::write(&path, b"changed").unwrap();
         assert!(open.get("DataModel").unwrap().bytes().is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A part streamed from the file reads its bytes; a part whose bytes changed in the archive
     /// fails at the end of its stream, not with other bytes taken as good.
     #[test]
     fn streamed_parts_are_checked_at_their_end() {
-        let dir = std::env::temp_dir().join(format!("bicraft-opc-stream-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new("opc-stream");
         let path = dir.join("a.xlsx");
         let mut pkg = sample();
         let text: Vec<u8> = (0..200_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
@@ -890,7 +906,6 @@ mod tests {
             .unwrap()
             .read_to_end(&mut got);
         assert!(r.is_err(), "{got:?}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -30,7 +30,7 @@
 //! Files written by save steps stay written. A committed batch is one undo step.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bicraft_model::SemanticModel;
 use bicraft_report::Report;
@@ -79,8 +79,15 @@ struct Snap<T> {
     value: Option<Arc<T>>,
     /// Changes whenever the content does (unique within the session's history).
     id: u64,
-    /// Estimated heap size of `value`.
-    bytes: usize,
+    /// Estimated heap size of `value`, measured when the history's size is asked for (the
+    /// states inside an atomic batch never are: measuring a model writes it whole).
+    bytes: Arc<OnceLock<usize>>,
+}
+
+impl<T> Snap<T> {
+    fn bytes(&self, size: fn(&T) -> usize) -> usize {
+        *self.bytes.get_or_init(|| self.value.as_deref().map_or(0, size))
+    }
 }
 
 impl<T> Clone for Snap<T> {
@@ -88,7 +95,7 @@ impl<T> Clone for Snap<T> {
         Self {
             value: self.value.clone(),
             id: self.id,
-            bytes: self.bytes,
+            bytes: Arc::clone(&self.bytes),
         }
     }
 }
@@ -231,10 +238,10 @@ impl History {
             .chain(self.current.iter());
         for st in states {
             if st.model.value.is_some() && seen.insert(st.model.id) {
-                total = total.saturating_add(st.model.bytes);
+                total = total.saturating_add(st.model.bytes(model_bytes));
             }
             if st.report.value.is_some() && seen.insert(st.report.id) {
-                total = total.saturating_add(st.report.bytes);
+                total = total.saturating_add(st.report.bytes(report_bytes));
             }
         }
         total
@@ -287,7 +294,15 @@ impl std::io::Write for Counter {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a model or a report was measured on this thread.
+    static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn json_len<T: Serialize>(v: &T) -> usize {
+    #[cfg(test)]
+    MEASURED.with(|m| m.set(m.get() + 1));
     let mut c = Counter(0);
     // A failure only makes the estimate low.
     let _ = serde_json::to_writer(&mut c, v);
@@ -308,12 +323,7 @@ fn report_bytes(r: &Report) -> usize {
 }
 
 /// The snapshot of `live`: `old` when unchanged, else a fresh copy with a new id.
-fn sync_part<T: Clone + PartialEq>(
-    next_id: &mut u64,
-    old: Option<&Snap<T>>,
-    live: Option<&T>,
-    size: fn(&T) -> usize,
-) -> Snap<T> {
+fn sync_part<T: Clone + PartialEq>(next_id: &mut u64, old: Option<&Snap<T>>, live: Option<&T>) -> Snap<T> {
     if let Some(old) = old {
         let same = match (old.value.as_deref(), live) {
             (None, None) => true,
@@ -326,17 +336,10 @@ fn sync_part<T: Clone + PartialEq>(
     }
     let id = *next_id;
     *next_id = next_id.saturating_add(1);
-    match live {
-        None => Snap {
-            value: None,
-            id,
-            bytes: 0,
-        },
-        Some(v) => Snap {
-            value: Some(Arc::new(v.clone())),
-            id,
-            bytes: size(v),
-        },
+    Snap {
+        value: live.map(|v| Arc::new(v.clone())),
+        id,
+        bytes: Arc::default(),
     }
 }
 
@@ -345,18 +348,8 @@ fn sync_part<T: Clone + PartialEq>(
 fn sync(s: &mut Session) -> State {
     let h = &mut s.history;
     let old = h.current.take();
-    let model = sync_part(
-        &mut h.next_id,
-        old.as_ref().map(|o| &o.model),
-        s.model.as_ref(),
-        model_bytes,
-    );
-    let report = sync_part(
-        &mut h.next_id,
-        old.as_ref().map(|o| &o.report),
-        s.report.as_ref(),
-        report_bytes,
-    );
+    let model = sync_part(&mut h.next_id, old.as_ref().map(|o| &o.model), s.model.as_ref());
+    let report = sync_part(&mut h.next_id, old.as_ref().map(|o| &o.report), s.report.as_ref());
     // the diagram's text is shared with the last snapshot while unchanged
     let diagram = match (
         old.as_ref().and_then(|o| o.diagram.clone()),
@@ -753,4 +746,30 @@ fn commit(s: &mut Session) {
         at_ms: now_ms(),
         state: tx.undo_base,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{MEASURED, Session};
+
+    /// The steps inside a batch are not measured: measuring writes the whole model, so a batch
+    /// (a template's hundreds of steps) took a time growing with the square of its length.
+    #[test]
+    fn a_long_batch_is_measured_no_more_often_than_a_short_one() {
+        let measured = |steps: usize| {
+            let mut s = Session::new();
+            s.execute("model.new", &json!({"name": "M"})).unwrap();
+            let batch: Vec<_> = (0..steps)
+                .map(|i| ("table.add".to_string(), json!({"name": format!("T{i}")})))
+                .collect();
+            let before = MEASURED.with(std::cell::Cell::get);
+            s.batch_atomic(&batch).unwrap();
+            let bytes = s.execute("edit.history", &json!({})).unwrap()["bytes"].as_u64();
+            assert!(bytes > Some(0), "the history still knows its size");
+            MEASURED.with(std::cell::Cell::get) - before
+        };
+        assert_eq!(measured(40), measured(2));
+    }
 }

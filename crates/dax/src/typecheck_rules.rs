@@ -16,6 +16,10 @@
 //! - `invalid-year-end-date`: a year-end date literal that is no date.
 //! - `no-common-join-columns`: a natural join of tables that share no column lineage.
 //! - `duplicate-column-name`: a calculated table whose columns would share a name.
+//! - `section-order`: arguments of a multi-section function out of their documented order.
+//! - `unpaired-value`: `ISAFTER`/`ISONORAFTER` with a last value that has no second one.
+//! - `no-remote-model`: `EXTERNALMEASURE` in a model without a connection to another one.
+//! - `path-same-column`: `PATH` given one column as both the key and its parent.
 //! - `calendarauto-no-date-column`: `CALENDARAUTO` in a model without a data column of dates.
 
 use bicraft_model::Measure;
@@ -155,7 +159,9 @@ fn bind_order_units(sig: &Signature, args: &[Option<Expr>]) -> Option<Vec<Option
     let r = usize::from(sig.repeat_from?);
     let rest = sig.params.get(r..)?;
     let unit = rest.iter().take_while(|p| p.repeating).count();
-    if unit < 2 || rest.len() != unit {
+    // TOPNSKIP has a trailing `ties` after its units, which its public page does not list
+    let ties = sig.name == "TOPNSKIP";
+    if unit < 2 || (rest.len() != unit && !ties) {
         return None;
     }
     let last = rest.get(unit - 1)?;
@@ -169,6 +175,13 @@ fn bind_order_units(sig: &Signature, args: &[Option<Expr>]) -> Option<Vec<Option
     for (i, a) in args.iter().enumerate() {
         if i < r {
             out.push(Some(i));
+            continue;
+        }
+        if ties && (a.is_none() || (i > r && pos == 0 && i.saturating_add(1) == args.len())) {
+            // a skipped order, or a last argument after a whole unit: `ties` or an order-by
+            // expression, which only the engine can tell apart
+            out.push(None);
+            pos = if a.is_none() && pos == unit - 1 { 0 } else { pos };
             continue;
         }
         if selectcolumns {
@@ -193,6 +206,67 @@ fn bind_order_units(sig: &Signature, args: &[Option<Expr>]) -> Option<Vec<Option
         pos += 1;
     }
     Some(out)
+}
+
+/// `ADDMISSINGITEMS([showAll column…,] table [, groupBy column [, filter table]…])`, in the order
+/// of its public page (learn.microsoft.com/dax/addmissingitems-function-dax): the first argument
+/// that is no column (nor a group-by modifier) is the table; after it, columns are group-by
+/// columns and anything else a filter table.
+fn bind_add_missing_items(args: &[Option<Expr>]) -> Vec<Option<usize>> {
+    const SHOW_ALL: usize = 0;
+    const TABLE: usize = 1;
+    const GROUP_BY: usize = 2;
+    const FILTER: usize = 3;
+    let mut after_table = false;
+    args.iter()
+        .map(|a| match a.as_ref()? {
+            e if is_group_by_modifier(e) => None,
+            Expr::Column { .. } => Some(if after_table { GROUP_BY } else { SHOW_ALL }),
+            _ if after_table => Some(FILTER),
+            _ => {
+                after_table = true;
+                Some(TABLE)
+            }
+        })
+        .collect()
+}
+
+/// `SAMPLEAXISWITHLOCALMINMAX(size, table, axis, measure…, minResolution [, series…] [, criteria]
+/// [, order] [, maxResolution] [, maxSeries] [, maxIterations])`, in the order of its public page
+/// (learn.microsoft.com/dax/sampleaxiswithlocalminmax-function-dax): the measures and the dynamic
+/// series are columns of the table, so each section ends at the first argument that is none.
+fn bind_sample_axis(args: &[Option<Expr>]) -> Vec<Option<usize>> {
+    const MEASURE: usize = 3;
+    const MIN_RESOLUTION: usize = 4;
+    const SERIES: usize = 5;
+    // the next param once the measures are over
+    let mut next = MEASURE;
+    args.iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let column = matches!(a, Some(Expr::Column { .. }));
+            if i <= MEASURE {
+                return Some(i);
+            }
+            if next == MEASURE {
+                if column {
+                    return Some(MEASURE);
+                }
+                next = SERIES;
+                return Some(MIN_RESOLUTION);
+            }
+            if next == SERIES && column {
+                return Some(SERIES);
+            }
+            if next == SERIES && a.is_some() {
+                // no (more) series: the criterion
+                next = SERIES.saturating_add(1);
+            }
+            let at = next;
+            next = next.saturating_add(1);
+            Some(at)
+        })
+        .collect()
 }
 
 /// The param each argument binds to (`None`: unchecked). Multi-section functions are matched by
@@ -222,6 +296,11 @@ pub(super) fn bind_args(sig: &Signature, args: &[Option<Expr>]) -> Vec<Option<us
     }
     if let Some(out) = bind_order_units(sig, args) {
         return out;
+    }
+    match sig.name {
+        "ADDMISSINGITEMS" => return bind_add_missing_items(args),
+        "SAMPLEAXISWITHLOCALMINMAX" => return bind_sample_axis(args),
+        _ => {}
     }
     if !is_multi_section(sig.name) {
         return (0..argc).map(|i| param_index(sig, i, argc)).collect();
@@ -573,6 +652,46 @@ impl<'m> Checker<'_, 'm> {
                 }
             }
             "SUMMARIZE" | "GROUPBY" => self.check_sections(up, args),
+            "ADDMISSINGITEMS" => self.check_missing_items_sections(args),
+            "ISAFTER" | "ISONORAFTER" => self.check_value_pairs(up, args),
+            "PATH" => {
+                if let (Some(Some(id)), Some(Some(parent))) = (args.first(), args.get(1))
+                    && let (Some((t, c)), Some((pt, pc))) = (self.model_column(id), self.model_column(parent))
+                    && t.name.eq_ignore_ascii_case(&pt.name)
+                    && c.name.eq_ignore_ascii_case(&pc.name)
+                {
+                    self.error(
+                        "path-same-column",
+                        parent.span(),
+                        "PATH needs two different columns: the row's own key, then its parent's",
+                    );
+                }
+            }
+            "SAMPLEAXISWITHLOCALMINMAX" => {
+                // The axis and the measures are columns of the table; a constant is none.
+                for (a, p) in args.iter().zip(bind_sample_axis(args)).skip(2) {
+                    if let Some(a) = a
+                        && matches!(p, Some(2 | 3))
+                        && is_literal(a)
+                    {
+                        self.error(
+                            "column-ref-expected",
+                            a.span(),
+                            format!("{up} expects a column of its table here, not a constant"),
+                        );
+                        break;
+                    }
+                }
+            }
+            "RANKX" => self.check_rankx_value(args),
+            "EXTERNALMEASURE" if self.sh.names.is_some_and(|n| !may_have_remote_model(n.model())) => {
+                self.error(
+                    "no-remote-model",
+                    span,
+                    "EXTERNALMEASURE reads a measure of a remote model, and this model has no \
+                     connection to one",
+                );
+            }
             "SUMMARIZECOLUMNS" => {
                 self.check_sections(up, args);
                 self.check_summarizecolumns(args);
@@ -655,7 +774,7 @@ impl<'m> Checker<'_, 'm> {
     /// expression, and no group-by column is given twice.
     fn check_sections(&mut self, up: &str, args: &[Option<Expr>]) {
         let first = usize::from(up != "SUMMARIZECOLUMNS");
-        let mut seen: Vec<(String, String)> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut pairs = false;
         let mut i = first;
         while let Some(a) = args.get(i) {
@@ -683,7 +802,7 @@ impl<'m> Checker<'_, 'm> {
                 Some(c @ Expr::Column { .. }) => {
                     if let Some((t, col)) = self.model_column(c) {
                         let key = (t.name.to_ascii_uppercase(), col.name.to_ascii_uppercase());
-                        if seen.contains(&key) {
+                        if !seen.insert(key) {
                             self.error(
                                 "duplicate-group-by-column",
                                 c.span(),
@@ -693,14 +812,80 @@ impl<'m> Checker<'_, 'm> {
                                     col.name
                                 ),
                             );
-                        } else {
-                            seen.push(key);
                         }
                     }
                 }
                 _ => {}
             }
             i = i.saturating_add(1);
+        }
+    }
+
+    /// `ADDMISSINGITEMS`: a filter table stands after a group-by column, in the syntax of the
+    /// public page and for the engine (M11.40 signature probes `0-table`, `2-table`).
+    fn check_missing_items_sections(&mut self, args: &[Option<Expr>]) {
+        let after = args
+            .iter()
+            .zip(bind_add_missing_items(args))
+            .skip_while(|(_, p)| *p != Some(1))
+            .nth(1);
+        if let Some((Some(a), Some(3))) = after {
+            self.error(
+                "section-order",
+                a.span(),
+                "ADDMISSINGITEMS: a filter table comes after a group-by column, not right after the table",
+            );
+        }
+    }
+
+    /// `ISAFTER` and `ISONORAFTER` compare pairs of values, each with an optional order: a last
+    /// value alone after a sort order has nothing to be compared with. Without an order before it,
+    /// it may be one itself (an expression), so it is left alone.
+    fn check_value_pairs(&mut self, up: &str, args: &[Option<Expr>]) {
+        let Some(sig) = self.signature(up) else {
+            return;
+        };
+        let bound = bind_args(sig, args);
+        if let (Some(Some(last)), [.., Some(2), Some(0)]) = (args.last(), bound.as_slice()) {
+            self.error(
+                "unpaired-value",
+                last.span(),
+                format!("{up} compares pairs of values; this last value has no second one"),
+            );
+        }
+    }
+
+    /// `RANKX(table, expression)` ranks the value of `expression` where the call stands, outside
+    /// the table's rows (learn.microsoft.com/dax/rankx-function-dax, `value`): a column it reads as
+    /// a value needs a row context there too. A boolean filter's columns are collected as they
+    /// are met, so nothing is checked inside one.
+    fn check_rankx_value(&mut self, args: &[Option<Expr>]) {
+        if !matches!(args.get(2), None | Some(None))
+            || !self.checks_context()
+            || self.in_rankx_value
+            || self.rows.iter().any(|r| matches!(r, Row::Filter { .. }))
+        {
+            return;
+        }
+        let Some(Some(expression)) = args.get(1) else {
+            return;
+        };
+        let before = self.diags.len();
+        self.in_rankx_value = true;
+        self.infer(expression, true);
+        self.in_rankx_value = false;
+        let again = self.diags.split_off(before);
+        let missing = again
+            .into_iter()
+            .find(|d| d.code == "no-row-context" && !self.diags.iter().any(|x| x.span == d.span));
+        if let Some(d) = missing {
+            self.error(
+                "no-row-context",
+                d.span,
+                "RANKX also evaluates its expression where it is called, to find the value to rank, \
+                 and there is no row context for this column there: rank a measure or an \
+                 aggregation, or give the value as the third argument",
+            );
         }
     }
 
@@ -999,6 +1184,7 @@ impl<'m> Checker<'_, 'm> {
                     stack.push(lhs);
                     stack.push(rhs);
                 }
+                Expr::Chain { operands, .. } => stack.extend(operands.iter()),
                 Expr::Var { bindings, body, .. } => {
                     stack.extend(bindings.iter().map(|b| &b.value));
                     stack.push(body);
@@ -1039,13 +1225,9 @@ impl<'m> Checker<'_, 'm> {
             "NATURALINNERJOIN" | "NATURALLEFTOUTERJOIN" => {
                 let mut out = tables()?;
                 // Join columns (same lineage on both sides) appear once.
-                let mut seen: Vec<(String, String)> = Vec::new();
+                let mut seen: HashSet<(String, String)> = HashSet::new();
                 out.retain(|(_, l)| match l {
-                    Some(l) if seen.contains(l) => false,
-                    Some(l) => {
-                        seen.push(l.clone());
-                        true
-                    }
+                    Some(l) => seen.insert(l.clone()),
                     None => true,
                 });
                 Some(out)
@@ -1105,11 +1287,12 @@ impl<'m> Checker<'_, 'm> {
         let Some(cols) = self.result_columns(expr, 0) else {
             return;
         };
-        for (i, (name, lineage)) in cols.iter().enumerate() {
-            let clash = cols
-                .iter()
-                .take(i)
-                .any(|(n, l)| n == name && (l.is_none() || lineage.is_none() || l != lineage));
+        // the first column of each name: until one clashes, all of a name have its lineage
+        let mut first = HashMap::with_capacity(cols.len());
+        for (name, lineage) in &cols {
+            let of_name = first.entry(name).or_insert(None);
+            let clash = of_name.is_some_and(|l: &Option<_>| l.is_none() || lineage.is_none() || l != lineage);
+            of_name.get_or_insert(lineage);
             if clash {
                 self.error(
                     "duplicate-column-name",
@@ -1123,6 +1306,19 @@ impl<'m> Checker<'_, 'm> {
             }
         }
     }
+}
+
+/// Whether the model may be a composite one over a remote semantic model, the only place
+/// `EXTERNALMEASURE` works (learn.microsoft.com/dax/externalmeasure-function-dax, "Remarks"): a
+/// query over Analysis Services, a table that is an entity of another source, or a data source
+/// that is not read here.
+fn may_have_remote_model(model: &SemanticModel) -> bool {
+    let remote = |text: &str| text.contains("AnalysisServices");
+    model.extra.contains_key("dataSources")
+        || model.expressions.iter().any(|e| remote(&e.expression))
+        || model.tables.iter().flat_map(|t| &t.partitions).any(|p| {
+            p.source_type.eq_ignore_ascii_case("entity") || p.expression.as_deref().is_some_and(remote)
+        })
 }
 
 /// Whether some data (non-calculated) table has a data column that may hold dates: what

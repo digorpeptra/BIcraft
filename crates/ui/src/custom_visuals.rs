@@ -16,7 +16,7 @@ use crate::app::Then;
 use crate::i18n::Lang;
 use crate::shell::{Picked, UploadSlot};
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const IMPORT: &str = "visual.import_custom";
 pub const REMOVE: &str = "visual.remove_custom";
@@ -282,20 +282,20 @@ pub fn more_menu(app: &mut App, ui: &mut egui::Ui) {
             "Importer un visuel à partir d'un fichier",
         )),
     );
-    if r.clicked() {
+    if crate::panes::reason(r, l, &import_state).clicked() {
         ui.close();
         crate::ribbon::invoke(app, IMPORT, json!({}));
     }
     let any = !entries(app).is_empty();
-    let remove_ok = any && crate::ribbon::state(app, REMOVE).is_ok();
+    let remove_state = crate::ribbon::state(app, REMOVE);
     let r = ui.add_enabled(
-        remove_ok,
+        any && remove_state.is_ok(),
         egui::Button::new(l.t("Remove a custom visual", "Supprimer un visuel personnalisé")),
     );
     let r = if any {
-        r
+        crate::panes::reason(r, l, &remove_state)
     } else {
-        r.on_disabled_hover_text(l.t(
+        r.why_disabled(l.t(
             "The report has no custom visual.",
             "Le rapport n'a aucun visuel personnalisé.",
         ))
@@ -312,7 +312,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if app.cmd.custom_visuals.pending.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
-    let Some(mut d) = app.cmd.custom_visuals.remove.clone() else {
+    let Some(mut d) = app.cmd.custom_visuals.remove.take() else {
         return;
     };
     let l = app.lang;
@@ -393,7 +393,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     .clicked();
             }
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     if let Some((name, force)) = remove {

@@ -10,7 +10,8 @@
 //! then `super::cell` and the coercion of `super::to_table_data`): no M row is built and the
 //! answer is never held whole. A connector that decodes its values into columns
 //! ([`crate::connect::ColumnChunks`], `super::wire`) hands over columns already converted and
-//! packed where every value loads straight; the rest takes the same conversions here. With a
+//! packed where every value loads straight; rows of values are turned into such columns here
+//! ([`ColumnChunk::of_rows`]); the rest takes the same conversions here. With a
 //! sink, each chunk goes to the sink and is dropped; without one, the columns are kept.
 //!
 //! The result is the evaluator's: same names, types and values, error values loaded as blanks
@@ -27,7 +28,7 @@ use super::fastcsv::CountSink;
 use super::remote::{self, Remote};
 use super::value::{Flow, Kind, Table, Value};
 use super::wire::{Built, ColumnChunk, Pending};
-use crate::connect::{Handed, RemoteColumn, RemoteValue};
+use crate::connect::{Handed, RemoteColumn, RemoteType, RemoteValue};
 use crate::value::{self as cv, Coercion};
 use crate::{CellValue, Chunk, ChunkColumn, ColumnData, DataType, DateKind, Error, TableData, Values};
 
@@ -124,12 +125,13 @@ fn stream(
     errors_as_null: bool,
     mut sink: Option<CountSink<'_>>,
 ) -> Result<Outcome, Error> {
-    // the source's structured columns are not asked for: a model load leaves them out
-    let (r, left_out) = match remote::without_structured(r) {
+    // the source's structured and binary columns are not asked for: a model load leaves them out
+    let (r, left_out) = match remote::without_unloaded(r) {
         Ok(narrowed) => narrowed,
         Err(f) => return super::finish_table(Err(f)).map(Outcome::Whole),
     };
     let mut b = Builder::new(errors_as_null);
+    b.left_out = left_out;
     // asked before the read: the source is busy while it hands the rows over
     b.durations = remote::durations(&r).map_err(|e| Error::Connector(e.message))?;
     let read = remote::stream(interp, &r, &mut |interp, got| {
@@ -138,6 +140,7 @@ fn stream(
     if let Err(f) = read {
         return super::finish_table(Err(f)).map(Outcome::Whole);
     }
+    let left_out = b.left_out.clone();
     Ok(match b.finish(&mut sink)? {
         Outcome::Streamed(mut t, rows) => {
             t.set_left_out(left_out);
@@ -178,6 +181,9 @@ struct Builder {
     /// The source's duration columns ([`crate::connect::Source::durations`]), until the
     /// columns are known.
     durations: Vec<String>,
+    /// The columns the load leaves out: those the source was not asked for, then the answer's
+    /// binary ones (a grouping's, a join's, a native query's).
+    left_out: Vec<String>,
 }
 
 impl Builder {
@@ -197,6 +203,7 @@ impl Builder {
             started: false,
             types: None,
             durations: Vec::new(),
+            left_out: Vec::new(),
         }
     }
 
@@ -204,7 +211,7 @@ impl Builder {
     fn start(&mut self, columns: &[RemoteColumn], durations: &[String]) -> Result<(), Error> {
         for rc in columns {
             let mut c = remote::column_of(rc);
-            if rc.ty == crate::connect::RemoteType::Any && durations.contains(&rc.name) {
+            if rc.ty == RemoteType::Any && durations.contains(&rc.name) {
                 c.ty = super::value::MType::prim(Kind::Duration).nullable();
             }
             self.declared
@@ -257,6 +264,7 @@ impl Builder {
         got: Handed,
         sink: &mut Option<CountSink<'_>>,
     ) -> Result<(), Error> {
+        let got = self.without_binary(got)?;
         if !self.started {
             let columns = match &got {
                 Handed::Rows(rows) => rows.columns.as_slice(),
@@ -266,6 +274,10 @@ impl Builder {
             self.start(columns, &durations)?;
         }
         match got {
+            Handed::Rows(rows) if self.typed() => {
+                let c = ColumnChunk::of_rows(rows, &self.declared, interp.limits.max_cell_bytes);
+                self.columns_of(interp, r, c)?;
+            }
             Handed::Rows(rows) => self.rows_of(interp, r, rows.rows)?,
             Handed::Columns(c) => self.columns_of(interp, r, c)?,
         }
@@ -275,7 +287,44 @@ impl Builder {
         Ok(())
     }
 
-    /// Converts rows, value by value.
+    /// `got` without its binary columns, which the load leaves out; an error when it has no other.
+    fn without_binary(&mut self, got: Handed) -> Result<Handed, Error> {
+        fn keep<T>(v: &mut Vec<T>, kept: &[bool]) {
+            let mut kept = kept.iter();
+            v.retain(|_| kept.next().copied().unwrap_or(true));
+        }
+        let columns = match &got {
+            Handed::Rows(rows) => rows.columns.as_slice(),
+            Handed::Columns(c) => c.columns(),
+        };
+        let kept: Vec<bool> = columns.iter().map(|c| c.ty != RemoteType::Binary).collect();
+        if kept.iter().all(|k| *k) {
+            return Ok(got);
+        }
+        if !self.started {
+            let binary = columns.iter().zip(&kept).filter(|(_, k)| !**k);
+            self.left_out.extend(binary.map(|(c, _)| c.name.clone()));
+        }
+        if !kept.contains(&true) {
+            return Err(remote::nothing_to_load(&self.left_out));
+        }
+        Ok(match got {
+            Handed::Rows(mut rows) => {
+                keep(&mut rows.columns, &kept);
+                for row in &mut rows.rows {
+                    keep(row, &kept);
+                }
+                Handed::Rows(rows)
+            }
+            Handed::Columns(mut c) => {
+                keep(&mut c.columns, &kept);
+                keep(&mut c.values, &kept);
+                Handed::Columns(c)
+            }
+        })
+    }
+
+    /// Converts rows, value by value (a column's type is inferred from every one).
     fn rows_of(&mut self, interp: &mut Interp, r: &Remote, rows: Vec<Vec<RemoteValue>>) -> Result<(), Error> {
         for c in &mut self.cells {
             c.reserve(rows.len());
@@ -416,7 +465,9 @@ impl Builder {
         mut packed: Vec<Option<Values>>,
     ) -> Result<Chunk, Error> {
         if packed.iter().all(Option::is_none) {
-            return Ok(self.table(columns)?.into());
+            let mut c = Chunk::from(self.table(columns)?);
+            c.set_left_out(self.left_out.clone());
+            return Ok(c);
         }
         let columns = columns
             .into_iter()
@@ -433,6 +484,7 @@ impl Builder {
             .collect();
         let mut c = Chunk::new(columns)?;
         c.set_date_kinds(self.kinds.clone());
+        c.set_left_out(self.left_out.clone());
         Ok(c)
     }
 
@@ -558,23 +610,13 @@ pub(super) fn direct(
             Ok(n) => CellValue::DateTime(n as f64),
             Err(_) => return Err(RemoteValue::Date { year, month, day }),
         },
-        // the evaluator's `DateTime` (milliseconds), then the load's cell of it
         RemoteValue::DateTime {
             year,
             month,
             day,
             millis,
-        } => match remote::day(year, month, day)
-            .ok()
-            .filter(|_| millis < 86_400_000)
-            .and_then(|n| {
-                n.checked_mul(super::eval::MS_PER_DAY)?
-                    .checked_add(i64::from(millis))
-            }) {
-            Some(ms) => {
-                let (d, t) = super::convert::split_ms(ms);
-                CellValue::DateTime(cv::ole_value(d, t))
-            }
+        } => match remote::day(year, month, day).ok().filter(|_| millis < 86_400_000) {
+            Some(n) => CellValue::DateTime(cv::ole_value(n, i64::from(millis))),
             None => {
                 return Err(RemoteValue::DateTime {
                     year,

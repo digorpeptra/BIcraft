@@ -223,6 +223,9 @@ pub enum Update {
     /// the window stops showing the report and says so ([`crate::reading::ended_view`]) until the
     /// source connects again ([`Update::Connected`]).
     Ended,
+    /// The next snapshot is of a new view, in place of one the server lost (a restart, a workspace
+    /// that slept): it opens on the page shown now.
+    Reopened,
     /// The source could not start (the server refused the view: a cap, its memory, a busy
     /// workspace): the tab closes and the tab strip says why.
     Refused(String),

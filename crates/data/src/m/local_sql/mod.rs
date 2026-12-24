@@ -7,6 +7,7 @@
 //! Role: evaluate sql query
 
 pub mod ast;
+pub mod collate;
 pub(crate) mod exec;
 mod funcs;
 pub mod fuzz;
@@ -16,7 +17,7 @@ mod parse;
 pub(crate) mod val;
 
 pub use lex::{MAX_SQL_BYTES, MAX_TOKENS};
-pub use parse::{MAX_DEPTH, MAX_NODES, MAX_TREE_DEPTH, parse, parse_view};
+pub use parse::{MAX_DEPTH, MAX_NODES, MAX_TREE_DEPTH, parse, parse_view, view_path};
 
 /// The SQL dialect a statement is read and run in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

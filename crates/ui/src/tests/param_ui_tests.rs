@@ -330,3 +330,35 @@ fn the_what_if_value_box_takes_a_typed_value() {
     type_in(&mut h, "3,0");
     assert_eq!(card_value(&h), json!([[3]]));
 }
+
+/// From right to left (G256) the slider's smallest value is at its right: the left arrow goes up, and a
+/// drag to the right end gives the smallest.
+#[test]
+fn a_what_if_slider_read_from_right_to_left_starts_from_the_right() {
+    let mut h = what_if_app();
+    let page = h.state().loaded.as_ref().unwrap().snap["report"]["pages"][0]["name"].clone();
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "page.set_direction",
+            params: json!({"page": page, "direction": "rtl"}),
+        },
+        crate::app::Then::Nothing,
+    );
+    settle(&mut h);
+    let rate = |h: &Harness<'_, App>| {
+        let n = h.get_by(|n| n.role() == Role::Slider && n.label().as_deref() == Some("Rate"));
+        (n.rect(), n.accesskit_node().numeric_value())
+    };
+    h.get_by(|n| n.role() == Role::Slider && n.label().as_deref() == Some("Rate"))
+        .focus();
+    h.step();
+    h.key_press(Key::ArrowLeft);
+    settle(&mut h);
+    assert_eq!(rate(&h).1, Some(6.0));
+    let (track, _) = rate(&h);
+    let from = egui::pos2(track.min.x + track.width() * 0.4, track.center().y);
+    let to = egui::pos2(track.max.x + 20.0, track.center().y);
+    super::canvas_ui_tests::drag(&mut h, from, to, Modifiers::NONE);
+    settle(&mut h);
+    assert_eq!(rate(&h).1, Some(0.0));
+}

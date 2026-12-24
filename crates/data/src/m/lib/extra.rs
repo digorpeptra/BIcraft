@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use super::datetime::clock;
 use super::{Builtin, arg, b, conv_err, count, items, list, native, opt_number, opt_text, record, text};
-use crate::m::eval::{Interp, MS_PER_DAY, in_range};
-use crate::m::value::{Native, Res, Value, expr_err};
+use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND, in_range};
+use crate::m::value::{Native, Num, Res, Value, expr_err};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Number.Atan2", 2, 2, atan2),
@@ -301,11 +301,17 @@ fn find_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn duration_to_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
     match arg(a, 0) {
-        Value::Duration(ms) => Ok(Value::record(vec![
-            ("Days", Value::num((ms / MS_PER_DAY) as f64)),
-            ("Hours", Value::num((ms % MS_PER_DAY / 3_600_000) as f64)),
-            ("Minutes", Value::num((ms % 3_600_000 / 60_000) as f64)),
-            ("Seconds", Value::num((ms % 60_000) as f64 / 1000.0)),
+        Value::Duration(t) => Ok(Value::record(vec![
+            ("Days", Value::num((t / TICKS_PER_DAY) as f64)),
+            ("Hours", Value::num((t % TICKS_PER_DAY / TICKS_PER_HOUR) as f64)),
+            (
+                "Minutes",
+                Value::num((t % TICKS_PER_HOUR / TICKS_PER_MINUTE) as f64),
+            ),
+            (
+                "Seconds",
+                Value::num((t % TICKS_PER_MINUTE) as f64 / TICKS_PER_SECOND as f64),
+            ),
         ])),
         other => conv_err(other, "Duration"),
     }
@@ -314,38 +320,43 @@ fn duration_to_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
 /// Days from 1601-01-01 (the file-time epoch) to 1899-12-30 (the serial epoch).
 const FILE_TIME_EPOCH_DAYS: i64 = 109_205;
 
-/// A Windows file time (100-nanosecond ticks since 1601-01-01 UTC) as local milliseconds since
+/// A Windows file time (100-nanosecond ticks since 1601-01-01 UTC) as local ticks since
 /// 1899-12-30, with the local offset; `None` for null.
 fn file_time(interp: &mut Interp, v: &Value) -> Res<Option<(i64, i32)>> {
-    let Some(ticks) = opt_number(v)? else {
+    let Some(given) = opt_number(v)? else {
         return Ok(None);
     };
-    if !(ticks.is_finite() && ticks.fract() == 0.0 && (0.0..9.0e18).contains(&ticks)) {
+    if !(given.is_finite() && given.fract() == 0.0 && (0.0..9.0e18).contains(&given)) {
         return expr_err(format!(
-            "The file time {ticks} must be a non-negative whole number."
+            "The file time {given} must be a non-negative whole number."
         ));
     }
-    let ticks = ticks as i64;
+    // a file time of today has more digits than a double
+    let exact = match v {
+        Value::Number(Num::D(d)) => d.to_i128().and_then(|t| i64::try_from(t).ok()),
+        _ => None,
+    };
+    let ticks = exact.unwrap_or(given as i64);
     let (Some(offset), Some(_)) = (interp.clock_local_offset_minutes(), interp.clock_utc_ms()) else {
         return clock(interp, &[]).map(|_| None);
     };
-    let ms = (ticks / 10_000)
-        .saturating_sub(FILE_TIME_EPOCH_DAYS * MS_PER_DAY)
-        .saturating_add(i64::from(offset).saturating_mul(60_000));
-    Ok(Some((ms, offset)))
+    let local = ticks
+        .saturating_sub(FILE_TIME_EPOCH_DAYS * TICKS_PER_DAY)
+        .saturating_add(i64::from(offset).saturating_mul(TICKS_PER_MINUTE));
+    Ok(Some((local, offset)))
 }
 
 fn datetime_from_file_time(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     match file_time(interp, arg(a, 0))? {
         None => Ok(Value::Null),
-        Some((ms, _)) => in_range(Value::DateTime(ms)),
+        Some((t, _)) => in_range(Value::DateTime(t)),
     }
 }
 
 fn datetimezone_from_file_time(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     match file_time(interp, arg(a, 0))? {
         None => Ok(Value::Null),
-        Some((ms, offset)) => in_range(Value::DateTimeZone(ms, offset)),
+        Some((t, offset)) => in_range(Value::DateTimeZone(t, offset)),
     }
 }
 

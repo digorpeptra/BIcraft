@@ -1,5 +1,5 @@
-//! Packs the built-in report templates (`assets/templates/<id>/`, docs/templates.md) into two
-//! catalogues in `OUT_DIR`: `index.bin` (each template's `meta.json` and `thumb.png`, what a
+//! Packs the built-in report templates (`templates/<id>/`, docs/templates.md) into two
+//! catalogues in `OUT_DIR`: `index.bin` (each template's `meta.json` and thumbnails, what a
 //! gallery shows) and `data.bin` (its command batches and images, what `template.new` replays).
 //! Each file is deflated on its own, so reading one inflates only that one; the format is
 //! described on `entries()` in `src/lib.rs`.
@@ -10,8 +10,8 @@ use std::io::Write;
 use std::path::Path;
 
 fn main() -> Result<(), String> {
-    let dir = Path::new("../../assets/templates");
-    println!("cargo:rerun-if-changed=../../assets/templates");
+    let dir = Path::new("templates");
+    println!("cargo:rerun-if-changed=templates");
     let mut ids: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .filter_map(Result::ok)
@@ -33,7 +33,7 @@ fn main() -> Result<(), String> {
         for name in names {
             let bytes = std::fs::read(tdir.join(&name)).map_err(|e| format!("{id}/{name}: {e}"))?;
             match name.as_str() {
-                "meta.json" | "thumb.png" => index.add(&format!("{id}/{name}"), &bytes)?,
+                "meta.json" | "thumb.png" | "thumb-fr.png" => index.add(&format!("{id}/{name}"), &bytes)?,
                 // SOURCE.txt and other notes stay out of the binary
                 n if n.ends_with(".json") || n.ends_with(".svg") || n.ends_with(".png") => {
                     data.add(&format!("{id}/{name}"), &bytes)?;

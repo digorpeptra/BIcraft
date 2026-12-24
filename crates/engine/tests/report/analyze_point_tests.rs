@@ -189,6 +189,31 @@ fn the_planted_field_shows_where_the_distribution_differs() {
     assert!(color.1 < r[0].1, "{v}");
 }
 
+/// A point is the value the engine groups by: in en-US `École` and `école` are two, `EAST` and `East`
+/// one (G293).
+#[test]
+fn a_point_is_told_apart_as_the_engine_groups() {
+    let rows = r#"{2024, "École", "Web", 1, 40}, {2024, "école", "Shop", 1, 10},
+        {2024, "East", "Web", 1, 15}, {2024, "East", "Shop", 1, 15}"#;
+    let (mut s, page, visual) = star(rows, "clusteredColumnChart", "Sales[Region]");
+    for (region, value, member) in [
+        ("École", 40, Some("Web")),
+        ("école", 10, Some("Shop")),
+        ("EAST", 30, None),
+    ] {
+        let v = run(
+            &mut s,
+            "visual.analyze",
+            json!({"page": page, "visual": visual, "point": [{"c": 0, "v": region}],
+                   "fields": ["Sales[Channel]"]}),
+        );
+        assert_eq!(v["value"].as_f64(), Some(f64::from(value)), "{region}: {v}");
+        if let Some(m) = member {
+            assert_eq!(v["candidates"][0]["member"], m, "{region}: {v}");
+        }
+    }
+}
+
 #[test]
 fn points_that_cannot_be_analyzed_are_refused() {
     let (mut s, page, visual) = star(CHANGE, "lineChart", "Sales[Year]");
@@ -651,4 +676,236 @@ fn the_explanation_is_added_as_a_visual_in_one_edit() {
     assert_eq!(out["visual_type"], "hundredPercentStackedColumnChart", "{out}");
     assert_eq!(bound(&s, &page, &added, "Category"), ["Sales[Region]"], "{out}");
     assert_eq!(bound(&s, &page, &added, "Series"), ["Sales[Channel]"], "{out}");
+}
+
+/// G62: the added visual's filter on a date axis holds exactly the point and the one before it.
+#[test]
+fn the_added_visual_filters_a_date_axis_to_its_two_points() {
+    let (mut s, page, _) = star(CHANGE, "lineChart", "Sales[Year]");
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Sales", "name": "Day", "data_type": "dateTime", "expression": "DATE(Sales[Year], 7, 14)"}),
+    );
+    let v = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "lineChart", "x": 420, "y": 0, "width": 400, "height": 300,
+               "fields": [{"role": "Category", "field": "Sales[Day]"}, {"role": "Y", "field": "[Total]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let data = |s: &mut Session, name: &str| {
+        let snap = s.snapshot();
+        snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == name)
+            .unwrap()["data"]
+            .clone()
+    };
+    // the second day as the viewer sends it
+    let day = data(&mut s, &v)["rows"][1][0].clone();
+    assert!(day.as_str().unwrap().starts_with("2024-07-14"), "{day}");
+    let out = run(
+        &mut s,
+        "visual.add_analysis",
+        json!({"page": page, "visual": v, "point": [{"c": 0, "v": day}], "fields": ["Sales[Region]"]}),
+    );
+    let d = data(&mut s, out["visual"].as_str().unwrap());
+    assert_eq!(d["status"], "ok", "{d}");
+    // CHANGE by hand: 20 a region in 2023; in 2024 North 80, the others 20; nothing of 2025
+    let mut rows: Vec<(String, String, f64)> = d["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let text = |i: usize| {
+                r[i].as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(10)
+                    .collect::<String>()
+            };
+            (text(0), text(1), r[2].as_f64().unwrap())
+        })
+        .collect();
+    rows.sort_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
+    let want: Vec<(String, String, f64)> = [
+        ("East", "2023-07-14", 20.0),
+        ("North", "2023-07-14", 20.0),
+        ("South", "2023-07-14", 20.0),
+        ("East", "2024-07-14", 20.0),
+        ("North", "2024-07-14", 80.0),
+        ("South", "2024-07-14", 20.0),
+    ]
+    .map(|(r, d, x)| (r.to_string(), d.to_string(), x))
+    .to_vec();
+    assert_eq!(rows, want, "{d}");
+}
+
+/// The date `n` days after the first of 2023, by counting the months' days.
+fn day_after(n: u32) -> (u32, u32, u32) {
+    let (mut y, mut m, mut left) = (2023, 1, n);
+    loop {
+        let days = match m {
+            2 if y % 4 == 0 => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        if left < days {
+            return (y, m, left + 1);
+        }
+        left -= days;
+        (y, m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    }
+}
+
+/// BIcraft's own times on a million synthetic rows (docs/gaps-open.md G56): a line chart of 1,000
+/// days with error bars, with anomalies and with a forecast by legend, `visual.analyze` and the
+/// key influencers estimate.
+#[test]
+#[ignore = "measure: cargo test -p bicraft-engine --test report a_million_rows -- --ignored --nocapture"]
+fn a_million_rows_are_analyzed_in_seconds() {
+    let mut s = Session::new();
+    let mut csv = String::from("Id,Day,Region,Channel,Age,Amount\n");
+    for i in 0..1_000_000u32 {
+        let (y, m, d) = day_after(i % 1000);
+        let amount = 10 + i * 17 % 23 + if i % 7 == 3 { 5 } else { 0 } + i % 1000 / 100;
+        csv.push_str(&format!(
+            "{i},{y}-{m:02}-{d:02},R{},C{},{},{amount}\n",
+            i % 7,
+            i / 7 % 4,
+            18 + u64::from(i) * 31 % 60
+        ));
+    }
+    let t = std::time::Instant::now();
+    run(&mut s, "model.new", json!({"name": "Big"}));
+    run(&mut s, "table.import", json!({"name": "F", "csv": csv}));
+    for (name, e) in [
+        ("Total", "SUM(F[Amount])"),
+        ("Mean", "AVERAGE(F[Amount])"),
+        ("High", "MAX(F[Amount])"),
+    ] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "F", "name": name, "expression": e}),
+        );
+    }
+    run(&mut s, "report.new", json!({}));
+    // as a reader meets them: saved, then opened from the file
+    let dir = crate::tempdir::TempDir::new("million-rows");
+    let path = dir.path().join("big.pbix");
+    let path = path.to_str().unwrap();
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    println!(
+        "a million rows built, saved and opened in {:.1} s",
+        t.elapsed().as_secs_f64()
+    );
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let line = |s: &mut Session, legend: bool, lines: Value| {
+        let mut fields = vec![
+            json!({"role": "Category", "field": "F[Day]"}),
+            json!({"role": "Y", "field": "[Mean]"}),
+        ];
+        if legend {
+            fields.push(json!({"role": "Series", "field": "F[Channel]"}));
+        }
+        let v = run(
+            s,
+            "visual.add",
+            json!({"page": page, "visual_type": "lineChart", "x": 0, "y": 0, "width": 400, "height": 300, "fields": fields}),
+        )["visual"]
+            .clone();
+        run(
+            s,
+            "visual.analytics",
+            json!({"page": page, "visual": v, "lines": lines}),
+        );
+        let limits = bicraft_engine::SnapshotLimits {
+            data_budget_ms: 600_000,
+            // the checks of the file read every row: not part of a chart's time
+            validate: false,
+            ..bicraft_engine::SnapshotLimits::default()
+        };
+        // the time of this visual alone: the others' data is kept from their own snapshots
+        let t = std::time::Instant::now();
+        let snap = s.snapshot_with(&limits);
+        let d = snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == v)
+            .unwrap()["data"]
+            .clone();
+        assert_eq!(d["status"], "ok", "{}", d["reason"]);
+        (v, d, t.elapsed().as_secs_f64())
+    };
+    let (plain, _, a) = line(&mut s, false, json!([]));
+    let (_, d, b) = line(&mut s, false, json!([{"kind": "error_bars", "upper": "[High]"}]));
+    assert!(d["error_bars"].is_array());
+    let (_, d, c) = line(&mut s, false, json!([{"kind": "anomaly_detection"}]));
+    assert!(d["anomalies"].is_object());
+    let (_, d, e) = line(
+        &mut s,
+        true,
+        json!([{"kind": "forecast", "seasonality": 7, "length": 30}]),
+    );
+    assert_eq!(
+        d["forecast"]["series"].as_array().map(Vec::len),
+        Some(4),
+        "{}",
+        d["analytics_limits"]
+    );
+    println!(
+        "visual data: plain {a:.2} s, error bars {b:.2} s, anomalies {c:.2} s, forecast of 4 series {e:.2} s"
+    );
+    let t = std::time::Instant::now();
+    let r = run(
+        &mut s,
+        "visual.analyze",
+        json!({"page": page, "visual": plain, "point": [{"c": 0, "v": "2024-06-01"}], "measure": "[Total]"}),
+    );
+    println!(
+        "visual.analyze: {:.2} s, {} candidates",
+        t.elapsed().as_secs_f64(),
+        r["found"]
+    );
+    let ki = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "keyDriversVisual", "x": 0, "y": 320, "width": 400, "height": 300,
+               "fields": [{"role": "Target", "field": "Sum(F[Amount])"}, {"role": "ExplainBy", "field": "F[Region]"},
+                          {"role": "ExplainBy", "field": "F[Channel]"}, {"role": "ExplainBy", "field": "F[Age]"}]}),
+    )["visual"]
+        .clone();
+    let t = std::time::Instant::now();
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "key_influencers", "mode": "estimate"}),
+    );
+    let snap = s.snapshot_with(&bicraft_engine::SnapshotLimits {
+        data_budget_ms: 600_000,
+        validate: false,
+        ..bicraft_engine::SnapshotLimits::default()
+    });
+    let e = snap["report"]["pages"][0]["visuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == ki)
+        .unwrap()["key_influencers"]["estimate"]
+        .clone();
+    println!(
+        "key influencers: {:.2} s, {}",
+        t.elapsed().as_secs_f64(),
+        e["status"]
+    );
 }

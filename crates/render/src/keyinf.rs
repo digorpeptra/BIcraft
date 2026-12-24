@@ -189,6 +189,7 @@ pub fn key_influencers_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) ->
                 is_class,
                 sk(ki, "goal"),
                 get(ki, "selected").as_u64().unwrap_or(0),
+                (get(ki, "counts") == &Value::Bool(true)).then(|| sk(ki, "count_type") == "relative"),
             );
         }
     } else {
@@ -419,7 +420,8 @@ fn condition(ctx: &Ctx<'_>, i: &Value, field: &str) -> String {
 /// The key influencers tab: the ranked list (bubbles placed by the size of the effect) on the
 /// left, the selected influencer's columns in the card (`selected`: its rank, the snapshot's
 /// `key_influencers.selected`, 0 or out of range: the first). A click on a row drills into it
-/// (`view.interact` `key_influencers_select`).
+/// (`view.interact` `key_influencers_select`). `counts`: a ring round each bubble, as much of it
+/// as the influencer's share of the rows, or (`true`) of the largest influencer's rows.
 #[allow(clippy::too_many_arguments)]
 fn influencers(
     cv: &mut Canvas,
@@ -431,6 +433,7 @@ fn influencers(
     is_class: bool,
     goal: &str,
     selected: u64,
+    counts: Option<bool>,
 ) {
     let accent = ctx.color(0);
     let list = arr(get(est, "influencers"));
@@ -491,6 +494,11 @@ fn influencers(
         .map(|i| strength(nk(i, "effect", 0.0), is_class))
         .fold(0.0f64, f64::max)
         .max(1e-12);
+    let most = list
+        .iter()
+        .map(|i| nk(i, "count", 0.0))
+        .fold(0.0f64, f64::max)
+        .max(1.0);
     let line_x0 = (left_w * 0.31).round();
     let bubble_max = (left_w * 0.90 - r).max(line_x0 + r);
     let bubble_min = (left_w * 0.40).min(bubble_max);
@@ -521,7 +529,20 @@ fn influencers(
                     action: json!({"action": "key_influencers_select", "page": page, "visual": visual, "index": n}),
                     ctrl: false,
                 },
-                vec![(field.clone(), text.clone())],
+                match counts {
+                    Some(_) => vec![
+                        (field.clone(), text.clone()),
+                        (
+                            ctx.t("ki_rows", "Rows"),
+                            format!(
+                                "{} ({}%)",
+                                num(ctx, nk(i, "count", 0.0), 0),
+                                num(ctx, nk(i, "share", 0.0) * 100.0, 1)
+                            ),
+                        ),
+                    ],
+                    None => vec![(field.clone(), text.clone())],
+                },
             ));
         }
         if selected {
@@ -546,6 +567,14 @@ fn influencers(
         );
         let fill = if selected { accent } else { OTHER_BUBBLE };
         cv.circle(bx, y, r, Some((fill, 1.0)), None);
+        if let Some(relative) = counts {
+            let share = if relative {
+                nk(i, "count", 0.0) / most
+            } else {
+                nk(i, "share", 0.0)
+            };
+            ring(cv, bx, y, r + 4.0, share, INK);
+        }
         let vf = Font::new(&ctx.font, 13.0);
         let vs = ctx.fonts.fit(&vf, &value, r * 2.0 - 4.0);
         cv.text(
@@ -608,6 +637,25 @@ fn influencers(
         x0 + 46.0,
         cy,
     );
+}
+
+/// An arc round (x, y) from the top, clockwise: `share` of the whole ring.
+fn ring(cv: &mut Canvas, x: f32, y: f32, r: f32, share: f64, c: Rgb) {
+    let share = if share.is_finite() {
+        share.clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let n = (share * 72.0).ceil() as usize;
+    let pts: Vec<(f32, f32)> = (0..=n)
+        .map(|k| {
+            let a = std::f32::consts::TAU * share * k as f32 / n.max(1) as f32;
+            (x + r * a.sin(), y - r * a.cos())
+        })
+        .collect();
+    if n > 0 {
+        cv.polyline(&pts, c, 1.0, 3.0, None);
+    }
 }
 
 /// How strong an effect is: a ratio's distance from 1, else the size of the change.

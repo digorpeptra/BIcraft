@@ -488,7 +488,7 @@ pub fn call(d: &QuickDialog, l: Lang) -> Result<Call, String> {
 
 /// Draws the open dialog.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.quick.clone() else {
+    let Some(mut d) = app.cmd.quick.take() else {
         return;
     };
     let l = app.lang;
@@ -505,7 +505,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             widgets::dialog_body(ui, "bicraft-quick-measures-body", |ui| body(app, ui, &mut d, l));
             footer(app, ui, &mut d, l, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     app.cmd.quick = (open && !close).then_some(d);
@@ -594,7 +594,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut QuickDialog, l: Lang) {
     ui.add_space(4.0);
     labelled(ui, l.t("Measure name", "Nom de la mesure"), |ui, id| {
         ui.add(
-            egui::TextEdit::singleline(&mut d.name)
+            crate::text_box::TextEdit::singleline(&mut d.name)
                 .char_limit(512)
                 .hint_text(l.t("(automatic)", "(automatique)"))
                 .desired_width(300.0),
@@ -666,7 +666,7 @@ fn input_ui(
                 .unwrap_or(default)
                 .to_string();
             labelled(ui, l.t(en, fr), |ui, id| {
-                ui.add(egui::TextEdit::singleline(&mut text).desired_width(100.0))
+                ui.add(crate::text_box::TextEdit::singleline(&mut text).desired_width(100.0))
                     .labelled_by(id);
             });
             d.fields.insert(k.into(), json!(text));
@@ -680,7 +680,7 @@ fn input_ui(
                 .to_string();
             labelled(ui, l.t(en, fr), |ui, id| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut text)
+                    crate::text_box::TextEdit::singleline(&mut text)
                         .char_limit(20)
                         .desired_width(100.0),
                 )

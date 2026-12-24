@@ -93,7 +93,9 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+            return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
+        }
         Literal::Text(t) => text_literal(t)?,
         Literal::Date { year, month, day } => format!("make_date({year}, {month}, {day})"),
     })

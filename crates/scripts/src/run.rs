@@ -7,10 +7,11 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteRows, ScriptRun};
+
+use bicraft_env::scratch::Scratch;
 
 use crate::exchange;
 use crate::{Language, Settings};
@@ -19,49 +20,6 @@ use crate::{Language, Settings};
 const MAX_STDERR: usize = 16 * 1024;
 /// Most bytes of the interpreter's standard output read (and dropped).
 const MAX_STDOUT: usize = 1 << 20;
-
-/// A folder of its own under the system's temporary folder, removed when dropped.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Result<Self, ConnectError> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::temp_dir();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let mut last = None;
-        for _ in 0..16 {
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("bicraft-script-{}-{nanos}-{n}", std::process::id()));
-            match builder().create(&dir) {
-                Ok(()) => return Ok(TempDir(dir)),
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(io_error("create a temporary folder", last))
-    }
-}
-
-/// A folder builder that gives the folder to its owner only (on Unix; Windows folders under the
-/// user's temporary folder inherit its owner-only access).
-fn builder() -> std::fs::DirBuilder {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut b = std::fs::DirBuilder::new();
-        b.mode(0o700);
-        b
-    }
-    #[cfg(not(unix))]
-    std::fs::DirBuilder::new()
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn io_error(what: &str, e: Option<std::io::Error>) -> ConnectError {
     let why = e.map_or_else(String::new, |e| format!(": {e}"));
@@ -142,21 +100,21 @@ pub fn run(
     inputs: &[(String, RemoteRows)],
     caps: &ScriptRun,
 ) -> Result<Vec<(String, RemoteRows)>, ConnectError> {
-    let dir = TempDir::new()?;
+    let dir = Scratch::new("script").map_err(|e| io_error("create a temporary folder", Some(e)))?;
     let (script_file, wrapper_file) = match language {
         Language::Python => ("script.py", "wrapper.py"),
         Language::R => ("script.R", "wrapper.R"),
     };
-    write(&dir.0.join(script_file), script)?;
-    write(&dir.0.join(wrapper_file), language.wrapper())?;
+    write(&dir.join(script_file), script)?;
+    write(&dir.join(wrapper_file), language.wrapper())?;
     let mut list = Vec::with_capacity(inputs.len());
     for (i, (name, rows)) in inputs.iter().enumerate() {
         let file = format!("in{i}.csv");
-        write(&dir.0.join(&file), &exchange::write_table(rows)?)?;
+        write(&dir.join(&file), &exchange::write_table(rows)?)?;
         list.push(vec![name.clone(), file]);
     }
-    write(&dir.0.join("inputs.csv"), &exchange::write_records(&list))?;
-    let out = dir.0.join("out");
+    write(&dir.join("inputs.csv"), &exchange::write_records(&list))?;
+    let out = dir.join("out");
     std::fs::create_dir(&out).map_err(|e| io_error("create the output folder", Some(e)))?;
 
     let exe = interpreter(language, settings.home.as_deref())?;
@@ -167,9 +125,9 @@ pub fn run(
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("MPLBACKEND", "Agg");
     }
-    cmd.arg(dir.0.join(wrapper_file))
-        .arg(&dir.0)
-        .current_dir(&dir.0)
+    cmd.arg(dir.join(wrapper_file))
+        .arg(dir.path())
+        .current_dir(dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

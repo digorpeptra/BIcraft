@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use crate::actions;
 use crate::bim;
-use crate::features::{self, Doc, Functions, Lang};
+use crate::features::{self, Doc, Functions, Lang, Named};
+use crate::functions;
 use crate::outline;
 use crate::position::{self, Pos, range};
 use crate::project::{self, Project};
@@ -308,6 +309,11 @@ impl Server {
                 let (uri, pos) = self.at(params)?;
                 Ok(self
                     .with_doc(&uri, |d, _, f, p, home| {
+                        if let Some(name) = features::query_function_at(d, pos) {
+                            let at = |b: usize| position::position(d.text, b);
+                            let found = functions::declared_in_query(d.text, &name).into_iter().next()?;
+                            return Some(json!({"uri": uri, "range": range(at(found.start), at(found.end))}));
+                        }
                         let p = p?;
                         let place = features::definition(d, p, f, pos, home(pos).as_deref())?;
                         let path = p.place_path(place)?;
@@ -340,9 +346,15 @@ impl Server {
                 let open = self.open_dax(&uri);
                 Ok(self
                     .with_doc(&uri, |d, _, f, p, home| {
-                        let p = p?;
-                        let target = features::object_at(d, p, f, pos, home(pos).as_deref())?;
-                        let found = refs::references(p, &target, &open, declaration);
+                        let found = if let Some(name) = features::query_function_at(d, pos) {
+                            functions::query_references(&uri, d.text, &name, declaration)
+                        } else {
+                            let p = p?;
+                            match features::object_at(d, p, f, pos, home(pos).as_deref())? {
+                                Named::Object(o) => refs::references(p, &o, &open, declaration),
+                                Named::Function(name) => functions::references(p, &name, &open, declaration),
+                            }
+                        };
                         Some(json!(found.iter().map(refs::Found::location).collect::<Vec<_>>()))
                     })
                     .flatten()
@@ -357,10 +369,16 @@ impl Server {
                     .to_string();
                 let open = self.open_dax(&uri);
                 let answer = self.with_doc(&uri, |d, _, f, p, home| {
+                    if let Some(name) = features::query_function_at(d, pos) {
+                        return functions::rename_in_query(&uri, d.text, &name, &new_name);
+                    }
                     let p = p.ok_or("this file belongs to no model, so nothing in it can be renamed")?;
                     let target = features::object_at(d, p, f, pos, home(pos).as_deref())
-                        .ok_or("no table, column or measure of the model here")?;
-                    rename::rename(p, &target, &new_name, &open)
+                        .ok_or("no table, column, measure or function of the model here")?;
+                    match target {
+                        Named::Object(o) => rename::rename(p, &o, &new_name, &open),
+                        Named::Function(name) => functions::rename(p, &name, &new_name, &open),
+                    }
                 });
                 match answer {
                     Some(Ok(edit)) => Ok(edit),

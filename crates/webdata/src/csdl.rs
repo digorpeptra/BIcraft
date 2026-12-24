@@ -5,7 +5,8 @@
 //! Streams and geography properties are left out (docs/formats/odata.md). The entity container's
 //! singletons (v4), function imports (v4 `FunctionImport` of an unbound `Function`, v2/v3 a
 //! `FunctionImport` read with `GET`) and action imports (v4 `ActionImport`, v2/v3 the other
-//! function imports) are read too.
+//! function imports) are read too, and the v4 functions and actions bound to the entities of an
+//! entity set or a singleton, or to an entity set.
 
 use std::collections::HashMap;
 
@@ -28,6 +29,8 @@ pub enum Shape {
     Complex(String),
     /// A collection: a list of values of the item property.
     Collection(Box<Property>),
+    /// The fields a payload holds that the metadata does not declare (`MoreColumns`): a record.
+    Undeclared,
     /// A navigation property to the entity type `target` (qualified name): one entity (a
     /// record) or, `many`, a collection of them (a table).
     Navigation { target: String, many: bool },
@@ -55,6 +58,25 @@ impl Property {
         })
     }
 
+    /// A value of the EDM primitive type `edm`, or of a collection of one, as an answer's context names
+    /// it (`Edm.Int64`, `Collection(Edm.Date)`); `None` for any other type.
+    pub fn of_type(edm: &str) -> Option<Self> {
+        let named = |edm: &str, ty, shape| Self {
+            name: "value".into(),
+            edm: edm.to_string(),
+            ty,
+            shape,
+        };
+        if let Some(item) = collection_of(edm) {
+            let item = Self::of_type(item).filter(|p| !matches!(p.shape, Shape::Collection(_)))?;
+            return Some(named(edm, RemoteType::Any, Shape::Collection(Box::new(item))));
+        }
+        if edm == "Edm.Duration" || edm == "Edm.Time" {
+            return Some(named(edm, RemoteType::Any, Shape::Duration));
+        }
+        Self::primitive("value", edm)
+    }
+
     /// Whether this is a navigation property.
     pub fn is_navigation(&self) -> bool {
         matches!(self.shape, Shape::Navigation { .. })
@@ -76,6 +98,9 @@ pub struct EntitySet {
 pub struct EntityType {
     pub columns: Vec<Property>,
     pub key: Vec<String>,
+    /// Its entities may hold fields its columns do not declare: the type is open (`OpenType`), or
+    /// another one derives from it.
+    pub open: bool,
 }
 
 /// A singleton of the entity container (v4): one entity of `entity_type`.
@@ -111,10 +136,25 @@ pub enum Returns {
     Unknown(String),
 }
 
-/// A function import: an unbound function the service runs on `GET`.
+/// What a bound function is called on: its URL follows the one of an entity set or a singleton.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    /// The entity set or the singleton.
+    pub to: String,
+    /// The qualified name of the function.
+    pub function: String,
+    /// The key properties of the entity of the set it is called on, the first parameters of
+    /// [`FunctionImport::params`]; none for a function bound to the set or to a singleton.
+    pub key: Vec<String>,
+}
+
+/// A function import: an unbound function the service runs on `GET`; or a bound function
+/// (`bound`), as if it were imported once for each entity set and singleton it can be called on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionImport {
+    /// The import's name; `<set or singleton>/<qualified name>` for a bound function.
     pub name: String,
+    pub bound: Option<Bound>,
     pub params: Vec<Parameter>,
     pub returns: Returns,
     /// The entity set its entities belong to (`EntitySet`), when the metadata names one.
@@ -130,10 +170,12 @@ pub struct Metadata {
     /// Complex types by qualified name: their structural properties, base types first.
     pub complex: HashMap<String, Vec<Property>>,
     pub singletons: Vec<Singleton>,
-    /// The function imports, each overload of a v4 function its own entry.
+    /// The function imports, each overload of a v4 function its own entry, then the bound
+    /// functions.
     pub functions: Vec<FunctionImport>,
     /// The names of the action imports (and of the v2/v3 function imports that are not read
-    /// with `GET`): a query does not run them.
+    /// with `GET`), and of the bound actions, named as the bound functions: a query does not run
+    /// them.
     pub actions: Vec<String>,
 }
 
@@ -187,6 +229,7 @@ struct RawType {
     props: Vec<(String, String)>,
     navs: Vec<(String, RawNav)>,
     key: Vec<String>,
+    open: bool,
 }
 
 fn attr<'a>(n: &roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
@@ -198,7 +241,8 @@ fn attr<'a>(n: &roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
 const MAX_DEPTH: usize = 256;
 
 /// Whether the elements of `xml` nest at most [`MAX_DEPTH`] deep, counted from its tags (an
-/// overestimate when a comment or an attribute value holds `<`: never an underestimate).
+/// overestimate when a comment or an attribute value holds `<`: never an underestimate), and
+/// have no more attributes and namespaces than the parser reads in time.
 pub(crate) fn shallow(xml: &str) -> bool {
     let b = xml.as_bytes();
     let mut depth = 0usize;
@@ -224,7 +268,7 @@ pub(crate) fn shallow(xml: &str) -> bool {
         }
         i = at + 1;
     }
-    true
+    bicraft_opc::xml_fits(xml)
 }
 
 /// The element children of `n` named `name`.
@@ -268,6 +312,9 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
     // return type), one per overload
     type RawFunction = (Vec<(String, String, bool, bool)>, Option<String>);
     let mut functions: HashMap<String, Vec<RawFunction>> = HashMap::new();
+    // v4 bound functions and actions: the qualified name, the function's parameters (the first
+    // is what it is bound to) and return type, whether it is an action
+    let mut bound: Vec<(String, RawFunction, bool)> = Vec::new();
     for schema in doc
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "Schema")
@@ -311,6 +358,7 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
                         props,
                         navs,
                         key,
+                        open: attr(&child, "OpenType") == Some("true"),
                     };
                     if kind == "EntityType" {
                         entities.insert(q, t);
@@ -345,6 +393,13 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
                             children(child, "ReturnType").find_map(|r| attr(&r, "Type").map(str::to_string)),
                         ));
                     }
+                }
+                kind @ ("Function" | "Action")
+                    if attr(&child, "IsBound") == Some("true") && bound.len() < MAX_FUNCTIONS =>
+                {
+                    let ret =
+                        children(child, "ReturnType").find_map(|r| attr(&r, "Type").map(str::to_string));
+                    bound.push((q, (raw_params(child), ret), kind == "Action"));
                 }
                 _ => {}
             }
@@ -469,6 +524,10 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
     for name in complex.keys() {
         complex_out.insert(name.clone(), structural(&chain(&complex, name)));
     }
+    let bases: std::collections::HashSet<String> = entities
+        .values()
+        .filter_map(|e| e.base.as_deref().map(resolve))
+        .collect();
     let mut entities_out = HashMap::new();
     for name in entities.keys() {
         let chain = chain(&entities, name);
@@ -490,7 +549,14 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
             .find(|e| !e.key.is_empty())
             .map(|e| e.key.clone())
             .unwrap_or_default();
-        entities_out.insert(name.clone(), EntityType { columns, key });
+        entities_out.insert(
+            name.clone(),
+            EntityType {
+                columns,
+                key,
+                open: bases.contains(name) || chain.iter().any(|e| e.open),
+            },
+        );
     }
     let mut sets = Vec::new();
     let mut singletons = Vec::new();
@@ -498,7 +564,7 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
     let mut actions = Vec::new();
     // a parameter's or a return value's type
     let parameter = |(name, t, nullable, optional): &(String, String, bool, bool)| -> Parameter {
-        let p = column(name, t).filter(|p| matches!(p.shape, Shape::Primitive));
+        let p = column(name, t).filter(|p| matches!(p.shape, Shape::Primitive | Shape::Duration));
         Parameter {
             name: name.clone(),
             edm: p.as_ref().map_or_else(|| resolve(t), |p| p.edm.clone()),
@@ -541,6 +607,7 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
                     for (params, ret) in functions.get(&resolve(func)).into_iter().flatten() {
                         imports.push(FunctionImport {
                             name: name.to_string(),
+                            bound: None,
                             params: params.iter().take(MAX_PARAMS).map(parameter).collect(),
                             returns: returns(name, ret.as_deref()),
                             entity_set: entity_set.clone(),
@@ -556,6 +623,7 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
                     if get {
                         imports.push(FunctionImport {
                             name: name.to_string(),
+                            bound: None,
                             params: raw_params(f).iter().take(MAX_PARAMS).map(parameter).collect(),
                             returns: returns(name, attr(&f, "ReturnType")),
                             entity_set,
@@ -586,6 +654,97 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
                 name: name.to_string(),
                 entity_type: ty,
                 columns,
+            });
+        }
+    }
+    // the bound functions and actions, once for each entity set and singleton of their type or of
+    // one derived from it
+    let hosts: Vec<(&str, &str, bool)> = sets
+        .iter()
+        .map(|s: &EntitySet| (s.name.as_str(), s.entity_type.as_str(), true))
+        .chain(
+            singletons
+                .iter()
+                .map(|s: &Singleton| (s.name.as_str(), s.entity_type.as_str(), false)),
+        )
+        .collect();
+    let of_type = |ty: &str, base: &str| {
+        let mut cur = Some(ty.to_string());
+        (0..MAX_BASES).any(|_| {
+            let Some(t) = cur.take() else { return false };
+            let found = t == base;
+            cur = entities.get(&t).and_then(|e| e.base.as_deref()).map(resolve);
+            found
+        })
+    };
+    for (function, (params, ret), action) in &bound {
+        let Some(((_, first, _, _), rest)) = params.split_first() else {
+            continue;
+        };
+        let (base, whole) = match collection_of(first.trim()) {
+            Some(inner) => (resolve(inner.trim()), true),
+            None => (resolve(first.trim()), false),
+        };
+        for (to, ty, is_set) in &hosts {
+            if imports.len() >= MAX_FUNCTIONS || actions.len() >= MAX_FUNCTIONS {
+                break;
+            }
+            if whole && !is_set || !of_type(ty, &base) {
+                continue;
+            }
+            let name = format!("{to}/{function}");
+            if *action {
+                actions.push(name);
+                continue;
+            }
+            let mut all = Vec::new();
+            let mut key = Vec::new();
+            if *is_set && !whole {
+                let Some(t) = entities_out.get(*ty) else { continue };
+                let columns = t.key.iter().map(|k| t.columns.iter().find(|c| c.name == *k));
+                let Some(columns) = columns
+                    .collect::<Option<Vec<&Property>>>()
+                    .filter(|c| !c.is_empty())
+                else {
+                    continue;
+                };
+                for c in columns {
+                    key.push(c.name.clone());
+                    // told apart from a parameter of the same name
+                    let same = rest.iter().any(|(n, _, _, _)| *n == c.name);
+                    all.push(Parameter {
+                        name: if same {
+                            format!("{}Key", c.name)
+                        } else {
+                            c.name.clone()
+                        },
+                        edm: c.edm.clone(),
+                        ty: Some(c.ty),
+                        nullable: false,
+                        optional: false,
+                    });
+                }
+            }
+            all.extend(rest.iter().take(MAX_PARAMS).map(parameter));
+            let returns = returns(function, ret.as_deref());
+            // the entities it returns are those of the one set of their type
+            let entity_set = match &returns {
+                Returns::Entities { target, .. } => {
+                    let mut of = sets.iter().filter(|s| s.entity_type == *target);
+                    of.next().filter(|_| of.next().is_none()).map(|s| s.name.clone())
+                }
+                _ => None,
+            };
+            imports.push(FunctionImport {
+                name,
+                bound: Some(Bound {
+                    to: to.to_string(),
+                    function: function.clone(),
+                    key,
+                }),
+                params: all,
+                returns,
+                entity_set,
             });
         }
     }

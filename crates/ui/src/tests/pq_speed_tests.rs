@@ -11,7 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -147,13 +147,8 @@ fn query() -> String {
 }
 
 /// A new folder holding `sales.csv` (`rows` rows) and `regions.csv`.
-fn data_folder(rows: usize) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "bicraft-pq-speed-{}-{rows}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("the folder");
+fn data_folder(rows: usize) -> crate::tempdir::TempDir {
+    let dir = crate::tempdir::TempDir::new(&format!("pq-speed-{rows}"));
     let file = std::fs::File::create(dir.join("sales.csv")).expect("sales.csv");
     let mut w = std::io::BufWriter::new(file);
     writeln!(w, "Id,Product,Region,Amount,Qty,Date").expect("write");
@@ -243,10 +238,10 @@ impl Driver for Timed {
 }
 
 /// The editor's window over [`session`] of a file of `rows` rows; the log of its commands.
-fn app(rows: usize) -> (Harness<'static, App>, Log, PathBuf) {
+fn app(rows: usize) -> (crate::tempdir::TempDir, Harness<'static, App>, Log) {
     let dir = data_folder(rows);
     let log: Log = Rc::new(RefCell::new(Vec::new()));
-    let (d, l) = (dir.clone(), Rc::clone(&log));
+    let (d, l) = (dir.to_path_buf(), Rc::clone(&log));
     let shell = Shell::new(Caps::DESKTOP, move |_o, link| {
         let t = Timed {
             session: RefCell::new(session(&d)),
@@ -267,7 +262,7 @@ fn app(rows: usize) -> (Harness<'static, App>, Log, PathBuf) {
         }
     }
     steps(&mut h, 2);
-    (h, log, dir)
+    (dir, h, log)
 }
 
 /// What one action ran: its evaluations by command, their time, the wall time.
@@ -381,7 +376,7 @@ fn last_step(h: &Harness<'_, App>) -> String {
 
 /// Every action of the measured table, in order, on a file of `rows` rows.
 fn run(rows: usize) -> Vec<Measure> {
-    let (mut h, log, dir) = app(rows);
+    let (_dir, mut h, log) = app(rows);
     let mut out = Vec::new();
     out.push(measure(&mut h, &log, "open the editor (last step shown)", |a| {
         pq_editor::open_on(a, Some("Sales".into()));
@@ -470,7 +465,6 @@ fn run(rows: usize) -> Vec<Measure> {
             m.wall.as_millis()
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
     out
 }
 
@@ -753,7 +747,7 @@ fn until_held(h: &mut Harness<'static, App>, source: &Held, what: &str) {
 fn a_newer_step_shown_stops_the_preview_being_read() {
     let dir = data_folder(2_000);
     let slot: Rc<RefCell<Option<Rc<Held>>>> = Rc::default();
-    let (d, s) = (dir.clone(), Rc::clone(&slot));
+    let (d, s) = (dir.to_path_buf(), Rc::clone(&slot));
     let shell = Shell::new(Caps::DESKTOP, move |_o, link| {
         let source = Rc::new(Held {
             session: RefCell::new(session(&d)),
@@ -796,5 +790,4 @@ fn a_newer_step_shown_stops_the_preview_being_read() {
     let e = editor(&h);
     assert_eq!(e.step.as_deref(), Some("Grouped"));
     assert!(matches!(&e.preview, Some(Ok(_))), "{:?}", e.preview);
-    let _ = std::fs::remove_dir_all(&dir);
 }

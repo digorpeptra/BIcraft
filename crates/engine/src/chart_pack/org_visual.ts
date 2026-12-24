@@ -1,36 +1,26 @@
 // BIcraft Org Chart (docs/formats/chart-pack.md "Organization chart"): the `IVisual` class. The
 // roles id and parent (and label, value) give the hierarchy; ./org lays it out. A node's
 // round button collapses or expands it; the list of toggled nodes is persisted in the
-// visual's `tree.toggled` property, so BIcraft's renderer draws the same tree.
+// visual's `tree.toggled` property, so BIcraft's renderer draws the same tree. A tree larger than
+// the visual is moved (./pan).
 "use strict";
 
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
-import { Hit, Out, optNum } from "./kit";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine, ownFormatsOf, styleOptions } from "./base";
+import { Hit, Out, optNum, respelled, turnedInput } from "./kit";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_TOGGLED, layoutOrg } from "./org";
+import { Pan } from "./pan";
+import { Drawn, turnTable } from "./parts";
 import { objectValue } from "./runtime/data";
 import { card, color, group, number, toggle } from "./runtime/formatting";
 import { Look, color as colorOf, minimal } from "./runtime/style";
-import { pick } from "./runtime/strings";
+import { word } from "./runtime/strings";
 
-const EXPAND = { en: "Expand", fr: "Développer" };
-/** An image the visual draws: a PNG, JPEG, GIF or WebP picture inside the URL (Base64). */
-const DATA_IMAGE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+\/]+={0,2}$/;
-/** Longest image URL drawn (about 370 KB of picture). */
-export const MAX_IMAGE_URL = 500000;
-
-/**
- * The picture of an image cell the visual draws: a `data:` URL of a PNG, JPEG, GIF or WebP
- * picture, which needs no web access; anything else (an `https` address the visual may not
- * fetch, a text) is "" and the node keeps its placeholder.
- */
-export function imageUrl(v: any): string {
-    return typeof v === "string" && v.length <= MAX_IMAGE_URL && DATA_IMAGE.test(v) ? v : "";
-}
-const COLLAPSE = { en: "Collapse", fr: "Réduire" };
+const EXPAND = "Expand";
+const COLLAPSE = "Collapse";
 
 /** The toggled ids of a `tree.toggled` text (a JSON list). */
 export function toggledOf(text: string): string[] {
@@ -48,9 +38,12 @@ export class Visual extends PackVisual implements IVisual {
     /** The toggled list after a click, until the host hands back another one. */
     private local: string[] | null = null;
     private seen = "";
+    /** Where the reader moved a tree larger than the visual. */
+    private readonly pan: Pan;
 
     constructor(options: VisualConstructorOptions) {
         super(options, "bicraft-org");
+        this.pan = new Pan(this.root, this.locale, () => this.draw());
     }
 
     protected measureRole(): string | null {
@@ -63,8 +56,8 @@ export class Visual extends PackVisual implements IVisual {
 
     protected required() {
         return [
-            { role: "id", en: "Id", fr: "Id" },
-            { role: "parent", en: "Parent id", fr: "Id du parent" },
+            { role: "id", label: "Id" },
+            { role: "parent", label: "Parent id" },
         ];
     }
 
@@ -85,6 +78,9 @@ export class Visual extends PackVisual implements IVisual {
         return {
             rows: rowsOf(this.cols),
             formats: formatsOf(this.cols),
+            own: ownFormatsOf(this.cols),
+            first: this.pan.at.first,
+            firstAcross: this.pan.at.firstAcross,
             options: {
                 // no colour set: the layout takes the look's
                 color: objectValue(dv, "nodes", "fill", ""),
@@ -108,7 +104,7 @@ export class Visual extends PackVisual implements IVisual {
         const out = layoutOrg(input, w, h);
         this.labels = {};
         for (const hit of out.hits) {
-            if (!hit.toggle) {
+            if (!hit.toggle && !hit.reset) {
                 const label = this.cols[2] ? tipLine(this.cols[2], hit.row, this.locale) : [];
                 this.labels[hit.id] = label.length > 0 ? label[0].value : String(hit.id);
             }
@@ -116,8 +112,12 @@ export class Visual extends PackVisual implements IVisual {
         return out;
     }
 
+    protected turn(input: any, out: Out): Out {
+        return turnTable(input, out as Drawn, this.w);
+    }
+
     protected point(hit: Hit): Point | null {
-        if (hit.toggle) {
+        if (hit.toggle || hit.reset) {
             return null;
         }
         const [id, parent, label, value] = this.cols;
@@ -132,8 +132,8 @@ export class Visual extends PackVisual implements IVisual {
         const images = this.cols[4];
         for (const hit of out.hits) {
             const av = typeof hit.avatar === "number" ? out.prims[hit.avatar] : undefined;
-            const url = images && av ? imageUrl(images.values[hit.row]) : "";
-            if (url === "" || !av) {
+            const url = images && hit.picture ? images.values[hit.row] : null;
+            if (typeof url !== "string" || !av) {
                 continue;
             }
             const img = document.createElementNS("http://www.w3.org/2000/svg", "image");
@@ -148,7 +148,16 @@ export class Visual extends PackVisual implements IVisual {
             img.setAttribute("aria-hidden", "true");
             svg.appendChild(img);
         }
-        const list = this.toggled();
+        for (const hit of out.hits) {
+            const box = hit.toggle || hit.reset ? null : drawn[hit.prim];
+            if (box) {
+                box.setAttribute("data-node", String(hit.id));
+            }
+        }
+        const rtl = turnedInput({ options: styleOptions(this.dataView), locale: this.locale });
+        this.pan.drawn(svg, (out as Drawn).scroll, out.hits, out.prims, drawn, rtl);
+        // the saved ids as the rows spell them: a click takes one away whatever its spelling
+        const list = respelled(this.toggled(), out.hits.filter((h) => !h.reset).map((h) => String(h.id)));
         for (const hit of out.hits) {
             const el = hit.toggle && hit.prim < drawn.length ? drawn[hit.prim] : null;
             if (!el) {
@@ -159,7 +168,7 @@ export class Visual extends PackVisual implements IVisual {
             el.setAttribute("tabindex", "0");
             el.setAttribute("role", "button");
             el.setAttribute("aria-expanded", open ? "true" : "false");
-            el.setAttribute("aria-label", `${pick(this.locale, open ? COLLAPSE : EXPAND)} ${this.labels[hit.id] || hit.id}`);
+            el.setAttribute("aria-label", `${word(this.locale, open ? COLLAPSE : EXPAND)} ${this.labels[hit.id] || hit.id}`);
             el.setAttribute("style", "cursor: pointer");
             const id = String(hit.id);
             const flip = (e: Event) => {
@@ -190,6 +199,10 @@ export class Visual extends PackVisual implements IVisual {
         }
     }
 
+    public destroy(): void {
+        this.pan.destroy();
+    }
+
     protected textShown(text: any, k: Look): { [part: string]: TextShown } {
         const input = this.input(this.dataView);
         const o = (input && input.options) || {};
@@ -200,30 +213,30 @@ export class Visual extends PackVisual implements IVisual {
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
-        const fr = this.locale.toLowerCase().startsWith("fr");
+        const L = (text: string) => word(this.locale, text);
         const k = this.look();
-        const nodes = card("nodes", fr ? "Nœuds" : "Nodes", [
-            group("nodes_group", fr ? "Nœuds" : "Nodes", [
-                color("nodes", "fill", fr ? "Couleur" : "Color", objectValue(dv, "nodes", "fill", colorOf(k, 0))),
-                color("nodes", "fontColor", fr ? "Couleur du texte" : "Text color", objectValue(dv, "nodes", "fontColor", minimal(k) ? "#FFFFFF" : k.label)),
-                number("nodes", "fontSize", fr ? "Taille du texte" : "Text size", objectValue(dv, "nodes", "fontSize", k.name), 8, 24),
-                toggle("nodes", "showValues", fr ? "Afficher les valeurs" : "Show values", objectValue(dv, "nodes", "showValues", true)),
+        const nodes = card("nodes", L("Nodes"), [
+            group("nodes_group", L("Nodes"), [
+                color("nodes", "fill", L("Color"), objectValue(dv, "nodes", "fill", colorOf(k, 0))),
+                color("nodes", "fontColor", L("Text color"), objectValue(dv, "nodes", "fontColor", minimal(k) ? "#FFFFFF" : k.label)),
+                number("nodes", "fontSize", L("Text size"), objectValue(dv, "nodes", "fontSize", k.name), 8, 24),
+                toggle("nodes", "showValues", L("Show values"), objectValue(dv, "nodes", "showValues", true)),
             ]),
         ]);
         // the reset button would also forget the collapsed nodes: the card resets the levels only
-        const tree = card("tree", fr ? "Arbre" : "Tree", [
-            group("tree_group", fr ? "Arbre" : "Tree", [
-                number("tree", "levels", fr ? "Niveaux ouverts (0 : tous)" : "Open levels (0: all)", objectValue(dv, "tree", "levels", 0), 0, 20),
-                toggle("tree", "compact", fr ? "Arbre compact" : "Compact tree", objectValue(dv, "tree", "compact", true)),
-                toggle("tree", "leftToRight", fr ? "De gauche à droite" : "Left to right", objectValue(dv, "tree", "leftToRight", false)),
-                color("tree", "buttonColor", fr ? "Couleur des boutons" : "Button color", objectValue(dv, "tree", "buttonColor", minimal(k) ? "#605E5C" : colorOf(k, 0))),
-                color("tree", "buttonSign", fr ? "Couleur du signe des boutons" : "Button sign color", objectValue(dv, "tree", "buttonSign", "#FFFFFF")),
+        const tree = card("tree", L("Tree"), [
+            group("tree_group", L("Tree"), [
+                number("tree", "levels", L("Open levels (0: all)"), objectValue(dv, "tree", "levels", 0), 0, 20),
+                toggle("tree", "compact", L("Compact tree"), objectValue(dv, "tree", "compact", true)),
+                toggle("tree", "leftToRight", L("Left to right"), objectValue(dv, "tree", "leftToRight", false)),
+                color("tree", "buttonColor", L("Button color"), objectValue(dv, "tree", "buttonColor", minimal(k) ? "#605E5C" : colorOf(k, 0))),
+                color("tree", "buttonSign", L("Button sign color"), objectValue(dv, "tree", "buttonSign", "#FFFFFF")),
             ]),
         ]);
-        const links = card("links", fr ? "Lignes de liaison" : "Connector lines", [
-            group("links_group", fr ? "Lignes de liaison" : "Connector lines", [
-                color("links", "color", fr ? "Couleur" : "Color", objectValue(dv, "links", "color", k.axis)),
-                number("links", "width", fr ? "Largeur" : "Width", objectValue(dv, "links", "width", minimal(k) ? 1 : 1.5), 0.5, 10),
+        const links = card("links", L("Connector lines"), [
+            group("links_group", L("Connector lines"), [
+                color("links", "color", L("Color"), objectValue(dv, "links", "color", k.axis)),
+                number("links", "width", L("Width"), objectValue(dv, "links", "width", minimal(k) ? 1 : 1.5), 0.5, 10),
             ]),
         ]);
         return this.pane([nodes, tree, links]) as any;

@@ -6,7 +6,7 @@
 use bicraft_engine::Session;
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
 
 use super::backstage_tests::steps;
@@ -454,7 +454,7 @@ fn click_lowest(h: &mut Harness<'static, App>, label: &str) {
     steps(h, 6);
 }
 
-/// The diagram's menu on a table has Mark as date table (its form, for the date column) and on
+/// The diagram's menu on a table has Mark as date table (its dialog) and on
 /// a relationship Properties (the Edit relationship window); the explorer's table and column rows
 /// have Hide (`table.set` / `column.set {hidden}`, at once).
 #[test]
@@ -462,19 +462,14 @@ fn the_diagrams_and_the_explorers_menus_mark_open_and_hide() {
     let mut h = model_view("en-US");
     diagram_menu(&mut h, Sel::Table("Sales".into()));
     click_lowest(&mut h, "Mark as date table");
-    let f = h.state().form.as_ref().expect("Mark as date table's form");
-    assert_eq!(f.id, "table.set");
-    let text = |k: &str| {
-        f.inputs
-            .iter()
-            .find(|i| i.field.name == k)
-            .map(|i| i.text.clone())
-    };
-    assert_eq!(
-        (text("name").as_deref(), text("data_category").as_deref()),
-        (Some("Sales"), Some("Time"))
-    );
-    h.state_mut().form = None;
+    let d = h
+        .state()
+        .cmd
+        .mark_date
+        .as_ref()
+        .expect("Mark as date table's dialog");
+    assert_eq!(d.table, "Sales");
+    h.state_mut().cmd.mark_date = None;
     steps(&mut h, 2);
     diagram_menu(&mut h, Sel::Rel(0));
     click_lowest(&mut h, "Properties");
@@ -609,4 +604,52 @@ fn the_model_views_menus_hide_a_measure() {
     row(&mut h, "Sales");
     menu(&mut h, "Total", "Hide");
     wait(&mut h, true);
+}
+
+/// The cards' options, with nothing selected: each box runs `diagram.set` on the layout shown and
+/// follows it; the database of a table's source shows once asked for.
+#[test]
+fn the_card_options_are_kept_with_the_layout() {
+    fn sourced() -> Session {
+        let mut s = rich();
+        s.execute(
+            "table.add",
+            &json!({"name": "Orders", "partition": {"source_type": "m", "expression":
+                "let Source = Sql.Database(\"srv\", \"Warehouse\"), T = Source{[Schema=\"dbo\", Item=\"Orders\"]}[Data] in T"}}),
+        )
+        .unwrap();
+        s.dirty = false;
+        s
+    }
+    let mut h = app_with("en-US", sourced);
+    h.state_mut().show_tab(crate::app::Tab::Model);
+    steps(&mut h, 4);
+    let on = |h: &Harness<'_, App>, name: &str| {
+        let n = h.get_by_role_and_label(Role::CheckBox, name);
+        n.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+    };
+    let header = "Database in the header";
+    assert!(!on(&h, header) && on(&h, "Related columns in a collapsed card"));
+    assert!(
+        last_sent(&h, "sources.list").is_none(),
+        "nothing is read for it before"
+    );
+    h.get_by_role_and_label(Role::CheckBox, header).click();
+    steps(&mut h, 8);
+    assert_eq!(last_sent(&h, "diagram.set"), Some(json!({"show_database": true})));
+    assert!(on(&h, header));
+    let found = h.state().model_view.databases.as_ref().unwrap().1.clone();
+    assert_eq!(found.get("Orders").map(String::as_str), Some("Warehouse"));
+    assert_eq!(found.len(), 1);
+    let reads = |h: &Harness<'_, App>| h.state().sent.iter().filter(|c| c.id == "sources.list").count();
+    assert_eq!(reads(&h), 1, "read once");
+    // the layout has a name now, and the option is that layout's
+    h.get_by_role_and_label(Role::CheckBox, "Related columns first")
+        .click();
+    steps(&mut h, 8);
+    assert_eq!(
+        last_sent(&h, "diagram.set"),
+        Some(json!({"diagram": "All tables", "related_on_top": true}))
+    );
+    assert_eq!(snap(&h, "/model/diagram/layouts/0/show_database"), json!(true));
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bicraft_auth::acl::{Access, Grant, Subject, Workspaces};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::config::{Config, EgressProfile, Reclaim, SizeClass, dns_label, dns_subdomain, quantity_bytes};
 
@@ -32,6 +32,100 @@ impl Serialize for Reclaim {
     }
 }
 
+/// One entry of `spec.readers`: a subject, or a subject held to model roles (docs/auth.md, "Model
+/// roles"): `{"subject": "group:west", "modelRoles": ["West"], "customData": "tenant-7"}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReaderSpec {
+    Subject(String),
+    Held {
+        subject: String,
+        model_roles: Vec<String>,
+        custom_data: Option<String>,
+    },
+}
+
+impl Serialize for ReaderSpec {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ReaderSpec::Subject(subject) => s.serialize_str(subject),
+            ReaderSpec::Held {
+                subject,
+                model_roles,
+                custom_data,
+            } => {
+                let mut v = json!({"subject": subject, "modelRoles": model_roles});
+                if let Some(d) = custom_data {
+                    v["customData"] = json!(d);
+                }
+                v.serialize(s)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReaderSpec {
+    /// An object must name its roles: one without them (or with a misspelt field) is an error,
+    /// never a reader who sees everything. The errors quote no value.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Held {
+            subject: String,
+            model_roles: Vec<String>,
+            #[serde(default)]
+            custom_data: Option<String>,
+        }
+        match Value::deserialize(d)? {
+            Value::String(subject) => Ok(ReaderSpec::Subject(subject)),
+            v @ Value::Object(_) => match serde_json::from_value::<Held>(v) {
+                Ok(h) => Ok(ReaderSpec::Held {
+                    subject: h.subject,
+                    model_roles: h.model_roles,
+                    custom_data: h.custom_data,
+                }),
+                Err(_) => Err(serde::de::Error::custom(
+                    "readers: an object is {subject, modelRoles, customData?}: texts, and a list of role names",
+                )),
+            },
+            _ => Err(serde::de::Error::custom(
+                "readers: an entry is a subject or {subject, modelRoles, customData?}",
+            )),
+        }
+    }
+}
+
+impl ReaderSpec {
+    /// The reader grant of this entry on workspace `name`, checked as the configuration file's.
+    fn grant(&self, name: &str) -> Result<Grant, String> {
+        let (subject, model_roles, custom_data) = match self {
+            ReaderSpec::Subject(subject) => (subject, Vec::new(), None),
+            ReaderSpec::Held {
+                subject,
+                model_roles,
+                custom_data,
+            } => {
+                let mut v = json!({"subject": subject, "workspaces": [name], "access": "reader",
+                                   "model_roles": model_roles});
+                if let Some(d) = custom_data {
+                    v["custom_data"] = json!(d);
+                }
+                let checked = Grant::parse_json(&v).map_err(|e| {
+                    e.replace("model_roles", "modelRoles")
+                        .replace("custom_data", "customData")
+                })?;
+                (subject, checked.model_roles, checked.custom_data)
+            }
+        };
+        Ok(Grant {
+            subject: Subject::parse(subject)?,
+            workspaces: Workspaces::List(vec![name.to_string()]),
+            access: Access::Reader,
+            model_roles,
+            custom_data,
+        })
+    }
+}
+
 /// `spec` as written by a user or the API.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -45,9 +139,10 @@ pub struct WorkspaceSpec {
     /// Subjects with editor access.
     #[serde(default)]
     pub grants: Vec<String>,
-    /// Subjects with reader access (read-only commands and file downloads, docs/auth.md "Roles").
+    /// Subjects with reader access (read-only commands and file downloads, docs/auth.md "Roles"),
+    /// each held to model roles or not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub readers: Vec<String>,
+    pub readers: Vec<ReaderSpec>,
     #[serde(default)]
     pub egress: Vec<String>,
     #[serde(default)]
@@ -144,20 +239,17 @@ pub fn resolve(
         return Err(format!("more than {MAX_GRANTS} grants"));
     }
     let mut grants = Vec::new();
-    for (list, access, what) in [
-        (&spec.grants, Access::Editor, "grants"),
-        (&spec.readers, Access::Reader, "readers"),
-    ] {
-        for g in list {
-            let subject = Subject::parse(g).map_err(|e| format!("{what}: {e}"))?;
-            grants.push(Grant {
-                subject,
-                workspaces: Workspaces::List(vec![name.to_string()]),
-                access,
-                model_roles: Vec::new(),
-                custom_data: None,
-            });
-        }
+    for g in &spec.grants {
+        grants.push(Grant {
+            subject: Subject::parse(g).map_err(|e| format!("grants: {e}"))?,
+            workspaces: Workspaces::List(vec![name.to_string()]),
+            access: Access::Editor,
+            model_roles: Vec::new(),
+            custom_data: None,
+        });
+    }
+    for r in &spec.readers {
+        grants.push(r.grant(name).map_err(|e| format!("readers: {e}"))?);
     }
     let mut egress = Vec::new();
     for e in &spec.egress {
@@ -289,7 +381,7 @@ mod tests {
     fn readers_get_reader_access() {
         let spec = WorkspaceSpec {
             grants: vec!["token:agent".into()],
-            readers: vec!["group:viewers".into()],
+            readers: vec![ReaderSpec::Subject("group:viewers".into())],
             ..WorkspaceSpec::default()
         };
         let w = resolve(&sample(), "w", "", 0, &spec).unwrap();
@@ -297,7 +389,7 @@ mod tests {
         assert_eq!(w.grants[0].access, Access::Editor);
         assert_eq!(w.grants[1].access, Access::Reader);
         let bad = WorkspaceSpec {
-            readers: vec!["nobody".into()],
+            readers: vec![ReaderSpec::Subject("nobody".into())],
             ..WorkspaceSpec::default()
         };
         assert!(
@@ -305,6 +397,36 @@ mod tests {
                 .unwrap_err()
                 .contains("readers")
         );
+    }
+
+    #[test]
+    fn readers_held_to_roles_are_read_back_and_never_lose_them() {
+        let read = |readers: Value| serde_json::from_value::<WorkspaceSpec>(json!({"readers": readers}));
+        let entries = json!(["group:all", {"subject": "group:west", "modelRoles": ["West", "Nord, Est"], "customData": "t7"}]);
+        let spec = read(entries.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&spec).unwrap()["readers"], entries);
+        let w = resolve(&sample(), "w", "", 0, &spec).unwrap();
+        assert!(w.grants[0].model_roles.is_empty());
+        assert_eq!(w.grants[1].access, Access::Reader);
+        assert_eq!(w.grants[1].model_roles, ["West", "Nord, Est"]);
+        assert_eq!(w.grants[1].custom_data.as_deref(), Some("t7"));
+        // roles left out, empty or misspelt open nothing, and no text of the entry is told
+        for bad in [
+            json!([{"subject": "group:west"}]),
+            json!([{"subject": "group:west", "modelRoles": []}]),
+            json!([{"subject": "group:west", "modelRoles": [" "]}]),
+            json!([{"subject": "group:west", "modelRoles": "hidden"}]),
+            json!([{"subject": "group:west", "model_roles": ["hidden"]}]),
+            json!([{"subject": "group:west", "modelRoles": ["hidden"], "customData": ""}]),
+            json!([{"subject": "west", "modelRoles": ["hidden"]}]),
+            json!([["group:west"]]),
+        ] {
+            let why = read(bad.clone())
+                .map_err(|e| e.to_string())
+                .and_then(|s| resolve(&sample(), "w", "", 0, &s))
+                .unwrap_err();
+            assert!(why.contains("readers") && !why.contains("hidden"), "{bad}: {why}");
+        }
     }
 
     #[test]

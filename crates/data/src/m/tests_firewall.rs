@@ -218,6 +218,45 @@ fn sources_read_in_one_step_are_refused_with_the_combination_error() {
     assert!(s.web.lock().unwrap().is_empty());
 }
 
+/// One step may read two sources only when data may go both ways between them, whichever it
+/// reads first; the same reads in two steps are judged by where the data goes.
+#[test]
+fn one_step_reads_only_sources_that_may_exchange_data() {
+    let read = |s: &Setup, first_file: bool| {
+        let (f, w) = (secret(s), format!("Text.FromBinary(Web.Contents(\"{WEB}\"))"));
+        let (a, b) = if first_file { (f, w) } else { (w, f) };
+        format!("let R = {a} & {b} in #table({{\"n\"}}, {{{{R}}}})")
+    };
+    for (file, web, allowed) in [
+        (Level::Public, Level::Public, true),
+        (Level::Organizational, Level::Organizational, true),
+        (Level::Public, Level::Organizational, false),
+        (Level::Public, Level::Private, false),
+        (Level::Private, Level::Private, false),
+    ] {
+        for first_file in [true, false] {
+            let s = setup(Some(file), Some(web), None);
+            let r = load_m_with(&read(&s, first_file), &s.opts);
+            if allowed {
+                assert!(r.is_ok(), "{file:?} {web:?} {first_file}: {r:?}");
+            } else {
+                let m = firewall_error(r);
+                assert!(
+                    m.contains("(step 'R') is accessing data sources that have privacy levels which cannot be used together"),
+                    "{m}"
+                );
+            }
+        }
+    }
+    // a query that reads a public one and another step's organizational data
+    let s = setup(Some(Level::Organizational), Some(Level::Public), None);
+    let m = format!(
+        "let W = Web.Contents(\"{WEB}\"), F = {} in #table({{\"n\"}}, {{{{Binary.Length(W) + Text.Length(F)}}}})",
+        secret(&s)
+    );
+    load_m_with(&m, &s.opts).unwrap();
+}
+
 #[test]
 fn a_private_value_never_folds_into_a_less_private_source() {
     let query = |s: &Setup| {
@@ -396,6 +435,94 @@ impl Source for JoinSource {
     }
     fn folds_join(&self) -> bool {
         self.joins
+    }
+    fn folds_group(&self) -> bool {
+        self.joins
+    }
+    fn folds_having(&self) -> bool {
+        self.joins
+    }
+    fn native_query(
+        &mut self,
+        _: &[String],
+        q: &crate::connect::NativeQuery,
+    ) -> Result<Option<Box<dyn Source>>, ConnectError> {
+        Ok(Some(Box::new(NativeSource {
+            log: Arc::clone(&self.inner.0),
+            text: format!("{q:?}"),
+        })))
+    }
+}
+
+/// A native query whose later steps fold: asking for its columns sends its text and parameters.
+struct NativeSource {
+    log: Log,
+    text: String,
+}
+
+impl Source for NativeSource {
+    fn lookup(&mut self, _: &[String], _: &str, _: Option<&str>) -> Result<Option<NavEntry>, ConnectError> {
+        Ok(None)
+    }
+    fn list(&mut self, _: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        Ok(Vec::new())
+    }
+    fn columns(&mut self, _: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
+        self.log.lock().unwrap().push(format!("columns of {}", self.text));
+        Ok(name_column())
+    }
+    fn fetch(&mut self, _: &RemoteQuery, _: usize) -> Result<RemoteRows, ConnectError> {
+        self.log.lock().unwrap().push(format!("rows of {}", self.text));
+        Ok(RemoteRows {
+            columns: name_column(),
+            rows: vec![vec![RemoteValue::Text("a".into())]],
+        })
+    }
+    fn root_is_table(&self) -> bool {
+        true
+    }
+    fn root_folds(&self) -> bool {
+        true
+    }
+}
+
+/// The options of [`setup`] with a SQL source that folds joins, groups and what comes after a native
+/// query, and its log.
+fn folding(file: Level, sql: Level) -> (Setup, Log) {
+    let mut s = setup(Some(file), None, Some(sql));
+    let log: Log = Arc::default();
+    let mut connectors = Connectors::new();
+    connectors.push(Arc::new(JoinSql {
+        log: Arc::clone(&log),
+        joins: true,
+    }));
+    s.opts.connectors = connectors;
+    (s, log)
+}
+
+/// A private value compared with the groups of a folded `Table.Group`, or given to a native query
+/// that later steps fold over, reaches no source it may not go to: not even to ask for columns.
+#[test]
+fn a_private_value_is_not_sent_by_a_filter_on_groups_nor_by_a_native_query() {
+    let groups = "S = Sql.Database(\"Srv\", \"db\"), T = S{[Name = \"t\"]}[Data], \
+                  G = Table.Group(T, {\"name\"}, {{\"n\", each Table.RowCount(_)}}), \
+                  F = Table.SelectRows(G, each [name] = K) in F";
+    let native = "S = Sql.Database(\"Srv\", \"db\"), \
+                  Q = Value.NativeQuery(S, \"select * from t where k = @k\", [k = K], [EnableFolding = true]), \
+                  F = Table.SelectRows(Q, each [name] <> \"x\") in F";
+    for steps in [groups, native] {
+        for (file, sql, allowed) in [
+            (Level::Private, Level::Public, false),
+            (Level::Organizational, Level::Organizational, true),
+        ] {
+            let (s, log) = folding(file, sql);
+            let r = load_m_with(&format!("let K = {}, {steps}", secret(&s)), &s.opts);
+            let sent = log.lock().unwrap().join("\n");
+            assert_eq!(sent.contains("SECRET42"), allowed, "{steps}: {r:?}\n{sent}");
+            if !allowed {
+                firewall_error(r);
+            }
+        }
     }
 }
 

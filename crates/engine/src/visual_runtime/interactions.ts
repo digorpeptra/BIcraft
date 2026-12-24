@@ -10,8 +10,8 @@
 
 import { Contrast } from "./contrast";
 import { KeyAction, keyAction, moveFocus } from "./keys";
-import { Selection, dimmed } from "./selection";
-import { t } from "./strings";
+import { Selection } from "./selection";
+import { word } from "./strings";
 import { TooltipItem, Tooltips } from "./tooltips";
 
 /** A drawn element of a data point (`row`: its category value's index). */
@@ -36,6 +36,8 @@ export interface Wiring {
     label: (row: number) => string;
     /** High-contrast colours, or null. */
     contrast: Contrast | null;
+    /** The visual is drawn from right to left (the Left and Right keys follow). */
+    rtl?: boolean;
 }
 
 /** Opacity of points that are not selected while others are. */
@@ -52,6 +54,15 @@ function rowOf(target: any): number {
     return Number.isInteger(n) && n >= 0 ? n : -1;
 }
 
+/** Sets attribute `name`, or removes it when it had no value. */
+function edge(el: Element, name: string, value: string | null): void {
+    if (value === null) {
+        el.removeAttribute(name);
+    } else {
+        el.setAttribute(name, value);
+    }
+}
+
 export class Interactions {
     public readonly selection: Selection;
     private readonly tooltips: Tooltips;
@@ -60,6 +71,11 @@ export class Interactions {
     /** The focusable element of each row, in row order. */
     private focusable: Element[] = [];
     private focusRows: number[] = [];
+    /** Each row's marks, and how each mark is shown now (`shown`, by its place in the wiring). */
+    private marks = new Map<number, Element[]>();
+    private shown: string[] = [];
+    /** Each mark's own edge (high contrast outlines what it does not fill): selection draws over it. */
+    private edges: (string | null)[][] = [];
     /** The point that last had the keyboard focus, and its row. */
     private focused: Element | null = null;
     /** The row under the pointer (-1: none): its marks stay, the others are dimmed. */
@@ -120,6 +136,9 @@ export class Interactions {
         this.hot = -1;
         this.focusable = [];
         this.focusRows = [];
+        this.marks = new Map();
+        this.shown = [];
+        this.edges = w.contrast ? w.targets.map((tg) => [tg.el.getAttribute("stroke"), tg.el.getAttribute("stroke-width")]) : [];
         const seen: { [row: number]: boolean } = {};
         const selectable = w.ids.length > 0;
         w.container.setAttribute("role", selectable ? "listbox" : "list");
@@ -128,6 +147,12 @@ export class Interactions {
         }
         for (const tg of w.targets) {
             tg.el.setAttribute("data-row", String(tg.row));
+            const own = this.marks.get(tg.row);
+            if (own) {
+                own.push(tg.el);
+            } else {
+                this.marks.set(tg.row, [tg.el]);
+            }
             const fo = tg.el.getAttribute("fill-opacity");
             if (fo !== null) {
                 tg.el.setAttribute("data-fo", fo);
@@ -147,6 +172,11 @@ export class Interactions {
         this.refocus();
     }
 
+    /** Shows the host's current selection on the points already drawn. */
+    public refresh(): void {
+        this.selection.refresh();
+    }
+
     private restyle(rows: number[]): void {
         const w = this.wiring;
         if (!w) {
@@ -154,10 +184,18 @@ export class Interactions {
         }
         const c = w.contrast;
         const any = rows.length > 0;
-        for (const tg of w.targets) {
+        const chosen = new Set(rows);
+        for (let i = 0; i < w.targets.length; i++) {
+            const tg = w.targets[i];
             const el = tg.el;
-            const on = any && !dimmed(rows, tg.row);
+            const on = chosen.has(tg.row);
             const dim = !on && (any || !!tg.fade);
+            // a mark shown as it already is keeps its attributes: thousands of them cost a frame
+            const as = on ? "on" : dim ? "dim" : "plain";
+            if (this.shown[i] === as) {
+                continue;
+            }
+            this.shown[i] = as;
             if (tg.hit) {
                 if (on) {
                     el.setAttribute("stroke", c ? c.selected : RING);
@@ -181,8 +219,9 @@ export class Interactions {
                         el.setAttribute("stroke", c.selected);
                         el.setAttribute("stroke-width", "2");
                     } else {
-                        el.removeAttribute("stroke");
-                        el.removeAttribute("stroke-width");
+                        const [stroke, width] = this.edges[i] || [null, null];
+                        edge(el, "stroke", stroke);
+                        edge(el, "stroke-width", width);
                     }
                 }
             } else if (dim) {
@@ -218,6 +257,7 @@ export class Interactions {
         if (!w || r === this.hot) {
             return;
         }
+        const before = this.hot;
         this.hot = r;
         const cls = (el: Element, name: string, on: boolean) => {
             const list = (el.getAttribute("class") || "").split(" ").filter((c) => c !== "" && c !== name);
@@ -227,8 +267,11 @@ export class Interactions {
             el.setAttribute("class", list.join(" "));
         };
         cls(w.container, "bicraft-hovering", r >= 0);
-        for (const tg of w.targets) {
-            cls(tg.el, "bicraft-hot", r >= 0 && tg.row === r);
+        for (const el of this.marks.get(before) || []) {
+            cls(el, "bicraft-hot", false);
+        }
+        for (const el of this.marks.get(r) || []) {
+            cls(el, "bicraft-hot", true);
         }
     }
 
@@ -250,7 +293,7 @@ export class Interactions {
 
     private key(e: KeyboardEvent): void {
         const row = rowOf(e.target);
-        const action: KeyAction = keyAction(e.key, e.ctrlKey || e.metaKey, e.shiftKey);
+        const action: KeyAction = keyAction(e.key, e.ctrlKey || e.metaKey, e.shiftKey, !!this.wiring && !!this.wiring.rtl);
         if (action === null || row < 0) {
             return;
         }
@@ -283,6 +326,6 @@ export class Interactions {
 
     /** The accessible name of the points' container ("Sales: 12 data points"). */
     public summary(name: string, rows: number): string {
-        return t(this.locale, "points", name, rows);
+        return word(this.locale, "{0}: {1} data points", name, rows);
     }
 }

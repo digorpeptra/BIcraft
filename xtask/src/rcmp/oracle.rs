@@ -41,8 +41,7 @@ fn desktop_render_oracle() {
             continue;
         }
         let floors = read_json(&floors_path).expect("floors JSON");
-        let ours = std::env::temp_dir().join(format!("bicraft-oracle-{}-{set}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&ours);
+        let ours = crate::tempdir::TempDir::new(&format!("oracle-{set}"));
         let mut s = Session::new();
         s.execute("file.open", &json!({"path": pbix.to_string_lossy()}))
             .expect("open the reference report");
@@ -52,7 +51,6 @@ fn desktop_render_oracle() {
         let r = s.execute("report.render", &params).expect("render");
         if r.get("font").and_then(Value::as_str) != Some("Segoe UI") {
             eprintln!("note: Segoe UI is not installed; set `{set}` skipped (floors assume it)");
-            let _ = std::fs::remove_dir_all(&ours);
             continue;
         }
         let rows = compare(&Inputs {
@@ -62,7 +60,6 @@ fn desktop_render_oracle() {
             diff: None,
         })
         .expect("compare");
-        let _ = std::fs::remove_dir_all(&ours);
         eprintln!("== render oracle `{set}` ==\n{}", table(&rows));
         assert!(!rows.is_empty(), "set `{set}`: no visual compared");
         failures.extend(

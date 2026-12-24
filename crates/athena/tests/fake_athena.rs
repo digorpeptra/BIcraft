@@ -4,7 +4,10 @@
 //! refused secret, the bounds on polls and pages, and secrets kept out of every error. The DSN is
 //! an `odbc.ini` written for each test.
 
-use std::path::PathBuf;
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,7 +53,11 @@ fn sales() -> Vec<Catalog> {
     let recent = Table {
         name: "recent".into(),
         view: true,
-        columns: vec![Column::new("id", "bigint")],
+        columns: vec![
+            Column::new("id", "bigint"),
+            Column::typed("raw", "binary", "varbinary"),
+        ],
+        rows: vec![vec![s("7"), s("AA==")]],
         ..Table::default()
     };
     let broken = Table {
@@ -72,14 +79,8 @@ fn sales() -> Vec<Catalog> {
 }
 
 /// A unique `odbc.ini` with the DSN `Sales` on `srv`, its access key `secret`.
-fn odbc_ini(srv: &FakeServer, secret: &str) -> PathBuf {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "bicraft-athena-{}-{}.ini",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
+fn odbc_ini(srv: &FakeServer, secret: &str) -> tempdir::TempPath {
+    let path = tempdir::TempPath::new("athena", "odbc.ini");
     let text = format!(
         "[ODBC Data Sources]\nSales=Amazon Athena ODBC (x64)\n\n[Sales]\nAwsRegion=us-east-1\nWorkgroup=analysts\n\
          S3OutputLocation=s3://results/bicraft/\nAuthenticationType=IAM Credentials\nUID={KEY_ID}\nPWD={secret}\n\
@@ -90,10 +91,10 @@ fn odbc_ini(srv: &FakeServer, secret: &str) -> PathBuf {
     path
 }
 
-fn settings(ini: PathBuf) -> Settings {
+fn settings(ini: &Path) -> Settings {
     Settings {
         encrypt: false,
-        odbc_ini: Some(ini),
+        odbc_ini: Some(ini.to_path_buf()),
         poll_interval: Duration::from_millis(1),
         max_poll_interval: Duration::from_millis(5),
         query_timeout: Duration::from_secs(5),
@@ -105,7 +106,7 @@ fn settings(ini: PathBuf) -> Settings {
 fn open(script: Script, dsn_secret: &str, given: Option<AccessKey>) -> (FakeServer, Box<dyn Source>) {
     let srv = fake::start(script).unwrap();
     let ini = odbc_ini(&srv, dsn_secret);
-    let c = AthenaConnector::new(Arc::new(move |_: &str| Ok(given.clone())), settings(ini));
+    let c = AthenaConnector::new(Arc::new(move |_: &str| Ok(given.clone())), settings(&ini));
     let source = c.open(FUNCTION, &[Arg::Text("Sales".into())]).unwrap();
     (srv, source)
 }
@@ -311,7 +312,8 @@ fn hostile_answers_are_bounded() {
     let mut script = Script::new(KEY_ID, SECRET, sales());
     script.hostile = Some(Hostile::NeverDone);
     let srv = fake::start(script).unwrap();
-    let mut st = settings(odbc_ini(&srv, SECRET));
+    let ini = odbc_ini(&srv, SECRET);
+    let mut st = settings(&ini);
     st.max_polls = 5;
     let c = AthenaConnector::new(Arc::new(|_: &str| Ok(None)), st);
     let mut src = c.open(FUNCTION, &[Arg::Text("sales".into())]).unwrap();
@@ -335,7 +337,8 @@ fn hostile_answers_are_bounded() {
 #[test]
 fn a_missing_dsn_or_role_is_refused_before_any_request() {
     let srv = fake::start(Script::new(KEY_ID, SECRET, sales())).unwrap();
-    let c = AthenaConnector::new(Arc::new(|_: &str| Ok(None)), settings(odbc_ini(&srv, SECRET)));
+    let ini = odbc_ini(&srv, SECRET);
+    let c = AthenaConnector::new(Arc::new(|_: &str| Ok(None)), settings(&ini));
     let e = c.open(FUNCTION, &[Arg::Text("Missing".into())]).err().unwrap();
     assert!(e.message.contains("`Missing` was not found"), "{}", e.message);
     let e = c
@@ -350,9 +353,30 @@ fn a_missing_dsn_or_role_is_refused_before_any_request() {
         .unwrap();
     assert!(e.message.contains("Entra ID"), "{}", e.message);
     // a plain-HTTP endpoint needs encryption turned off
-    let mut st = settings(odbc_ini(&srv, SECRET));
+    let mut st = settings(&ini);
     st.encrypt = true;
     let c = AthenaConnector::new(Arc::new(|_: &str| Ok(None)), st);
     assert!(c.open(FUNCTION, &[Arg::Text("Sales".into())]).is_err());
     assert!(srv.seen().requests.is_empty());
+}
+
+/// A table with a binary column, whose values BIcraft does not read, loads without it, said.
+#[test]
+fn a_table_with_a_binary_column_loads_the_others() {
+    let srv = fake::start(Script::new(KEY_ID, SECRET, sales())).unwrap();
+    let ini = odbc_ini(&srv, SECRET);
+    let mut connectors = bicraft_data::connect::Connectors::new();
+    connectors.push(Arc::new(AthenaConnector::new(
+        Arc::new(|_: &str| Ok(None)),
+        settings(&ini),
+    )));
+    let opts = bicraft_data::SourceOptions {
+        connectors,
+        ..Default::default()
+    };
+    let m = "let S = AmazonAthena.Databases(\"Sales\"), \
+             C = S{[Name=\"AwsDataCatalog\"]}[Data], D = C{[Name=\"sales\"]}[Data] in \
+             D{[Name=\"recent\"]}[Data]";
+    let t = bicraft_data::m::load_m_with(m, &opts).unwrap();
+    assert_eq!((t.row_count(), t.left_out()), (1, &["raw".to_string()][..]));
 }

@@ -149,6 +149,12 @@ fn load(
     {
         return None;
     }
+    // two columns of one name: the evaluator reports them. The type of an untyped column comes from
+    // all its values, not from those of each row group: with a sink, the evaluator reads the file
+    let twice = |(i, c): (usize, &Conv)| cols.iter().take(i).any(|d| d.name == c.name);
+    if cols.iter().enumerate().any(twice) || sink.is_some() && cols.iter().any(|c| c.declared.is_none()) {
+        return None;
+    }
     // the columns as a worker thread carries them: a type step's kind and facet, not its shared
     // parts (`Step`); a step with facets leaves the query to the evaluator
     let mut jobs: Vec<Job> = Vec::with_capacity(cols.len());

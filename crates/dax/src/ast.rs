@@ -56,6 +56,15 @@ pub enum Expr {
         rhs: Box<Expr>,
         span: Span,
     },
+    /// `a + b - c …` or `a * b / c …` with more operands than [`crate::MAX_DEPTH`]: one flat node,
+    /// so a long sum is no deep tree. It means what the left-leaning [`Expr::Binary`] tree means:
+    /// the operators apply from left to right (`ops[i]` stands before `operands[i + 1]`), all of
+    /// one precedence. Shorter chains are always that tree.
+    Chain {
+        operands: Vec<Expr>,
+        ops: Vec<&'static str>,
+        span: Span,
+    },
     /// `VAR a = … VAR b = … RETURN body`
     Var {
         bindings: Vec<Binding>,
@@ -100,6 +109,7 @@ impl Expr {
             | Expr::Column { span, .. }
             | Expr::Unary { span, .. }
             | Expr::Binary { span, .. }
+            | Expr::Chain { span, .. }
             | Expr::Var { span, .. }
             | Expr::TableCtor { span, .. }
             | Expr::Tuple { span, .. } => *span,
@@ -152,13 +162,15 @@ pub enum Define {
         expr_span: Span,
         span: Span,
     },
-    /// `TABLE Name = table expression`
+    /// `TABLE Name = table expression [WITH VISUAL SHAPE …]`
     Table {
         name: String,
         name_span: Span,
         expr: Expr,
         /// Source text of `expr`, including any parentheses around it.
         expr_span: Span,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        shape: Option<Box<VisualShape>>,
         span: Span,
     },
     /// `FUNCTION Name = ( param [: hints] [= default], … ) => body` (user-defined function).
@@ -171,6 +183,53 @@ pub enum Define {
         body_span: Span,
         span: Span,
     },
+}
+
+/// `WITH VISUAL SHAPE (AXIS …)+ [DENSIFY "name"]` after a query table's expression: the table's
+/// query columns are then visual calculations over these axes
+/// (learn.microsoft.com/dax/virtual-table-statement-dax).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VisualShape {
+    pub axes: Vec<ShapeAxis>,
+    /// `DENSIFY "name"`: the column that marks the rows densification adds.
+    pub densify: Option<ShapeColumn>,
+    /// From `WITH` to the end of the clause.
+    pub span: Span,
+}
+
+/// `AXIS name (GROUP [column], … TOTAL [column])+ ORDER BY [column], …`
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ShapeAxis {
+    /// The axis as written: `ROWS`, `COLUMNS` or `ROWPAGES`, in any case.
+    pub name: String,
+    pub name_span: Span,
+    /// The rollup groups, outermost first.
+    pub groups: Vec<ShapeGroup>,
+    pub order_by: Vec<ShapeOrder>,
+}
+
+/// `GROUP [column], … [TOTAL [column]]`
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ShapeGroup {
+    pub columns: Vec<ShapeColumn>,
+    /// The boolean column that is true on the rows where the group is rolled up. Learn's syntax
+    /// requires it; Power BI Desktop leaves it out when no calculation needs the total
+    /// (docs/formats/visual-calculations.md).
+    pub total: Option<ShapeColumn>,
+}
+
+/// `[column] [ASC|DESC]` of an axis.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ShapeOrder {
+    pub column: ShapeColumn,
+    pub descending: bool,
+}
+
+/// A column of the shaped table, by its name in brackets.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ShapeColumn {
+    pub name: String,
+    pub span: Span,
 }
 
 /// A user-defined function parameter, e.g. `amount : SCALAR NUMERIC VAL = 0`.

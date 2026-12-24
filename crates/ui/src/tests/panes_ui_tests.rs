@@ -721,8 +721,7 @@ fn data_menu(h: &mut Harness<'_, App>, row: &str) {
 }
 
 /// The Data pane's menus (G127): a measure's and a column's Delete from model run their
-/// `*.remove`; a table's menu adds New column and Mark as date table (the form, with the date
-/// category set), and a calculated table's leaves out Incremental refresh, which filters a query.
+/// `*.remove`; a table's menu adds New column and Mark as date table (its dialog), and a calculated table's leaves out Incremental refresh, which filters a query.
 #[test]
 fn the_data_pane_menus_delete_add_columns_and_mark_date_tables() {
     let mut h = open(false);
@@ -755,13 +754,9 @@ fn the_data_pane_menus_delete_add_columns_and_mark_date_tables() {
     }
     h.get_by_label("Mark as date table").click();
     steps(&mut h, 4);
-    let form = h
-        .state()
-        .form
-        .as_ref()
-        .expect("Mark as date table opens the form");
-    assert_eq!(form.id, "table.set");
-    h.state_mut().form = None;
+    let d = h.state().cmd.mark_date.as_ref().expect("its dialog");
+    assert_eq!(d.table, "Sales");
+    h.state_mut().cmd.mark_date = None;
     h.key_press(Key::Escape);
     steps(&mut h, 3);
     // a calculated table: no Incremental refresh
@@ -1354,7 +1349,7 @@ fn the_data_and_model_views_panes_list_display_folders_with_their_menu() {
     click_on(&mut h, sales.center());
     let folder = h.get_by_label("Display folder Money").rect();
     let amount = h
-        .get_all_by_label("Column Sales[Amount]")
+        .get_all_by_label("Amount, column of Sales")
         .next()
         .expect("the column is listed")
         .rect();

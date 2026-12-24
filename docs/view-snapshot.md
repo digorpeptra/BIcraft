@@ -86,7 +86,9 @@ the file); a measure's `valid` is then null too. It is absent once they are done
 the cards the layout places, in the layout's coordinates. It is absent when the file has no
 usable layout; a table without a node has no saved place. `layouts` lists every layout tab
 (at most 100, 10 000 nodes in all) with its nodes; `all` marks the layout of all tables (the
-others show only their nodes' tables; `diagram.add`, `diagram.rename`, `diagram.remove`).
+others show only their nodes' tables; `diagram.add`, `diagram.rename`, `diagram.remove`), and
+`show_database`, `related_when_collapsed` and `related_on_top` say how its cards show
+(`diagram.set`). A table marked as date table has `date_table: true`.
 
 ### M8.2 additions (still version 1: every field below is optional; viewers must cope without it)
 
@@ -111,7 +113,8 @@ others show only their nodes' tables; `diagram.add`, `diagram.rename`, `diagram.
         "data": null | {
           "status": "ok | unavailable | unsupported | error",
           "reason": "why there is no data (status ≠ ok)",
-          "columns": [ { "name": "Produit", "role": "Category", "kind": "column|measure|aggregation", "data_type": "string" } ],
+          "columns": [ { "name": "Produit", "role": "Category", "kind": "column|measure|aggregation", "data_type": "string",
+                         "order": "rows" | [3, 0, 7] } ],
           "rows": [ ["Vélo", 1234.5] ],
           "truncated": false
         }
@@ -120,6 +123,18 @@ others show only their nodes' tables; `diagram.add`, `diagram.rename`, `diagram.
   }
 }
 ```
+
+`data.columns[].order` (2026-12-23) is on a grouping column of several texts, or with a sort-by column:
+the order of its values, that of the sort-by column, then of the model's language
+(`bicraft_render::mark_texts`). `"rows"`: the rows come in it; else (a legend, a matrix's columns,
+small multiples, a category sorted by a measure) the first row of each value, in order. A table, a
+slicer's dates and numbers have none. The web page places the values by it: a browser has no collation
+that gives this order.
+
+The texts of `slicer.selected`, `interaction.selected.points` and `format.series_colors[].value` are spelled
+as the visual's rows spell them (2026-12-23), whatever the filter or the selector in the file says: `NORD` is
+written `Nord` where the model's language takes them for one value. The web page finds them by equality.
+A value no row holds is as the file has it.
 
 - `theme` is the report's resolved theme (custom theme over the base theme); `null` means "use the
   default Power BI theme". The sentiment and divergent colours appear only when a theme sets
@@ -299,6 +314,7 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
                    "hide_deselection_bookmark": false },  // page and bookmark navigators
     "slicer": { "mode": "list|dropdown|tile|text|between|before|after|relative|single",
                 "selected": ["Bikes"], "inverted": true,
+                "missing": [["Bikes", 2]],                            // selected values no row holds, in order, with how many of the rows' values come before
                 "search": "bi", "match": "contains|starts_with|ends_with",
                 "single_select": false, "select_all": true,
                 "range": { "from": 1, "from_exclusive": true, "to": "2025-09-30", "to_exclusive": true,
@@ -433,6 +449,16 @@ per row. `r` indexes `rows`, `c` `columns`.
   `row_subtotals_label` / `column_subtotals_label`; `format.kpi` a KPI's `display_units`,
   `precision` and `font_size` (`indicator` object). `data.formatting_ignored_reason`: conditional formatting reading a measure that
   could not be evaluated was left out (the renderer reports `preview`).
+- `data.formats` (2026-12-23, G345; absent without one): the formats of the values whose measure has a
+  dynamic format string, or to which a calculation item with a format string expression applies, each
+  evaluated in the filter context of its own cell: `{texts: ["#,0, \"k€\"", …], columns: [{c, rows:
+  [place in `texts` | null, …], total, subtotals?: [[…], …]}]}`, `c` the data column, `rows` one entry
+  per row of `data.rows`, `total` the one in the visual's own filter context (that of `data.totals`,
+  given without a total row too: an axis takes it, [render.md](render.md#dynamic-format-strings-2026-12-23)),
+  `subtotals` one list per entry of `data.subtotals`. A decomposition tree's rows are its root, then each
+  level's members, each in the context of its path. `null`: the measure's static format.
+  `data.formats_reason`: why some were not
+  evaluated (their values keep the static format; the renderer reports `preview`).
 - `button` (`actionButton`): the `default` state entry (`selector.id`), else the entry without
   a selector, of `text`, `icon` (`shapeType`) and `fill`.
 - `shape` (`shape` visual): `tile` (`shape.tileShape`), `adjust` (the `shape` object's numeric
@@ -488,11 +514,11 @@ per row. `r` indexes `rows`, `c` `columns`.
   `selector.data[0].scopeId` comparison (one category or legend value).
 - `format.column_styles`: table/matrix `values.backColor` / `fontColor` with a `metadata`
   selector.
-- `format.reference_lines`: the analytics lines (M2.5 `analytics`), hidden ones and forecasts
-  left out; statistical lines name their series by `column`. Each entry carries its friendly
+- `format.reference_lines`: the analytics lines (M2.5 `analytics`), hidden ones left out; statistical lines name their series by `column`. Each entry carries its friendly
   keys (`kind`, `axis`, `value`, `color`, `style`, `width`, `transparency`, `data_label`, …);
   error bars (`kind: "error_bars"`) add `relative`, `bar`, `match_series`, `marker`,
-  `marker_shape`, `band`, `band_style`, `band_color`; symmetry shading
+  `marker_shape`, `marker_size`, `band`, `band_style`, `band_color`, `label_format`,
+  `label_color`, `tooltip`, `tooltip_format`; symmetry shading
   (`kind: "symmetry_shading"`) adds `upper_color`, `lower_color`; the scatter's ratio line is
   `kind: "ratio_line"`; anomaly detection (`kind: "anomaly_detection"`) adds `sensitivity`,
   `marker`, `marker_shape`, `marker_size`, `marker_color`, `marker_transparency`, `band`,
@@ -505,7 +531,23 @@ per row. `r` indexes `rows`, `c` `columns`.
   high: [...], anomaly: [...]}` for a line chart's anomaly detection: per row, the expected
   value, the expected range and whether the value is outside it (`null` where the series has no
   value). BIcraft's own estimate (`crates/render/src/anomaly.rs`), the one the renderer draws,
-  never Power BI's result. Absent when the setting is off, with a legend or under four values.
+  never Power BI's result, made from every row evaluated. Absent when the setting is off or
+  `analytics_limits` says why.
+- `data.forecast`: `{column, estimate: "bicraft", confidence, series: [{legend?, from: {at, value},
+  steps: [{at, value, low, high}], used, missing, alpha, beta, gamma, sigma}]}` for a line chart's
+  forecast: per legend value, the last point used and each point forecast with its interval.
+  BIcraft's own estimate (`crates/render/src/forecast.rs`, [render.md](render.md#forecasts-2026-12-23)).
+- `data.lines`: `[{column, panel?, legend?, average?, min?, max?, median?, percentiles?:
+  [[percentile, value]], trend?: {axis?, order?}, ratio?, clipped?}]`, the values of the average,
+  minimum, maximum, median, percentile, trend and ratio lines, made from every row of the result
+  whatever `rows` gives (`crates/render/src/lines.rs`): one entry per small multiple (`panel`),
+  legend value (`legend`) and value column a line can follow. A trend is `{at, value, slope}`,
+  fitted against the axis' values (`axis`; dates in days since 1899-12-30) and against the
+  categories' order (`order`). `clipped`: made without the categories a continuous axis' start and
+  end leave out. Absent without such lines; a line without an entry is worked out from the points
+  held.
+- `data.analytics_limits`: `[{kind, code, drawn, text}]`, what the visual's analytics do not show and
+  why (`crates/render/src/limits.rs`); `drawn` true: the kind is shown, and the text qualifies it.
 - `format.small_multiples`: the data `column` bound to the chart's small-multiples role, and the
   custom grid size.
 
@@ -513,8 +555,8 @@ per row. `r` indexes `rows`, `c` `columns`.
 value cells of matrices (a matrix cell takes the style of its data row; a cell that sums several
 rows, subtotals and totals take none); card value color; per-series, per-value and conditional
 data colors in bar/column/line/area/combo/pie charts; reference lines on the value axis
-(statistics computed over the drawn series); trend lines (`kind: "trend"`: the least-squares line
-of each series over the categories, clipped to the value axis; on scatter charts, of y on x; not
+(statistics of a series from every row, `data.lines`); trend lines (`kind: "trend"`: the least-squares line
+of each series over every category, clipped to the value axis; on scatter charts, of y on x; not
 on stacked or 100 % charts); error bars (whiskers with caps on clustered column and bar charts
 and on line series, and a line's band; not on stacked, 100 % or legend-split charts); on scatter
 charts, x and y constant and statistical lines, the ratio line and symmetry shading;
@@ -551,6 +593,7 @@ axis, word-wrapped when every word fits, else turned 35° (90° under 1.9 font s
     "background_transparency": 0,
     "size": "16:9|4:3|letter|tooltip|custom", "vertical_alignment": "top|middle" (when set),
     "display_option": "FitToPage|FitToWidth|ActualSize" (when the page has one; View › Page view),
+    "direction": "ltr|rtl|auto" (when one is set), "rtl": true (when the page reads from right to left; right-to-left.md),
     "background_image": null | { "image": IMAGE, "fit": "normal|fit|fill", "transparency": 0 },
     "visuals": [ {
       "image": IMAGE + { "scaling": "normal|fit|fill" },           // image visuals only
@@ -654,7 +697,7 @@ carries `bicraft_visual: {kind, options, text?, cards, rules?}`: `cards` in the 
 "[Measure]"}`), which the app's Format tab draws as the chart pack's. **Producer**:
 `crates/engine/src/bvis.rs` (`snapshot_fields`).
 
-**BIcraft visuals** (2026-11-24, docs/gaps.md G29). The page does not draw BIcraft's fourteen visuals
+**BIcraft visuals** (2026-11-24, docs/gaps.md G29). The page does not draw BIcraft's own visuals
 itself: the publisher of `bicraft-cli view` adds to each one whose `data.status` is `ok` (at most 64
 per snapshot) `drawing: {asset: "<id>", width, height, hits: [{shape: {rect: [x, y, w, h]} |
 {circle: [cx, cy, r]} | {poly: [[x, y], …]}, action: {…} | null, ctrl: bool, tip: [[label,
@@ -662,7 +705,11 @@ value]]}]}`: the renderer's PNG of the visual at twice its size (served at `/api
 drawn as `report.render` and the app draw it, the points the selection leaves out at 40 %) and
 its hit map in the visual's own pixels, back to front. The page shows the image in the visual's
 box and lays the hits over it: a click sends `action` (with `ctrl` from the click when `ctrl` is
-true), a hover shows `tip`. A data point's action is `select {point, points?}`: `points` lists
+true), a hover shows `tip`. A line chart's `drawing` (Line / Area+, and a whole page drawn by the
+server) also has `plots: [{area: [x, y, w, h], guide: "#rrggbb", stops: [{x, head, rows: [[label,
+value]], marks: ["#rrggbb" | null], dots: [[y, "#rrggbb"]]}]}]`: any height of `area` reads the stop
+nearest in x (G332, docs/formats/tooltips.md "Near a point"), and the hits of its points have `stop:
+true`. A data point's action is `select {point, points?}`: `points` lists
 every point of a mark that stands for several (a histogram bin, a Sankey node, a Venn set), the
 background's `select {point: null}`. Without `drawing` the page keeps the custom-visual
 placeholder. **Producer**: `crates/engine/src/view_drawings.rs` (`add_drawings`, called by
@@ -798,7 +845,7 @@ session's UI language, so the viewer and the PNG renderer only draw it.
           "strings": { "title_by": "{v} par {c}", "and": " et ", "list_separator": ", ", "blank": "(Vide)", "total": "Total", "all": "Tout",
                        "multiple_selections": "Plusieurs sélections", "select_all": "Sélectionner tout", "open_in_desktop": "Ouvrir dans Power BI Desktop",
                        "search": "Rechercher", "other": "Autre", "increase": "Augmenter", "decrease": "Diminuer", "goal": "Objectif",
-                       "empty_visual": "Ajoutez des champs pour afficher des données dans ce visuel", "no_filters_applied": "Aucun filtre actif",
+                       "empty_visual": "Ajoutez des champs pour afficher des données dans ce visuel", "no_filters_applied": "Aucun filtre actif", "negatives_not_drawn": "Valeurs négatives non dessinées",
                        "year": "Année", "quarter": "Trimestre", "month": "Mois", "day": "Jour", "today": "Aujourd'hui",
                        "aggregations": { "sum": "Somme de {0}", "avg": "Moyenne de {0}", "min": "Min de {0}",
                                          "max": "Max de {0}", "countnonnull": "Nombre de {0}", "count": "Nombre de {0}",
@@ -882,14 +929,14 @@ Test: `pages_are_drawn_in_high_contrast` (crates/view/tests/server.rs: the image
 renderer's high-contrast picture of the page, not its plain one).
 
 The page's scroll positions (#35, 2026-12-18) go with the request as `s`: entries
-`<visual>.<first>[.<across>]` joined by `-`, where `<visual>` is the visual's index on the page
-(`report.pages[i].visuals`), `<first>` the first row, card, item or category shown and `<across>`
-the first column of a grid scrolled sideways. `scroll_of` (`crates/view/src/contrast.rs`) reads it as hostile
+`<visual>.<first>[.<across>[.<legend>]]` joined by `-`, where `<visual>` is the visual's index on the page
+(`report.pages[i].visuals`), `<first>` the first row, card, item or category shown, `<across>`
+the first column of a grid scrolled sideways and `<legend>` the first entry of a legend. `scroll_of` (`crates/view/src/contrast.rs`) reads it as hostile
 input: digits only, a visual the page has, values up to 1,000,000, at most 64 entries; anything
 else answers 400. The viewer passes the positions to `RenderOptions::scroll`, so the renderer draws
 from them and clamps them to what it holds; each drawing is cached per snapshot, page and `s`. Its
 hit map carries each `scroll_view` region as `scroll` (the bar's unit, direction, key, first,
-shown, count, step, area and thumb) and each slicer item's `check` (label, state, radio, place,
+shown, count, step, area and thumb, and `reversed: true` for a sideways bar whose first item is at the right) and each slicer item's `check` (label, state, radio, place,
 items per scroll step), over which the page lays its scroll bars and slicer items. `api/drawn`
 takes `s` the same way. Test: `drawn_pages_scroll_from_the_readers_positions`
 (crates/view/tests/server.rs: the scrolled drawing starts at the item asked, its id and pixels
@@ -1061,6 +1108,24 @@ failed); `offers` are the edits other sessions left unsaved for the open file, w
 offers to recover ([recovery.md](recovery.md)). A document view's `view.limits` adds `recovery`
 (the server keeps journals) and `autosave` (it allows automatic saves).
 
+### Import notes (2026-12-23; still version 1; optional)
+
+```json
+{ "import": { "file": "Stock.pbids", "format": "pbids",
+              "notes": [ { "kind": "no_mode", "text": "…" }, { "kind": "no_columns", "text": "…", "table": "Stock" } ],
+              "more_notes": 0,
+              "unread": [ { "place": "connections[0].options.commandTimeout", "count": 1 } ], "more_unread": 0 } }
+```
+
+`import` is what the reader of the file the model came from remarked and left out: a `.vpax`,
+`.pbids`, M text, `.pqt`, Dataflow or CDM file ([formats/import-sources.md](formats/import-sources.md)),
+`null` for any other. It stays once the model is saved, until `file.open` or `model.new`. `kind`
+and the names beside it let a client say a note in its own language; `text` is the engine's English.
+At most 200 notes and 200 places are listed (`more_notes`, `more_unread`: those past them). A
+server's readers, and callers under model roles, get `null`.
+
+**Producer**: `crates/engine/src/readers.rs` (`shown_notes`).
+
 ### Model options (2026-12-01; still version 1; every field optional)
 
 File › Options and settings reads two model settings back: `model.discourage_implicit_measures`
@@ -1107,8 +1172,10 @@ The app's Build and Data panes (`crates/ui/src/panes.rs`, docs/design.md §12) r
 - `hierarchy_levels` sits next to `hierarchies` (names only, for the forms) on tables that have
   hierarchies, levels in ordinal order (at most 64 per hierarchy).
 - `roles` are the data roles of the visual's built-in type, in the catalog's order (the wells),
-  from `bicraft_visuals` (`docs/formats/visual-roles-bb.md`); absent for groups, custom visuals
-  and types whose roles are not known.
+  from `bicraft_visuals` (`docs/formats/visual-roles-bb.md`); absent for groups and types whose
+  roles are not known. A custom visual the report embeds has those its package declares
+  (2026-12-23; docs/formats/pbiviz.md "Data roles"), each with `display_name` and, when the package
+  gives one, `description`, in the snapshot's `ui.language`.
 - `visual_types` are the built-in types whose roles are known and that take fields (the type
   picker).
 
@@ -1291,6 +1358,7 @@ kept across re-reads of the files (unknown pages and visuals are ignored).
                    "bookmark": "<the bookmark applied last>" | null,
                    "focus": { "page": "<page name>", "visual": "<visual name>" } | null,
                    "show_table": false,
+                   "table_layout": "under",
                    "view_as": { "roles": ["<role>"], "user": "<name>" | null } | null },
   "report": { "active_page": "<the page shown>", "pages": [ { "visuals": [ {
     "interaction": {
@@ -1324,8 +1392,9 @@ kept across re-reads of the files (unknown pages and visuals are ignored).
 - `button`: what a click on that action button runs; buttons with other actions get no key and
   are not clickable.
 - `interaction.focus` / `show_table`: the visual the reader shows in focus mode (alone, filling
-  the canvas) and whether its data are shown as a table under it (`view.interact` `focus` and
-  `show_table`; [desktop.md](desktop.md), "Focus mode, Show as a table, Sort and Spotlight"). Display state
+  the canvas) and whether its data are shown as a table with it (`view.interact` `focus` and
+  `show_table`), `under` it or `beside` it (`interaction.table_layout`, `show_table`'s `layout`, kept
+  from one visual to the next; [desktop.md](desktop.md), "Focus mode, Show as a table, Sort and Spotlight"). Display state
   only: the data and display reports are not changed, the front end draws it; `null` when no
   visual is focused or the focused one is gone. A page change and `reset` leave it.
 - `interaction.spotlight`: the visual in spotlight `{page, visual}` (`view.interact`
@@ -1348,6 +1417,17 @@ kept across re-reads of the files (unknown pages and visuals are ignored).
   after them sets its own; `view.interactions` lists them in `bookmark_filters` (`{scope, page?,
   visual?, filters}`, the filter overrides of bookmarks and readers alike).
 
+- **Kept between visits** (G41, 2026-12-23, `Session::kept_state` and `restore_kept`,
+  `crates/engine/src/interact_kept.rs`). A server may store what a reader's state changes of the
+  report's own page, slicers and filter cards, and give it back to a later view: `{version: 1, page,
+  slicers: [{page, visual, table, column, type, values and inverted | relative | filter and data}],
+  filters: [{scope, page?, visual?, type, card}]}`. Each part is checked against the report as it
+  is then, under the rules of `filter` above for a card, and dropped alone when it no longer
+  applies. A relative date keeps its words, not its dates. Hidden, drillthrough and tooltip pages,
+  selections, drills, sorts, a bookmark's visibility and View as are not kept. The snapshot of a
+  view a server keeps says `view.kept: {changed, restored}`: the state is not empty; the view opened
+  with a kept one and was not `reset` since.
+
 **Actions** (`view.interact {action, ...}`, the body of `POST /api/interact`): `page {page}` (name,
 display name or index), `back`, `slicer_toggle {page, visual, value, ctrl?}`, `slicer_select_all`,
 `slicer_set {values, inverted?}`, `slicer_clear`, `slicer_range {from?, to?}` (numbers, or ISO
@@ -1355,8 +1435,8 @@ dates for a date column; `null` leaves a side open), `slicer_text {text}`, `slic
 {range: last|next|this, duration, period}`, `select {page, visual, point: [{c, v}] | null,
 ctrl?}`, `clear_selection {page}`, `clear_slicers {page}`, `apply_slicers {page}`, `button {page,
 visual}`, `bookmark {bookmark}` (name or display name), `focus {page, visual | null}`,
-`show_table {page, visual, on?}`, `spotlight {page, visual | null}`, `sort {page, visual, field |
-null, direction?}` (the reader's sort: `visual.set_sort`'s field syntax and defaults; `null`
+`show_table {page, visual, on?, layout?: under|beside}`, `spotlight {page, visual | null}`, `sort {page, visual, field |
+null, direction?, then?: [{field, direction?}]}` (the reader's sort: `visual.set_sort`'s field syntax and defaults; `null`
 goes back to the report's sort), `filter {page?, visual?, field, condition}` (the condition as
 `visual.filter` takes it: `in` / `not_in`, `op` + `value`, `conditions` + `logic`, `relative`,
 `top` + `by` + `direction` on a visual), `filter_clear {page?, visual?, field}` (reader filters,
@@ -1375,7 +1455,7 @@ states agree too (171 / 171).
   inverted selection, "Select all" then unticked items, it flips that item); "Select all" clears
   the selection. A stored selection is the starting point. A selected value the other filters
   leave out is still listed and ticked, and still filters (rule 4). Values compare as the filters
-  do (text without case, numbers by value; `null` is the blank item). Literals follow the model
+  do (texts as the model's language stores them, numbers by value; `null` is the blank item). Literals follow the model
   column's type (`'text'`, `12L`, `2.5D`, `2.5M`, `datetime'...'`). Not in the corpus, kept from
   the format pane's names: single select (`objects.selection.strictSingleSelect: true`) always
   selects the one item, and with nothing selected (nothing saved, nothing clicked, or cleared)
@@ -1496,7 +1576,9 @@ one table (`crates/engine/src/interact.rs`):
   the Filters pane) and `allow_change_filter_types` (G63, `docs/formats/pbir.md` "Report
   settings"), and every other parameter of `report.settings` (`hide_visual_header`,
   `filter_pane_search`, `comments`, …, `field_parameter_skip_levels`; a text one is `null` when
-  absent); `paused` (Pause visuals, `settings.pauseQueries`) and `query_reduction: {preset:
+  absent); `turn_for_desktop: true` when the file is written turned for Desktop
+  (`report.turn_for_desktop`, absent otherwise), a visual read from right to left whose body Desktop then
+  leaves from left to right having `desktop_ltr: true`; `paused` (Pause visuals, `settings.pauseQueries`) and `query_reduction: {preset:
   "query_reduction"|"interactivity"|"customized", disable_cross_highlighting, slicers:
   "instantly"|"apply_button", filters: "instantly"|"apply_buttons"|"single_button"}`
   (`slowDataSourceSettings`, G60). While paused, a visual's `data` that would need an evaluation

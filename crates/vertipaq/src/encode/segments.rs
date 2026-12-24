@@ -1,6 +1,8 @@
 //! Data ids → `.idf` blocks and the `.idfmeta` that describes them.
 
-use super::{EncodeOptions, SegmentStatsOut};
+use std::sync::OnceLock;
+
+use super::{EncodeOptions, Runner, SegmentStatsOut};
 use crate::bitpack;
 use crate::compression::{Compression, InnerCompression};
 use crate::idf::{FIRST_DATA_ID, NULL_DATA_ID};
@@ -23,19 +25,36 @@ type Entry = (u32, u32);
 /// `original_min_segment_data_id` of a hash-encoded segment holding only blanks (observed).
 pub(crate) const ONLY_BLANKS_ORIGINAL_MIN: u32 = 0x8000_0000;
 
-/// Encodes data ids as hybrid RLE segments.
+/// Encodes rows, given by the code of each and the data id of each code, as hybrid RLE segments:
+/// one task a segment on `run`, put together in order.
 pub(super) fn encode_hybrid(
-    ids: &[u32],
+    codes: &[u32],
+    by_code: &[u32],
     value_encoded: bool,
     options: &EncodeOptions,
+    run: Runner<'_>,
 ) -> Result<Encoded, Error> {
     let seg_rows = usize::try_from(options.segment_rows).unwrap_or(usize::MAX);
-    let mut w = Writer::default();
-    if ids.is_empty() {
-        w.hybrid(&[], value_encoded, options)?;
+    let mut chunks: Vec<&[u32]> = codes.chunks(seg_rows.max(1)).collect();
+    if chunks.is_empty() {
+        chunks.push(&[]);
     }
-    for chunk in ids.chunks(seg_rows.max(1)) {
-        w.hybrid(chunk, value_encoded, options)?;
+    let done: Vec<OnceLock<Result<Writer, Error>>> = chunks.iter().map(|_| OnceLock::new()).collect();
+    let finished = run(chunks.len(), &|i| {
+        let (Some(chunk), Some(slot)) = (chunks.get(i), done.get(i)) else {
+            return;
+        };
+        let ids: Vec<u32> = chunk
+            .iter()
+            .map(|&c| by_code.get(c as usize).copied().unwrap_or(NULL_DATA_ID))
+            .collect();
+        let mut w = Writer::default();
+        let _ = slot.set(w.hybrid(&ids, value_encoded, options).map(|()| w));
+    });
+    let mut w = Writer::default();
+    for slot in done {
+        let part = slot.into_inner().filter(|_| finished);
+        w.append(part.ok_or_else(|| Error::LimitExceeded("a segment was not encoded".into()))??);
     }
     Ok(w.finish())
 }
@@ -74,6 +93,24 @@ struct Writer {
 }
 
 impl Writer {
+    /// Adds the segments of `next` after these.
+    fn append(&mut self, next: Writer) {
+        let at = self.idf.len() as u64;
+        if self.idf.is_empty() {
+            self.idf = next.idf;
+        } else {
+            self.idf.extend_from_slice(&next.idf);
+        }
+        self.segments.extend(next.segments);
+        self.stats.extend(next.stats);
+        self.objects.extend(next.objects.into_iter().map(|mut o| {
+            for block in std::iter::once(&mut o.primary).chain(&mut o.sub) {
+                block.offset = block.offset.saturating_add(at);
+            }
+            o
+        }));
+    }
+
     fn finish(self) -> Encoded {
         let meta = ColumnMeta {
             segments: self.segments,

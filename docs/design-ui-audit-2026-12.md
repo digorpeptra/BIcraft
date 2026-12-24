@@ -280,7 +280,7 @@ bookmark navigator, editing).
 
 | What the page has | In the app | Size | Before the default changes? |
 |---|---|---|---|
-| Works without WebAssembly or WebGL, small to load | The app is about 7.3 MB in gzip (G259); a browser that cannot run it gets a sentence and the link to the page | L | Decided: `--ui html` stays one version |
+| Works without WebAssembly or WebGL, small to load | The app is about 7 MB in gzip (G259); a browser that cannot run it gets a sentence and the link to the page | L | Decided: `--ui html` stays one version |
 | Report text is page text: browser search, selection, copying, a reader's own zoom | Drawn; the accessibility tree has it | L | No: note it as a loss |
 | Panels stack under 860 px (phones) | Phone layout for the page; under 860 points the panes open over it, one at a time | M | Done |
 | A download button for the saved file, with a warning on unsaved edits, on a server | The title row's Download | S | Done |

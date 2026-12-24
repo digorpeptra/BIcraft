@@ -119,6 +119,80 @@ fn detect(bytes: &[u8]) -> Encoding {
     }
 }
 
+/// Most comparisons an XML parser may make over the attributes and the namespaces of a text.
+const MAX_XML_WORK: usize = 250_000_000;
+
+/// Whether an XML text can be parsed in a time in keeping with its size. The parser compares
+/// each attribute of a tag with the others of that tag, and looks each name's prefix up among
+/// the namespaces declared around it, so a tag of a hundred thousand attributes, or as many
+/// namespaces around as many elements, takes minutes in a file of a few megabytes. The count is
+/// made from above: the `=` of each tag, and the `xmlns` of the elements still open.
+pub fn xml_fits(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut work = 0usize;
+    // the namespaces declared by each open element, and by all of them
+    let mut open: Vec<usize> = Vec::new();
+    let mut declared = 0usize;
+    let mut at = 0usize;
+    while let Some(from) = b.get(at..).and_then(|r| r.iter().position(|c| *c == b'<')) {
+        at = at.saturating_add(from);
+        let rest = b.get(at..).unwrap_or_default();
+        let skipped = [
+            (&b"<!--"[..], "-->"),
+            (&b"<![CDATA["[..], "]]>"),
+            (&b"<?"[..], "?>"),
+        ]
+        .iter()
+        .find(|(start, _)| rest.starts_with(start))
+        .map(|(_, end)| *end);
+        if let Some(end) = skipped {
+            match text.get(at..).and_then(|r| r.find(end)) {
+                Some(n) => at = at.saturating_add(n).saturating_add(end.len()),
+                None => break,
+            }
+            continue;
+        }
+        // the tag, whose quoted values may hold any other character
+        let (mut attributes, mut quote, mut len) = (0usize, None, rest.len());
+        for (i, c) in rest.iter().enumerate() {
+            match (quote, c) {
+                (Some(q), c) if q == c => quote = None,
+                (Some(_), _) => {}
+                (None, b'"' | b'\'') => quote = Some(c),
+                (None, b'=') => attributes = attributes.saturating_add(1),
+                (None, b'>') => {
+                    len = i.saturating_add(1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let tag = rest.get(..len).unwrap_or_default();
+        at = at.saturating_add(len);
+        if tag.starts_with(b"</") {
+            declared = declared.saturating_sub(open.pop().unwrap_or(0));
+            continue;
+        }
+        let own = match attributes {
+            0 => 0,
+            _ => tag.windows(5).filter(|w| w == b"xmlns").count().min(attributes),
+        };
+        let names = attributes.saturating_add(1);
+        let around = declared.saturating_add(own);
+        work = work
+            .saturating_add(attributes.saturating_mul(attributes))
+            .saturating_add(around.saturating_mul(names));
+        if work > MAX_XML_WORK {
+            return false;
+        }
+        if !tag.ends_with(b"/>") {
+            open.push(own);
+            declared = around;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +240,26 @@ mod tests {
     #[test]
     fn empty_part_is_empty_utf8() {
         assert_eq!(decode_text("p", &[]).unwrap(), (String::new(), Encoding::Utf8));
+    }
+
+    #[test]
+    fn xml_of_too_many_attributes_or_namespaces_does_not_fit() {
+        let attributes = |n: usize| -> String { (0..n).map(|i| format!("a{i}='1' ")).collect() };
+        let spaces = |n: usize| -> String { (0..n).map(|i| format!("xmlns:n{i}='u{i}' ")).collect() };
+        assert!(xml_fits(&format!("<r {}/>", attributes(1000))));
+        assert!(!xml_fits(&format!("<r {}/>", attributes(100_000))));
+        assert!(xml_fits(&format!(
+            "<r {}>{}</r>",
+            spaces(30),
+            "<e/>".repeat(100_000)
+        )));
+        assert!(!xml_fits(&format!(
+            "<r {}>{}</r>",
+            spaces(3000),
+            "<e/>".repeat(100_000)
+        )));
+        // each element's own namespace is not around the next ones, whatever comments hold
+        let own = "<!-- <x a=\"'--><e xmlns='u' b='>'>t</e><![CDATA[<q ]]><?p <?>".repeat(100_000);
+        assert!(xml_fits(&format!("<r>{own}</r>")));
     }
 }

@@ -9,7 +9,8 @@
 //! (`suggestion`), and, where one command repairs it without touching anything else, that
 //! command (`fix`): `report.rebind` to the suggestion, else a command that removes the reference
 //! (`visual.unbind`, `*.clear_filters`, `report.remove_reference`), `visual.fix_query_refs` and
-//! `parameter.fix_field` (`report_fix.rs`).
+//! `parameter.fix_field` (`report_fix.rs`). What a fix changes in what readers see is added by
+//! `model.analyze` (`fix_changes`).
 //!
 //! Besides missing objects: projections whose `queryRef` names another field than the one they
 //! project, formatting selectors (`selector.metadata`) that name no projection of their visual,
@@ -163,23 +164,8 @@ impl<'a> Names<'a> {
                 let Some(t) = self.m.table(table) else {
                     return Some(Missing::Table(table.clone()));
                 };
-                let found = t
-                    .extra
-                    .get("hierarchies")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter(|h| {
-                        h.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| n.eq_ignore_ascii_case(hierarchy))
-                    })
-                    .flat_map(|h| h.get("levels").and_then(Value::as_array).into_iter().flatten())
-                    .any(|l| {
-                        l.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| n.eq_ignore_ascii_case(level))
-                    });
+                let named = (table.clone(), hierarchy.clone(), level.clone());
+                let found = report_fix::model_level(self.m, &named).is_some();
                 (!found).then(|| Missing::Level {
                     table: t.name.clone(),
                     hierarchy: hierarchy.clone(),
@@ -211,18 +197,81 @@ impl<'a> Names<'a> {
                         .or_else(|| o.measure(name).map(|x| qualified(&o.name, &x.name)))
                 })
             }
-            Missing::Level { .. } => None,
+            Missing::Level {
+                table,
+                hierarchy,
+                level,
+            } => self.near_level(table, hierarchy, level),
         }
+    }
+
+    /// A hierarchy level near a missing one: a near level of the same hierarchy, the same level of
+    /// a hierarchy with a near name, or the only level of that name on the table.
+    fn near_level(&self, table: &str, hierarchy: &str, level: &str) -> Option<String> {
+        let t = self.m.table(table)?;
+        let all = report_fix::hierarchies(t);
+        let text = |h: &str, l: &str| report_fix::level_text(&(t.name.clone(), h.into(), l.into()));
+        let has = |levels: &[&str]| {
+            levels
+                .iter()
+                .find(|x| x.eq_ignore_ascii_case(level))
+                .map(|x| (*x).to_string())
+        };
+        if let Some((h, levels)) = all.iter().find(|(h, _)| h.eq_ignore_ascii_case(hierarchy)) {
+            return near(level, levels.iter().copied()).map(|l| text(h, l));
+        }
+        if let Some(h) = near(hierarchy, all.iter().map(|(h, _)| *h))
+            && let Some(l) = all
+                .iter()
+                .find(|(x, _)| *x == h)
+                .and_then(|(_, levels)| has(levels))
+        {
+            return Some(text(h, &l));
+        }
+        let mut hits = all
+            .iter()
+            .filter_map(|(h, levels)| has(levels).map(|l| text(h, &l)));
+        let first = hits.next()?;
+        hits.next().is_none().then_some(first)
     }
 
     /// The field `report.rebind` re-points `r` at: the suggestion (for a missing table, the
     /// member of that name on the suggested table) when it is a column for a column reference,
     /// or a measure for a measure reference.
-    fn rebind_target(&self, r: &ReportRef, missing: &Missing, suggestion: Option<&str>) -> Option<String> {
+    ///
+    /// A level is not re-bound where a visual has the suggested level already: it would show it
+    /// twice.
+    fn rebind_target(
+        &self,
+        report: &Report,
+        r: &ReportRef,
+        missing: &Missing,
+        suggestion: Option<&str>,
+    ) -> Option<String> {
         let (measure, name) = match r {
             ReportRef::Column { name, .. } => (false, name),
             ReportRef::Measure { name, .. } => (true, name),
-            ReportRef::Level { .. } => return None,
+            ReportRef::Level {
+                table,
+                hierarchy,
+                level,
+            } => {
+                let near = match missing {
+                    // the table was renamed: its hierarchy and level are there under its new name
+                    Missing::Table(_) => {
+                        let t = self
+                            .m
+                            .tables
+                            .iter()
+                            .find(|t| suggestion == Some(&quote_table(&t.name)))?;
+                        let named = (t.name.clone(), hierarchy.clone(), level.clone());
+                        report_fix::level_text(&report_fix::model_level(self.m, &named)?)
+                    }
+                    _ => suggestion?.to_string(),
+                };
+                let (from, to) = ((table.clone(), hierarchy.clone(), level.clone()), &near);
+                return (!shows_both(report, &report_fix::level_text(&from), to)).then_some(near);
+            }
         };
         let text = match missing {
             Missing::Table(_) => qualified(
@@ -242,6 +291,28 @@ impl<'a> Names<'a> {
             (FieldRef::Column { .. }, false) | (FieldRef::Measure { .. }, true) => Some(text),
             _ => None,
         }
+    }
+}
+
+/// Whether some visual has both hierarchy levels among its fields.
+fn shows_both(r: &Report, a: &str, b: &str) -> bool {
+    r.pages.iter().flat_map(|p| &p.visuals).any(|v| {
+        let has = |l: &str| {
+            v.fields
+                .iter()
+                .any(|f| level_of(&f.field).is_some_and(|x| x.eq_ignore_ascii_case(l)))
+        };
+        has(a) && has(b)
+    })
+}
+
+/// The hierarchy level a field projects, as text.
+fn level_of(f: &FieldRef) -> Option<String> {
+    match f {
+        FieldRef::Other { raw } => {
+            bicraft_report::query::hierarchy_level(raw).map(|l| report_fix::level_text(&l))
+        }
+        _ => None,
     }
 }
 
@@ -279,7 +350,7 @@ fn ref_text(r: &ReportRef) -> String {
             table,
             hierarchy,
             level,
-        } => format!("{}[{}].[{}]", quote_table(table), hierarchy, level),
+        } => report_fix::level_text(&(table.clone(), hierarchy.clone(), level.clone())),
     }
 }
 
@@ -360,22 +431,15 @@ fn finding(
     Some(Value::Object(o))
 }
 
-/// A field as the filter commands take it (`'T'[C]`).
-fn field_param(r: &ReportRef) -> Option<String> {
-    match r {
-        ReportRef::Column { table, name } | ReportRef::Measure { table, name } => {
-            Some(qualified(table, name))
-        }
-        ReportRef::Level { .. } => None,
-    }
-}
-
 /// Whether binding `f` projects reference `r`.
 fn binds(f: &FieldRef, r: &ReportRef) -> bool {
     let (t, n) = match f {
         FieldRef::Column { table, column } | FieldRef::Aggregation { table, column, .. } => (table, column),
         FieldRef::Measure { table, measure } => (table, measure),
-        FieldRef::Other { .. } => return false,
+        FieldRef::Other { .. } => {
+            return matches!(r, ReportRef::Level { .. })
+                && level_of(f).is_some_and(|l| l.eq_ignore_ascii_case(&ref_text(r)));
+        }
     };
     match r {
         ReportRef::Column { table, name } | ReportRef::Measure { table, name } => {
@@ -388,12 +452,14 @@ fn binds(f: &FieldRef, r: &ReportRef) -> bool {
 /// The command that removes a stale reference at `loc`, when one does so without touching
 /// anything else: `visual.unbind` for a visual's field (by its position in the role), the
 /// `*.clear_filters` commands for a filter card on the field, `report.remove_reference` for a
-/// drillthrough or tooltip field, formatting and a bookmark's state (when it removes every
-/// reference there, tried on a copy). Other properties have no such command.
+/// drillthrough or tooltip field, formatting, a bookmark's state, a sort, a filter card on a
+/// hierarchy level and any other property (when it removes every reference there, tried on a
+/// copy).
 fn fix_for(r: &Report, rr: &ReportRef, kind: &str, loc: &Map<String, Value>) -> Option<Value> {
     let s = |k: &str| loc.get(k).and_then(Value::as_str);
     let page = s("page_name");
-    let field = || field_param(rr);
+    let field = || Some(ref_text(rr));
+    let level = matches!(rr, ReportRef::Level { .. });
     let remove = |place: &str, at: Value| {
         let mut params = json!({"field": field()?, "place": place});
         if let (Some(o), Value::Object(at)) = (params.as_object_mut(), at) {
@@ -459,12 +525,55 @@ fn fix_for(r: &Report, rr: &ReportRef, kind: &str, loc: &Map<String, Value>) -> 
             Some(json!({"command": "visual.unbind",
                         "params": {"page": page, "visual": visual, "role": role, "index": index}}))
         }
+        "sort" | "visual property" | "visual filter" if kind != "visual filter" || level => {
+            let place = match kind {
+                "sort" => "sort",
+                "visual filter" => "filter",
+                _ => "property",
+            };
+            let f = report_fix::FieldName::parse(&field()?).ok()?;
+            let (p, vn) = (page?, s("visual")?);
+            let v = find_page(p)?.visuals.iter().find(|v| v.name == vn)?;
+            report_fix::strip_visual(v, place, &f)
+                .1
+                .clean()
+                .then(|| remove(place, json!({"page": p, "visual": vn})))?
+        }
+        "page filter" | "report filter" if level => {
+            let f = report_fix::FieldName::parse(&field()?).ok()?;
+            let (mut config, at) = match page {
+                Some(p) => (find_page(p)?.filter_config.clone(), json!({"page": p})),
+                None => (r.filter_config.clone(), json!({})),
+            };
+            report_fix::strip_filters(&mut config, &f)
+                .clean()
+                .then(|| remove("filter", at))?
+        }
+        "page property" | "report property" => {
+            let f = report_fix::FieldName::parse(&field()?).ok()?;
+            let (mut map, at) = match page {
+                Some(p) => (find_page(p)?.extra.clone(), json!({"page": p})),
+                None => {
+                    let mut all = r.extra.clone();
+                    // one place for the command: the report's own properties and its pages list's
+                    all.extend(
+                        r.pages_extra
+                            .iter()
+                            .map(|(k, v)| (format!("pages/{k}"), v.clone())),
+                    );
+                    (all, json!({}))
+                }
+            };
+            report_fix::strip_properties(&mut map, &f)
+                .clean()
+                .then(|| remove("property", at))?
+        }
         "visual filter" => Some(json!({"command": "visual.clear_filters",
-            "params": {"page": page?, "visual": s("visual")?, "field": field_param(rr)?}})),
+            "params": {"page": page?, "visual": s("visual")?, "field": field()?}})),
         "page filter" => Some(json!({"command": "page.clear_filters",
-            "params": {"page": page?, "field": field_param(rr)?}})),
+            "params": {"page": page?, "field": field()?}})),
         "report filter" => Some(json!({"command": "report.clear_filters",
-            "params": {"field": field_param(rr)?}})),
+            "params": {"field": field()?}})),
         _ => None,
     }
 }
@@ -522,7 +631,7 @@ fn missing_refs(m: &SemanticModel, r: &Report, out: &mut Vec<Value>) {
             message.push_str(&format!("; did you mean {s}?"));
         }
         // a near field of the same kind: re-bind to it; else remove the reference
-        let fix = match names.rebind_target(&rr, &missing, suggestion.as_deref()) {
+        let fix = match names.rebind_target(r, &rr, &missing, suggestion.as_deref()) {
             Some(to) => Some(json!({"command": "report.rebind", "params": {"from": object, "to": to}})),
             None => fix_for(r, &rr, &kind, &loc),
         };
@@ -575,9 +684,13 @@ pub(crate) fn visual_loc(page: &bicraft_report::Page, v: &Visual) -> Map<String,
 fn stale_names(r: &Report, out: &mut Vec<Value>) {
     for page in &r.pages {
         for v in &page.visuals {
-            let refs: Vec<String> = v
+            let query = v
                 .visual_extra
-                .get("query")
+                .contains_key("query")
+                .then(|| bicraft_report::query::effective(v))
+                .flatten();
+            let refs: Vec<String> = query
+                .as_ref()
                 .and_then(|q| q.get("queryState"))
                 .and_then(Value::as_object)
                 .into_iter()
@@ -647,6 +760,8 @@ fn stale_names(r: &Report, out: &mut Vec<Value>) {
                          the formatting is not applied",
                         where_text(&loc)
                     );
+                    let fix = json!({"command": "report.remove_reference",
+                        "params": {"place": "selector", "page": page.name, "visual": v.name, "query_ref": meta}});
                     out.extend(finding(
                         STALE_SELECTOR,
                         "Visual",
@@ -655,7 +770,7 @@ fn stale_names(r: &Report, out: &mut Vec<Value>) {
                         loc,
                         message,
                         suggestion,
-                        None,
+                        Some(fix),
                     ));
                 }
             }
@@ -700,7 +815,8 @@ fn dangling_interactions(r: &Report, out: &mut Vec<Value>) {
                     loc,
                     message,
                     None,
-                    None,
+                    Some(json!({"command": "report.remove_reference",
+                        "params": {"place": "interaction", "page": page.name, "visual": name}})),
                 ));
             }
         }

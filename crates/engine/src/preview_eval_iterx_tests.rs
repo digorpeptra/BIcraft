@@ -8,6 +8,7 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::super::store::{Codes, ColData};
+use super::storage::cells::set_cells_off;
 use super::storage::iterx::iterx_hits;
 use super::storage_tests::{evaluate, same};
 use crate::Session;
@@ -561,7 +562,9 @@ fn grouped_iterator_shapes_take_their_paths() {
         check(&mut s, q);
         assert!(iterx_hits().1 > before.1, "weighted path: {q}");
     }
-    // one cell at a time: the first scans, the others read it
+    // one cell at a time: the first scans, the others read it (the rows of `ADDCOLUMNS` are one
+    // grouping otherwise, `preview_eval_over.rs`)
+    set_cells_off(true);
     let cells = [
         "EVALUATE ADDCOLUMNS(VALUES(D[DName]), \"x\", CALCULATE(SUMX(F, F[Amt] - F[Qty] * RELATED(D[Prix])))) ORDER BY D[DName]",
         "EVALUATE ROW(\"x\", CALCULATE(SUMX(FILTER(F, F[Qty] > 3), F[Amt] - F[Qty] * RELATED(D[Prix])), S[Region] = \"R1\"))",
@@ -574,6 +577,7 @@ fn grouped_iterator_shapes_take_their_paths() {
         check(&mut s, q);
         assert!(iterx_hits().2 > before.2, "one cell's sums of products: {q}");
     }
+    set_cells_off(false);
     // a relationship override: the cells one by one
     let q = "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(S[Region], \"x\", SUMX(F, F[Qty] * RELATED(D[Prix]))), \
              USERELATIONSHIP(F[Alt], S[SKey])) ORDER BY S[Region]";

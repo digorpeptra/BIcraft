@@ -109,22 +109,144 @@ pub const STYLE_PROPS: &[Prop] = &[
         kind: PropKind::Bool,
         display: "Value chips",
     },
+    Prop {
+        object: "style",
+        property: "direction",
+        kind: PropKind::Enum(&bicraft_render::direction::DIRECTIONS),
+        display: "Reading direction",
+    },
 ];
 
-/// The Style card's presets ([`bicraft_render::look::PRESETS`]) and palettes
-/// ([`bicraft_render::look::PALETTES`]) with their display names, as drop-down items.
+/// The gridlines' width and style and the axis line's colour (the `axis` card).
+pub(crate) const GRID_WIDTH: Prop = Prop {
+    object: "axis",
+    property: "gridWidth",
+    kind: PropKind::Num {
+        min: 0.5,
+        max: 10.0,
+        int: false,
+    },
+    display: "Gridline width",
+};
+pub(crate) const GRID_STYLE: Prop = Prop {
+    object: "axis",
+    property: "gridStyle",
+    kind: PropKind::Enum(&["solid", "dashed", "dotted"]),
+    display: "Gridline style",
+};
+pub(crate) const AXIS_COLOR: Prop = Prop {
+    object: "axis",
+    property: "color",
+    kind: PropKind::Color,
+    display: "Axis line color",
+};
+/// The plot area's background and its transparency.
+pub(crate) const PLOT_COLOR: Prop = Prop {
+    object: "plotArea",
+    property: "color",
+    kind: PropKind::Color,
+    display: "Background color",
+};
+pub(crate) const PLOT_TRANSPARENCY: Prop = Prop {
+    object: "plotArea",
+    property: "transparency",
+    kind: PropKind::Num {
+        min: 0.0,
+        max: 100.0,
+        int: false,
+    },
+    display: "Background transparency (%)",
+};
+/// The border of the bars.
+pub(crate) const OUTLINE: [Prop; 3] = [
+    Prop {
+        object: "outline",
+        property: "show",
+        kind: PropKind::Bool,
+        display: "Show",
+    },
+    Prop {
+        object: "outline",
+        property: "color",
+        kind: PropKind::Color,
+        display: "Color",
+    },
+    Prop {
+        object: "outline",
+        property: "width",
+        kind: PropKind::Num {
+            min: 0.5,
+            max: 10.0,
+            int: false,
+        },
+        display: "Width",
+    },
+];
+
+/// The Style card's presets ([`bicraft_render::look::PRESETS`]), palettes
+/// ([`bicraft_render::look::PALETTES`]) and reading directions
+/// ([`bicraft_render::direction::DIRECTIONS`]) with their display names, as drop-down items.
 pub(crate) const PRESET_ITEMS: &[(&str, &str)] =
     &[("modern", "Modern"), ("minimal", "Minimal"), ("bold", "Bold")];
 pub(crate) const PALETTE_ITEMS: &[(&str, &str)] = &[("theme", "Report theme"), ("bicraft", "BIcraft colors")];
+pub(crate) const DIRECTION_ITEMS: &[(&str, &str)] = &[
+    ("ltr", "Left to right"),
+    ("rtl", "Right to left"),
+    ("auto", "Follow the language"),
+];
 
-/// The display name of a value of a Style drop-down list.
+/// The gridline styles and the legend's places with their display names.
+const LINE_ITEMS: &[(&str, &str)] = &[("solid", "Solid"), ("dashed", "Dashed"), ("dotted", "Dotted")];
+const PLACE_ITEMS: &[(&str, &str)] = &[("Top", "Top"), ("Bottom", "Bottom")];
+
+/// The display name of a value of a drop-down list.
 fn enum_display(v: &str) -> &'static str {
     PRESET_ITEMS
         .iter()
         .chain(PALETTE_ITEMS)
+        .chain(DIRECTION_ITEMS)
+        .chain(LINE_ITEMS)
+        .chain(PLACE_ITEMS)
         .find(|(value, _)| *value == v)
         .map_or("", |(_, name)| *name)
 }
+
+/// The Spec visual's options over its spec: the left axis's range and gridlines, the legend's
+/// place (docs/formats/spec-visual.md "Axis and legend cards").
+pub(crate) const SPEC_PROPS: &[Prop] = &[
+    Prop {
+        object: "valueAxis",
+        property: "start",
+        kind: PropKind::Num {
+            min: -1e15,
+            max: 1e15,
+            int: false,
+        },
+        display: "Start",
+    },
+    Prop {
+        object: "valueAxis",
+        property: "end",
+        kind: PropKind::Num {
+            min: -1e15,
+            max: 1e15,
+            int: false,
+        },
+        display: "End",
+    },
+    Prop {
+        object: "valueAxis",
+        property: "gridlineShow",
+        kind: PropKind::Bool,
+        display: "Gridlines",
+    },
+    Prop {
+        object: "legend",
+        property: "position",
+        kind: PropKind::Enum(&["Top", "Bottom"]),
+        display: "Position",
+    },
+];
 
 /// The visual's format options: its own, then the Style card's.
 pub fn props(d: &Def) -> impl Iterator<Item = &'static Prop> {
@@ -132,7 +254,7 @@ pub fn props(d: &Def) -> impl Iterator<Item = &'static Prop> {
 }
 
 /// A format option: `object.property`.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Prop {
     pub object: &'static str,
     pub property: &'static str,
@@ -248,6 +370,10 @@ fn object_display(name: &str) -> &'static str {
         "bar" => "Value bar",
         "target" => "Target",
         "axis" => "Value axis",
+        "legend" => "Legend",
+        "valueAxis" => "Y axis",
+        "plotArea" => "Plot area",
+        "outline" => "Outline",
         _ => "Options",
     }
 }
@@ -296,6 +422,7 @@ fn project(d: &Def) -> Result<Project, String> {
         sources: sources(d),
         entry: "src/visual.ts".into(),
         string_resources,
+        externals: Vec::new(),
         warnings: Vec::new(),
     })
 }
@@ -365,7 +492,9 @@ pub fn layout_script(kind: &str) -> Result<String, String> {
     files.insert("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string());
     files.insert(
         "src/golden.ts".to_string(),
-        format!("export {{ layout }} from \"./{kind}\";\nexport {{ dataFromJson }} from \"./common\";\n"),
+        format!(
+            "export {{ layout }} from \"./{kind}\";\nexport {{ dataFromJson, turn }} from \"./common\";\nexport {{ inkOf }} from \"./runtime/contrast\";\n"
+        ),
     );
     crate::visual_runtime::add_sources(&mut files);
     bicraft_tsbuild::bundle(&files, "src/golden.ts").map(|o| o.js)

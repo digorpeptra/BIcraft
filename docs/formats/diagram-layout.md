@@ -81,6 +81,12 @@ empty (docs/formats/packaging-verification.md, PK-OPTIONAL).
   layout of all tables (the tables stay in the model).
   Names are unique ignoring case. Which tab the Model view shows is view state: switching tabs
   writes nothing.
+- The cards' options, by layout tab (`diagram.set`, the Model view's background menu and its
+  Properties pane with nothing selected): `showExtraHeaderInfo` (the source database in a card's
+  header), `hideKeyFieldsWhenCollapsed` (its opposite: a collapsed card keeps the columns that
+  relationships use) and `pinKeyFieldsToTop` (those columns first). Learn's "Work with Modeling
+  view in Power BI Desktop" names the three options; that each one is this member is read from the
+  members' names, and was not seen in a file Desktop saved with an option changed.
 - `table.rename` renames the table's `nodeIndex` in every diagram, in the same undo step.
 
 ## Unchecked

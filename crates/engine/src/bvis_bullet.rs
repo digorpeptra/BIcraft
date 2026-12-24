@@ -16,7 +16,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftBullet9A3D6F1C8E2B5A7D4F0E",
     name: "bicraftBullet",
     display_name: "BIcraft Bullet",
-    version: "1.6.0.0",
+    version: "1.11.0.0",
     description: "A value against its target over qualitative bands (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -147,11 +147,51 @@ pub(super) const DEF: Def = Def {
             kind: PropKind::Bool,
             display: "Vertical",
         },
+        Prop {
+            object: "colors",
+            property: "grid",
+            kind: PropKind::Color,
+            display: "Gridlines",
+        },
+        Prop {
+            object: "axis",
+            property: "start",
+            kind: PropKind::Num {
+                min: -1e15,
+                max: 1e15,
+                int: false,
+            },
+            display: "Start",
+        },
+        Prop {
+            object: "axis",
+            property: "end",
+            kind: PropKind::Num {
+                min: -1e15,
+                max: 1e15,
+                int: false,
+            },
+            display: "End",
+        },
+        Prop {
+            object: "axis",
+            property: "gridlines",
+            kind: PropKind::Bool,
+            display: "Gridlines",
+        },
+        super::GRID_WIDTH,
+        super::GRID_STYLE,
+        super::AXIS_COLOR,
+        super::PLOT_COLOR,
+        super::PLOT_TRANSPARENCY,
+        super::OUTLINE[0],
+        super::OUTLINE[1],
+        super::OUTLINE[2],
     ],
     mappings,
     layout_ts: include_str!("bvis/bullet.ts"),
     visual_ts: include_str!("bvis/bullet_visual.ts"),
-    text: &["labels", "x", "y"],
+    text: &["labels", "x", "xTitle", "y", "yTitle"],
 };
 
 /// One bullet per category value (up to 100), each measure role bound in order.

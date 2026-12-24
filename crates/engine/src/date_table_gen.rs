@@ -126,6 +126,8 @@ struct Spec {
     mark: bool,
     relate: Vec<(String, String)>,
     disable_auto_date: bool,
+    /// The columns named in the culture's language ([`in_language`]).
+    localized: bool,
 }
 
 /// `YYYY-MM-DD` as a serial, inside the years a date table may span.
@@ -209,6 +211,7 @@ fn read_spec(s: &Session, p: &Value) -> Result<(Spec, Option<bool>), String> {
             "mark_as_date_table",
             "relate_to",
             "disable_auto_date",
+            "localized_names",
         ],
     )?;
     let m = model(s)?;
@@ -368,6 +371,7 @@ fn read_spec(s: &Session, p: &Value) -> Result<(Spec, Option<bool>), String> {
             mark,
             relate,
             disable_auto_date,
+            localized: opt_bool(p, "localized_names")?.unwrap_or(false),
         },
         auto,
     ))
@@ -571,8 +575,51 @@ fn weeknum_type(i: usize) -> usize {
     }
 }
 
-/// The table's columns after the date, in order.
+/// The generated columns' names in French, by their English one.
+const FRENCH: &[(&str, &str)] = &[
+    ("Year", "Année"),
+    ("Quarter", "Trimestre"),
+    ("Month Number", "Numéro du mois"),
+    ("Month", "Mois"),
+    ("Month Year Number", "Numéro mois année"),
+    ("Month Year", "Mois année"),
+    ("ISO Week", "Semaine ISO"),
+    ("ISO Year", "Année ISO"),
+    ("Week of Year", "Semaine de l'année"),
+    ("Day of Week Number", "Numéro du jour de la semaine"),
+    ("Day of Week", "Jour de la semaine"),
+    ("Fiscal Year", "Année fiscale"),
+    ("Fiscal Quarter", "Trimestre fiscal"),
+    ("Fiscal Month Number", "Numéro du mois fiscal"),
+    ("Holiday", "Jour férié"),
+];
+
+/// The names of the columns in `culture`'s language, by their English one; `None`: BIcraft has
+/// none in that language.
+fn in_language(culture: &Locale) -> Option<&'static [(&'static str, &'static str)]> {
+    match culture.name.split('-').next().unwrap_or_default() {
+        "en" => Some(&[]),
+        "fr" => Some(FRENCH),
+        _ => None,
+    }
+}
+
+/// The table's columns after the date, in order, named as `localized_names` asks.
 fn columns(spec: &Spec) -> Vec<Col> {
+    let mut out = english_columns(spec);
+    let names = in_language(spec.culture)
+        .filter(|_| spec.localized)
+        .unwrap_or_default();
+    let named = |n: &'static str| names.iter().find(|(en, _)| *en == n).map_or(n, |(_, l)| l);
+    for c in &mut out {
+        c.name = named(c.name);
+        c.sort_by = c.sort_by.map(named);
+    }
+    out
+}
+
+/// [`columns`] under their English names.
+fn english_columns(spec: &Spec) -> Vec<Col> {
     let dax_names_of = spec.culture.vb_names();
     let m_names_of = spec.culture.names();
     let mut out = Vec::new();
@@ -776,6 +823,12 @@ pub(crate) fn add_date_table(s: &mut Session, p: &Value) -> Result<Value, String
         ));
     }
     let cols = columns(&spec);
+    if spec.localized && in_language(spec.culture).is_none() {
+        warnings.push(format!(
+            "the columns keep their English names: BIcraft names them in English and French, not in {}",
+            spec.culture.name
+        ));
+    }
     let expression = match spec.source {
         "m" => m_expression(&spec, &cols),
         _ => dax_expression(&spec, &cols),

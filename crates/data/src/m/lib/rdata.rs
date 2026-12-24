@@ -10,9 +10,9 @@ use bicraft_rdata::{ColumnData, Entry, Error as RError};
 
 use super::misc::binary;
 use super::parquet::{UNIX_DAY, ranged};
-use super::table::{col, make, unique_name};
+use super::table::{UniqueNames, col, make};
 use super::{Builtin, arg, b, conv_err};
-use crate::m::eval::{Interp, MS_PER_DAY};
+use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MS};
 use crate::m::value::{Column, Facet, Flow, Kind, MType, Num, Record, Res, Value, err, fatal, unsupported};
 
 pub(crate) static FUNCS: &[Builtin] = &[b("RData.FromBinary", 1, 1, rdata_from_binary)];
@@ -48,11 +48,14 @@ fn date(days: f64) -> Res<Value> {
 /// A `POSIXct` cell: seconds since 1970-01-01T00:00:00 UTC, as a datetimezone at +00:00 to the
 /// millisecond.
 fn datetime(seconds: f64) -> Res<Value> {
-    if !seconds.is_finite() || seconds.abs() > 1e13 {
+    if !seconds.is_finite() || seconds.abs() > 3e11 {
         return error_value("DataFormat.Error", format!("The R time {seconds} is not a time."));
     }
     let ms = (seconds * 1000.0).round() as i64;
-    ranged(Value::DateTimeZone(ms + UNIX_DAY * MS_PER_DAY, 0))
+    ranged(Value::DateTimeZone(
+        ms * TICKS_PER_MS + UNIX_DAY * TICKS_PER_DAY,
+        0,
+    ))
 }
 
 fn opt<T>(v: &[Option<T>], f: impl Fn(&T) -> Res<Value>) -> Res<Vec<Value>> {
@@ -96,10 +99,11 @@ fn table(interp: &mut Interp, entry: &Entry) -> Res<Value> {
     interp.tick((frame.rows as u64).saturating_mul(frame.columns.len() as u64))?;
     let mut columns: Vec<Column> = Vec::with_capacity(frame.columns.len());
     let mut values = Vec::with_capacity(frame.columns.len());
+    let mut names = UniqueNames::default();
     for c in &frame.columns {
         let (ty, v) = column(&c.data, frame.rows)?;
         // R allows repeated names; M does not
-        columns.push(col(unique_name(&columns, &c.name), ty));
+        columns.push(col(names.name(&c.name), ty));
         values.push(v.into_iter());
     }
     let rows = (0..frame.rows)

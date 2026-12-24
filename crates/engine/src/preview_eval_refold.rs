@@ -300,6 +300,11 @@ impl Engine<'_, '_> {
                 self.reads_of(lhs, reads, d);
                 self.reads_of(rhs, reads, d);
             }
+            Expr::Chain { operands, .. } => {
+                for x in operands {
+                    self.reads_of(x, reads, d);
+                }
+            }
             Expr::Var { bindings, body, .. } => {
                 for b in bindings {
                     self.reads_of(&b.value, reads, d);

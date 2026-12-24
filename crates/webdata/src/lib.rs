@@ -81,7 +81,7 @@ pub mod fake;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bicraft_data::connect::{Arg, ConnectError, Connector, Source};
+use bicraft_data::connect::{Arg, ConnectError, Connector, Contents, Source};
 
 pub use google_analytics::GoogleAnalyticsConnector;
 pub use google_sheets::GoogleSheetsConnector;
@@ -93,12 +93,18 @@ pub struct Settings {
     /// The deadline of one request (Power Query's `Web.Contents` default: 100 s), unless the
     /// query's `Timeout` option says otherwise.
     pub timeout: Duration,
+    /// The deadline of one request of `OData.Feed` (Learn: 600 s) unless its `Timeout` says
+    /// otherwise.
+    pub odata_timeout: Duration,
     /// Largest response body read, in bytes.
     pub max_response_bytes: u64,
     /// Most pages of one OData entity set followed.
     pub max_pages: usize,
     /// Most redirects followed.
     pub max_redirects: u32,
+    /// How `Web.Contents` and the OData connector send a request again that the service could not
+    /// take ([`http::Client::send_with`]).
+    pub web_retry: bicraft_data::retry::Retry,
     /// How a connector that retries throttled requests (Google Analytics) retries them.
     pub retry: bicraft_data::retry::Retry,
 }
@@ -107,9 +113,17 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(100),
+            odata_timeout: Duration::from_secs(600),
             max_response_bytes: 256 << 20,
             max_pages: 10_000,
             max_redirects: 10,
+            // Learn, *Handle status codes by using Web.Contents*: three times, at most 120 s apart
+            web_retry: bicraft_data::retry::Retry {
+                max_retries: 3,
+                max_wait: Duration::from_secs(120),
+                max_total: Duration::from_secs(360),
+                first_backoff: Duration::from_secs(1),
+            },
             retry: bicraft_data::retry::Retry::default(),
         }
     }
@@ -150,7 +164,12 @@ impl Connector for WebConnector {
         function == "Web.Contents"
     }
 
-    fn contents(&self, _: &str, args: &[Arg], max_bytes: usize) -> Result<Vec<u8>, ConnectError> {
+    fn contents(&self, function: &str, args: &[Arg], max_bytes: usize) -> Result<Vec<u8>, ConnectError> {
+        self.described_contents(function, args, max_bytes)
+            .map(|c| c.bytes)
+    }
+
+    fn described_contents(&self, _: &str, args: &[Arg], max_bytes: usize) -> Result<Contents, ConnectError> {
         let call = web::call(args)?;
         web::run(&self.client, &call, max_bytes)
     }
@@ -209,6 +228,11 @@ impl Connector for ODataConnector {
             || function == intune::FUNCTION
             || function == outlook::FUNCTION
             || function == cognite::FUNCTION
+    }
+
+    /// `OData.Feed` reads the document at its URL to tell what it is.
+    fn opens_online(&self) -> bool {
+        true
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {

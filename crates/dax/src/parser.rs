@@ -3,7 +3,8 @@
 //! Parsing stops at the first syntax error (later errors would mostly be noise).
 
 use crate::ast::{
-    Binding, Define, EvaluateStatement, Expr, FunctionParam, OrderKey, Query, TypeHint, Variation,
+    Binding, Define, EvaluateStatement, Expr, FunctionParam, OrderKey, Query, ShapeAxis, ShapeColumn,
+    ShapeGroup, ShapeOrder, TypeHint, Variation, VisualShape,
 };
 use crate::functions::is_keyword_argument;
 use crate::lexer::{Token, TokenKind};
@@ -12,6 +13,15 @@ use crate::{Raw, Span};
 
 /// Nesting limit. Input is hostile: deep nesting must produce a diagnostic, not a stack overflow.
 pub const MAX_DEPTH: usize = 128;
+
+/// Limit on the height of the tree. Nesting alone does not bound it: `((1+1+…)+1+…)+1+…` nests a
+/// chain in the first operand of the next one, so a tree is as high as all its chains together,
+/// and whatever walks it (or drops it) recurses that far.
+const MAX_HEIGHT: usize = 2 * MAX_DEPTH;
+
+/// Longest chain of operators kept as a left-leaning tree; a longer one of one associative
+/// operator is built balanced ([`balanced`]), one of `+`, `-`, `*` or `/` is one [`Expr::Chain`].
+const MAX_LEANING: usize = MAX_DEPTH;
 
 pub(crate) fn parse(tokens: &[Token], diags: &mut Vec<Raw>) -> Option<Expr> {
     // Lexer errors already explain the problem; parsing broken tokens adds only noise.
@@ -22,6 +32,8 @@ pub(crate) fn parse(tokens: &[Token], diags: &mut Vec<Raw>) -> Option<Expr> {
         tokens,
         pos: 0,
         depth: 0,
+        height: 0,
+        below: 0,
         query: false,
         diags,
     };
@@ -49,6 +61,10 @@ struct Parser<'t, 'd> {
     tokens: &'t [Token],
     pos: usize,
     depth: usize,
+    /// The height of the last expression parsed.
+    height: usize,
+    /// The greatest height of the expressions parsed so far inside the current primary.
+    below: usize,
     /// Parsing a DAX query: query keywords cannot start an expression and `@param` is a value.
     query: bool,
     diags: &'d mut Vec<Raw>,
@@ -155,13 +171,26 @@ impl Parser<'_, '_> {
     fn enter(&mut self) -> Option<()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            let span = self.span();
-            self.diags.push(Raw::error(
-                "too-deep",
-                span,
-                format!("expression nests deeper than {MAX_DEPTH} levels"),
-            ));
-            return None;
+            return self.too_deep(MAX_DEPTH);
+        }
+        Some(())
+    }
+
+    fn too_deep<T>(&mut self, limit: usize) -> Option<T> {
+        let span = self.span();
+        self.diags.push(Raw::error(
+            "too-deep",
+            span,
+            format!("expression nests deeper than {limit} levels"),
+        ));
+        None
+    }
+
+    /// Records that the expression just parsed stands on one `below` levels high.
+    fn stands_on(&mut self, below: usize) -> Option<()> {
+        self.height = below.saturating_add(1);
+        if self.height > MAX_HEIGHT {
+            return self.too_deep(MAX_HEIGHT);
         }
         Some(())
     }
@@ -170,6 +199,7 @@ impl Parser<'_, '_> {
         self.enter()?;
         let e = self.or();
         self.depth -= 1;
+        self.below = self.below.max(self.height);
         e
     }
 
@@ -186,23 +216,80 @@ impl Parser<'_, '_> {
         }
     }
 
-    /// One left-associative precedence level. Each operator in a chain counts toward
-    /// [`MAX_DEPTH`]: `1+1+…+1` builds a tree as deep as it is long.
+    /// One left-associative precedence level: `1+1+…+1` builds a tree as high as it is long,
+    /// within [`MAX_HEIGHT`]. A longer chain of an operator that gives the same value however it
+    /// is grouped (`&`, `&&`, `||`: long texts are often built of hundreds of pieces) is built
+    /// balanced. Regrouping a sum or a product would change its rounding: a longer chain of `+`
+    /// and `-`, or of `*` and `/`, is one flat [`Expr::Chain`]. The others stop at the limit.
     fn left_assoc(
         &mut self,
         next: fn(&mut Self) -> Option<Expr>,
         op_of: fn(&TokenKind) -> Option<&'static str>,
     ) -> Option<Expr> {
         let mut lhs = next(self)?;
-        let mut chain = 0;
+        let Some(op) = op_of(self.peek()) else {
+            return Some(lhs);
+        };
+        let regroups = matches!(op, "&" | "&&" | "||");
+        let mut height = self.height;
+        // the operands of a chain that may be regrouped, each with its height
+        let mut chain: Vec<(Expr, usize)> = Vec::new();
+        if regroups {
+            chain.push((lhs, height));
+            while op_of(self.peek()).is_some() {
+                self.bump();
+                let rhs = next(self)?;
+                chain.push((rhs, self.height));
+            }
+            if chain.len() > MAX_LEANING {
+                (lhs, height) = balanced(chain, op)?;
+                self.height = height;
+                if height > MAX_HEIGHT {
+                    return self.too_deep(MAX_HEIGHT);
+                }
+                return Some(lhs);
+            }
+            let mut operands = chain.into_iter();
+            (lhs, height) = operands.next()?;
+            for (rhs, h) in operands {
+                self.stands_on(height.max(h))?;
+                height = self.height;
+                lhs = Self::binary(lhs, op, rhs);
+            }
+            return Some(lhs);
+        }
+        let flat = matches!(op, "+" | "-" | "*" | "/");
+        let mut rest: Vec<(&'static str, Expr, usize)> = Vec::new();
         while let Some(op) = op_of(self.peek()) {
             self.bump();
-            self.enter()?;
-            chain += 1;
             let rhs = next(self)?;
+            rest.push((op, rhs, self.height));
+            // the operators without a flat form: no need to read a chain refused anyway
+            if !flat && rest.len() > MAX_HEIGHT {
+                return self.too_deep(MAX_HEIGHT);
+            }
+        }
+        if flat && rest.len() >= MAX_LEANING {
+            let below = rest.iter().fold(height, |h, (_, _, x)| h.max(*x));
+            self.stands_on(below)?;
+            let span = Span {
+                start: lhs.span().start,
+                end: rest.last().map_or(lhs.span().end, |(_, x, _)| x.span().end),
+            };
+            let mut operands = Vec::with_capacity(rest.len().saturating_add(1));
+            let mut ops = Vec::with_capacity(rest.len());
+            operands.push(lhs);
+            for (op, x, _) in rest {
+                ops.push(op);
+                operands.push(x);
+            }
+            return Some(Expr::Chain { operands, ops, span });
+        }
+        for (op, rhs, h) in rest {
+            self.stands_on(height.max(h))?;
+            height = self.height;
             lhs = Self::binary(lhs, op, rhs);
         }
-        self.depth -= chain;
         Some(lhs)
     }
 
@@ -222,6 +309,7 @@ impl Parser<'_, '_> {
             let operand = self.not();
             self.depth -= 1;
             let operand = operand?;
+            self.stands_on(self.height)?;
             let span = Span {
                 start,
                 end: operand.span().end,
@@ -269,6 +357,7 @@ impl Parser<'_, '_> {
             let operand = self.sign();
             self.depth -= 1;
             let operand = operand?;
+            self.stands_on(self.height)?;
             let span = Span {
                 start,
                 end: operand.span().end,
@@ -287,6 +376,15 @@ impl Parser<'_, '_> {
     }
 
     fn primary(&mut self) -> Option<Expr> {
+        let outer = std::mem::take(&mut self.below);
+        let e = self.primary_at()?;
+        self.stands_on(self.below)?;
+        self.below = outer;
+        Some(e)
+    }
+
+    /// [`Parser::primary`], the heights of the expressions inside it left in `below`.
+    fn primary_at(&mut self) -> Option<Expr> {
         let tok = self.tokens.get(self.pos).cloned();
         let Some(Token { kind, span }) = tok else {
             return self.fail("an expression");
@@ -533,6 +631,23 @@ impl Parser<'_, '_> {
     }
 }
 
+/// A chain of `op` over `operands` (at least one, each with its height) as a tree whose height
+/// grows with the logarithm of the chain, the operands in their order.
+fn balanced(mut operands: Vec<(Expr, usize)>, op: &str) -> Option<(Expr, usize)> {
+    while operands.len() > 1 {
+        let mut pairs = Vec::with_capacity(operands.len().div_ceil(2));
+        let mut rest = operands.into_iter();
+        while let Some((lhs, a)) = rest.next() {
+            pairs.push(match rest.next() {
+                Some((rhs, b)) => (Parser::binary(lhs, op, rhs), a.max(b).saturating_add(1)),
+                None => (lhs, a),
+            });
+        }
+        operands = pairs;
+    }
+    operands.pop()
+}
+
 fn describe(kind: &TokenKind) -> String {
     match kind {
         TokenKind::Ident(s) => format!("`{s}`"),
@@ -572,6 +687,8 @@ pub(crate) fn parse_query(tokens: &[Token], diags: &mut Vec<Raw>) -> Option<Quer
         tokens,
         pos: 0,
         depth: 0,
+        height: 0,
+        below: 0,
         query: true,
         diags,
     };
@@ -788,20 +905,124 @@ impl Parser<'_, '_> {
                 let (name, name_span) = self.table_name()?;
                 self.expect_op("=", "`=` after the table name")?;
                 let (expr, expr_span) = self.sourced()?;
+                let shape = if self.is_keyword("WITH") {
+                    Some(Box::new(self.visual_shape()?))
+                } else {
+                    None
+                };
                 let span = Span {
                     start,
-                    end: expr_span.end,
+                    end: shape.as_ref().map_or(expr_span.end, |s| s.span.end),
                 };
                 Some(Define::Table {
                     name,
                     name_span,
                     expr,
                     expr_span,
+                    shape,
                     span,
                 })
             }
             _ => self.function(start),
         }
+    }
+
+    fn keyword(&mut self, kw: &str, after: &str) -> Option<Span> {
+        if self.is_keyword(kw) {
+            Some(self.bump())
+        } else {
+            self.fail(&format!("{kw} {after}"))
+        }
+    }
+
+    /// `WITH VISUAL SHAPE (AXIS …)+ [DENSIFY "name"]`, from its first word.
+    fn visual_shape(&mut self) -> Option<VisualShape> {
+        let start = self.bump().start;
+        self.keyword("VISUAL", "after WITH")?;
+        self.keyword("SHAPE", "after WITH VISUAL")?;
+        let mut axes = Vec::new();
+        while self.is_keyword("AXIS") {
+            self.bump();
+            axes.push(self.shape_axis()?);
+        }
+        if axes.is_empty() {
+            return self.fail("AXIS after WITH VISUAL SHAPE");
+        }
+        let mut densify = None;
+        if self.is_keyword("DENSIFY") {
+            self.bump();
+            let span = self.span();
+            let TokenKind::Str(name) = self.peek().clone() else {
+                return self.fail("a column name in double quotes after DENSIFY");
+            };
+            self.bump();
+            densify = Some(ShapeColumn { name, span });
+        }
+        let end = self
+            .pos
+            .checked_sub(1)
+            .and_then(|i| self.tokens.get(i))
+            .map_or(start, |t| t.span.end);
+        Some(VisualShape {
+            axes,
+            densify,
+            span: Span { start, end },
+        })
+    }
+
+    /// `name (GROUP …)+ ORDER BY …`, after AXIS.
+    fn shape_axis(&mut self) -> Option<ShapeAxis> {
+        let (name, name_span) = self.ident("an axis name (ROWS, COLUMNS or ROWPAGES) after AXIS")?;
+        let mut groups = Vec::new();
+        while self.is_keyword("GROUP") {
+            self.bump();
+            let mut columns = vec![self.shape_column()?];
+            while matches!(self.peek(), TokenKind::Comma) {
+                self.bump();
+                columns.push(self.shape_column()?);
+            }
+            let total = if self.is_keyword("TOTAL") {
+                self.bump();
+                Some(self.shape_column()?)
+            } else {
+                None
+            };
+            groups.push(ShapeGroup { columns, total });
+        }
+        if groups.is_empty() {
+            return self.fail("GROUP after the axis name");
+        }
+        self.keyword("ORDER", "BY after the groups of the axis")?;
+        self.keyword("BY", "after ORDER")?;
+        let mut order_by = Vec::new();
+        loop {
+            let column = self.shape_column()?;
+            let descending = self.is_keyword("DESC");
+            if descending || self.is_keyword("ASC") {
+                self.bump();
+            }
+            order_by.push(ShapeOrder { column, descending });
+            if !matches!(self.peek(), TokenKind::Comma) {
+                break;
+            }
+            self.bump();
+        }
+        Some(ShapeAxis {
+            name,
+            name_span,
+            groups,
+            order_by,
+        })
+    }
+
+    /// `[column]`: a column of the shaped table itself, which has no table name yet.
+    fn shape_column(&mut self) -> Option<ShapeColumn> {
+        let span = self.span();
+        let TokenKind::Bracket(name) = self.peek().clone() else {
+            return self.fail("a column of the table, its name in brackets alone ([Name])");
+        };
+        self.bump();
+        Some(ShapeColumn { name, span })
     }
 
     /// `FUNCTION name = ( params ) => body`, after the FUNCTION keyword.

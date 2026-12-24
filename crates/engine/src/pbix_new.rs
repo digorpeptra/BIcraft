@@ -39,10 +39,12 @@ pub(crate) fn data_model(
         emptied: empty_tables.then_some(&unrun),
         ..crate::pbix_struct::Load::files(root)
     };
-    let built = crate::pbix_struct::write_model_with(&package, &write, &ld)?;
+    let mut built = crate::pbix_struct::write_model_with(&package, &write, &ld)?;
     let mut part = built
-        .get(bicraft_pbix::DATA_MODEL)
-        .map(|p| p.data.clone())
+        .parts
+        .iter_mut()
+        .find(|p| p.name.eq_ignore_ascii_case(bicraft_pbix::DATA_MODEL))
+        .map(|p| std::mem::take(&mut p.data))
         .ok_or("internal error: the built package has no DataModel")?;
     if !direct.is_empty() {
         part = restore_queries(&part, &model, &direct)?;

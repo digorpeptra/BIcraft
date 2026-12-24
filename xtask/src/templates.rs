@@ -1,5 +1,5 @@
 //! `cargo xtask templates import|thumbs|gallery|check`: the built-in report templates under
-//! `assets/templates/<id>/` (docs/templates.md).
+//! `crates/templates/templates/<id>/` (docs/templates.md).
 //!
 //! - `import --from DIR [--from DIR]…` reads each template's engine command batches as the design
 //!   step wrote them (`<Key>.commands.json`, then `<Key>.post.json`; `<Key>-fr…` for French) and
@@ -7,8 +7,9 @@
 //!   write files (`project.new`, `theme.export`), and with each image the batches name by an
 //!   absolute path (`page.format` backgrounds, `image.add`) copied into the template's folder and
 //!   named by its file name. It refreshes the page names of `meta.json` and keeps its other fields.
-//! - `thumbs` renders each template's first page (English) with BIcraft's own renderer at a
-//!   quarter of its size, at the template's own `as_of` date, to `thumb.png`.
+//!   A template without a batch in those folders is left as it is.
+//! - `thumbs` renders each template's first page with BIcraft's own renderer at a quarter of its
+//!   size, at the template's own `as_of` date, to `thumb.png` (English) and `thumb-fr.png`.
 //! - `gallery` renders every English page of each template at full size, at its `as_of` date, to
 //!   `docs/images/templates/<id>-<n>.png` (n from 1), the gallery of docs/templates.md.
 //! - `check` replays every template in both languages through `template.new` and validates the
@@ -42,6 +43,7 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ("energy", "Energy"),
     ("charity", "Charity"),
     ("support", "Support"),
+    ("cash-flow", "CashFlow"),
 ];
 
 /// Commands of a design batch that write files: left out of a template.
@@ -75,7 +77,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
 }
 
 fn dir() -> PathBuf {
-    crate::root().join("assets").join("templates")
+    crate::root().join("crates/templates/templates")
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -95,6 +97,11 @@ fn find(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
 fn import(from: &[PathBuf]) -> Result<(), String> {
     for (id, key) in TEMPLATES {
         let out = dir().join(id);
+        // a template the design step does not write (made or changed in its folder) stays as it is
+        if find(from, &format!("{key}.commands.json")).is_none() && out.join("en.json").is_file() {
+            eprintln!("{id}: no {key}.commands.json, kept");
+            continue;
+        }
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         // images are copied again from the batches: drop the old ones first
         for e in std::fs::read_dir(&out)
@@ -391,10 +398,8 @@ fn run(bin: &Path, steps: &Value, scratch: &Path) -> Result<Value, String> {
     Ok(v)
 }
 
-fn scratch() -> Result<PathBuf, String> {
-    let d = std::env::temp_dir().join(format!("bicraft-templates-{}", std::process::id()));
-    std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-    Ok(d)
+fn scratch() -> Result<bicraft_env::scratch::Scratch, String> {
+    bicraft_env::scratch::Scratch::new("templates").map_err(|e| format!("a temporary folder: {e}"))
 }
 
 fn as_of(id: &str) -> Result<String, String> {
@@ -409,18 +414,19 @@ fn thumbs() -> Result<(), String> {
     let bin = cli()?;
     let tmp = scratch()?;
     for (id, _) in TEMPLATES {
-        let png = dir().join(id).join("thumb.png");
-        let steps = json!([
-            {"command": "template.new", "params": {"id": id, "lang": "en", "as_of": as_of(id)?}},
-            {"command": "report.render", "params": {
-                "page": 0, "out": png.display().to_string(), "scale": 0.25,
-                "system_fonts": false, "badges": false, "as_of": as_of(id)?,
-            }},
-        ]);
-        run(&bin, &steps, &tmp).map_err(|e| format!("{id}: {e}"))?;
-        eprintln!("{}", png.display());
+        for (lang, file) in [("en", "thumb.png"), ("fr", "thumb-fr.png")] {
+            let png = dir().join(id).join(file);
+            let steps = json!([
+                {"command": "template.new", "params": {"id": id, "lang": lang, "as_of": as_of(id)?}},
+                {"command": "report.render", "params": {
+                    "page": 0, "out": png.display().to_string(), "scale": 0.25,
+                    "system_fonts": false, "badges": false, "as_of": as_of(id)?,
+                }},
+            ]);
+            run(&bin, &steps, &tmp).map_err(|e| format!("{id} ({lang}): {e}"))?;
+            eprintln!("{}", png.display());
+        }
     }
-    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -448,7 +454,6 @@ fn gallery() -> Result<(), String> {
         run(&bin, &Value::Array(steps), &tmp).map_err(|e| format!("{id}: {e}"))?;
         eprintln!("{id}: {pages} pages");
     }
-    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -491,7 +496,6 @@ fn check() -> Result<(), String> {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&tmp);
     if failed.is_empty() {
         Ok(())
     } else {

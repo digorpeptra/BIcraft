@@ -7,9 +7,10 @@
 
 use std::cell::RefCell;
 
+use bicraft_locale::collation::TextIdentity;
 use serde_json::{Value, json};
 
-use crate::data::{ChartData, Col, Ctx, arr, get, sk};
+use crate::data::{ChartData, Col, Ctx, SelKey, arr, get, sel_key, sk};
 
 /// Most hit regions a page records.
 pub const MAX_HITS: usize = 50_000;
@@ -63,6 +64,18 @@ fn in_rings(rings: &[Vec<(f32, f32)>], px: f32, py: f32) -> bool {
     inside
 }
 
+/// How far `p` is from the segment `a`–`b`.
+fn to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = dx * dx + dy * dy;
+    let t = if len > 0.0 {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+}
+
 impl HitShape {
     fn moved(&self, dx: f32, dy: f32) -> HitShape {
         if let HitShape::Polygon { rings } = self {
@@ -104,6 +117,41 @@ impl HitShape {
         }
     }
 
+    /// The shape as in a mirror: what was at `x` is at `axis - x`.
+    fn mirrored(&self, axis: f32) -> HitShape {
+        match *self {
+            HitShape::Polygon { ref rings } => HitShape::Polygon {
+                rings: rings
+                    .iter()
+                    .map(|r| r.iter().map(|(x, y)| (axis - x, *y)).collect())
+                    .collect(),
+            },
+            HitShape::Rect { x, y, w, h } => HitShape::Rect {
+                x: axis - x - w,
+                y,
+                w,
+                h,
+            },
+            HitShape::Circle { cx, cy, r } => HitShape::Circle { cx: axis - cx, cy, r },
+            // clockwise becomes counterclockwise: the sector's ends change places
+            HitShape::Sector {
+                cx,
+                cy,
+                r0,
+                r1,
+                a0,
+                a1,
+            } => HitShape::Sector {
+                cx: axis - cx,
+                cy,
+                r0,
+                r1,
+                a0: -a1,
+                a1: -a0,
+            },
+        }
+    }
+
     /// Whether the point is inside.
     pub fn contains(&self, px: f32, py: f32) -> bool {
         match *self {
@@ -130,6 +178,61 @@ impl HitShape {
                 let span = (a1 - a0).clamp(0.0, tau);
                 (a - lo).rem_euclid(tau) <= span
             }
+        }
+    }
+
+    /// How far a point is from the shape: 0 inside.
+    pub fn distance(&self, px: f32, py: f32) -> f32 {
+        if self.contains(px, py) {
+            return 0.0;
+        }
+        match *self {
+            HitShape::Polygon { ref rings } => {
+                let mut best = f32::MAX;
+                for r in rings {
+                    for (i, a) in r.iter().enumerate() {
+                        if let Some(b) = r.get((i + 1) % r.len().max(1)) {
+                            best = best.min(to_segment((px, py), *a, *b));
+                        }
+                    }
+                }
+                best
+            }
+            HitShape::Rect { x, y, w, h } => (px - px.max(x).min(x + w)).hypot(py - py.max(y).min(y + h)),
+            HitShape::Circle { cx, cy, r } => (px - cx).hypot(py - cy) - r,
+            HitShape::Sector {
+                cx,
+                cy,
+                r0,
+                r1,
+                a0,
+                a1,
+            } => {
+                let d = (px - cx).hypot(py - cy);
+                let whole = HitShape::Sector {
+                    cx,
+                    cy,
+                    r0: 0.0,
+                    r1: f32::MAX,
+                    a0,
+                    a1,
+                };
+                if whole.contains(px, py) {
+                    return (r0 - d).max(d - r1);
+                }
+                let at = |a: f32, r: f32| (cx + a.sin() * r, cy - a.cos() * r);
+                let edge = |a: f32| to_segment((px, py), at(a, r0), at(a, r1));
+                edge(a0).min(edge(a1))
+            }
+        }
+    }
+
+    /// The shape's shorter side: a thin slice's at its rim, a polygon's as its box.
+    pub fn thickness(&self) -> f32 {
+        let (_, _, w, h) = self.bounds();
+        match *self {
+            HitShape::Sector { r0, r1, a0, a1, .. } => (r1 - r0).min((a1 - a0).abs() * r1),
+            _ => w.min(h),
         }
     }
 
@@ -196,6 +299,9 @@ pub struct Hit {
     pub check: Option<Check>,
     /// The table's or matrix's cell it covers (G190): the app copies its text and selects cells.
     pub cell: Option<GridCell>,
+    /// A line chart's point: its plot in [`crate::PageImage::plots`] and its category among the
+    /// plot's stops, whose tooltip it shows (G332, [`crate::hover`]).
+    pub stop: Option<(u32, u32)>,
 }
 
 /// A table's or matrix's cell as the drawing shows it ([`Hit::cell`]): its place in the whole
@@ -260,6 +366,48 @@ impl Hit {
         }
     }
 
+    /// The hit in a visual turned from right to left ([`crate::canvas::Canvas::set_mirrored`]):
+    /// what was at `x` is at `axis - x`. A scroll bar's region keeps its strip's area on the
+    /// mirrored side, and a sideways one is `reversed`: its first item is at the right. So is a
+    /// slider's popup, whose value box keeps its place beside the mirrored track.
+    pub(crate) fn mirrored(&self, axis: f32) -> Hit {
+        let mut action = self.action.clone();
+        if let HitAction::Popup(Value::Object(m)) = &mut action
+            && m.get("kind").and_then(Value::as_str) == Some("slider")
+        {
+            m.insert("reversed".into(), Value::Bool(true));
+            if let Some([dx, _, w, _]) = m
+                .get_mut("box")
+                .and_then(Value::as_array_mut)
+                .map(Vec::as_mut_slice)
+            {
+                let n = |x: &Value| x.as_f64().unwrap_or(0.0) as f32;
+                *dx = json!(self.shape.bounds().2 - n(dx) - n(w));
+            }
+        }
+        if let HitAction::Menu(Value::Object(m)) = &mut action
+            && m.get("kind").and_then(Value::as_str) == Some("scroll_view")
+        {
+            let strip = self.shape.bounds().2;
+            let num = |k: &str| m.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let opposite = |at: &str, len: &str| strip - num(at) - num(len);
+            let mut put = vec![("area_x", json!(opposite("area_x", "area_w")))];
+            if m.get("across") == Some(&Value::Bool(true)) {
+                put.push(("thumb_at", json!(opposite("thumb_at", "thumb_len"))));
+                put.push(("track_at", json!(opposite("track_at", "track_len"))));
+                put.push(("reversed", Value::Bool(true)));
+            }
+            for (k, x) in put {
+                m.insert(k.into(), x);
+            }
+        }
+        Hit {
+            shape: self.shape.mirrored(axis),
+            action,
+            ..self.clone()
+        }
+    }
+
     /// The action to send for a click with or without Ctrl (`None`: a popup or nothing).
     pub fn action_for(&self, ctrl: bool) -> Option<Value> {
         match &self.action {
@@ -296,6 +444,11 @@ impl Hit {
             "ctrl": ctrl,
             "tip": self.tip.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
         });
+        if self.stop.is_some()
+            && let Some(o) = out.as_object_mut()
+        {
+            o.insert("stop".into(), Value::Bool(true));
+        }
         if let (Some(c), Some(o)) = (&self.check, out.as_object_mut()) {
             o.insert(
                 "check".into(),
@@ -341,8 +494,15 @@ pub struct Scope {
     pub on: bool,
     pub page: String,
     pub visual: String,
+    /// The visual its points select: itself, or the visual whose data it lists (the table of Show
+    /// as a table: `points_of`).
+    pub points_of: String,
     /// Selected points of this visual (`interaction.selected.points`).
     pub selected: Vec<Point>,
+    /// The keys of their values ([`sel_key`], by `identity`).
+    selected_keys: Vec<Vec<(usize, SelKey)>>,
+    /// Which texts are one value in the model's language.
+    identity: TextIdentity,
     /// The small-multiple panel being drawn: the visual's split data column and the panel's
     /// value. A panel's data columns skip the split one: its points are widened back to the
     /// visual's columns, the panel's value added ([`widen_in`]).
@@ -386,11 +546,15 @@ impl Ix {
         }
     }
 
-    /// Enters visual `v` of page `page`.
-    pub fn enter(&self, page: &str, v: &Value) {
+    /// Enters visual `v` of page `page`, whose values are told apart by `identity`.
+    pub fn enter(&self, page: &str, v: &Value, identity: TextIdentity) {
         let mut s = self.scope.borrow_mut();
         s.page = page.to_string();
         s.visual = sk(v, "name").to_string();
+        s.points_of = match sk(v, "points_of") {
+            "" => s.visual.clone(),
+            other => other.to_string(),
+        };
         s.panel = None;
         s.selected = arr(get(get(get(v, "interaction"), "selected"), "points"))
             .iter()
@@ -403,6 +567,8 @@ impl Ix {
                     .collect()
             })
             .collect();
+        s.identity = identity;
+        s.selected_keys = s.selected.iter().map(|p| keys_of(identity, p)).collect();
     }
 
     pub fn on(&self) -> bool {
@@ -446,12 +612,12 @@ impl Ix {
         if s.selected.is_empty() {
             return None;
         }
-        let point = widen_in(s.panel.as_ref(), point);
-        Some(s.selected.iter().any(|sp| {
+        let point = keys_of(s.identity, &widen_in(s.panel.as_ref(), point));
+        Some(s.selected_keys.iter().any(|sp| {
             sp.iter()
                 .all(|(c, v)| match point.iter().find(|(pc, _)| pc == c) {
                     None => true,
-                    Some((_, pv)) => same(pv, v),
+                    Some((_, pv)) => pv == v,
                 })
         }))
     }
@@ -480,7 +646,7 @@ impl Ix {
         }
         let wide = widen_in(s.panel.as_ref(), point);
         let mut action =
-            json!({"action": "select", "page": s.page, "visual": s.visual, "point": point_json(&wide)});
+            json!({"action": "select", "page": s.page, "visual": s.points_of, "point": point_json(&wide)});
         if let (Some(m), Some(o)) = (measure, action.as_object_mut()) {
             let m = match &s.panel {
                 Some((ci, _)) if m >= *ci => m.saturating_add(1),
@@ -560,6 +726,7 @@ impl Ix {
             item: None,
             check: None,
             cell: None,
+            stop: None,
         })
     }
 }
@@ -583,7 +750,7 @@ fn widen_in(panel: Option<&(usize, Value)>, point: &Point) -> Point {
 /// the app needs to lay its scroll bar over the drawing and scroll it ([`scroll_view`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScrollView {
-    /// What the items are: `rows`, `columns`, `cards`, `categories`, `steps` or `multiples`
+    /// What the items are: `rows`, `columns`, `cards`, `categories`, `steps`, `multiples` or `entries`
     /// (the scroll bar's label).
     pub unit: &'static str,
     /// The strip runs sideways: its thumb moves along x (a grid's columns, a column chart's
@@ -632,6 +799,52 @@ pub fn across_key(visual: &str) -> String {
     format!("{visual}\u{1f}across")
 }
 
+/// The key of a chart legend's scroll position in `RenderOptions::scroll` (the first entry shown),
+/// beside the chart's own under the visual's name.
+pub fn legend_key(visual: &str) -> String {
+    format!("{visual}\u{1f}legend")
+}
+
+/// Records the `scroll_view` region of a legend whose entries overflow it, as [`scroll_view`]: its
+/// position under [`legend_key`], and `last`, the first entry shown at its end (names have
+/// their own widths, so the entries in view change along the way). `reversed`: its first entry is at
+/// the right (a visual of BIcraft's own that laid itself out from right to left).
+pub(crate) fn legend_view(
+    cv: &mut crate::canvas::Canvas,
+    ctx: &Ctx<'_>,
+    area: (f32, f32, f32, f32),
+    v: ScrollView,
+    last: usize,
+    reversed: bool,
+) {
+    let mut more = json!({"last": last});
+    if reversed {
+        more["reversed"] = json!(true);
+    }
+    record_view(cv, ctx, area, v, more);
+}
+
+/// Records the `scroll_view` region of a scroll bar one of BIcraft's own visuals drew, as
+/// [`scroll_view`]: `start` is the first item in view before the reader scrolled (a tree opens on
+/// its root) and `reversed` says that a sideways bar has its first item at the right.
+pub(crate) fn pack_view(
+    cv: &mut crate::canvas::Canvas,
+    ctx: &Ctx<'_>,
+    area: (f32, f32, f32, f32),
+    v: ScrollView,
+    start: usize,
+    reversed: bool,
+) {
+    let mut more = json!({});
+    if start > 0 {
+        more["start"] = json!(start);
+    }
+    if reversed {
+        more["reversed"] = json!(true);
+    }
+    record_view(cv, ctx, area, v, more);
+}
+
 /// Records the `scroll_view` region of the visual being drawn: its scroll bar's strip, where the
 /// app lays the scroll bar (`crates/ui/src/visual_scroll.rs`), with `area` (x, y, w, h, the same
 /// pixels as the strip), where the wheel scrolls, as offsets from the strip's corner, and `key`,
@@ -643,6 +856,16 @@ pub(crate) fn scroll_view(
     area: (f32, f32, f32, f32),
     v: ScrollView,
 ) {
+    record_view(cv, ctx, area, v, json!({}));
+}
+
+fn record_view(
+    cv: &mut crate::canvas::Canvas,
+    ctx: &Ctx<'_>,
+    area: (f32, f32, f32, f32),
+    v: ScrollView,
+    more: Value,
+) {
     // a small multiple's panel does not scroll: the grid holds the visual's position
     if !ctx.ix.on() || ctx.ix.in_panel() {
         return;
@@ -650,20 +873,35 @@ pub(crate) fn scroll_view(
     let (x, y, w, h) = v.bar;
     let shape = HitShape::Rect { x, y, w, h };
     let name = ctx.ix.page_visual().1;
-    let key = if v.second { across_key(&name) } else { name };
-    let info = json!({
+    let key = if more.get("last").is_some() {
+        legend_key(&name)
+    } else if v.second {
+        across_key(&name)
+    } else {
+        name
+    };
+    let mut info = json!({
         "unit": v.unit, "across": v.across, "key": key, "first": v.first, "shown": v.shown,
         "count": v.count, "all": v.all, "step": v.step, "per": v.per.max(1), "area_x": area.0 - x,
         "area_y": area.1 - y, "area_w": area.2, "area_h": area.3, "thumb_at": v.thumb.0,
         "thumb_len": v.thumb.1, "track_at": v.track.0, "track_len": v.track.1,
     });
+    if let (Some(o), Value::Object(more)) = (info.as_object_mut(), more) {
+        o.extend(more);
+    }
     cv.hit(ctx.ix.hit(shape, ctx.ix.menu("scroll_view", info), Vec::new()));
 }
 
-/// Values compare as the viewer's `ixSame`: text without case, others exactly.
-pub fn same(a: &Value, b: &Value) -> bool {
+/// The keys of a point's values.
+fn keys_of(identity: TextIdentity, p: &Point) -> Vec<(usize, SelKey)> {
+    p.iter().map(|(c, v)| (*c, sel_key(identity, v))).collect()
+}
+
+/// Whether two values are one: texts as the model's language stores them (`identity`:
+/// [`Ctx::identity`]), others exactly.
+pub fn same(identity: TextIdentity, a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::String(x), Value::String(y)) => x.to_lowercase() == y.to_lowercase(),
+        (Value::String(x), Value::String(y)) => identity.same(x, y),
         (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
         _ => a == b,
     }
@@ -713,46 +951,103 @@ pub fn cd_tip(cd: &ChartData, i: usize, j: usize, ctx: &Ctx<'_>) -> Vec<(String,
     };
     let fmt = |x: Option<f64>| match x {
         None => ctx.blank(),
-        Some(x) => cell(&json!(x), &se.col, ctx),
+        Some(x) => cell_as(&json!(x), &se.cf(i), ctx),
     };
     rows.push((label, fmt(se.vals.get(i).copied().flatten())));
     if let Some(h) = se.hvals.as_ref().map(|h| h.get(i).copied().flatten()) {
-        let word = if ctx.ui_lang == "fr" {
-            "Surligné"
-        } else {
-            "Highlighted"
-        };
-        rows.push((word.to_string(), fmt(h)));
+        rows.push((highlighted(ctx), fmt(h)));
     }
+    rows.extend(err_tip(se, i, ctx));
     rows
 }
 
-/// The tooltip of category `i` of a line chart whose lines are its measures (no legend), as Power
-/// BI Desktop 2.160.1233.0 shows it (docs/formats/tooltips.md): the category as a bold head, then
-/// each line's value there, in series order, with the line's colour. Returns the head, the rows
-/// and each row's colour.
+/// The error bar rows of point `i`'s tooltip (`error.tooltipShow`, `error.tooltipFormat`): the
+/// upper and the lower bound, or the range.
+fn err_tip(se: &crate::data::Series, i: usize, ctx: &Ctx<'_>) -> Vec<(String, String)> {
+    let (Some(how), Some(v), Some((u, l))) = (
+        se.err_tip,
+        se.vals.get(i).copied().flatten(),
+        se.err.get(i).copied(),
+    ) else {
+        return Vec::new();
+    };
+    let (up, down) = crate::error_text::texts(how, v, u, l, &|x| cell_as(&json!(x), &se.cf(i), ctx), &|x| {
+        ctx.loc.percent(x, 0, 1)
+    });
+    let fr = ctx.ui_lang == "fr";
+    let ranged = how == crate::error_text::BoundFormat::Range && u.is_some() && l.is_some();
+    let upper = match (ranged, fr) {
+        (true, false) => "Error range",
+        (true, true) => "Plage d'erreur",
+        (false, false) => "Upper bound",
+        (false, true) => "Borne supérieure",
+    };
+    let lower = if fr { "Borne inférieure" } else { "Lower bound" };
+    [(upper, up), (lower, down)]
+        .into_iter()
+        .filter_map(|(name, t)| Some((name.to_string(), t?)))
+        .collect()
+}
+
+/// The tooltip of category `i` of a line chart's `lines` (indices of its series), as Power BI
+/// Desktop 2.160.1233.0 shows it (docs/formats/tooltips.md): the category as a bold head, then
+/// each line's value there, in series order, with the line's colour; a line without a value there
+/// has no row. At most `max` rows. Returns the head, the rows and each row's colour.
 pub fn line_tip(
     cd: &ChartData,
+    lines: &[usize],
     i: usize,
+    max: usize,
     ctx: &Ctx<'_>,
 ) -> (Option<String>, Vec<(String, String)>, Vec<Option<[u8; 3]>>) {
     let head = cd.ci.and_then(|_| cd.cats.get(i).cloned());
     let mut rows = Vec::new();
     let mut marks = Vec::new();
-    for se in &cd.series {
-        let value = match se.vals.get(i).copied().flatten() {
-            None => ctx.blank(),
-            Some(x) => cell(&json!(x), &se.col, ctx),
+    for se in lines.iter().filter_map(|j| cd.series.get(*j)) {
+        let Some(x) = se.vals.get(i).copied().flatten() else {
+            continue;
         };
-        rows.push((se.name.clone(), value));
+        if rows.len() >= max {
+            break;
+        }
+        rows.push((se.name.clone(), cell_as(&json!(x), &se.cf(i), ctx)));
         marks.push(Some([se.color.0, se.color.1, se.color.2]));
+        for row in err_tip(se, i, ctx) {
+            if rows.len() >= max {
+                break;
+            }
+            rows.push(row);
+            marks.push(None);
+        }
+        if let Some(h) = se.hvals.as_ref().map(|h| h.get(i).copied().flatten())
+            && rows.len() < max
+        {
+            let part = h.map_or_else(|| ctx.blank(), |h| cell_as(&json!(h), &se.cf(i), ctx));
+            rows.push((highlighted(ctx), part));
+            marks.push(None);
+        }
     }
     (head, rows, marks)
 }
 
+/// The label of a tooltip's highlighted part.
+fn highlighted(ctx: &Ctx<'_>) -> String {
+    if ctx.ui_lang == "fr" {
+        "Surligné"
+    } else {
+        "Highlighted"
+    }
+    .to_string()
+}
+
 /// A cell as the viewer's `fmtCell` writes it.
 pub fn cell(x: &Value, c: &Col, ctx: &Ctx<'_>) -> String {
-    crate::fmt::fmt_cell(x, Some(&c.cf()), &ctx.loc, false)
+    cell_as(x, &c.cf(), ctx)
+}
+
+/// [`cell`] under the format of the value itself.
+pub fn cell_as(x: &Value, c: &crate::fmt::ColFmt, ctx: &Ctx<'_>) -> String {
+    crate::fmt::fmt_cell(x, Some(c), &ctx.loc, false)
 }
 
 /// Draws one data-point rectangle of a chart as the viewer's `ixMark` + `hlBar`: the whole mark
@@ -850,6 +1145,7 @@ mod tests {
         ix.enter(
             "P",
             &json!({"name": "V", "interaction": {"selected": {"points": [[{"c": 0, "v": "Bikes"}]]}}}),
+            TextIdentity::default(),
         );
         assert_eq!(
             ix.selected(&vec![(0, json!("bikes")), (1, json!(2025))]),
@@ -857,7 +1153,7 @@ mod tests {
         );
         assert_eq!(ix.selected(&vec![(0, json!("Cars"))]), Some(false));
         assert_eq!(ix.alpha(&vec![(0, json!("Cars"))]), DIM);
-        ix.enter("P", &json!({"name": "W"}));
+        ix.enter("P", &json!({"name": "W"}), TextIdentity::default());
         assert_eq!(ix.selected(&vec![(0, json!("Cars"))]), None);
         let HitAction::Send { action, ctrl } = ix.select(&vec![(0, json!("Cars"))]) else {
             panic!("a select action");
@@ -913,6 +1209,7 @@ mod tests {
             item: None,
             check: None,
             cell: None,
+            stop: None,
         };
         let j = h.to_json().unwrap();
         assert_eq!(j["shape"]["poly"], json!([[0.0, 0.0], [4.0, 0.0], [4.0, 3.0]]));

@@ -4,11 +4,16 @@
 //! - `report.rebind {from, to}`: every reference the report makes to a column or measure the
 //!   model lacks is pointed at another one (visual roles, sorts, filters, drillthrough and tooltip
 //!   bindings, formatting, bookmarks, properties), with the queryRefs and the formatting selectors
-//!   that name it, as `column.rename` with `update_report` rewrites the report.
+//!   that name it, as `column.rename` with `update_report` rewrites the report; or to a hierarchy
+//!   level (`Table[Hierarchy].[Level]`), pointed at another level.
 //! - `report.remove_reference {field, place, page?, visual?, bookmark?}`: what refers to a field
 //!   at one place goes: a drillthrough or tooltip page's field (its filter card and binding
 //!   parameter), conditional formatting (the formatted properties, or the whole entry when its
-//!   selector names the field), a bookmark's state (each entry of its lists that names it).
+//!   selector names the field), a bookmark's state (each entry of its lists that names it), a
+//!   visual's sort, the filter cards of a visual, a page or the report, any other saved list of
+//!   properties (a matrix's expanded rows); or what refers to nothing at all: formatting keyed to a
+//!   queryRef no field has (`selector`), interactions with a visual that is not on the page
+//!   (`interaction`).
 //! - `visual.fix_query_refs {page, visual}`: projections whose `queryRef` names another field
 //!   take the field's own, and the selectors, bookmarks and phone layout naming them follow.
 //! - `parameter.fix_field {name, field, to?}`: a field parameter's `NAMEOF` of a field is pointed
@@ -30,25 +35,93 @@ use crate::report::{page_index, parts, visual_index};
 /// Deepest JSON nesting the strip walks descend into.
 const MAX_DEPTH: usize = 256;
 
-/// A column or measure as a fix names it (it may be missing from the model): `table` is `None`
-/// for `[Measure]`, which matches the measure on any table.
+/// A column, measure or hierarchy level as a fix names it (it may be missing from the model):
+/// `table` is `None` for `[Measure]`, which matches the measure on any table.
 #[derive(Debug, Clone)]
 pub(crate) struct FieldName {
     pub table: Option<String>,
+    /// The column or measure, or the hierarchy of a level.
     pub name: String,
+    /// The level, of `Table[Hierarchy].[Level]`.
+    pub level: Option<String>,
+}
+
+/// A hierarchy level: table, hierarchy, level.
+pub(crate) type Level = (String, String, String);
+
+/// `Table[Hierarchy].[Level]` (a `]` in a name doubled); `None` for any other text.
+pub(crate) fn parse_level(text: &str) -> Option<Level> {
+    let s = text.trim();
+    let level = s.strip_suffix(']')?;
+    s.match_indices("].[").find_map(|(at, _)| {
+        let name = level.get(at.checked_add(3)?..)?;
+        if name.is_empty() || name.replace("]]", "").contains(']') {
+            return None;
+        }
+        match parse_field(s.get(..=at)?).ok()? {
+            ParsedField::Qualified { table, name: h } => Some((table, h, name.replace("]]", "]"))),
+            _ => None,
+        }
+    })
+}
+
+/// A hierarchy level as [`parse_level`] reads it.
+pub(crate) fn level_text((table, hierarchy, level): &Level) -> String {
+    format!("{}.[{}]", dax_field(table, hierarchy), level.replace(']', "]]"))
+}
+
+fn same_level(a: &Level, b: &Level) -> bool {
+    a.0.eq_ignore_ascii_case(&b.0) && a.1.eq_ignore_ascii_case(&b.1) && a.2.eq_ignore_ascii_case(&b.2)
+}
+
+/// The names of the hierarchies of table `t`, each with its levels' names.
+pub(crate) fn hierarchies(t: &bicraft_model::Table) -> Vec<(&str, Vec<&str>)> {
+    fn list(v: Option<&Value>) -> &[Value] {
+        v.and_then(Value::as_array).map_or(&[], Vec::as_slice)
+    }
+    fn name(v: &Value) -> Option<&str> {
+        v.get("name").and_then(Value::as_str)
+    }
+    list(t.extra.get("hierarchies"))
+        .iter()
+        .filter_map(|h| Some((name(h)?, list(h.get("levels")).iter().filter_map(name).collect())))
+        .collect()
+}
+
+/// The level of the model `l` names, as the model spells it.
+pub(crate) fn model_level(m: &bicraft_model::SemanticModel, l: &Level) -> Option<Level> {
+    let t = m.table(&l.0)?;
+    hierarchies(t).into_iter().find_map(|(h, levels)| {
+        let level = levels.iter().find(|x| x.eq_ignore_ascii_case(&l.2))?;
+        h.eq_ignore_ascii_case(&l.1)
+            .then(|| (t.name.clone(), h.to_string(), (*level).to_string()))
+    })
 }
 
 impl FieldName {
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        if let Some((table, name, level)) = parse_level(text) {
+            return Ok(Self {
+                table: Some(table),
+                name,
+                level: Some(level),
+            });
+        }
         Ok(match parse_field(text)? {
             ParsedField::Qualified { table, name } => Self {
                 table: Some(table),
                 name,
+                level: None,
             },
-            ParsedField::Measure(name) => Self { table: None, name },
+            ParsedField::Measure(name) => Self {
+                table: None,
+                name,
+                level: None,
+            },
             ParsedField::Aggregation { table, column, .. } => Self {
                 table: Some(table),
                 name: column,
+                level: None,
             },
         })
     }
@@ -62,9 +135,15 @@ impl FieldName {
     }
 }
 
-/// Whether `v` holds a column or measure reference to `f`.
+/// Whether `v` holds a reference to `f`.
 fn refers(v: &Value, f: &FieldName) -> bool {
     let mut hit = false;
+    if let Some(level) = &f.level {
+        crate::usage_report::level_refs(v, &mut |t, h, l| {
+            hit |= f.matches(t, h) && l.eq_ignore_ascii_case(level);
+        });
+        return hit;
+    }
     find_refs(v, &mut |s| {
         if s.kind != SiteKind::Table && !s.extension && f.matches(s.entity, s.property) {
             hit = true;
@@ -276,12 +355,229 @@ fn strip_lists(v: &mut Value, f: &FieldName, depth: usize, out: &mut Strip) {
     }
 }
 
-/// `report.remove_reference {field, place, page?, visual?, bookmark?}`.
+// ---------------------------------------------------------------------------------------------
+// Sorts, filter cards, other saved lists, stale selectors, dangling interactions
+// ---------------------------------------------------------------------------------------------
+
+/// Removes the visual's sorts on `f`; without any left the visual has its default sort again.
+pub(crate) fn strip_sort(visual_extra: &mut Map<String, Value>, f: &FieldName) -> Strip {
+    let mut out = Strip::default();
+    let Some(Value::Object(query)) = visual_extra.get_mut("query") else {
+        return out;
+    };
+    let Some(def) = query.get_mut("sortDefinition") else {
+        return out;
+    };
+    let mut emptied = false;
+    if let Some(Value::Array(sorts)) = def.get_mut("sort") {
+        let before = sorts.len();
+        sorts.retain(|x| !refers(x, f));
+        out.removed = before.saturating_sub(sorts.len());
+        emptied = out.removed > 0 && sorts.is_empty();
+    }
+    if emptied {
+        query.shift_remove("sortDefinition");
+    } else if refers(def, f) {
+        out.remaining = 1;
+    }
+    out
+}
+
+/// Removes the filter cards naming `f` (a drillthrough page's own cards are its fields:
+/// [`strip_drill`]).
+pub(crate) fn strip_filters(filter_config: &mut Option<Value>, f: &FieldName) -> Strip {
+    let mut out = Strip::default();
+    let Some(Value::Object(config)) = filter_config.as_mut() else {
+        return out;
+    };
+    let mut emptied = false;
+    if let Some(Value::Array(cards)) = config.get_mut("filters") {
+        let before = cards.len();
+        cards.retain(|x| is_drill_filter(x) || !refers(x, f));
+        out.removed = before.saturating_sub(cards.len());
+        emptied = out.removed > 0 && cards.is_empty();
+    }
+    if emptied {
+        config.shift_remove("filters");
+        if config.is_empty() {
+            *filter_config = None;
+        }
+    }
+    out
+}
+
+/// The parts of a page, a visual or the report that have a place of their own.
+const PLACED: &[&str] = &[
+    "query",
+    "objects",
+    "visualContainerObjects",
+    "filterConfig",
+    "filters",
+    "prototypeQuery",
+    "pageBinding",
+    "visualInteractions",
+];
+
+/// Removes, from any other property kept as it was read, the entries of its lists naming `f` (a
+/// matrix's expanded rows, `expansionStates`); a property left an empty list goes.
+pub(crate) fn strip_properties(map: &mut Map<String, Value>, f: &FieldName) -> Strip {
+    let mut out = Strip::default();
+    let mut emptied: Vec<String> = Vec::new();
+    for (k, v) in map.iter_mut().filter(|(k, _)| !PLACED.contains(&k.as_str())) {
+        let before = out.removed;
+        strip_lists(v, f, 0, &mut out);
+        if out.removed > before && v.as_array().is_some_and(Vec::is_empty) {
+            emptied.push(k.clone());
+        }
+        if refers(v, f) {
+            out.remaining = out.remaining.saturating_add(1);
+        }
+    }
+    for k in emptied {
+        map.shift_remove(&k);
+    }
+    out
+}
+
+impl Strip {
+    fn add(&mut self, other: Strip) {
+        self.removed = self.removed.saturating_add(other.removed);
+        self.remaining = self.remaining.saturating_add(other.remaining);
+    }
+}
+
+/// A copy of `v` with `f` gone from its sorts, filter cards or other properties, and what went.
+pub(crate) fn strip_visual(v: &Visual, place: &str, f: &FieldName) -> (Visual, Strip) {
+    let mut next = v.clone();
+    let st = match place {
+        "sort" => strip_sort(&mut next.visual_extra, f),
+        "filter" => strip_filters(&mut next.filter_config, f),
+        _ => {
+            let mut st = strip_properties(&mut next.visual_extra, f);
+            st.add(strip_properties(&mut next.extra, f));
+            st
+        }
+    };
+    (next, st)
+}
+
+/// Whether some field of `v` has the queryRef `name`.
+pub(crate) fn has_query_ref(v: &Visual, name: &str) -> bool {
+    query::effective(v)
+        .as_ref()
+        .and_then(|q| q.get("queryState"))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::values)
+        .filter_map(|state| state.get("projections").and_then(Value::as_array))
+        .flatten()
+        .any(|p| p.get("queryRef").and_then(Value::as_str) == Some(name))
+}
+
+/// Removes the visual's formatting entries keyed (`selector.metadata`) to the queryRef `name`.
+fn strip_selector(visual_extra: &mut Map<String, Value>, name: &str) -> usize {
+    let Some(Value::Object(objects)) = visual_extra.get_mut("objects") else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    objects.retain(|_, entries| {
+        let Some(list) = entries.as_array_mut() else {
+            return true;
+        };
+        let before = list.len();
+        list.retain(|e| e.pointer("/selector/metadata").and_then(Value::as_str) != Some(name));
+        let gone = before.saturating_sub(list.len());
+        removed = removed.saturating_add(gone);
+        gone == 0 || !list.is_empty()
+    });
+    if removed > 0 && objects.is_empty() {
+        visual_extra.shift_remove("objects");
+    }
+    removed
+}
+
+/// `report.remove_reference {place: "selector", page, visual, query_ref}`.
+fn remove_selector(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["place", "page", "visual", "query_ref"])?;
+    let name = str_param(p, "query_ref")?;
+    let (page_key, visual_key) = (str_param(p, "page")?, str_param(p, "visual")?);
+    let (_, r) = parts(s)?;
+    let pi = page_index(r, page_key)?;
+    let page = r.pages.get_mut(pi).ok_or("internal: page index out of range")?;
+    let vi = visual_index(page, visual_key)?;
+    let v = page
+        .visuals
+        .get_mut(vi)
+        .ok_or("internal: visual index out of range")?;
+    if has_query_ref(v, name) {
+        return Err(format!(
+            "a field of visual `{}` has the queryRef `{name}`: its formatting applies",
+            v.name
+        ));
+    }
+    let removed = strip_selector(&mut v.visual_extra, name);
+    if removed == 0 {
+        return Err(format!(
+            "no formatting of visual `{}` is keyed to the queryRef `{name}`",
+            v.name
+        ));
+    }
+    let at = json!({"page": page.display_name, "visual": visual_key});
+    s.report_dirty = true;
+    Ok(json!({"query_ref": name, "place": "selector", "at": at, "removed": removed}))
+}
+
+/// `report.remove_reference {place: "interaction", page, visual}`: `visual` is not on the page.
+fn remove_interactions(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["place", "page", "visual"])?;
+    let (page_key, name) = (str_param(p, "page")?, str_param(p, "visual")?);
+    let (_, r) = parts(s)?;
+    let pi = page_index(r, page_key)?;
+    let page = r.pages.get_mut(pi).ok_or("internal: page index out of range")?;
+    if page.visuals.iter().any(|v| v.name == name) {
+        return Err(format!(
+            "visual `{name}` is on page `{}`: its interactions apply",
+            page.display_name
+        ));
+    }
+    let mut removed = 0usize;
+    let mut emptied = false;
+    if let Some(Value::Array(list)) = page.extra.get_mut("visualInteractions") {
+        let before = list.len();
+        list.retain(|e| {
+            !["source", "target"]
+                .iter()
+                .any(|end| e.get(end).and_then(Value::as_str) == Some(name))
+        });
+        removed = before.saturating_sub(list.len());
+        emptied = removed > 0 && list.is_empty();
+    }
+    if removed == 0 {
+        return Err(format!(
+            "no interaction of page `{}` names the visual `{name}`",
+            page.display_name
+        ));
+    }
+    if emptied {
+        page.extra.shift_remove("visualInteractions");
+    }
+    let at = json!({"page": page.display_name});
+    s.report_dirty = true;
+    Ok(json!({"visual": name, "place": "interaction", "at": at, "removed": removed}))
+}
+
+/// `report.remove_reference {place, field?, page?, visual?, bookmark?, query_ref?}`.
 pub(crate) fn report_remove_reference(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["field", "place", "page", "visual", "bookmark", "query_ref"])?;
+    let place = str_param(p, "place")?.to_ascii_lowercase();
+    match place.as_str() {
+        "selector" => return remove_selector(s, p),
+        "interaction" => return remove_interactions(s, p),
+        _ => {}
+    }
     allow(p, &["field", "place", "page", "visual", "bookmark"])?;
     let text = str_param(p, "field")?;
     let f = FieldName::parse(text)?;
-    let place = str_param(p, "place")?.to_ascii_lowercase();
     let page_key = opt_str(p, "page")?;
     let visual_key = opt_str(p, "visual")?;
     let bookmark_key = opt_str(p, "bookmark")?;
@@ -370,10 +666,69 @@ pub(crate) fn report_remove_reference(s: &mut Session, p: &Value) -> Result<Valu
             }
             st
         }
+        "sort" | "filter" | "property" => {
+            if bookmark_key.is_some() {
+                return Err(format!("place {place} takes no bookmark"));
+            }
+            match (page_key, visual_key) {
+                (None, Some(_)) => return Err("`visual` needs `page`".into()),
+                (_, None) if place == "sort" => {
+                    return Err("place sort needs `page` and `visual`".into());
+                }
+                (None, None) if place == "filter" => {
+                    let mut config = r.filter_config.clone();
+                    let st = strip_filters(&mut config, &f);
+                    if st.clean() {
+                        r.filter_config = config;
+                    }
+                    st
+                }
+                (None, None) => {
+                    let (mut a, mut b) = (r.extra.clone(), r.pages_extra.clone());
+                    let mut st = strip_properties(&mut a, &f);
+                    st.add(strip_properties(&mut b, &f));
+                    if st.clean() {
+                        (r.extra, r.pages_extra) = (a, b);
+                    }
+                    st
+                }
+                (Some(pk), None) => {
+                    let pi = page_index(r, pk)?;
+                    let page = r.pages.get_mut(pi).ok_or("internal: page index out of range")?;
+                    at.insert("page".into(), json!(page.display_name));
+                    let (mut config, mut extra) = (page.filter_config.clone(), page.extra.clone());
+                    let st = if place == "filter" {
+                        strip_filters(&mut config, &f)
+                    } else {
+                        strip_properties(&mut extra, &f)
+                    };
+                    if st.clean() {
+                        (page.filter_config, page.extra) = (config, extra);
+                    }
+                    st
+                }
+                (Some(pk), Some(vk)) => {
+                    let pi = page_index(r, pk)?;
+                    let page = r.pages.get_mut(pi).ok_or("internal: page index out of range")?;
+                    at.insert("page".into(), json!(page.display_name));
+                    let vi = visual_index(page, vk)?;
+                    let v = page
+                        .visuals
+                        .get_mut(vi)
+                        .ok_or("internal: visual index out of range")?;
+                    at.insert("visual".into(), json!(v.name));
+                    let st = strip_visual(v, &place, &f);
+                    if st.1.clean() {
+                        *v = st.0;
+                    }
+                    st.1
+                }
+            }
+        }
         other => {
             return Err(format!(
                 "place `{other}` must be drillthrough (a page's drillthrough or tooltip fields), \
-                 formatting or bookmark"
+                 formatting, bookmark, sort, filter, property, selector or interaction"
             ));
         }
     };
@@ -395,11 +750,156 @@ pub(crate) fn report_remove_reference(s: &mut Session, p: &Value) -> Result<Valu
 // report.rebind
 // ---------------------------------------------------------------------------------------------
 
+/// Points every hierarchy level of `v` that is `from` at `to`: how many were, and how many name
+/// their table through a query alias while `to` is on another table (left as they are).
+fn rebind_levels(
+    v: &mut Value,
+    scope: &mut Vec<(String, String)>,
+    from: &Level,
+    to: &Level,
+    depth: usize,
+) -> (usize, usize) {
+    let mut out = (0usize, 0usize);
+    if depth > MAX_DEPTH {
+        return out;
+    }
+    let mut add = |x: (usize, usize)| {
+        out = (out.0.saturating_add(x.0), out.1.saturating_add(x.1));
+    };
+    match v {
+        Value::Array(items) => {
+            for item in items {
+                add(rebind_levels(item, scope, from, to, depth.saturating_add(1)));
+            }
+        }
+        Value::Object(o) => {
+            let before = scope.len();
+            for item in o.get("From").and_then(Value::as_array).into_iter().flatten() {
+                let s = |k: &str| item.get(k).and_then(Value::as_str).map(str::to_string);
+                if let (Some(name), Some(entity)) = (s("Name"), s("Entity")) {
+                    scope.push((name, entity));
+                }
+            }
+            if let Some(level) = o.get_mut("HierarchyLevel") {
+                add(rebind_level(level, scope, from, to));
+            }
+            for x in o.values_mut() {
+                add(rebind_levels(x, scope, from, to, depth.saturating_add(1)));
+            }
+            scope.truncate(before);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// [`rebind_levels`] on the value of one `HierarchyLevel`.
+fn rebind_level(v: &mut Value, scope: &[(String, String)], from: &Level, to: &Level) -> (usize, usize) {
+    let text = |v: &Value, at: &str| v.pointer(at).and_then(Value::as_str).map(str::to_string);
+    const SOURCE: &str = "/Expression/Hierarchy/Expression/SourceRef";
+    let direct = text(v, &format!("{SOURCE}/Entity"));
+    let table = direct.clone().or_else(|| {
+        let alias = text(v, &format!("{SOURCE}/Source"))?;
+        scope
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == alias)
+            .map(|(_, e)| e.clone())
+    });
+    let found = table
+        .zip(text(v, "/Expression/Hierarchy/Hierarchy"))
+        .zip(text(v, "/Level"))
+        .map(|((t, h), l)| (t, h, l));
+    if !found.is_some_and(|f| same_level(&f, from)) {
+        return (0, 0);
+    }
+    if direct.is_none() && !from.0.eq_ignore_ascii_case(&to.0) {
+        return (0, 1);
+    }
+    let mut set = |at: &str, name: &str| {
+        if let Some(x) = v.pointer_mut(at) {
+            *x = json!(name);
+        }
+    };
+    if direct.is_some() {
+        set(&format!("{SOURCE}/Entity"), &to.0);
+    }
+    set("/Expression/Hierarchy/Hierarchy", &to.1);
+    set("/Level", &to.2);
+    (1, 0)
+}
+
+/// `report.rebind` of a hierarchy level the model lacks to another level.
+fn rebind_hierarchy_level(s: &mut Session, from: &Level, to_text: &str) -> Result<Value, String> {
+    let (model, r) = parts(s)?;
+    let model = model.ok_or("report.rebind needs the report's model (none is open)")?;
+    let from_text = level_text(from);
+    if model_level(model, from).is_some() {
+        return Err(format!("{from_text} is in the model: nothing to re-bind"));
+    }
+    let to = parse_level(to_text)
+        .and_then(|l| model_level(model, &l))
+        .ok_or_else(|| {
+            format!(
+                "`to` must be a hierarchy level of the model, as Table[Hierarchy].[Level], not `{to_text}`"
+            )
+        })?;
+    let mut next = r.clone();
+    let before = crate::refs::snapshot_query_refs(&next);
+    // a stored queryRef is the level's own name (`Sales.Geo.Region`): it follows, unless taken
+    let name = |l: &Level| format!("{}.{}.{}", l.0, l.1, l.2);
+    let (old_ref, new_ref) = (name(from), name(&to));
+    for v in next.pages.iter_mut().flat_map(|p| p.visuals.iter_mut()) {
+        if has_query_ref(v, &new_ref) {
+            continue;
+        }
+        let states = v
+            .visual_extra
+            .get_mut("query")
+            .and_then(|q| q.get_mut("queryState"))
+            .and_then(Value::as_object_mut);
+        for state in states.into_iter().flat_map(Map::values_mut) {
+            let projections = state.get_mut("projections").and_then(Value::as_array_mut);
+            for p in projections.into_iter().flatten() {
+                if let Some(Value::String(q)) = p.get_mut("queryRef")
+                    && q.eq_ignore_ascii_case(&old_ref)
+                {
+                    q.clone_from(&new_ref);
+                }
+            }
+        }
+    }
+    let (mut count, mut aliased) = (0usize, 0usize);
+    for (_, doc) in crate::refs::raw_documents(&mut next) {
+        let (n, a) = rebind_levels(doc, &mut Vec::new(), from, &to, 0);
+        count = count.saturating_add(n);
+        aliased = aliased.saturating_add(a);
+    }
+    if aliased > 0 {
+        return Err(format!(
+            "nothing was changed: {aliased} reference(s) to {from_text} go through a query alias of its table"
+        ));
+    }
+    if count == 0 {
+        return Err(format!("the report has no reference to {from_text}"));
+    }
+    let followed = crate::refs::follow_query_refs(&mut next, &before);
+    *r = next;
+    s.report_dirty = true;
+    Ok(
+        json!({"from": from_text, "to": level_text(&to), "kind": "hierarchy level",
+              "reference_count": count, "query_refs_updated": followed}),
+    )
+}
+
 /// `report.rebind {from, to}`.
 pub(crate) fn report_rebind(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["from", "to"])?;
     let from_text = str_param(p, "from")?;
     let to_text = str_param(p, "to")?;
+    if let Some(from) = parse_level(from_text) {
+        return rebind_hierarchy_level(s, &from, to_text);
+    }
     let (table, name) = match parse_field(from_text)? {
         ParsedField::Qualified { table, name } => (table, name),
         _ => {
@@ -658,6 +1158,49 @@ fn param_row(
 
 fn dax_field(table: &str, name: &str) -> String {
     format!("'{}'[{}]", table.replace('\'', "''"), name.replace(']', "]]"))
+}
+
+/// What running a finding's fix changes in what the report shows or the model computes, in one
+/// sentence; `None` when nothing a reader sees changes (a leftover nothing reads goes).
+pub(crate) fn fix_changes(fix: &Value) -> Option<String> {
+    let command = fix.get("command").and_then(Value::as_str)?;
+    let param = |k: &str| fix.pointer(&format!("/params/{k}")).and_then(Value::as_str);
+    Some(match (command, param("place")) {
+        ("report.rebind", _) => format!(
+            "everything in the report that named the missing field shows {} instead",
+            param("to")?
+        ),
+        ("report.remove_reference", Some("drillthrough")) => "the page no longer receives this field".into(),
+        ("report.remove_reference", Some("formatting")) => {
+            "the formatting this field drives goes back to its default".into()
+        }
+        ("report.remove_reference", Some("bookmark")) => {
+            "the bookmark no longer sets this filter, sort or format".into()
+        }
+        ("report.remove_reference", Some("sort")) => "the visual takes its default sort".into(),
+        ("report.remove_reference", Some("property")) => {
+            "the state saved for this field (such as a matrix's expanded rows) goes".into()
+        }
+        ("report.remove_reference", Some("filter"))
+        | ("visual.clear_filters" | "page.clear_filters" | "report.clear_filters", _) => {
+            "the filter goes: rows it kept out are counted again".into()
+        }
+        ("visual.unbind", _) => "the field leaves the visual".into(),
+        ("parameter.fix_field", _) => match param("to") {
+            Some(to) => format!("the parameter's row shows {to} instead"),
+            None => "the row leaves the parameter: readers no longer choose it".into(),
+        },
+        ("relationship.set", _) => "filters no longer cross this relationship: results that used \
+                                    it change, unless a measure asks for it with USERELATIONSHIP"
+            .into(),
+        ("column.set", _) => "the column sorts by its own values".into(),
+        ("measure.set", _) => {
+            "the static format string goes: the dynamic one alone formats the measure".into()
+        }
+        ("page.rename", _) => "readers see the page's new name".into(),
+        ("visual.set_position", _) => "the visual moves or takes a size on its page".into(),
+        _ => return None,
+    })
 }
 
 /// `parameter.fix_field {name, field, to?}`.

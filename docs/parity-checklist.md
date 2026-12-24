@@ -83,14 +83,14 @@ Open P0 authoring items: Refresh from databases and online services (SQL Server,
 
 Open P0 viewer items in the app: none.
 
-**Desktop UI inventory** (183 groups, 1615 controls read in Desktop, 127 of them out of scope): of the 1488 in-scope controls, 640 sit in groups BIcraft has done, 664 partial, 184 missing; **coverage 65%** (done 1, partial 0.5, weighted by controls).
+**Desktop UI inventory** (183 groups, 1615 controls read in Desktop, 127 of them out of scope): of the 1488 in-scope controls, 646 sit in groups BIcraft has done, 664 partial, 178 missing; **coverage 66%** (done 1, partial 0.5, weighted by controls).
 
 | Surface | Groups | Controls | Done | Partial | Missing | Out of scope | Coverage |
 |---|---|---|---|---|---|---|---|
 | Report ribbon | 39 | 182 | 99 | 57 | 1 | 25 | 81% |
 | Visual tabs | 7 | 18 | 18 | 0 | 0 | 0 | 100% |
 | Table view | 6 | 69 | 33 | 36 | 0 | 0 | 74% |
-| Model view | 11 | 96 | 19 | 71 | 6 | 0 | 57% |
+| Model view | 11 | 96 | 25 | 71 | 0 | 0 | 63% |
 | DAX query view | 4 | 34 | 19 | 15 | 0 | 0 | 78% |
 | TMDL view | 3 | 21 | 14 | 7 | 0 | 0 | 83% |
 | Chrome | 4 | 21 | 19 | 0 | 0 | 2 | 100% |
@@ -172,7 +172,7 @@ command reached only through a form is **P**.
 | Editing | Copy objects between files (measures, tables, pages, visuals, bookmarks, theme) | P1 | D | `objects.import` | yes (ribbon Import, form) |
 | Editing | Auto-recovery of unsaved work | P1 | D | `recovery.list`, `recovery.apply`, `recovery.discard` | yes (prompt, File view, palette) |
 | Files | Open PBIX, PBIT, PBIP and model.bim | P0 | D | `file.open` | yes (File view, Ctrl+O) |
-| Files | Open a Power BI data source file (.pbids) | P2 | D | `file.open` (also `.vpax`, `.pq`/`.m`, `.pqt`, Dataflow Gen2, CDM `model.json`: a new model; `objects.import` sources; no Navigator, G103) | yes (File view, Open dialog's Other sources) |
+| Files | Open a Power BI data source file (.pbids) | P2 | D | `file.open` (also `.vpax`, `.pq`/`.m`, `.pqt`, Dataflow Gen2, CDM `model.json`: a new model; `objects.import` sources, G103), `source.export_pbids` | yes (File view, Open dialog's Other sources) |
 | Files | New blank file | P0 | D | `model.new`, `report.new`, `project.new` | yes (File view, Ctrl+N) |
 | Files | Save a PBIX with model, report and data | P0 | D | `file.save`, `file.save_as` | yes (File view, Ctrl+S) |
 | Files | Save as a template (PBIT) | P1 | D | `file.save_as`, `file.convert` | yes (File view) |
@@ -435,9 +435,9 @@ Publish, Share and sign-in (they need an account).
 | Table view | Grid: rows with column filters and sort, formula bar, table status line | 3 | D | Data view · none · the Data view (placed) |
 | Table view | A column header's menu (first read): sort ascending, sort descending, clear sort, clear filter, clear all filters, copy, new measure, new column, refresh data, edit query, rename, delete, hide, show all, new group | 15 | P | Data view; Columns rows · none · the Data view's header and the model object menu (placed; some only on the Table tab) · G128 |
 | Model view | Home ribbon: clipboard (3), data (7), queries (2), relationships, calculations (measure, column, table, calculation group), parameters, security (2), Q&A (3), sensitivity, publish | 25 | P | As the report view's Home and Modeling groups · as those groups · Home and Model tabs (placed) · G58, G71 |
-| Model view | Home › Cards (new in 2.160): three card display options | 3 | M | Model view and properties pane · none · none · G128 |
+| Model view | Home › Cards (new in 2.160): three card display options | 3 | D | Model view and properties pane (`diagram.set`, 2026-12-23) · none · the diagram's menu (placed) |
 | Model view | Diagram: table cards with columns and measures, layout tabs (all tables, new layout), zoom out, zoom in, reset layout, fit to page | 7 | D | Diagram; Saved layouts · none · the diagram, Model › Layouts (placed) |
-| Model view | Properties pane with no selection: database in card headers, related fields when a card is collapsed, pin related fields | 3 | M | Model view and properties pane · none · none · G61 |
+| Model view | Properties pane with no selection: database in card headers, related fields when a card is collapsed, pin related fields | 3 | D | Model view and properties pane (`diagram.set`, 2026-12-23) · none · the Properties pane (placed) |
 | Model view | Properties of a table (first read): name, description, synonyms, row label, key column, is hidden, storage mode | 7 | D | Table properties (`table.set`: row label and key column too; synonyms through `model.set_properties`) · none · Table tab › Properties (placed) |
 | Model view | A table card's menu (first read): new measure, new column, add related tables, select columns, select measures, hide in report view, is hidden, rename, delete, refresh data, edit query, manage relationships, incremental refresh, manage aggregations, mark as date table, collapse, expand | 17 | P | Model view; User-defined aggregations · none · the model object menu (placed) · G61, G128 |
 | Model view | A column's menu (first read) | 12 | P | Columns rows · none · the model object menu (placed) · G61 |
@@ -451,7 +451,7 @@ Publish, Share and sign-in (they need an account).
 | DAX query view | A table's menu in its Data pane (first read), quick queries among them | 15 | P | DAX query view (quick queries left) · none · none (misplaced: no Data pane menu in the DAX editor) · G81 |
 | TMDL view | Ribbon: cut, copy, paste, format, find, replace, command palette | 7 | D | Editors' tools · none · the TMDL editor's own bar, Model › TMDL (placed) |
 | TMDL view | Editor: apply, preview the changes, problems pane, output pane, script tabs, new script, semantic model tree (cultures, expressions, functions, calculation groups, measures, perspectives, relationships, roles, tables) | 7 | D | TMDL view · none · the TMDL editor, Model › TMDL (placed) |
-| TMDL view | The tree's menu (first read): script TMDL to, show all, collapse all, expand all; a script tab's menu: new, rename, close to the right | 7 | P | TMDL view · none · palette (`tmdl.script`, `tmdl.scripts`) (misplaced: the tree's menu) · G98 |
+| TMDL view | The tree's menu (first read): script TMDL to, show all, collapse all, expand all; a script tab's menu: new, rename, close to the right | 7 | P | TMDL view (the tree's menu 2026-12-23: a script tab or the clipboard) · none · the tree's menu (placed) · G98 |
 | Chrome | View switcher: report, table, model, DAX query, TMDL | 5 | D | Views · none · the view switcher (placed) |
 | Chrome | Title bar: save, undo, redo, settings, light and dark theme | 5 | D | Undo and redo; Save · none · the title row (placed) |
 | Chrome | Title bar: share, sign in | 2 | O | Out of scope · closed (sign-in/tenant) · none |
@@ -467,10 +467,10 @@ Publish, Share and sign-in (they need an account).
 | File view | Options and settings: options, data source settings | 2 | D | Options dialog (D: a modal dialog with Desktop's page list, OK and Cancel, 2026-12-14); Data source settings · none · File › Options and settings (both entries), Home › Queries (placed) · G106 |
 | File view | About | 1 | D | Licences page · none · File › About (placed) |
 | Panes | Visualizations › Build: about 44 visual types (new or changed: goals (preview), Gantt (preview), image, ArcGIS, Power Apps, Power Automate, paginated report; the Q&A visual and the multi-row card left the gallery), all visual types, get more visuals | 46 | P | Visuals rows (AI visuals, Gantt P; service visuals out of scope) · none; ArcGIS, Power Apps, Power Automate, paginated report and goals closed · Build pane gallery, Visual tab › Type (placed) · G33, G34, G99 |
-| Panes | Visualizations › Theme tab (new in 2.160): update the theme from this visual, theme settings, colours, text, visual properties, page, filter pane, filter cards | 8 | P | Themes rows (customize the current theme) · none · Design › Themes › Customize (misplaced: a pane tab) · G128 |
+| Panes | Visualizations › Theme tab (new in 2.160): update the theme from this visual, theme settings, colours, text, visual properties, page, filter pane, filter cards | 8 | P | Themes rows (customize the current theme; the pane's Theme tab 2026-12-23, without updating the theme from a visual) · none · Theme tab, Design › Themes › Customize (placed) · G128 |
 | Panes | Visualizations › Format page (first read): page information, canvas settings, canvas background, wallpaper | 4 | D | Page size; Page background; Page information · none · the Format pane with no visual, Design › Customize page (placed) |
 | Panes | Visualizations › wells of a column chart: X axis, Y axis, legend, small multiples, tooltips, drillthrough fields, cross-report, keep all filters | 8 | D | Bind fields; Drillthrough pages · none · Build pane (placed) |
-| Panes | Format › Style presets card (new in 2.160), on every visual | 1 | P | Format pane (the object is written as any other; no named presets offered) · none · Format pane (placed) · G128 |
+| Panes | Format › Style presets card (new in 2.160), on every visual | 1 | P | Format pane (the object is written as any other; BIcraft's own presets on tables and matrices 2026-12-23, not Desktop's names) · none · Format pane (placed) · G128 |
 | Panes | Format › General cards: properties, title, effects, data format, header icons, tooltips, alt text (table and matrix add action buttons) | 8 | D | Format pane; Data format card · none · Format pane (placed) |
 | Panes | Format › Visual cards of a column or bar chart (six kinds, 10 to 12 cards): X axis, Y axis, legend, small multiples, gridlines, zoom slider, columns or bars, data labels, plot area background, among them | 12 | D | Format pane · none · Format pane (placed) |
 | Panes | Format › Visual cards of a line, area, stacked area and ribbon chart (first read; 14, 14, 15 and 12 cards) | 55 | D | Format pane · none · Format pane (placed) |

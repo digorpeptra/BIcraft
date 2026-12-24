@@ -266,7 +266,7 @@ fn clear_empties_and_export_writes_the_results() {
     let (mut s, _, _) = shop();
     run(&mut s, "perf.start", json!({}));
     run(&mut s, "perf.refresh", json!({}));
-    let dir = std::env::temp_dir().join(format!("bicraft-perf-{}", std::process::id()));
+    let dir = crate::tempdir::TempDir::new("perf");
     let out = dir.join("sub").join("perf.json");
     let r = run(&mut s, "perf.export", json!({"out": out.display().to_string()}));
     assert_eq!(r["events"], 2);
@@ -284,7 +284,6 @@ fn clear_empties_and_export_writes_the_results() {
     let res = run(&mut s, "perf.results", json!({}));
     assert_eq!(res["events"], json!([]));
     assert_eq!(res["recording"], true);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Sales(Product, Amount, Day) with a Total measure, a role `NoCars`, and page `Main` with a

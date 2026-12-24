@@ -10,12 +10,13 @@ use bicraft_model::SemanticModel;
 use bicraft_report::{Page, Report, Visual};
 use serde_json::{Value, json};
 
-use crate::Session;
 use crate::citest::{Case, Finding, Level, Status, Target, TestSource, elapsed};
 use crate::citest_spec::{
     BpaSpec, ModelRule, ModelRuleKind, ModelSpec, Property, ReportRule, ReportRuleKind, ReportSpec, Scope,
     UsageSpec, Where,
 };
+use crate::contrast::Limits;
+use crate::{Session, citest_layout};
 
 /// Deepest JSON walked looking for hard-coded colors.
 const MAX_DEPTH: usize = 64;
@@ -700,7 +701,7 @@ struct Issue {
 }
 
 fn validation_issues(s: &Session) -> Result<Vec<Issue>, String> {
-    let v = crate::report::report_validation(s, true)?;
+    let v = crate::report::report_checked(s)?;
     let mut out = Vec::new();
     for i in v["schema_issues"].as_array().into_iter().flatten() {
         let path = i["path"].as_str().unwrap_or_default().to_string();
@@ -855,6 +856,12 @@ pub(crate) fn report_cases(s: &Session, spec: &ReportSpec) -> Vec<Case> {
         .at(rule.severity);
         let c = match &rule.kind {
             ReportRuleKind::Validate(cats) => from_issues(case, cats, &rule.pages, Some(rule.severity)),
+            ReportRuleKind::Contrast { limits, theme } => {
+                let t = Instant::now();
+                let mut c = contrast_case(s, r, rule, case, limits, *theme);
+                c.elapsed_ms = elapsed(t);
+                c
+            }
             _ => {
                 let t = Instant::now();
                 let mut c = case.conclude(report_rule(r, rule), "report problems");
@@ -879,7 +886,57 @@ fn kind_name(k: &ReportRuleKind) -> &'static str {
         ReportRuleKind::PageSize { .. } => "page_size",
         ReportRuleKind::Theme { .. } => "theme",
         ReportRuleKind::NoHiddenPageNavigation => "no_hidden_page_navigation",
+        ReportRuleKind::Contrast { .. } => "contrast",
+        ReportRuleKind::Grid { .. } => "grid",
+        ReportRuleKind::Gutters { .. } => "gutters",
+        ReportRuleKind::EqualHeights { .. } => "equal_heights",
+        ReportRuleKind::ExplicitSort { .. } => "explicit_sort",
+        ReportRuleKind::MaxSlicersPerPage { .. } => "max_slicers_per_page",
     }
+}
+
+/// The `contrast` rule: a finding for each pair under its minimum; every pair is in the details.
+fn contrast_case(
+    s: &Session,
+    r: &Report,
+    rule: &ReportRule,
+    case: Case,
+    limits: &Limits,
+    theme: bool,
+) -> Case {
+    let mut found = crate::contrast::Found::default();
+    if theme {
+        let t = crate::theme::resolve(r).unwrap_or_else(|| crate::theme::of_doc(&Value::Null));
+        crate::contrast::theme_pairs(&t, limits, &mut found);
+    }
+    let wanted = |name: &str, _: &str| page_wanted(r, &rule.pages, Some(name));
+    if let Err(e) = crate::contrast::page_pairs(s, &wanted, limits, &mut found) {
+        return case.error(e);
+    }
+    let mut findings: Vec<Finding> = found
+        .pairs
+        .iter()
+        .filter(|p| !p.passes())
+        .map(|p| {
+            let target = match (&p.page, &p.visual) {
+                (Some((page, _)), visual) => Target::Report {
+                    page: Some(page.clone()),
+                    visual: visual.as_ref().map(|v| v.0.clone()),
+                    bookmark: None,
+                },
+                _ => Target::ReportFile("definition/report.json".into()),
+            };
+            Finding::new(rule.severity, p.message(), target)
+        })
+        .collect();
+    let unlisted = found.failures.saturating_sub(findings.len());
+    if unlisted > 0 {
+        let more = format!("{unlisted} more pairs of colours, not listed");
+        findings.push(Finding::new(rule.severity, more, Target::None));
+    }
+    let mut c = case.conclude(findings, "colours lack contrast");
+    c.details = Some(found.json(limits));
+    c
 }
 
 fn page_target(p: &Page, v: Option<&Visual>) -> Target {
@@ -892,6 +949,10 @@ fn page_target(p: &Page, v: Option<&Visual>) -> Target {
 
 fn is_hidden_page(p: &Page) -> bool {
     p.visibility.as_deref() == Some("HiddenInViewMode")
+}
+
+fn is_tooltip(p: &Page) -> bool {
+    p.extra.get("type").and_then(Value::as_str) == Some("Tooltip")
 }
 
 fn literal(prop: Option<&Value>) -> Option<String> {
@@ -967,8 +1028,44 @@ fn report_rule(r: &Report, rule: &ReportRule) -> Vec<Finding> {
         .pages
         .iter()
         .filter(|p| page_wanted(r, &rule.pages, Some(&p.name)));
+    let judged = |p: &Page, tooltips: bool| tooltips || !is_tooltip(p);
     match &rule.kind {
-        ReportRuleKind::Validate(_) => {}
+        // built where the session is at hand
+        ReportRuleKind::Validate(_) | ReportRuleKind::Contrast { .. } => {}
+        ReportRuleKind::Grid {
+            grid,
+            include_tooltips,
+        } => {
+            for p in pages.filter(|p| judged(p, *include_tooltips)) {
+                citest_layout::grid(p, grid, sev, &mut out);
+            }
+        }
+        ReportRuleKind::Gutters {
+            gutters,
+            include_tooltips,
+        } => {
+            for p in pages.filter(|p| judged(p, *include_tooltips)) {
+                citest_layout::gutters(p, gutters, sev, &mut out);
+            }
+        }
+        ReportRuleKind::EqualHeights {
+            heights,
+            include_tooltips,
+        } => {
+            for p in pages.filter(|p| judged(p, *include_tooltips)) {
+                citest_layout::equal_heights(p, heights, sev, &mut out);
+            }
+        }
+        ReportRuleKind::ExplicitSort { types } => {
+            for p in pages {
+                citest_layout::explicit_sort(p, types, sev, &mut out);
+            }
+        }
+        ReportRuleKind::MaxSlicersPerPage { max, count_hidden } => {
+            for p in pages {
+                citest_layout::max_slicers(p, *max, *count_hidden, sev, &mut out);
+            }
+        }
         ReportRuleKind::MaxVisualsPerPage { max, count_hidden } => {
             for p in pages {
                 let n = p
@@ -1009,8 +1106,7 @@ fn report_rule(r: &Report, rule: &ReportRule) -> Vec<Finding> {
             include_tooltips,
         } => {
             for p in pages {
-                let tooltip = p.extra.get("type").and_then(Value::as_str) == Some("Tooltip");
-                if tooltip && !include_tooltips {
+                if is_tooltip(p) && !include_tooltips {
                     continue;
                 }
                 let fits = allowed

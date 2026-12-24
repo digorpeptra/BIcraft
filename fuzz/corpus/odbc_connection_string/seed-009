@@ -1,0 +1,1 @@
+DRIVER={IBM DB2 ODBC DRIVER};Hostname=h;Port=50001;Database=SAMPLE;Security=SSL

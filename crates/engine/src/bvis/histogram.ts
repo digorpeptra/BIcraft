@@ -3,8 +3,9 @@
 "use strict";
 
 import { Prim, domain, dressed, fmtAuto, localNum, shownOr, unitText } from "./spec";
-import { Data, Out, TITLE_H, axisDomain, axisOf, axisTitle, fade, PAD, col, density, gutterExtra, langIn, num, optColor, optFlag, optInt, optNum, path, rowExtra, rows, scale, textAt, xAxis, yGrid, yLabels } from "./common";
+import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, gutterExtra, langIn, linesOf, namesOf, num, optColor, optFlag, optInt, optNum, outlined, path, plotBack, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, xAxis, yGrid, yLabels } from "./common";
 import { bar, color, lookOf, minimal, mix, pushCard, valueLabel } from "./runtime/style";
+import { word } from "./runtime/strings";
 
 export const MAX_BINS = 200;
 /** Points of the density curve. */
@@ -94,6 +95,14 @@ export function bins(vals: number[][], count: number, size: number): Bins | null
     return { start, size, counts, members };
 }
 
+/** What the bars measure: the frequency's name or a count, else a density or a share of the total. */
+function heightName(d: Data, dens: boolean, cumulative: boolean, lang: string): string {
+    if (dens) {
+        return word(lang, cumulative ? "Share of the total" : "Density");
+    }
+    return namesOf(d, ["frequency"]) || word(lang, "Count");
+}
+
 /** Lays the histogram out (`draw`). Another visual's selection dims the bins none of whose rows it highlights (`fade`; docs/formats/bicraft-visuals.md "Highlights"). */
 export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const prims = draw(d, o, w, h, out);
@@ -111,7 +120,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const k = lookOf(o && o.style, o && o.$theme);
     const fill = optColor(o, "colors", "fill", color(k, 0));
     const curveC = optColor(o, "colors", "curve", mix(fill, "#000000", 0.35));
-    const grid = optColor(o, "colors", "grid", k.grid);
+    const ln = linesOf(o, k);
     const lang = langIn(d);
     const tl = textAt(o, "labels", k.value, k.label);
     const tx = textAt(o, "x", k.tick, k.text);
@@ -155,19 +164,20 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const ax = axisOf(o);
     const yd = axisDomain(ax, heights.concat(curve), true);
     const most = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
-    const left = PAD + 36 + gutterExtra(k, ty, yd, lang);
+    // the axis titles: the values' name below, what the bars measure at the left
+    const xt = titleOf(o, "xTitle", "x", k, namesOf(d, ["values"]), ax.title);
+    const yt = titleOf(o, "yTitle", "y", k, heightName(d, dens, cumulative, lang), false);
+    const left = PAD + yt.h + 36 + gutterExtra(k, ty, yd, lang);
     const right = w - PAD;
     const top = PAD + 6;
-    // the axis title (the values' name) below the axis's labels
-    const vc = col(d, "values", 0);
-    const title = ax.title && vc !== null && vc.name !== "" ? vc.name : "";
-    const bottom = h - PAD - 18 - rowExtra(k, tx) - (title !== "" ? TITLE_H : 0);
+    const bottom = h - PAD - 18 - rowExtra(k, tx) - xt.h;
     if (right - left < 8 || bottom - top < 8) {
         return prims;
     }
     pushCard(prims, k, w, h);
+    plotBack(prims, ln, left, right, top, bottom);
     if (ax.gridlines) {
-        yGrid(prims, k, yd, left, right, top, bottom, grid);
+        yGrid(prims, ln, yd, left, right, top, bottom);
     }
     for (let j = 0; j < n; j++) {
         const c = heights[j];
@@ -190,7 +200,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         if (out) {
             out.hits.push({ unit: j, prim: prims.length });
         }
-        prims.push(bar(k, x0 + gap / 2, y, bw - gap, bottom - y, fill, "b"));
+        prims.push(outlined(bar(k, x0 + gap / 2, y, bw - gap, bottom - y, fill, "b"), o, k));
         if (labels) {
             const t = valueLabel(prims, k, (x0 + x1) / 2, y, unitText(tl, c, most, lang, localNum(fmtAuto(c), lang)), "n", 7, tl.set.size);
             prims[t] = dressed(prims[t], tl);
@@ -208,9 +218,8 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         prims.push(path(pts, curveC, minimal(k) ? 1.5 : 2));
     }
     yLabels(prims, k, yd, left - 4, top, bottom, ty, lang);
-    xAxis(prims, k, xd, left, right, bottom, w, tx, lang);
-    if (title !== "") {
-        axisTitle(prims, k, title, (left + right) / 2, h - PAD - TITLE_H / 2, right - left, 0, tx);
-    }
+    xAxis(prims, k, ln.axis, xd, left, right, bottom, w, tx, lang);
+    titleBelow(prims, k, xt, left, right, h - PAD);
+    titleBeside(prims, k, yt, top, bottom);
     return prims;
 }

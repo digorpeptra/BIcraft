@@ -502,6 +502,10 @@ struct Select {
     joins: Vec<(Select, E, E)>,
     filter: Option<E>,
     group: Vec<E>,
+    /// `ORDER BY`: each key, and whether it is descending (nulls first ascending, last
+    /// descending).
+    order: Vec<(E, bool)>,
+    limit: Option<usize>,
 }
 
 /// The tokens of a statement.
@@ -766,6 +770,35 @@ impl Sql {
             // `HAVING COUNT(*) > 0`: no group for no rows, as without keys anyway
             self.expr()?;
         }
+        let mut order = Vec::new();
+        if self.word("ORDER") {
+            if !self.word("BY") {
+                return None;
+            }
+            loop {
+                let e = self.expr()?;
+                let desc = self.word("DESC");
+                if !desc {
+                    self.word("ASC");
+                }
+                // PostgreSQL's nulls, where the others put them by default
+                if self.word("NULLS") && !self.word(if desc { "LAST" } else { "FIRST" }) {
+                    return None;
+                }
+                order.push((e, desc));
+                if !self.sym(",") {
+                    break;
+                }
+            }
+        }
+        let mut limit = None;
+        if self.word("LIMIT") {
+            let Some(Tok::Num(n)) = self.peek().cloned() else {
+                return None;
+            };
+            self.at += 1;
+            limit = Some(n.parse().ok()?);
+        }
         Some(Select {
             items,
             top,
@@ -774,6 +807,8 @@ impl Sql {
             joins,
             filter,
             group,
+            order,
+            limit,
         })
     }
 
@@ -1472,6 +1507,9 @@ fn table(name: &str, narrow: bool, many: bool) -> Option<Rows> {
 
 /// The rows and columns of `q` (the joined columns after the table's).
 fn rows_of(q: &Select, d: &Dialect) -> Result<Rows, String> {
+    if (!q.order.is_empty() || q.limit.is_some()) && !q.group.is_empty() {
+        return Err("the fake sorts and cuts no grouping, only a select from one".into());
+    }
     let (mut cols, mut rows) = if q.union.is_empty() {
         table(&q.table, d.narrow.is_some(), d.many).ok_or("no such table")?
     } else {
@@ -1541,6 +1579,23 @@ fn rows_of(q: &Select, d: &Dialect) -> Result<Rows, String> {
         }
         rows = kept;
     }
+    for (e, desc) in q.order.iter().rev() {
+        let mut keyed = rows
+            .into_iter()
+            .map(|r| Ok((eval(e, &r, &[], d)?, r)))
+            .collect::<Result<Vec<_>, String>>()?;
+        keyed.sort_by(|(a, _), (b, _)| {
+            let o = match (a, b) {
+                (V::Null, V::Null) => std::cmp::Ordering::Equal,
+                (V::Null, _) => std::cmp::Ordering::Less,
+                (_, V::Null) => std::cmp::Ordering::Greater,
+                _ => compare(*a, *b).unwrap(),
+            };
+            if *desc { o.reverse() } else { o }
+        });
+        rows = keyed.into_iter().map(|(_, r)| r).collect();
+    }
+    rows.truncate(q.limit.unwrap_or(usize::MAX));
     Ok((cols, rows))
 }
 
@@ -1688,14 +1743,7 @@ type Answer = (Vec<(String, Ty, bool)>, Vec<Vec<Option<String>>>);
 fn answer(d: &Dialect, q: &str) -> Result<Answer, String> {
     let mut sql = Sql::new(q, d).ok_or("cannot read the statement")?;
     let select = sql.select().ok_or("cannot read the statement")?;
-    let limit = if sql.word("LIMIT") {
-        match sql.peek() {
-            Some(Tok::Num(n)) => Some(n.parse::<usize>().map_err(|e| e.to_string())?),
-            _ => return Err("a bad limit".into()),
-        }
-    } else {
-        select.top
-    };
+    let limit = select.top;
     let (cols, rows) = answer_select(&select, d)?;
     let sums = select
         .items
@@ -2205,7 +2253,7 @@ fn session(
     measures: &[(&str, &str)],
     setup: impl FnOnce(&mut Session),
 ) -> (Session, Vec<String>) {
-    let mut s = Session::new();
+    let mut s = joining();
     run(&mut s, "model.new", json!({"name": "Fold"}));
     setup(&mut s);
     for (name, remote, db, cols) in [
@@ -3402,6 +3450,512 @@ fn joined_and_many(s: &mut Session, connector: &str) {
     assert_eq!(got[1]["rows"].as_array().unwrap().len(), 5, "{}", got[1]);
 }
 
+/// Measures made of several aggregates (G10): arithmetic, references, conditions, values where no
+/// row is, `CALCULATE` with a condition or without filters, iterators over a dimension and over
+/// values, each in several visuals.
+const COMPOSED: &[(&str, &str)] = &[
+    ("Sum", "SUM(Sales[QTY])"),
+    ("Per", "DIVIDE(SUM(Sales[AMOUNT]), [Sum])"),
+    ("Diff", "[Sum] - SUMX(Sales, Sales[QTY] * Sales[PRICE])"),
+    ("Zero", "[Sum] + 0"),
+    ("Alt", "DIVIDE([Sum], COUNT(Sales[PRICE]), -1)"),
+    ("Tier", "IF([Sum] > 3, \"high\", \"low\")"),
+    ("Vars", "VAR a = [Sum] VAR n = COUNTROWS(Sales) RETURN a * n"),
+    ("Kept", "COUNTROWS(FILTER(Sales, Sales[QTY] >= 3))"),
+    ("East", "CALCULATE([Sum], Sales[REGION] = \"EAST\")"),
+    ("First", "CALCULATE([Sum], Product[CAT] = 1)"),
+    ("Share", "DIVIDE([Sum], CALCULATE([Sum], ALL(Product)))"),
+    ("Total", "CALCULATE([Sum], ALL(Sales))"),
+    ("Whole", "CALCULATE([Sum], REMOVEFILTERS(Product[CAT]))"),
+    ("Weighed", "SUMX(Product, [Sum] * Product[WEIGHT])"),
+    ("Regions", "SUMX(VALUES(Sales[REGION]), IF([Sum] > 2, [Sum]))"),
+    ("Products", "COUNTROWS(Product) + 0 * [Sum]"),
+    ("Rank", "RANKX(ALL(Product[CAT]), [Sum])"),
+    ("Best", "MAX(Product[WEIGHT]) * [Sum]"),
+];
+
+/// [`COMPOSED`] by group, by a column of the product, by both and as totals, with no filter,
+/// one on the product, one that keeps its blanks (the sales of unknown products too) and one on
+/// the sales: every visual takes the grouped path with the rows' values. A visual of `[Per]` by
+/// category alone is grouped by the category, not by the product's key; the same measures beside
+/// one the groups cannot give read the rows.
+fn composed(s: &mut Session, connector: &str, statements: &dyn Fn() -> Vec<String>) {
+    let under = |s: &mut Session, fields: &[&str], filter: Value| {
+        let v = table_visual(s, fields);
+        let mut f = filter;
+        f["page"] = json!("Main");
+        f["visual"] = json!(v);
+        run(s, "visual.filter", f);
+        v
+    };
+    let measures: Vec<String> = COMPOSED.iter().map(|(n, _)| format!("[{n}]")).collect();
+    let filters = [
+        None,
+        Some(json!({"field": "Product[CAT]", "op": "=", "value": 1})),
+        Some(json!({"field": "Product[REGION]", "op": "<>", "value": "East"})),
+        Some(json!({"field": "Sales[QTY]", "op": ">=", "value": 2})),
+    ];
+    let mut visuals = Vec::new();
+    for by in [
+        &[][..],
+        &["Sales[GRP]"],
+        &["Product[CAT]"],
+        &["Product[REGION]", "Sales[GRP]"],
+    ] {
+        for f in &filters {
+            let fields: Vec<&str> = by
+                .iter()
+                .copied()
+                .chain(measures.iter().map(String::as_str))
+                .collect();
+            let v = table_visual(s, &fields);
+            if let Some(f) = f {
+                let mut f = f.clone();
+                f["page"] = json!("Main");
+                f["visual"] = json!(v);
+                run(s, "visual.filter", f);
+            }
+            visuals.push(v);
+            // measures that count no product: grouped without its key, its rows read whole
+            if by.iter().any(|f| f.starts_with("Product")) {
+                let mut uncounted = by.to_vec();
+                uncounted.extend([
+                    "[Zero]", "[Alt]", "[Tier]", "[First]", "[Share]", "[Rank]", "[Best]",
+                ]);
+                visuals.push(match f {
+                    Some(f) => under(s, &uncounted, f.clone()),
+                    None => table_visual(s, &uncounted),
+                });
+            }
+        }
+    }
+    // measures that change no filter, so the visuals' are sent: a product with no sale among
+    // those kept has its row
+    let group = json!({"field": "Sales[GRP]", "op": "=", "value": 3});
+    let alone = under(s, &["Product[REGION]", "[Zero]"], group);
+    let d = data(s, &alone);
+    let zero = |r: &Value| r[0] == "É" && r[1] == 0;
+    assert!(d["rows"].as_array().unwrap().iter().any(zero), "{d}");
+    visuals.push(alone);
+    // a filter on the product that keeps its blanks keeps the sales of no product and drops the
+    // others': read from the groups and from the rows
+    let other = json!({"field": "Product[REGION]", "op": "<>", "value": "East"});
+    let kept = under(s, &["[Sum]"], other);
+    let all = table_visual(s, &["Product[REGION]", "[Sum]"]);
+    for rows_only in [false, true] {
+        s.direct_query.rows_only = rows_only;
+        run(
+            s,
+            "view.set_direct_query",
+            json!({"allow_connectors": [connector]}),
+        );
+        let (kept, all) = (data(s, &kept), data(s, &all));
+        let east = |r: &&Value| !r[0].as_str().is_some_and(|t| t.eq_ignore_ascii_case("east"));
+        let want: f64 = all["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(east)
+            .filter_map(|r| r[1].as_f64())
+            .sum();
+        assert!(same(&kept["rows"][0][0], &json!(want)), "{kept}\n{all}");
+    }
+    s.direct_query.rows_only = false;
+    visuals.extend([kept, all]);
+    let slim = table_visual(s, &["Product[CAT]", "[Per]"]);
+    let before = statements().len();
+    let d = data(s, &slim);
+    assert_eq!(path_of(&d, "Sales"), "aggregate", "{d}");
+    visuals.push(slim);
+    // joined at the source, then the sales grouped by their product and the products read whole
+    for joined in [true, false] {
+        s.direct_query.joined = joined;
+        run(
+            s,
+            "view.set_direct_query",
+            json!({"allow_connectors": [connector]}),
+        );
+        let from = statements().len();
+        for d in compare_paths(s, connector, &visuals) {
+            assert_eq!(d["status"], "ok", "{d}");
+            assert_eq!(path_of(&d, "Sales"), "aggregate", "{d}");
+        }
+        let joins = |q: &String| q.contains(" LEFT JOIN ") && q.contains(" GROUP BY ");
+        assert_eq!(statements().iter().skip(from).any(joins), joined);
+    }
+    let grouped: Vec<String> = statements()
+        .into_iter()
+        .skip(before)
+        .filter(|q| q.contains(" LEFT JOIN ") && q.contains(" GROUP BY "))
+        .collect();
+    assert!(
+        grouped.iter().any(|q| !q.contains("bicraft_dq_d0_key")),
+        "{grouped:#?}"
+    );
+    run(
+        s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Mid", "expression": "[Sum] + MEDIAN(Sales[QTY])"}),
+    );
+    let mid = table_visual(s, &["Product[CAT]", "[Per]", "[Mid]"]);
+    assert_eq!(path_of(&data(s, &mid), "Sales"), "rows");
+}
+
+/// Filters on measures and aggregations and top N filters (G10), against the rows. With `sent`,
+/// the source filters, sorts and cuts the groups that are rows of the visual; its answers are
+/// those of the rows whether it does or not.
+fn on_values(s: &mut Session, connector: &str, statements: &dyn Fn() -> Vec<String>, sent: bool) {
+    s.direct_query.sent = true;
+    let by = |field: &str, op: &str, value: Value| json!({"field": field, "op": op, "value": value});
+    let top = |field: &str, n: usize, by: &str, to: &str| json!({"field": field, "top": n, "by": by, "direction": to});
+    // (fields, filters, whether the source filters the groups, whether it answers the top N)
+    let cases: Vec<(&[&str], Vec<Value>, bool, bool)> = vec![
+        // GRP: 2, 1 and 3 sum to 7; blank to 1
+        (
+            &["Sales[GRP]", "[Sum]"],
+            vec![by("[Sum]", ">", json!(6.5))],
+            true,
+            false,
+        ),
+        (
+            &["Sales[GRP]"],
+            vec![by("Sum(Sales[QTY])", "<=", json!(5))],
+            false,
+            false,
+        ),
+        (
+            &["Sales[GRP]", "[Zero]"],
+            vec![by("[Sum]", "<", json!(-2))],
+            false,
+            false,
+        ),
+        // the largest shown, the sum under a bound
+        (
+            &["Sales[GRP]", "Max(Sales[QTY])"],
+            vec![by("Sum(Sales[QTY])", ">", json!(5))],
+            true,
+            false,
+        ),
+        // an average, a measure of two aggregates: here
+        (
+            &["Sales[GRP]", "[Sum]"],
+            vec![by("Avg(Sales[PRICE])", ">", json!(0))],
+            false,
+            false,
+        ),
+        (
+            &["Sales[GRP]", "[Sum]"],
+            vec![by("[Per]", ">", json!(1))],
+            false,
+            false,
+        ),
+        // a dimension's column, and one more a filter keeps one value of
+        (
+            &["Product[CAT]", "[Sum]"],
+            vec![by("[Kept]", ">=", json!(1))],
+            true,
+            false,
+        ),
+        (
+            &["Product[CAT]", "[Sum]"],
+            vec![by("[Sum]", ">=", json!(2)), by("Sales[GRP]", "=", json!(1))],
+            true,
+            false,
+        ),
+        // two values of GRP: two groups for a row
+        (
+            &["Product[CAT]", "[Sum]"],
+            vec![
+                by("[Sum]", ">=", json!(8)),
+                json!({"field": "Sales[GRP]", "in": [1, 2, 3]}),
+            ],
+            false,
+            false,
+        ),
+        // a text spelt several ways: each spelling's sum is under the bound, the value's is not
+        (
+            &["Sales[REGION]", "[Sum]"],
+            vec![by("[Sum]", ">", json!(5))],
+            false,
+            false,
+        ),
+        (
+            &["Sales[GRP]", "[Sum]"],
+            vec![top("Sales[ID]", 3, "[Sum]", "top")],
+            false,
+            true,
+        ),
+        (
+            &["Product[CAT]", "[Sum]"],
+            vec![top("Sales[ID]", 2, "[Sum]", "bottom")],
+            false,
+            true,
+        ),
+        (
+            &["Sales[GRP]", "[Sum]"],
+            vec![top("Product[PK]", 1, "Max(Sales[AMOUNT])", "top")],
+            false,
+            true,
+        ),
+        // ties for the last place are kept: more values than asked, still the source's to tell
+        (
+            &["Sales[ID]", "[Sum]"],
+            vec![top("Sales[GRP]", 1, "[Sum]", "top")],
+            false,
+            true,
+        ),
+        // under a filter that keeps several values of another column, here
+        (
+            &["Sales[GRP]", "[Sum]"],
+            vec![
+                top("Sales[ID]", 3, "[Sum]", "top"),
+                by("Sales[QTY]", ">=", json!(2)),
+            ],
+            false,
+            false,
+        ),
+        (
+            &["Sales[ID]", "[Sum]"],
+            vec![
+                top("Sales[ID]", 1, "[Sum]", "top"),
+                by("Product[CAT]", "=", json!(1)),
+            ],
+            false,
+            true,
+        ),
+    ];
+    for joined in [true, false] {
+        s.direct_query.joined = joined;
+        for (fields, filters, having, cut) in &cases {
+            let v = table_visual(s, fields);
+            for f in filters {
+                let mut f = f.clone();
+                f["page"] = json!("Main");
+                f["visual"] = json!(v);
+                run(s, "visual.filter", f);
+            }
+            let from = statements().len();
+            run(
+                s,
+                "view.set_direct_query",
+                json!({"allow_connectors": [connector]}),
+            );
+            let d = data(s, &v);
+            let ran: Vec<String> = statements().into_iter().skip(from).collect();
+            assert_eq!(path_of(&d, "Sales"), "aggregate", "{fields:?} {filters:?} {d}");
+            let of_groups = |q: &&String| q.contains("bicraft_groups");
+            let limited = ran.iter().filter(of_groups).filter(|q| q.contains(" ORDER BY "));
+            assert_eq!(
+                limited.count(),
+                usize::from(sent && *cut),
+                "{fields:?} {filters:?} {ran:#?}"
+            );
+            assert_eq!(!d["direct_query"]["top_n"].is_null(), sent && *cut, "{d}");
+            if joined {
+                let kept = ran.iter().filter(of_groups).any(|q| !q.contains(" ORDER BY "));
+                assert_eq!(kept, sent && *having, "{fields:?} {filters:?} {ran:#?}");
+            }
+            compare_paths(s, connector, std::slice::from_ref(&v));
+            run(s, "visual.remove", json!({"page": "Main", "visual": v}));
+        }
+    }
+}
+
+/// A top N whose last place is tied by more values than the source is asked for (`PG_MANY`'s 1,296
+/// more sales, of quantities -2 to 4): evaluated here over the groups of the sales shown, and over
+/// the rows where the visual does not show them, a group per sale being too many.
+fn long_ties(s: &mut Session, connector: &str) {
+    s.direct_query.sent = true;
+    for (field, path) in [("Sales[ID]", "aggregate"), ("Sales[GRP]", "rows")] {
+        let v = table_visual(s, &[field, "[Sum]"]);
+        run(
+            s,
+            "visual.filter",
+            json!({"page": "Main", "visual": v, "field": "Sales[ID]", "top": 4, "by": "[Sum]"}),
+        );
+        let d = compare_paths(s, connector, &[v]).remove(0);
+        assert_eq!(path_of(&d, "Sales"), path, "{d}");
+        assert!(d["direct_query"]["top_n"].is_null(), "{d}");
+    }
+}
+
+/// Two visuals whose statements are the same text, one reading the sum as a measure and the other
+/// as the column's own aggregation: each reads its own column of the answer kept.
+fn one_statement_two_names(s: &mut Session, connector: &str) {
+    let visuals: Vec<String> = ["[Quantity]", "Sum(Sales[QTY])"]
+        .iter()
+        .map(|sum| table_visual(s, &["Sales[GRP]", sum, "[Kept]"]))
+        .collect();
+    let sent: Vec<Value> = compare_paths(s, connector, &visuals)
+        .iter()
+        .map(|d| {
+            let tables = d["direct_query"]["tables"].as_array().unwrap();
+            tables.iter().find(|t| t["table"] == "Sales").unwrap()["queries"].clone()
+        })
+        .collect();
+    assert_eq!(sent[0], sent[1]);
+}
+
+/// Measures of two facts (G10): Sales and Returns (the source's sales of GRP 1 or 2), both
+/// related to Product and only Sales to Code (the source's categories, on GRP). By a column of
+/// each table, under filters on each, measures of one, the other and both have the rows' values,
+/// each fact read by a `GROUP BY` of its own.
+fn two_facts(s: &mut Session, connector: &str) {
+    let whole = [
+        ("ID", "int64"),
+        ("GRP", "int64"),
+        ("QTY", "int64"),
+        ("PK", "int64"),
+    ];
+    over_source(s, ("Returns", "Sales", "sales"), Some("[GRP] <= 2"), &whole);
+    over_source(
+        s,
+        ("Code", "Category", "category"),
+        None,
+        &[("CAT", "int64"), ("SEG", "int64")],
+    );
+    for (from, to) in [("Returns[PK]", "Product[PK]"), ("Sales[GRP]", "Code[CAT]")] {
+        run(s, "relationship.add", json!({"from": from, "to": to}));
+    }
+    for (name, e) in [
+        ("Back", "SUM(Returns[QTY])"),
+        ("Net", "SUM(Sales[QTY]) - [Back]"),
+        ("Rate", "DIVIDE(COUNTROWS(Returns), COUNTROWS(Sales))"),
+        ("Rest", "CALCULATE([Back], ALL(Product)) - SUM(Sales[QTY])"),
+        ("Kinds", "DISTINCTCOUNT(Returns[QTY]) + DISTINCTCOUNT(Sales[QTY])"),
+    ] {
+        run(
+            s,
+            "measure.add",
+            json!({"table": "Returns", "name": name, "expression": e}),
+        );
+    }
+    let measures = [
+        "[Sum]",
+        "[Back]",
+        "[Net]",
+        "[Rate]",
+        "[Rest]",
+        "[Kinds]",
+        "Avg(Returns[QTY])",
+        "Max(Sales[ID])",
+    ];
+    let filters = [
+        json!(null),
+        json!({"field": "Product[CAT]", "op": "=", "value": 1}),
+        json!({"field": "Sales[QTY]", "op": ">=", "value": 2}),
+        json!({"field": "Returns[GRP]", "op": "=", "value": 2}),
+        json!({"field": "Code[SEG]", "op": "=", "value": 7}),
+        json!({"field": "[Net]", "op": ">", "value": 0}),
+        json!({"field": "Product[PK]", "top": 2, "by": "[Back]"}),
+    ];
+    let mut visuals = Vec::new();
+    for by in [
+        "Product[CAT]",
+        "Product[PK]",
+        "Product[REGION]",
+        "Sales[GRP]",
+        "Code[SEG]",
+        "",
+    ] {
+        for f in &filters {
+            let fields: Vec<&str> = Some(by)
+                .filter(|b| !b.is_empty())
+                .into_iter()
+                .chain(measures)
+                .collect();
+            let v = table_visual(s, &fields);
+            if !f.is_null() {
+                let mut f = f.clone();
+                f["page"] = json!("Main");
+                f["visual"] = json!(v);
+                run(s, "visual.filter", f);
+            }
+            visuals.push(v);
+        }
+    }
+    for joined in [true, false] {
+        s.direct_query.joined = joined;
+        run(
+            s,
+            "view.set_direct_query",
+            json!({"allow_connectors": [connector]}),
+        );
+        for d in compare_paths(s, connector, &visuals) {
+            assert_eq!(path_of(&d, "Sales"), "aggregate", "{d}");
+            assert_eq!(path_of(&d, "Returns"), "aggregate", "{d}");
+        }
+    }
+    // a relationship filtering both ways would take a filter of one fact to the other: the rows
+    run(
+        s,
+        "relationship.set",
+        json!({"from": "Sales[PK]", "to": "Product[PK]", "cross_filter": "both"}),
+    );
+    let d = compare_paths(s, connector, &visuals[..3]);
+    assert_eq!(path_of(&d[0], "Sales"), "rows", "{}", d[0]);
+    run(
+        s,
+        "relationship.set",
+        json!({"from": "Sales[PK]", "to": "Product[PK]", "cross_filter": "single"}),
+    );
+    // one fact beside the other: a product the returns name and `product` lacks, or a blank key,
+    // gives Product a blank row, the keys of Kept none; neither table is read for it
+    over_source(s, ("Kept", "Sales", "sales"), Some("[PK] = 10"), &whole);
+    run(
+        s,
+        "relationship.add",
+        json!({"from": "Kept[PK]", "to": "Product[PK]"}),
+    );
+    run(
+        s,
+        "relationship.add",
+        json!({"from": "Kept[ID]", "to": "Code[CAT]"}),
+    );
+    // dimensions that hold every sale's key: the returns' keys are all of Line's, not all of Other's
+    let line = [("ID", "int64"), ("GRP", "int64")];
+    for (name, back) in [("Line", "Returns[ID]"), ("Other", "Returns[QTY]")] {
+        over_source(s, (name, "Sales", "sales"), None, &line);
+        for from in ["Sales[ID]", back] {
+            let to = format!("{name}[ID]");
+            run(s, "relationship.add", json!({"from": from, "to": to}));
+        }
+    }
+    let mut alone: Vec<String> = Vec::new();
+    for by in [
+        "Product[CAT]",
+        "Product[PK]",
+        "Code[SEG]",
+        "Code[CAT]",
+        "Line[GRP]",
+        "Other[GRP]",
+        "Line[ID]",
+        "Other[ID]",
+    ] {
+        for measure in ["[Sum]", "[Zero]", "[Tier]"] {
+            alone.push(table_visual(s, &[by, measure]));
+        }
+    }
+    for joined in [true, false] {
+        s.direct_query.joined = joined;
+        run(
+            s,
+            "view.set_direct_query",
+            json!({"allow_connectors": [connector]}),
+        );
+        for d in compare_paths(s, connector, &alone) {
+            assert_eq!(path_of(&d, "Sales"), "aggregate", "{d}");
+            let read = d["direct_query"]["tables"].as_array().unwrap();
+            assert!(
+                !read
+                    .iter()
+                    .any(|t| t["table"] == "Returns" || t["table"] == "Kept"),
+                "{d}"
+            );
+        }
+    }
+}
+
 /// The path of table `name` in a visual's note.
 fn path_of<'a>(d: &'a Value, name: &str) -> &'a str {
     d["direct_query"]["tables"]
@@ -4478,7 +5032,15 @@ mod postgres {
         d: &'static Dialect,
         measures: &[(&str, &str)],
     ) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
-        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply(d)))).unwrap();
+        start_as(product_db, reply(d), measures)
+    }
+
+    fn start_as(
+        product_db: &str,
+        reply: impl Fn(&str) -> Reply + Send + Sync + 'static,
+        measures: &[(&str, &str)],
+    ) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply))).unwrap();
         let server = srv.server();
         let query = |t: &str, db: &str| {
             format!(
@@ -4499,6 +5061,80 @@ mod postgres {
             );
         });
         (srv, dir, s, visuals)
+    }
+
+    /// A relationship on dates (G10): the source's 32-bit columns sent as `date` ones, days after
+    /// 2000-01-01, Sales[PK] and Product[PK] dates of the model. The join is the source's, a
+    /// visual by a column of Product, by its key and under a filter on it giving the rows'
+    /// values; with one side a time stamp the rows are read.
+    #[test]
+    fn postgresql_date_keys_are_joined_in_the_group_by() {
+        for (stamped, path) in [(false, "aggregate"), (true, "rows")] {
+            let dates = move |q: &str| match reply_in(&PG_INT, q) {
+                Reply::Rows {
+                    mut columns,
+                    mut rows,
+                } => {
+                    for (i, (name, ty)) in columns.iter_mut().enumerate() {
+                        if *ty != oid::INT4 {
+                            continue;
+                        }
+                        let stamp = stamped && q.contains("\"product\"") && *name == "PK";
+                        *ty = if stamp { oid::TIMESTAMP } else { oid::DATE };
+                        for v in rows.iter_mut().filter_map(|r| r.get_mut(i)).flatten() {
+                            let day: i64 = v.parse().unwrap();
+                            let (y, m, d) = bicraft_locale::calendar::civil_from_serial(36_526 + day);
+                            *v = format!("{y:04}-{m:02}-{d:02}{}", if stamp { " 00:00:00" } else { "" });
+                        }
+                    }
+                    Reply::Rows { columns, rows }
+                }
+                other => other,
+            };
+            let measures = [
+                ("Paid", "SUM(Sales[AMOUNT])"),
+                ("Mean", "DIVIDE([Paid], COUNTROWS(Sales))"),
+                ("Share", "DIVIDE([Paid], CALCULATE([Paid], ALL(Product)))"),
+            ];
+            let (srv, _dir, mut s, _) = start_as("shop", dates, &measures);
+            for (table, columns) in [
+                ("Sales", &["PK", "GRP", "QTY"][..]),
+                ("Product", &["PK", "CAT"]),
+                ("Category", &["CAT", "FACTOR", "SEG"]),
+                ("Segment", &["SEG", "TIER"]),
+            ] {
+                for c in columns {
+                    run(
+                        &mut s,
+                        "column.set",
+                        json!({"table": table, "name": c, "data_type": "dateTime"}),
+                    );
+                }
+            }
+            let visuals: Vec<String> = [
+                &["Product[REGION]", "[Paid]", "[Mean]"][..],
+                &["Product[REGION]", "[Share]"],
+                &["Product[PK]", "[Paid]"],
+            ]
+            .iter()
+            .map(|f| table_visual(&mut s, f))
+            .collect();
+            run(
+                &mut s,
+                "view.set_direct_query",
+                json!({"allow_connectors": ["postgresql"]}),
+            );
+            for d in compare_paths(&mut s, "postgresql", &visuals) {
+                assert_eq!(d["status"], "ok", "{d}");
+                assert_eq!(path_of(&d, "Sales"), path, "{d}");
+            }
+            let joined = srv
+                .seen()
+                .prepared
+                .iter()
+                .any(|q| q.contains(" LEFT JOIN ") && q.contains(" GROUP BY "));
+            assert_eq!(joined, !stamped);
+        }
     }
 
     #[test]
@@ -4656,6 +5292,44 @@ mod postgres {
     fn postgresql_text_keys_upper_cased_otherwise_than_the_model_are_answered_from_groups() {
         let (_srv, _dir, mut s, _) = start("shop", &PG, MEASURES);
         text_whole(&mut s, "postgresql", false);
+    }
+
+    /// Measures made of several aggregates (G10).
+    #[test]
+    fn postgresql_measures_made_of_several_aggregates_are_answered_from_groups() {
+        let (srv, _dir, mut s, _) = start("shop", &PG, COMPOSED);
+        composed(&mut s, "postgresql", &|| srv.seen().prepared);
+    }
+
+    #[test]
+    fn postgresql_filters_on_values_are_applied_to_the_groups_at_the_source() {
+        let (srv, _dir, mut s, _) = start("shop", &PG, COMPOSED);
+        on_values(&mut s, "postgresql", &|| srv.seen().prepared, true);
+    }
+
+    #[test]
+    fn postgresql_measures_of_two_facts_are_answered_from_the_groups_of_each() {
+        let (_srv, _dir, mut s, _) = start("shop", &PG, COMPOSED);
+        two_facts(&mut s, "postgresql");
+    }
+
+    #[test]
+    fn postgresql_a_top_n_tied_past_the_values_asked_for_is_evaluated_here() {
+        let (_srv, _dir, mut s, _) = start("shop", &PG_MANY, COMPOSED);
+        long_ties(&mut s, "postgresql");
+    }
+
+    #[test]
+    fn postgresql_one_statement_is_read_by_the_names_each_visual_gives_its_columns() {
+        let (_srv, _dir, mut s, _) = start(
+            "shop",
+            &PG,
+            &[
+                ("Quantity", "SUM(Sales[QTY])"),
+                ("Kept", "COUNTROWS(FILTER(Sales, Sales[QTY] >= 3))"),
+            ],
+        );
+        one_statement_two_names(&mut s, "postgresql");
     }
 
     /// A relationship filtering both ways: joined for a filter on the fact, the rows for one on
@@ -5577,6 +6251,34 @@ mod mysql {
         text_whole(&mut s, "mysql", true);
     }
 
+    /// Measures made of several aggregates (G10).
+    #[test]
+    fn mysql_measures_made_of_several_aggregates_are_answered_from_groups() {
+        let (srv, _dir, mut s, _) = start_with(COMPOSED, Some(("utf8mb4", "utf8mb4_general_ci")));
+        composed(&mut s, "mysql", &|| srv.seen().queries);
+    }
+
+    /// Filters on values, and each small dimension joined as a table of its own, cut to its first
+    /// rows (G281).
+    #[test]
+    fn mysql_filters_on_values_are_applied_to_the_groups_at_the_source() {
+        let (srv, _dir, mut s, _) = start_with(COMPOSED, Some(("utf8mb4", "utf8mb4_general_ci")));
+        let from = srv.seen().queries.len();
+        on_values(&mut s, "mysql", &|| srv.seen().queries, true);
+        let ran = srv.seen().queries.split_off(from);
+        let joins: Vec<&String> = ran.iter().filter(|q| q.contains(" LEFT JOIN ")).collect();
+        assert!(!joins.is_empty());
+        for q in joins {
+            assert!(q.contains(" LIMIT 1000000) AS `bicraft_join0`"), "{q}");
+        }
+    }
+
+    #[test]
+    fn mysql_measures_of_two_facts_are_answered_from_the_groups_of_each() {
+        let (_srv, _dir, mut s, _) = start_with(COMPOSED, Some(("utf8mb4", "utf8mb4_general_ci")));
+        two_facts(&mut s, "mysql");
+    }
+
     #[test]
     fn mysql_relationships_filtering_both_ways_are_joined_for_filters_on_the_fact() {
         let (srv, _dir, mut s, _) = start(MEASURES);
@@ -6089,6 +6791,13 @@ mod snowflake {
     fn snowflake_text_keys_upper_cased_otherwise_than_the_model_are_answered_from_groups() {
         let (_srv, _dir, mut s, _) = start(MEASURES);
         text_whole(&mut s, "snowflake", true);
+    }
+
+    /// Measures made of several aggregates (G10).
+    #[test]
+    fn snowflake_measures_made_of_several_aggregates_are_answered_from_groups() {
+        let (server, _dir, mut s, _) = start(COMPOSED);
+        composed(&mut s, "snowflake", &|| server.statements());
     }
 
     #[test]
@@ -6626,6 +7335,20 @@ mod sqlserver {
         }
     }
 
+    /// Measures made of several aggregates (G10).
+    #[test]
+    fn sql_server_measures_made_of_several_aggregates_are_answered_from_groups() {
+        let (srv, _dir, mut s, _) = start(COMPOSED);
+        composed(&mut s, "sqlserver", &|| srv.seen().batches);
+    }
+
+    /// Answered from the groups, the source not asked to filter or cut them.
+    #[test]
+    fn sql_server_filters_on_values_are_answered_from_groups() {
+        let (srv, _dir, mut s, _) = start(COMPOSED);
+        on_values(&mut s, "sqlserver", &|| srv.seen().batches, false);
+    }
+
     #[test]
     fn sql_server_relationships_filtering_both_ways_are_joined_for_filters_on_the_fact() {
         let (srv, _dir, mut s, _) = start(MEASURES);
@@ -7050,6 +7773,13 @@ mod databricks {
     fn databricks_text_keys_upper_cased_otherwise_than_the_model_are_answered_from_groups() {
         let (_srv, _dir, mut s, _) = start(MEASURES);
         text_whole(&mut s, "databricks", true);
+    }
+
+    /// Measures made of several aggregates (G10).
+    #[test]
+    fn databricks_measures_made_of_several_aggregates_are_answered_from_groups() {
+        let (server, _dir, mut s, _) = start(COMPOSED);
+        composed(&mut s, "databricks", &|| server.statements());
     }
 
     #[test]

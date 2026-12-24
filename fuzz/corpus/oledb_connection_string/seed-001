@@ -1,0 +1,1 @@
+Provider=SQLOLEDB.1;Server=db;Database='it''s';Integrated Security=SSPI

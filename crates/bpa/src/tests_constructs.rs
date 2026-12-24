@@ -424,3 +424,118 @@ fn measure_data_types_match_the_engine() {
         )
     );
 }
+
+/// A predicate that starts with a comparison reads only the elements that can match
+/// (`pairs.rs`); the same one behind `1 = 1 and` reads them all. Both must answer alike, reasons
+/// included.
+#[test]
+fn a_predicate_narrowed_by_its_first_comparison_answers_as_when_every_element_is_read() {
+    const TWINS: &str = r#"{"name": "T", "compatibilityLevel": 1550, "model": {
+      "tables": [
+        {"name": "A", "columns": [{"name": "K", "dataType": "int64", "sourceColumn": "K"},
+            {"name": "Only a", "dataType": "string", "sourceColumn": "O", "sortByColumn": "k"}],
+          "measures": [{"name": "M1", "expression": "SUM ( A[K] )"}, {"name": "M2", "expression": "SUM(A[K])"},
+            {"name": "M3", "expression": "[M1]"}, {"name": "M4", "expression": ""},
+            {"name": "M5", "expression": "CALCULATE([M1], userelationship(A[K], B[K]))"}]},
+        {"name": "B|C", "columns": [{"name": "K", "dataType": "int64", "sourceColumn": "K"}],
+          "measures": [{"name": "N1", "expression": "\u212aEEPFILTERS(A[K] = 1)"}]},
+        {"name": "B", "columns": [{"name": "K", "dataType": "string", "sourceColumn": "K"}]}],
+      "relationships": [{"name": "r", "fromTable": "A", "fromColumn": "K", "toTable": "B", "toColumn": "K"}]}}"#;
+    let m = bicraft_tmsl::read(TWINS).unwrap();
+    let mut told = Vec::new();
+    for (scope, on, predicate) in [
+        (
+            "Measure",
+            "Model.AllMeasures",
+            r#"Expression.Replace(" ", "") = outerIt.Expression.Replace(" ", "") and it <> outerIt"#,
+        ),
+        (
+            "Measure",
+            "Model.AllMeasures",
+            "DaxObjectName == current.Expression",
+        ),
+        (
+            "Measure",
+            "Model.AllMeasures",
+            "x => outerIt.Name = x.Name and x.Expression.Length > 5",
+        ),
+        ("Measure", "Model.AllMeasures", "Table = outerIt.Table"),
+        ("Measure", "Model.AllMeasures", "Expression = outerIt.IsHidden"),
+        ("Measure", "Model.AllMeasures", "Table = outerIt.Name"),
+        (
+            "Measure",
+            "Model.AllMeasures",
+            "iif(Name = \"M1\", Table, Name) = outerIt.Name",
+        ),
+        ("Measure", "Model.AllMeasures", "Expression = null"),
+        ("Measure", "Model.AllMeasures", "Expression = outerIt.Nowhere"),
+        (
+            "Measure",
+            "Model.AllMeasures",
+            "Name.Substring(0, 2) = \"M1\" and Nowhere",
+        ),
+        (
+            "DataColumn",
+            "Model.AllColumns",
+            "Name == current.Name and Table.Name != current.Table.Name",
+        ),
+        ("DataColumn", "Model.AllColumns", "SortByColumn = outerIt"),
+        ("DataColumn", "Model.AllColumns", "DataType = outerIt.DataType"),
+        ("DataColumn", "Table.Columns", "Name = outerIt.Name"),
+        (
+            "Table",
+            "Model.Tables",
+            "Columns.Any(Name = outerIt.Name) = false",
+        ),
+        (
+            "Table",
+            "Model.AllMeasures",
+            r#"RegEx.IsMatch(Expression, "(?i)USERELATIONSHIP\s*\(" + current.Name)"#,
+        ),
+        // the Kelvin sign is a `K` when case is ignored
+        (
+            "Measure",
+            "Model.AllMeasures",
+            r#"RegEx.IsMatch(Expression, "(?i)KEEPFILTERS\(")"#,
+        ),
+        (
+            "Table",
+            "Model.AllMeasures",
+            r#"RegEx.IsMatch(Expression, "SUMS*\s*\(\s*" + current.Name)"#,
+        ),
+        (
+            "Table",
+            "Model.AllMeasures",
+            r#"RegEx.IsMatch(Expression, "SUM(?<" + current.Name)"#,
+        ),
+        (
+            "Table",
+            "Model.AllMeasures",
+            r#"RegEx.IsMatch(Table, "SUM" + current.Name)"#,
+        ),
+    ] {
+        for method in ["Any", "Count", "Where", "FirstOrDefault", "LastOrDefault"] {
+            let all = match predicate.split_once("=>") {
+                Some((x, body)) => format!("{x}=> 1 = 1 and ({body})"),
+                None => format!("1 = 1 and ({predicate})"),
+            };
+            let run = |p: &str| {
+                let test = match method {
+                    "Any" => format!("{on}.Any({p})"),
+                    "Count" => format!("{on}.Count({p}) = 1"),
+                    "Where" => format!("{on}.Where({p}).Count() > 1"),
+                    _ => format!("{on}.{method}({p}).Name.EndsWith(\"1\")"),
+                };
+                let rule = serde_json::json!([{"ID": "R", "Scope": scope, "Expression": test}]);
+                let set = parse_rules(&rule.to_string(), "t").unwrap();
+                let a = analyze(&m, &set.rules, &Options::default());
+                let found: Vec<String> = a.findings.iter().map(|f| f.object.clone()).collect();
+                (found, a.rules[0].status, a.rules[0].reason.clone())
+            };
+            let (narrowed, whole) = (run(predicate), run(&all));
+            assert_eq!(narrowed, whole, "{on}.{method}({predicate})");
+            told.push(narrowed);
+        }
+    }
+    assert!(told.iter().any(|t| !t.0.is_empty()) && told.iter().any(|t| t.2.is_some()));
+}

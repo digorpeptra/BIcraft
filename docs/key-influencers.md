@@ -44,6 +44,8 @@ Every `keyDriversVisual` in the snapshot carries `key_influencers` ([view-snapsh
   "goal": "increase | decrease | class",
   "class": "Yes" | null,                             // objects.keyDrivers.targetValue
   "mode": "placeholder | estimate",
+  "counts": false,                                   // allowKeyDriversCounting
+  "count_type": "absolute | relative", "sort": "impact | count",  // countType, selectedSort
   "selected": 1,                                     // the reader's drilled influencer (absent: the first)
   "estimate": {                                      // only in estimate mode
     "status": "ok | pending | unsupported | unavailable | no_rows | error", "reason": "…",
@@ -51,7 +53,7 @@ Every `keyDriversVisual` in the snapshot carries `key_influencers` ([view-snapsh
     "tests": 14, "alpha": 0.0036,
     "influencers": [ { "field": 2, "kind": "is | range | up", "value": "North", "from": 20, "to": 30,
                        "step": 10, "value_mean": 89.9, "rest_mean": 69.8, "effect": 20.1,
-                       "count": 300, "p": 1e-80 } ],
+                       "count": 300, "share": 0.25, "p": 1e-80 } ],
     "fields": [ { "field": 2, "numeric": false, "bars": [ { "value": "North", "mean": 89.9, "count": 300 } ] } ],
     "segments": [ { "conditions": [ { "field": 2, "op": "is | is_not | at_most | above", "value": "North" } ],
                     "mean": 95.2, "count": 150, "share": 0.125 } ],
@@ -96,8 +98,10 @@ categorical one). For a numeric target, one query groups by the Expand by fields
 target and the measure. For a categorical target, the measure per Expand by row is joined with
 the class counts per (Expand by row, class), so every row of the target's table counts once,
 valued with its Expand by row's measure: this is how Expand by applies to a categorical target
-(its column explain-by fields stay counted per row of the target's table). Without Expand by, a
-measure in Explain by is not analysed and `notes` says why. A measure is not a field of the top
+(its column explain-by fields stay counted per row of the target's table). Without Expand by,
+when the target is a column whose table has a key column (`isKey`, else the column on the `one` side of a
+relationship), the measure is evaluated per row of that table, the level Microsoft Learn gives ("Interpret
+measures and aggregates as key influencers"); without a key it is not analysed and `notes` says why. A measure is not a field of the top
 segments' joint query (it cannot be grouped by).
 
 **Influencers, per explain-by column** (at most 12 fields):
@@ -148,12 +152,16 @@ query has more than 20 000 cells, the last field is dropped and the query is ret
   reproduced. BIcraft's method is the one above. The numbers can differ, and an influencer
   Desktop shows can be missing or ranked differently.
 - Desktop analyses a measure target, or measures in Explain by, with its own rules. BIcraft
-  needs Expand by for a measure target and for measures in Explain by (above); it does not
-  evaluate them at the target table's row level without one.
+  needs Expand by for a measure target, and Expand by or a key column for measures in Explain by
+  (above).
 - For a categorical target, Expand by only sets the rows at which Explain by measures are
   evaluated (BIcraft's reading). Hierarchy levels and other non-column, non-measure fields in
   Explain by are skipped.
-- Desktop's "Counts", sorting by count, "Only show values that are influencers" and the
+- Counts (`allowKeyDriversCounting`) draw a ring round each bubble, as much of it as the influencer's
+  share of the rows, or of the largest influencer's rows (`countType` relative); `selectedSort` count
+  puts the influencers of most rows first, among those found by effect. Read from the file and set in
+  the Format pane; the visual's own *Sort by* switch is not drawn.
+- Desktop's "Only show values that are influencers" and the
   continuous/categorical toggle UI are not drawn. The drill into an influencer shows its row
   highlighted and its detail card; Desktop's own drill layout was not compared.
 - The layout follows the arrangement observed in Desktop 2.159.883.0 on a synthetic report:

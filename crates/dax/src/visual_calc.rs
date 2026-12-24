@@ -65,7 +65,12 @@ pub struct Check {
 
 /// The tokens of `text` with adjacent axis keywords merged (`ROWS COLUMNS` is one name).
 fn tokens(text: &str, raw: &mut Vec<Raw>) -> Vec<Token> {
-    let toks = lexer::lex(text, raw);
+    merge_axes(text, lexer::lex(text, raw))
+}
+
+/// `toks` with adjacent axis keywords merged, for the calculations a query defines too: two names
+/// side by side are a syntax error anywhere else.
+pub(crate) fn merge_axes(text: &str, toks: Vec<Token>) -> Vec<Token> {
     let mut out: Vec<Token> = Vec::with_capacity(toks.len());
     for t in toks {
         if let TokenKind::Ident(word) = &t.kind
@@ -94,7 +99,7 @@ pub fn parse(text: &str) -> (Option<Expr>, Vec<Diagnostic>) {
     let mut raw = Vec::new();
     let toks = tokens(text, &mut raw);
     let expr = parser::parse(&toks, &mut raw);
-    (expr, raw.into_iter().map(|r| r.locate(text)).collect())
+    (expr, crate::locate_all(raw, text))
 }
 
 /// Parses `text` and binds it against the visual's field names `fields` (case-insensitive);
@@ -114,7 +119,7 @@ pub fn check(text: &str, fields: &[&str], own: &str) -> Check {
         };
         b.walk(e, 0);
     }
-    let diagnostics: Vec<Diagnostic> = raw.into_iter().map(|r| r.locate(text)).collect();
+    let diagnostics: Vec<Diagnostic> = crate::locate_all(raw, text);
     let valid = expr.is_some() && diagnostics.iter().all(|d| d.severity != Severity::Error);
     Check {
         valid,
@@ -243,6 +248,7 @@ impl Binder<'_> {
                 self.walk(lhs, d);
                 self.walk(rhs, d);
             }
+            Expr::Chain { operands, .. } => operands.iter().for_each(|x| self.walk(x, d)),
             Expr::Var { bindings, body, .. } => {
                 let before = self.vars.len();
                 for b in bindings {

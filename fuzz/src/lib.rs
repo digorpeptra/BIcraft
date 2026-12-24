@@ -164,6 +164,13 @@ pub fn sqlite_database(data: &[u8]) {
                 }
             }
         }
+        if let Ok(Some(blocks)) = db.blocks(name) {
+            for b in 0..blocks.len() {
+                if blocks.read(b, |_| true).is_err() {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -224,6 +231,13 @@ fn duckdb_read_database(db: &bicraft_duckdb::Database) {
         if let Ok(rows) = db.rows(table, &columns) {
             for row in rows {
                 if row.is_err() {
+                    break;
+                }
+            }
+        }
+        if let Ok(groups) = db.groups(table, &columns) {
+            for g in 0..groups.len() {
+                if groups.read(g).is_err() {
                     break;
                 }
             }
@@ -576,15 +590,31 @@ pub fn pbiviz_read(data: &[u8]) {
     let _ = bicraft_pbix::pbiviz::read_pbiviz(data);
 }
 
+#[path = "../../testsupport/redact_files.rs"]
+pub mod redact;
+
+/// `file.redact` on a damaged model.bim, template or project: the first frame picks the piece
+/// damaged, the second is its bytes (as `crates/engine/tests/fuzz_smoke.rs`).
+pub fn redact_files(data: &[u8]) {
+    let f = frames(data, 2);
+    if let (Some(pick), Some(body)) = (f.first(), f.get(1)) {
+        redact::exercise(pick.first().copied().unwrap_or(0), body, &scratch(false));
+    }
+}
+
 /// The engine's readers of `file.open` (M11.36): the first frame picks the reader, the second
-/// is the file, the third a Dataflow's M document (as `crates/engine/tests/fuzz_smoke.rs`).
+/// is the file, the third a Dataflow's M document or a CDM manifest's schema documents (as `crates/engine/tests/fuzz_smoke.rs`).
 pub fn import_readers(data: &[u8]) {
     use bicraft_engine::readers::{Kind, read_bytes};
     let f = frames(data, 3);
     let (Some(pick), Some(body), Some(doc)) = (f.first(), f.get(1), f.get(2)) else {
         return;
     };
-    let kind = match pick.first().copied().unwrap_or(0) % 6 {
+    if pick.first().is_some_and(|p| p % 7 == 6) {
+        let _ = bicraft_engine::readers::read_manifest_bytes("fuzz", body, doc);
+        return;
+    }
+    let kind = match pick.first().copied().unwrap_or(0) % 7 {
         0 => Kind::Vpax,
         1 => Kind::Pbids,
         2 => Kind::M,
@@ -1336,11 +1366,12 @@ const ZIP_LIMITS: bicraft_opc::ZipLimits = bicraft_opc::ZipLimits {
     max_ratio: 1000,
 };
 
-/// The workspace sandbox the extracted names resolve in: an empty folder made once.
+/// The workspace sandbox the extracted names resolve in: an empty folder, the
+/// same for every run (libFuzzer ends the process without running destructors).
 fn zip_root() -> Option<&'static bicraft_engine::ServerConfig> {
     static ROOT: OnceLock<Option<bicraft_engine::ServerConfig>> = OnceLock::new();
     ROOT.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("bicraft-fuzz-zip-{}", std::process::id()));
+        let dir = std::env::temp_dir().join("bicraft-fuzz-zip");
         std::fs::create_dir_all(&dir).ok()?;
         bicraft_engine::ServerConfig::new(&dir).ok()
     })
@@ -1384,4 +1415,703 @@ const OCSP_NOW: i64 = 1_797_120_000;
 pub fn ocsp_answer(data: &[u8]) {
     let f = frames(data, 3);
     let _ = bicraft_http::check_answer(f[0], f[1], f[2], OCSP_NONCE, OCSP_NOW);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Readers added by G287: files, texts and answers read outside the formats above
+
+/// libFuzzer's panic hook ends the process at the panic itself. The readers that run third-party
+/// code under `catch_unwind` answer with an error instead: for them only a panic that comes out
+/// is a finding (the `fuzz_target!` macro still ends on that one).
+fn caught_panics_are_answers() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::panic::set_hook(Box::new(|_| {})));
+}
+
+pub fn report_image(data: &[u8]) {
+    caught_panics_are_answers();
+    let _ = bicraft_render::image_size(data);
+    let _ = bicraft_render::image_rgba(data, 32);
+}
+
+pub fn font_faces(data: &[u8]) {
+    caught_panics_are_answers();
+    use bicraft_render::face_server;
+    let _ = face_server::parse(&String::from_utf8_lossy(data));
+    if let Some(answer) = face_server::decode(data) {
+        let _ = face_server::encode(&answer);
+    }
+    // the index of a folder's fonts is kept for the process: each input has a folder of its own
+    let dir = scratch(true);
+    let _ = std::fs::write(dir.join("fuzz.ttf"), data);
+    let server = face_server::FaceServer::new(vec![dir.clone()], false);
+    let _ = server.answer("fr/61-e9-5d0");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A folder of this process under the system's temporary folder; `fresh`: a new one.
+fn scratch(fresh: bool) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = if fresh {
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    } else {
+        0
+    };
+    let dir = std::env::temp_dir().join(format!("bicraft-fuzz-{}-{n}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn arrow_read(data: &[u8]) {
+    let caps = bicraft_data::arrow::Caps {
+        max_rows: 10_000,
+        max_columns: 64,
+        max_bytes: 1 << 20,
+    };
+    if let Ok(b) = bicraft_data::arrow::read(data, &caps) {
+        assert!(b.columns.iter().all(|c| c.len() <= caps.max_rows));
+        let _ = bicraft_data::arrow::write_stream(&b);
+    }
+}
+
+pub fn data_snapshot(data: &[u8]) {
+    let limits = bicraft_data::Limits {
+        max_bytes: 4 << 20,
+        max_rows: 100_000,
+        ..bicraft_data::Limits::default()
+    };
+    let _ = bicraft_data::store::read_snapshot(data, &limits);
+    let packed = miniz_oxide::deflate::compress_to_vec(data, 1);
+    let mut file = b"BICRAFT-DATA\0\0\0\0\x01\0\0\0".to_vec();
+    file.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+    file.extend_from_slice(&packed);
+    let _ = bicraft_data::store::read_snapshot(&file, &limits);
+}
+
+const FILE_QUERIES: &[(&str, &str)] = &[
+    (
+        "f.csv",
+        "let S = Csv.Document(File.Contents(\"@\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]), H = Table.PromoteHeaders(S, [PromoteAllScalars=true]), T = Table.TransformColumnTypes(H, {{\"a\", Int64.Type}, {\"b\", type number}, {\"c\", type date}}) in T",
+    ),
+    (
+        "f.csv",
+        "Csv.Document(File.Contents(\"@\"), [Delimiter=\"||\", Columns=3, Encoding=1200, QuoteStyle=QuoteStyle.None])",
+    ),
+    (
+        "f.json",
+        "let S = Json.Document(File.Contents(\"@\")), T = Table.FromList(S, Splitter.SplitByNothing(), null, null, ExtraValues.Error), E = Table.ExpandRecordColumn(T, \"Column1\", {\"a\", \"b\"}, {\"a\", \"b\"}), C = Table.TransformColumnTypes(E, {{\"a\", Int64.Type}, {\"b\", type text}}) in C",
+    ),
+    (
+        "f.xlsx",
+        "let S = Excel.Workbook(File.Contents(\"@\"), null, true), D = S{[Item=\"S\",Kind=\"Sheet\"]}[Data], H = Table.PromoteHeaders(D, [PromoteAllScalars=true]), T = Table.TransformColumnTypes(H, {{\"a\", Int64.Type}, {\"b\", type text}}) in T",
+    ),
+    ("f.xlsx", "Excel.Workbook(File.Contents(\"@\"), true)"),
+    (
+        "f.parquet",
+        "let S = Parquet.Document(File.Contents(\"@\")), T = Table.TransformColumnTypes(S, {{\"n\", Int64.Type}, {\"t\", type text}}) in T",
+    ),
+    ("f.xml", "Xml.Tables(File.Contents(\"@\"))"),
+    (
+        "f.txt",
+        "Table.FromColumns({Lines.FromBinary(File.Contents(\"@\"), null, null, 1252)})",
+    ),
+];
+
+pub fn local_files(data: &[u8]) {
+    let dir = &scratch(false);
+    let f = frames(data, 2);
+    let pick = usize::from(f[0].first().copied().unwrap_or(0)) % FILE_QUERIES.len();
+    let (name, query) = FILE_QUERIES[pick];
+    let path = dir.join(name);
+    if name == "f.xlsx" {
+        let mut pkg = bicraft_opc::Package::default();
+        for (n, d) in docs(f[1]) {
+            pkg.put(&n, d, false);
+        }
+        let Ok(bytes) = pkg.to_bytes() else { return };
+        std::fs::write(&path, bytes).unwrap();
+    } else {
+        std::fs::write(&path, f[1]).unwrap();
+    }
+    let opts = bicraft_data::SourceOptions {
+        limits: bicraft_data::Limits {
+            max_rows: 100_000,
+            max_steps: 2_000_000,
+            max_millis: 1_000,
+            ..bicraft_data::Limits::default()
+        },
+        file_roots: vec![dir.clone()],
+        ..bicraft_data::SourceOptions::default()
+    };
+    let query = query.replace('@', &path.to_string_lossy());
+    if let Err(bicraft_data::Error::LimitExceeded(m)) = bicraft_data::m::load_m_with(&query, &opts)
+        && m == "M evaluation aborted"
+    {
+        panic!("the M evaluator panicked on {query}");
+    }
+}
+
+pub fn pdf_read(data: &[u8]) {
+    let caps = bicraft_data::pdf::Caps {
+        max_ops: 200_000,
+        max_stream_bytes: 1 << 20,
+        max_total_bytes: 4 << 20,
+        max_glyphs: 100_000,
+        max_cmap_entries: 100_000,
+        ..bicraft_data::pdf::Caps::default()
+    };
+    if let Ok(pages) = bicraft_data::pdf::pages(data, &caps, 1, None) {
+        let _ = bicraft_data::pdf::tables(&pages, true);
+    }
+}
+
+pub fn odbc_connection_string(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    if let Ok(pairs) = bicraft_data::m::odbc_drivers::parse(&text) {
+        assert!(pairs.len() <= bicraft_data::m::odbc_drivers::MAX_ATTRIBUTES);
+        let _ = bicraft_data::m::odbc_drivers::reach(&pairs);
+    }
+    let _ = bicraft_data::m::odbc_drivers::target_of(&text);
+}
+
+pub fn oledb_connection_string(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    if let Ok(pairs) = bicraft_data::m::oledb_providers::parse(&text) {
+        assert!(pairs.len() <= bicraft_data::m::oledb_providers::MAX_PROPERTIES);
+        let _ = bicraft_data::m::oledb_providers::reach(&pairs);
+    }
+    let _ = bicraft_data::m::oledb_providers::source_of(&text);
+}
+
+pub fn bpa_rules(data: &[u8]) {
+    let f = frames(data, 3);
+    let text = String::from_utf8_lossy(f[0]);
+    let scope = String::from_utf8_lossy(f[1]);
+    let rules = bicraft_bpa::parse_rules(&text, "fuzz").or_else(|_| {
+        let rule = serde_json::json!([{"ID": "R", "Scope": scope, "Expression": text}]);
+        bicraft_bpa::parse_rules(&rule.to_string(), "fuzz")
+    });
+    let Ok(rules) = rules else { return };
+    let mut model = dax_model().clone();
+    if let Some(m) = model.tables.iter_mut().find_map(|t| t.measures.first_mut()) {
+        m.expression = String::from_utf8_lossy(f[2]).into_owned();
+    }
+    let few = rules.rules.len().min(8);
+    let _ = bicraft_bpa::analyze(&model, &rules.rules[..few], &bicraft_bpa::Options::default());
+}
+
+pub fn script_exchange(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let _ = bicraft_scripts::exchange::read_records(&text, 10_000);
+    if let Ok(t) = bicraft_scripts::exchange::read_table(&text, 10_000) {
+        let _ = bicraft_scripts::exchange::write_table(&t);
+    }
+}
+
+pub fn format_strings(data: &[u8]) {
+    use bicraft_locale::{Locale, datefmt, lcid, parse, vb};
+    let Some((head, rest)) = data.split_first_chunk::<8>() else {
+        return;
+    };
+    let x = f64::from_le_bytes(*head);
+    let Some((c, rest)) = rest.split_first() else {
+        return;
+    };
+    let all = Locale::all();
+    let Some(loc) = all.get(usize::from(*c) % all.len()) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(rest);
+    let _ = parse::value(&text, loc);
+    let _ = lcid(&text);
+    let _ = Locale::find(&text);
+    let _ = vb::is_date_format(&text);
+    for v in [
+        vb::Value::Number(x),
+        vb::Value::Text(&text),
+        vb::Value::Bool(true),
+    ] {
+        for s in [vb::format(v, &text, loc), vb::format_ungrouped(v, &text, loc)]
+            .into_iter()
+            .flatten()
+        {
+            assert!(s.len() < 1 << 20, "{} bytes from one format", s.len());
+        }
+    }
+    let _ = vb::format_date(x, &text, loc);
+    let _ = vb::format_number(x, &text, loc);
+    if let Some(p) = datefmt::DateParts::from_serial(x) {
+        let _ = datefmt::format(&p, &text, loc);
+    }
+}
+
+pub fn visual_sources(data: &[u8]) {
+    caught_panics_are_answers();
+    let files: std::collections::BTreeMap<String, String> = docs(data)
+        .into_iter()
+        .map(|(n, d)| (n, String::from_utf8_lossy(&d).into_owned()))
+        .collect();
+    if let Some(entry) = files.keys().next().cloned() {
+        let _ = bicraft_tsbuild::bundle(&files, &entry);
+        let options = bicraft_tsbuild::Options {
+            externals: files.clone().into_iter().collect(),
+            minify: true,
+            source_map: true,
+            ..Default::default()
+        };
+        let _ = bicraft_tsbuild::bundle_with(&files, &entry, &options);
+        let one = std::collections::BTreeMap::from([("a.js".to_string(), String::new())]);
+        let _ = bicraft_tsbuild::bundle_with(&one, "a.js", &options);
+        for text in files.values() {
+            let small = bicraft_tsbuild::minify_css(text);
+            assert_eq!(bicraft_tsbuild::minify_css(&small), small);
+        }
+    }
+}
+
+const SECRET: &[u8] = b"an embed secret of the fuzz tests, not a real one";
+const NOW: u64 = 1_800_000_000;
+
+pub fn auth_tokens(data: &[u8]) {
+    use bicraft_auth::{acl, b64, embed, jwk, jwt, proxy, scope, signin, tokens};
+    let Ok(key) = &embed::EmbedKey::new(SECRET) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(data);
+    let _ = embed::verify_at(key, &text, "ws", NOW);
+    let _ = embed::valid_id(&text);
+    if let Ok(p) = jwt::parse(&text) {
+        let _ = jwt::algorithm(&p, &[jwk::Alg::RS256, jwk::Alg::ES256]);
+        let _ = jwt::check_times(&p.claims, NOW as i64, 60);
+    }
+    let _ = b64::decode(&text);
+    let _ = b64::unhex(&text);
+    let _ = scope::GatewayScope::decode(&text);
+    let _ = signin::decode(&text);
+    let _ = signin::pairs(&text);
+    let _ = acl::Subject::parse(&text);
+    let _ = acl::Grant::parse_text(&text);
+    let _ = proxy::Cidr::parse(&text);
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let _ = embed::verify_at(key, &embed::sign_payload(key, &v), "ws", NOW);
+    let _ = embed::RevokedIds::from_json(&v, NOW).map(|r| r.to_json());
+    let _ = acl::Grant::parse_json(&v);
+    let _ = tokens::parse(&v);
+    for k in jwk::parse_set(&v) {
+        for alg in [jwk::Alg::RS256, jwk::Alg::ES256] {
+            if k.fits(alg) {
+                let _ = k.verify(alg, b"message", &[1; 64]);
+            }
+        }
+    }
+    if let Some(claims) = v.as_object() {
+        let _ = jwt::audiences(claims);
+        let _ = jwt::scopes(claims);
+        let _ = jwt::claim_strings(claims, "a.b", true);
+        let _ = jwt::check_times(claims, NOW as i64, 60);
+    }
+}
+
+pub fn mashup_read(data: &[u8]) {
+    use bicraft_pbix::mashup::{DataMashup, MashupMetadata};
+    if let Ok(m) = DataMashup::read(data) {
+        assert_eq!(
+            m.to_bytes().ok().as_deref(),
+            Some(data),
+            "a mashup is written as it was read"
+        );
+        let _ = MashupMetadata::read(&m.metadata);
+    }
+}
+
+/// A package left on disk, its parts read by ranges and as streams.
+pub fn package_ranges(data: &[u8]) {
+    let path = scratch(false).join("ranges.pbix");
+    if std::fs::write(&path, data).is_err() {
+        return;
+    }
+    let Ok(pkg) = Package::open_deferring_if(&path, &Default::default(), &|_| true) else {
+        return;
+    };
+    for part in &pkg.parts {
+        let _ = part.bytes();
+    }
+    if let Some(part) = pkg.get("DataModel") {
+        let _ = bicraft_pbix::large::read_data_model_streamed(part);
+        let _ = bicraft_pbix::storage::read_part(part, &|f| f.size < 1 << 20, &Default::default());
+    }
+    let _ = pkg.to_bytes();
+}
+
+/// A PBIX of two small tables, with every storage encoding a small import has.
+fn sample_pbix() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| {
+        let dir = scratch(true);
+        let mut s = bicraft_engine::Session::new();
+        let rows: String = (0..200)
+            .map(|i| format!("{},R{},{}.5,2026-01-{:02}\n", i % 7, i % 13, i * 3, i % 28 + 1))
+            .collect();
+        for (id, p) in [
+            ("model.new", serde_json::json!({"name": "Fuzz"})),
+            (
+                "table.import",
+                serde_json::json!({"name": "Sales", "csv": format!("Key,Region,Amount,Date\n{rows}")}),
+            ),
+            (
+                "table.import",
+                serde_json::json!({"name": "Product", "csv": "Key,Name\n0,Zero\n1,One\n2,Two\n"}),
+            ),
+            (
+                "relationship.add",
+                serde_json::json!({"from": "Sales[Key]", "to": "Product[Key]"}),
+            ),
+            (
+                "measure.add",
+                serde_json::json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+            ),
+            ("report.new", serde_json::json!({})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let path = dir.join("fuzz.pbix");
+        s.execute("file.save_as", &serde_json::json!({"path": path}))
+            .unwrap();
+        std::fs::read(path).unwrap()
+    })
+}
+
+/// The files of the sample's backup, uncompressed.
+fn sample_backup() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| {
+        let pkg = bicraft_opc::Package::read_bytes(sample_pbix()).unwrap();
+        bicraft_xpress9::decompress_datamodel(&pkg.require("DataModel").unwrap().data, 1 << 28).unwrap()
+    })
+}
+
+/// `Session::execute` turns a panic into this error, so it must never come back.
+fn no_panic(id: &str, r: Result<Value, String>) {
+    if let Err(e) = r
+        && e.starts_with("internal error")
+    {
+        panic!("{id}: {e}");
+    }
+}
+
+pub fn model_files(data: &[u8]) {
+    let dir = scratch(false);
+    let f = frames(data, 2);
+    let abf = bicraft_abf::Abf::parse(sample_backup()).unwrap();
+    let pick = f[0].iter().take(2).fold(0usize, |a, b| a << 8 | usize::from(*b)) % abf.files().len();
+    let mut w = abf.to_writer().unwrap();
+    if w.replace(&abf.files()[pick].path, f[1].to_vec()).is_err() {
+        return;
+    }
+    let Ok(bytes) = w.finish() else { return };
+    let mut pkg = bicraft_opc::Package::read_bytes(sample_pbix()).unwrap();
+    pkg.put("DataModel", bytes, true);
+    let path = dir.join("fuzz.pbix");
+    std::fs::write(&path, pkg.to_bytes().unwrap()).unwrap();
+    let mut s = bicraft_engine::Session::new();
+    if s.execute("file.open", &serde_json::json!({"path": path}))
+        .is_err()
+    {
+        return;
+    }
+    for (id, p) in [
+        (
+            "table.rows",
+            serde_json::json!({"table": "Sales", "sort": {"column": "Region"}, "limit": 50}),
+        ),
+        (
+            "dax.evaluate",
+            serde_json::json!({"query": "EVALUATE SUMMARIZECOLUMNS(Product[Name], Sales[Region], \"t\", [Total])", "timeout_ms": 2000}),
+        ),
+        ("model.storage_stats", serde_json::json!({"segments": true})),
+        ("model.validate", serde_json::json!({})),
+    ] {
+        no_panic(id, s.execute(id, &p));
+    }
+}
+
+pub fn session_texts(data: &[u8]) {
+    let dir = scratch(false);
+    let f = frames(data, 2);
+    let text = String::from_utf8_lossy(f[1]).into_owned();
+    let mut s = bicraft_engine::Session::new();
+    s.execute("model.new", &serde_json::json!({"name": "Fuzz"}))
+        .unwrap();
+    s.execute(
+        "table.import",
+        &serde_json::json!({"name": "T", "csv": "A,B\n1,x\n"}),
+    )
+    .unwrap();
+    s.execute("report.new", &serde_json::json!({})).unwrap();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let file = |ext: &str| {
+        let p = dir.join(format!("fuzz.{ext}"));
+        std::fs::write(&p, f[1]).unwrap();
+        p
+    };
+    let (id, params) = match f[0].first().copied().unwrap_or(0) % 9 {
+        0 => match serde_json::from_str::<Value>(&text) {
+            Ok(clip) => ("visual.paste", serde_json::json!({"page": page, "clip": clip})),
+            Err(_) => return,
+        },
+        1 => {
+            let v = s
+                .execute(
+                    "visual.add",
+                    &serde_json::json!({"page": page, "visual_type": "shapeMap", "x": 0, "y": 0, "width": 300, "height": 200}),
+                )
+                .unwrap();
+            let name = s.report.as_ref().unwrap().pages[0].visuals[0].name.clone();
+            drop(v);
+            (
+                "shape_map.set_map",
+                serde_json::json!({"page": page, "visual": name, "data": text}),
+            )
+        }
+        2 => (
+            "theme.import",
+            serde_json::json!({"path": file("json"), "force": true}),
+        ),
+        3 => ("translations.import", serde_json::json!({"path": file("csv")})),
+        4 => ("project.test", serde_json::json!({"tests": file("yaml")})),
+        5 => ("tmdl.apply", serde_json::json!({"script": text, "force": true})),
+        6 => (
+            "dax.apply_define",
+            serde_json::json!({"query": text, "force": true}),
+        ),
+        7 => ("file.open", serde_json::json!({"path": file("bim")})),
+        _ => match serde_json::from_str::<Value>(&text) {
+            Ok(spec) => ("report.apply", serde_json::json!({"spec": spec, "force": true})),
+            Err(_) => return,
+        },
+    };
+    no_panic(id, s.execute(id, &params));
+    let _ = s.snapshot();
+}
+
+const FHIR_DEFINITION: &[u8] = br#"{"resourceType":"StructureDefinition","id":"Patient","type":"Patient","kind":"resource","snapshot":{"element":[{"path":"Patient","max":"*"},{"path":"Patient.active","max":"1","type":[{"code":"boolean"}]},{"path":"Patient.gender","max":"1","type":[{"code":"code"}]},{"path":"Patient.birthDate","max":"1","type":[{"code":"date"}]},{"path":"Patient.name","max":"*","type":[{"code":"HumanName"}]},{"path":"Patient.multipleBirth[x]","max":"1","type":[{"code":"boolean"},{"code":"integer"}]},{"path":"Patient.deceased[x]","max":"1","type":[{"code":"boolean"},{"code":"dateTime"}]},{"path":"Patient.weight","max":"1","type":[{"code":"decimal"}]}]}}"#;
+
+pub fn fhir_answers(data: &[u8]) {
+    if let Ok(page) = bicraft_fhir::read_bundle(data, 10_000) {
+        if let Ok(elements) = bicraft_fhir::schema::read_definition(FHIR_DEFINITION, "Patient") {
+            for r in page.resources.clone() {
+                let _ = bicraft_fhir::schema::row(&elements, r);
+            }
+        }
+        if let Ok(t) = bicraft_fhir::rows(page.resources) {
+            for row in &t.rows {
+                for v in row {
+                    if let bicraft_data::connect::RemoteValue::Rows(n) = v {
+                        let _ = n.0.rows(10_000);
+                    }
+                }
+            }
+        }
+    }
+    let _ = bicraft_fhir::read_types(data, 10_000);
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) {
+        let _ = bicraft_fhir::fold::read_params(&v, "Patient");
+    }
+    if let Ok(elements) = bicraft_fhir::schema::read_definition(data, "Patient") {
+        let _ = bicraft_fhir::schema::columns(&elements);
+    }
+    let _ = bicraft_fhir::read_outcome(data);
+}
+
+pub fn opensearch_answers(data: &[u8]) {
+    for d in [
+        bicraft_opensearch::Dialect::OpenSearch,
+        bicraft_opensearch::Dialect::Elasticsearch,
+    ] {
+        if let Ok(page) = bicraft_opensearch::read_page_of(d, data, 10_000) {
+            let schema = page.schema.unwrap_or_default();
+            for row in &page.rows {
+                for ((_, ty), v) in schema.iter().zip(row) {
+                    let rt = bicraft_opensearch::answer::remote_type(ty)
+                        .unwrap_or(bicraft_data::connect::RemoteType::Any);
+                    let _ = bicraft_opensearch::answer::value(rt, ty, v);
+                }
+            }
+        }
+    }
+    let _ = bicraft_opensearch::read_error(data);
+    let _ = bicraft_opensearch::search::read_pit(data);
+    if let Ok(hits) = bicraft_opensearch::search::read_hits(data, 10_000) {
+        for hit in &hits.hits {
+            for (name, values) in &hit.fields {
+                let ty = bicraft_opensearch::answer::remote_type(name)
+                    .unwrap_or(bicraft_data::connect::RemoteType::Text);
+                let _ = bicraft_opensearch::search::cell(ty, name, Some(values));
+            }
+        }
+    }
+}
+
+const ORACLE_VERSIONS: [u8; 3] = [
+    bicraft_oracle::proto::ccap::FIELD_VERSION_12_2,
+    bicraft_oracle::proto::ccap::FIELD_VERSION_19_1_EXT_1,
+    bicraft_oracle::proto::ccap::FIELD_VERSION_23_4,
+];
+
+pub fn oracle_answers(data: &[u8]) {
+    use bicraft_oracle::proto::{self, Rd};
+    use bicraft_oracle::{read_answer, types};
+    for fv in ORACLE_VERSIONS {
+        for ncharset in [proto::CHARSET_AL16UTF16, proto::CHARSET_AL32UTF8] {
+            let mut r = Rd::new(data);
+            for _ in 0..64 {
+                if r.is_empty()
+                    || read_answer(&mut r, fv, ncharset, 1 << 16, 1000, &mut |_, _| Ok(())).is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = proto::accept(data);
+    let _ = proto::refuse_code(data);
+    let _ = proto::redirect_target(data);
+    if let Ok(h) = <[u8; 8]>::try_from(data.get(..8).unwrap_or_default()) {
+        let _ = proto::packet_len(&h, true, 1 << 20);
+        let _ = proto::packet_len(&h, false, 1 << 20);
+    }
+    let _ = types::number(data);
+    let _ = types::datetime(data);
+    let _ = types::binary_double(data);
+    let _ = types::binary_float(data);
+}
+
+/// A HiveServer2 reply, its rows read against its own schema.
+pub fn hive_replies(data: &[u8]) {
+    use bicraft_hive::{cli, thrift, types};
+    let mut rest = data;
+    let mut columns = Vec::new();
+    for _ in 0..4 {
+        let Ok(m) = thrift::read_message(&mut rest, 1 << 20) else {
+            return;
+        };
+        let Some(reply) = m.body.strct(0) else { return };
+        let _ = cli::status_of(reply);
+        if let Ok(desc) = cli::schema_of(reply) {
+            columns = desc.iter().map(types::column).collect();
+        }
+        if let Some(rs) = reply.strct(3) {
+            let _ = types::rows(&columns, rs);
+        }
+    }
+}
+
+pub fn rdl_outline(data: &[u8]) {
+    bicraft_rdl::fuzz(data);
+}
+
+/// One language server session over the bytes.
+pub fn lsp_session(data: &[u8]) {
+    let (mut output, mut log) = (Vec::new(), Vec::new());
+    let _ = bicraft_lsp::serve(
+        std::io::Cursor::new(data),
+        &mut output,
+        bicraft_lsp::Options::default(),
+        &mut log,
+    );
+}
+
+// ------------------------------------------------------------------------------------------------
+// What the app and the workspace controller are sent
+
+const EMBED_ORIGIN: &str = "https://portal.example.com";
+/// `{"ws":"sales","file":"a.pbix"}` as an embed token.
+const EMBED_TOKEN: &str = "bce_eyJ3cyI6InNhbGVzIiwiZmlsZSI6ImEucGJpeCJ9.c2ln";
+
+/// The first byte cuts the event stream into chunks; the rest is an answer, a request or a stream.
+pub fn viewer_answers(data: &[u8]) {
+    use bicraft_ui::{control, remote};
+    use bicraft_web::protocol as p;
+    let (cut, body) = data.split_first().map_or((1, data), |(c, b)| (usize::from(*c), b));
+    let text = String::from_utf8_lossy(body);
+    for status in [200, 400, 404, 503] {
+        let _ = p::read_state(status, body).map(|snap| {
+            let _ = (p::role(&snap), p::views_per_user(&snap), p::offered(&snap));
+            assert!(remote::asset_ids(&snap).iter().all(|id| id.len() <= 64));
+        });
+        let _ = p::read_interaction(status, body).map(|r| p::offered(&r));
+        let _ = p::opened(status, body);
+        if let Ok(v) = p::read_session(status, body) {
+            let _ = (p::close_url("/", &v.cfg), p::url("/", &p::Route::State, &v.cfg));
+        }
+        let _ = remote::command_answer(status, body);
+        let _ = remote::embed_answer(status, body);
+    }
+    for f in remote::read_files(body).unwrap_or_default() {
+        assert!(
+            p::file_url("ws", &f.path).is_some(),
+            "a listed file has a URL: {}",
+            f.path
+        );
+    }
+    let _ = p::inline_snapshot(&text);
+    if let Ok((seq, request, _)) = p::control_event(&text) {
+        let _ = p::control_reply(seq, &control::ok(&request.id, Value::Null));
+    }
+    let _ = control::parse(body);
+    let _ = control::unbase64(&text);
+    let _ = p::embed_token(&text).as_deref().map(p::embed_scope);
+    let _ = p::workspace_of(&text);
+    let _ = p::file_url("ws", &text);
+    let _ = p::renewal(EMBED_ORIGIN, &text, &p::embed_origins(&format!("{EMBED_ORIGIN} {text}")), Some(EMBED_TOKEN));
+    // the same events, however the network cuts the stream
+    let whole = p::EventReader::default().push(body);
+    let mut reader = p::EventReader::default();
+    let cut: Vec<_> = body.chunks(cut.max(1)).flat_map(|c| reader.push(c)).collect();
+    assert_eq!(cut, whole);
+}
+
+const CONTROLLER_CONFIG: &str = r#"{
+        "image": "bicraft:test", "namespace": "bi", "defaultClass": "small",
+        "classes": {
+            "small": {"memoryLimitMiB": 448, "cpu": 1, "spillSize": "1Gi", "volumeSize": "1Gi", "maxVolumeSize": "5Gi"},
+            "large": {"memoryLimitMiB": 8128, "cpu": 8, "memoryBudgetMiB": 4096, "aggregations": false,
+                "spillSize": "20Gi", "volumeSize": "50Gi", "maxVolumeSize": "200Gi"}
+        },
+        "egressProfiles": {"databricks": {"cidrs": ["203.0.113.0/24"], "allowNetwork": true,
+            "databricksSecret": {"name": "dbx", "key": "token"}}},
+        "gatewayTrustedCidrs": ["10.244.0.5/32"],
+        "publicUrl": "https://bi.example.com"
+    }"#;
+
+/// Three frames: a configuration (one of ours when it is refused), a workspace, a Deployment.
+pub fn kube_objects(data: &[u8]) {
+    static OURS: OnceLock<Option<bicraft_controller::Config>> = OnceLock::new();
+    let ours = OURS.get_or_init(|| bicraft_controller::Config::from_json(CONTROLLER_CONFIG).ok());
+    let Some(ours) = ours else { return };
+    use bicraft_controller::{Config, Controller, FakeKube, Kube, Resource, config};
+    use std::sync::Arc;
+    let f = frames(data, 3);
+    let text = |i: usize| String::from_utf8_lossy(f[i]);
+    let cfg = Config::from_json(&text(0)).unwrap_or_else(|_| ours.clone());
+    let _ = config::quantity_bytes(&text(0));
+    let kube = Arc::new(FakeKube::new());
+    let read = |i: usize| serde_json::from_str::<Value>(&text(i)).unwrap_or(Value::Null);
+    for (r, v) in [(Resource::Workspace, read(1)), (Resource::Deployment, read(2))] {
+        // a list, as the cluster answers with one, or one object
+        let items = v.get("items").and_then(Value::as_array).cloned();
+        for o in items.unwrap_or_else(|| vec![v]) {
+            let _ = kube.create(r, &o);
+        }
+    }
+    let ctl = Controller::new(cfg, kube.clone(), vec!["10.0.0.9/32".into()]);
+    let now = std::time::Instant::now();
+    let first = ctl.reconcile_all(now, 1_793_059_200);
+    // what the controller wrote in the first pass is what it reads in the second
+    if let (Ok(first), Ok(second)) = (first, ctl.reconcile_all(now, 1_793_059_200)) {
+        assert_eq!(first.workspaces, second.workspaces);
+        assert_eq!(second.applied, 0, "nothing changed since the first pass");
+    }
 }

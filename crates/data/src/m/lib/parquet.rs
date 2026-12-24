@@ -6,10 +6,11 @@ use std::rc::Rc;
 use bicraft_parquet::{ColumnType, Error as PqError};
 
 use super::misc::binary;
-use super::table::make;
+use super::table::{MANY_RECORDS, make, make_rows};
 use super::{Builtin, arg, b, conv_err};
+use crate::m::cols::{Cell, Joined, Rows};
 use crate::m::decimal::Dec;
-use crate::m::eval::{Interp, MS_PER_DAY, in_range};
+use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MS, in_range};
 use crate::m::value::{Column, Facet, Flow, Kind, MType, Num, Res, Value, err, fatal, unsupported};
 
 pub(crate) static FUNCS: &[Builtin] = &[b("Parquet.Document", 1, 2, parquet_document)];
@@ -41,7 +42,12 @@ pub(crate) fn m_type(t: ColumnType) -> MType {
 
 /// A date or datetime outside years 1–9999 becomes an error in its cell.
 pub(crate) fn ranged(v: Value) -> Res<Value> {
-    match in_range(v) {
+    in_cell(in_range(v))
+}
+
+/// A value error as the cell's value.
+pub(super) fn in_cell(v: Res<Value>) -> Res<Value> {
+    match v {
         Ok(v) => Ok(v),
         Err(Flow::Err(e)) => Ok(Value::Error(e)),
         Err(f) => Err(f),
@@ -50,7 +56,7 @@ pub(crate) fn ranged(v: Value) -> Res<Value> {
 
 pub(crate) fn m_value(v: bicraft_parquet::Value, t: ColumnType) -> Res<Value> {
     use bicraft_parquet::Value as P;
-    let epoch_ms = UNIX_DAY * MS_PER_DAY;
+    let epoch = UNIX_DAY * TICKS_PER_DAY;
     Ok(match v {
         P::Null => Value::Null,
         P::Bool(b) => Value::Logical(b),
@@ -63,11 +69,13 @@ pub(crate) fn m_value(v: bicraft_parquet::Value, t: ColumnType) -> Res<Value> {
             }
         }
         P::Date(d) => ranged(Value::Date(i64::from(d) + UNIX_DAY))?,
-        P::Time(ms) => Value::Time(ms),
+        P::Time(ms) => match ms.checked_mul(TICKS_PER_MS) {
+            Some(t) => Value::Time(t),
+            None => return err("DataFormat.Error", "A Parquet time is out of range."),
+        },
         P::Timestamp(ms) => {
-            let Some(local) = ms.checked_add(epoch_ms) else {
-                return err("DataFormat.Error", "A Parquet timestamp is out of range.");
-            };
+            // (past the ticks an integer holds, far out of range: an error in its cell too)
+            let local = ms.saturating_mul(TICKS_PER_MS).saturating_add(epoch);
             ranged(if t == ColumnType::DateTimeZone {
                 Value::DateTimeZone(local, 0)
             } else {
@@ -217,6 +225,20 @@ fn parquet_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         Err(e) => return pq_err(e),
     };
     interp.tick((doc.rows as u64).saturating_mul(doc.columns.len() as u64))?;
+    if doc.rows >= MANY_RECORDS && !interp.by_rows {
+        let mut cols = Vec::with_capacity(doc.columns.len());
+        for c in doc.columns {
+            let mut out = Joined::with_capacity(doc.rows);
+            for v in c.values {
+                match v {
+                    bicraft_parquet::Value::Text(s) => out.push_cell(&Cell::Text(s.into())),
+                    v => out.push(&m_value(v, c.ty)?),
+                }
+            }
+            cols.push(out);
+        }
+        return make_rows(interp, columns, Rows::of_joined(doc.rows, cols));
+    }
     let mut rows: Vec<Vec<Value>> = (0..doc.rows)
         .map(|_| Vec::with_capacity(doc.columns.len()))
         .collect();

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::decomp;
 use super::read_json;
-use super::tempdir::TempDir;
+use crate::tempdir::TempDir;
 
 fn corpus() -> Option<Value> {
     corpus_file("corpus.json")

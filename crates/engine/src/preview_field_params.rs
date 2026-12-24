@@ -12,6 +12,7 @@
 use bicraft_locale::collation::TextOrder;
 use bicraft_model::SemanticModel;
 use bicraft_report::{FieldBinding, FieldRef, Visual};
+use bicraft_vertipaq::system::TextStorage;
 
 use super::filters::{Applied, CmpOp, Cond, Item, Operand, TextOp, Val};
 use crate::parameters::{FieldParam, ParamField, field_param};
@@ -45,7 +46,8 @@ pub(super) fn expand(model: &SemanticModel, v: &Visual, applied: &Applied) -> Op
     if params.is_empty() {
         return None;
     }
-    let lang = TextOrder::for_culture(model.culture.as_deref());
+    let keys = crate::datasrc::relationship_keys(model);
+    let texts = (TextOrder::for_culture(model.culture.as_deref()), &keys);
     let mut out = applied.clone();
     out.items.clear();
     let mut conds: Vec<Vec<&Cond>> = vec![Vec::new(); params.len()];
@@ -66,7 +68,7 @@ pub(super) fn expand(model: &SemanticModel, v: &Visual, applied: &Applied) -> Op
             .rows
             .iter()
             .filter(|r| {
-                cs.iter().all(|c| match eval(lang, c, p, r) {
+                cs.iter().all(|c| match eval(texts, c, p, r) {
                     Some(b) => b,
                     None => {
                         unread = true;
@@ -137,10 +139,10 @@ fn value(p: &FieldParam, r: &ParamField, o: &Operand) -> Option<Val> {
     }
 }
 
-/// DAX's equality: text without case, numbers by value.
-fn same(a: &Val, b: &Val) -> bool {
+/// Whether two values are one: texts as a column stores them, numbers by value.
+fn same(keys: &TextStorage, a: &Val, b: &Val) -> bool {
     match (a, b) {
-        (Val::Text(x), Val::Text(y)) => x.to_lowercase() == y.to_lowercase(),
+        (Val::Text(x), Val::Text(y)) => keys.equivalent(x, y),
         (Val::Num(x), Val::Num(y)) => (x - y).abs() < 1e-9,
         (Val::Null, Val::Null) => true,
         _ => false,
@@ -149,18 +151,15 @@ fn same(a: &Val, b: &Val) -> bool {
 
 fn order(lang: TextOrder, a: &Val, b: &Val) -> Option<std::cmp::Ordering> {
     match (a, b) {
-        (Val::Text(x), Val::Text(y)) => Some(if x.to_lowercase() == y.to_lowercase() {
-            std::cmp::Ordering::Equal
-        } else {
-            lang.compare_listed(x, y)
-        }),
+        (Val::Text(x), Val::Text(y)) => Some(lang.compare_without_case(x, y)),
         (Val::Num(x), Val::Num(y)) => x.partial_cmp(y),
         _ => None,
     }
 }
 
 /// Whether row `r` passes `c` (`None`: the condition is not one this reads).
-fn eval(lang: TextOrder, c: &Cond, p: &FieldParam, r: &ParamField) -> Option<bool> {
+fn eval(texts: (TextOrder, &TextStorage), c: &Cond, p: &FieldParam, r: &ParamField) -> Option<bool> {
+    let (lang, keys) = texts;
     match c {
         Cond::In { exprs, rows } => {
             let vals = exprs
@@ -168,14 +167,15 @@ fn eval(lang: TextOrder, c: &Cond, p: &FieldParam, r: &ParamField) -> Option<boo
                 .map(|o| value(p, r, o))
                 .collect::<Option<Vec<Val>>>()?;
             Some(
-                rows.iter()
-                    .any(|row| row.len() == vals.len() && row.iter().zip(&vals).all(|(a, b)| same(a, b))),
+                rows.iter().any(|row| {
+                    row.len() == vals.len() && row.iter().zip(&vals).all(|(a, b)| same(keys, a, b))
+                }),
             )
         }
         Cond::Cmp { op, left, right } => {
             let x = value(p, r, left)?;
             if *op == CmpOp::Eq {
-                return Some(same(&x, right));
+                return Some(same(keys, &x, right));
             }
             let o = order(lang, &x, right)?;
             Some(match op {
@@ -197,8 +197,8 @@ fn eval(lang: TextOrder, c: &Cond, p: &FieldParam, r: &ParamField) -> Option<boo
                 TextOp::EndsWith => x.ends_with(&y),
             })
         }
-        Cond::Not(c) => eval(lang, c, p, r).map(|b| !b),
-        Cond::And(a, b) => Some(eval(lang, a, p, r)? && eval(lang, b, p, r)?),
-        Cond::Or(a, b) => Some(eval(lang, a, p, r)? || eval(lang, b, p, r)?),
+        Cond::Not(c) => eval(texts, c, p, r).map(|b| !b),
+        Cond::And(a, b) => Some(eval(texts, a, p, r)? && eval(texts, b, p, r)?),
+        Cond::Or(a, b) => Some(eval(texts, a, p, r)? || eval(texts, b, p, r)?),
     }
 }

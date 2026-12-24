@@ -4,7 +4,8 @@
 //! table's measures defined, a measure defined with the measures it references), and
 //! `daxq.column_statistics` a column's statistics (rows, distinct values, blanks, and for a number
 //! or date column its smallest and largest value, for a number its average and standard
-//! deviation; BIcraft's own choice of figures). Both only write the query from the model, so the
+//! deviation; BIcraft's own choice of figures). A user-defined function's kinds are in
+//! [`crate::udf_quick`]. Both only write the query from the model, so the
 //! CLI and MCP get the text the menu puts in a new tab; `dax.evaluate` runs it. Nothing is
 //! changed.
 //! Role: create dax-expression query
@@ -22,6 +23,11 @@ pub(crate) const KINDS: &[&str] = &[
     "evaluate_measure",
     "define_measures",
     "define_with_references",
+    "evaluate_function",
+    "define_function",
+    "define_function_with_references",
+    "define_functions",
+    "define_new_function",
 ];
 
 /// `'Sales'`: a table name as the queries write it (always quoted, as the view inserts it).
@@ -66,9 +72,9 @@ fn find(
     Ok((t.name.clone(), col))
 }
 
-/// `daxq.quick_query {kind, table?, column?, measure?}`.
+/// `daxq.quick_query {kind, table?, column?, measure?, function?}`.
 pub(crate) fn quick_query(s: &Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["kind", "table", "column", "measure"])?;
+    allow(p, &["kind", "table", "column", "measure", "function"])?;
     let kind = str_param(p, "kind")?;
     let table = opt_str(p, "table")?;
     let column = opt_str(p, "column")?;
@@ -121,6 +127,9 @@ pub(crate) fn quick_query(s: &Session, p: &Value) -> Result<Value, String> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string()
+        }
+        k if crate::udf_quick::KINDS.contains(&k) => {
+            crate::udf_quick::query(crate::commands::model(s)?, k, opt_str(p, "function")?)?
         }
         other => {
             return Err(format!("unknown kind `{other}`: one of {}", KINDS.join(", ")));

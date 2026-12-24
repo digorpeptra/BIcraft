@@ -798,9 +798,7 @@ mod tests {
         // G51: page.html's Drill through to another report's page: `view` opens that report in
         // its session and applies the handoff; the target's Back returns, and only to a report
         // it came from
-        let dir = std::env::temp_dir().join(format!("bicraft-view-cross-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new("view-cross");
         let (mut src, main, _, _) = slicer_and_card();
         let chart = src
             .execute(
@@ -876,7 +874,6 @@ mod tests {
         let stray = follow.follow(&mut s, stray);
         assert!(stray["follow_error"].is_string(), "{stray}");
         assert!(stray.get("followed").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

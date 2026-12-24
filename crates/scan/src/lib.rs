@@ -2897,7 +2897,8 @@ impl<'a> FloatSums<'a> {
 
     /// The sum of one group.
     pub fn total(&self, g: usize) -> f64 {
-        self.sums.get(g).copied().unwrap_or(0.0) + self.comp.get(g).copied().unwrap_or(0.0)
+        let at = |v: &[f64]| v.get(g).copied().unwrap_or(0.0);
+        compensated(at(&self.sums), at(&self.comp))
     }
 }
 
@@ -2910,6 +2911,12 @@ pub fn neumaier(sum: &mut f64, comp: &mut f64, x: f64) {
         *comp += (x - t) + *sum;
     }
     *sum = t;
+}
+
+/// The total [`neumaier`]'s steps gave: past the largest double it is the infinity (or NaN) that
+/// adding the values gives, which has no error to correct (`comp` is then infinity minus itself).
+pub fn compensated(sum: f64, comp: f64) -> f64 {
+    if sum.is_finite() { sum + comp } else { sum }
 }
 
 impl Sink for FloatSums<'_> {
@@ -3174,6 +3181,92 @@ impl SparseDistinct {
             .saturating_mul(4)
             .saturating_add(self.offsets.len().saturating_mul(8))
     }
+}
+
+/// The codes each group holds, ascending, with their rows: what a [`Histogram`] counts, for groups
+/// and codes too many for one ([`value_counts`]).
+#[derive(Debug, Clone)]
+pub struct ValueCounts {
+    /// Group `g`'s are `codes[offsets[g]..offsets[g + 1]]`.
+    offsets: Vec<usize>,
+    codes: Vec<u32>,
+    rows: Vec<u32>,
+}
+
+impl ValueCounts {
+    /// Group `g`'s codes and the rows of each.
+    pub fn group(&self, g: usize) -> impl Iterator<Item = (u32, u64)> + Clone + '_ {
+        let at = self.offsets.get(g).zip(self.offsets.get(g.saturating_add(1)));
+        let (a, b) = at.map_or((0, 0), |(a, b)| (*a, *b));
+        let codes = self.codes.get(a..b).unwrap_or(&[]);
+        let rows = self.rows.get(a..b).unwrap_or(&[]);
+        codes.iter().zip(rows).map(|(c, n)| (*c, u64::from(*n)))
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.codes
+            .len()
+            .saturating_mul(8)
+            .saturating_add(self.offsets.len().saturating_mul(8))
+    }
+}
+
+/// Most parts the rows of [`value_counts`] are sorted by.
+const COUNT_PARTS: usize = 256;
+
+/// The rows of each code of `values` in each group of `key`, among the rows of `sel` (fewer than
+/// 2^32): the rows' groups and codes written by ranges of groups, each range then sorted by one
+/// task. Holds 16 bytes per row meanwhile. `None`: a worker failed, or too many rows or groups.
+pub fn value_counts(sel: &Selection<'_>, key: &Key<'_>, values: Col<'_>) -> Option<ValueCounts> {
+    u32::try_from(sel.rows).ok()?;
+    let groups = key.groups();
+    u32::try_from(groups).ok()?;
+    let plan = Plan::new(sel, key);
+    let per_part = groups.div_ceil(COUNT_PARTS).max(1);
+    let parts = groups.div_ceil(per_part);
+    let read = |task: usize| -> Vec<Vec<u64>> {
+        let mut out = vec![Vec::new(); parts];
+        let mut scr = Scratch::default();
+        let first = task.saturating_mul(MORSEL);
+        let end = first.saturating_add(MORSEL).min(sel.rows);
+        for at in (first..end).step_by(BLOCK) {
+            let len = BLOCK.min(end.saturating_sub(at));
+            each_selected(&plan, Some(values), at, len, &mut scr, |_, g, v| {
+                if let Some(p) = out.get_mut(g / per_part) {
+                    p.push(((g as u64) << 32) | u64::from(v));
+                }
+            });
+        }
+        out
+    };
+    let tasks = pool::map(sel.rows.div_ceil(MORSEL), read)?;
+    let sorted = pool::map(parts, |part| {
+        let mut pairs: Vec<u64> = Vec::new();
+        for t in &tasks {
+            pairs.extend(t.get(part).into_iter().flatten());
+        }
+        pairs.sort_unstable();
+        let same = pairs.chunk_by(|a, b| a == b);
+        same.filter_map(|s| Some((*s.first()?, u32::try_from(s.len()).unwrap_or(u32::MAX))))
+            .collect::<Vec<(u64, u32)>>()
+    })?;
+    drop(tasks);
+    let held = sorted.iter().map(Vec::len).sum();
+    let mut out = ValueCounts {
+        offsets: Vec::with_capacity(groups.saturating_add(1)),
+        codes: Vec::with_capacity(held),
+        rows: Vec::with_capacity(held),
+    };
+    for (pair, n) in sorted.into_iter().flatten() {
+        let g = (pair >> 32) as usize;
+        while out.offsets.len() <= g {
+            out.offsets.push(out.codes.len());
+        }
+        out.codes.push(pair as u32);
+        out.rows.push(n);
+    }
+    out.offsets.resize(groups.saturating_add(1), out.codes.len());
+    Some(out)
 }
 
 /// The distinct codes of each group, as a bitmap of `card` bits per group.

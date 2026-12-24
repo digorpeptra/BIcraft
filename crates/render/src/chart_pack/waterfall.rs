@@ -13,15 +13,17 @@ use serde_json::{Value, json};
 
 use super::{
     GRID_STYLES, Out, PAD, axis_ink, cell_label, cell_num, cell_text, est, fit, grid_line, highlighted,
-    is_fr, line, look_of, opt_bool, opt_color, opt_enum, opt_num, opt_num_or_none, options_of, outlined,
+    lang_of, line, look_of, opt_bool, opt_color, opt_enum, opt_num, opt_num_or_none, options_of, outlined,
     plot_back, rows_of, styled_line, text, text_in,
 };
 use crate::data::{Ctx, Dataset};
+use crate::inks::Ink;
 use crate::look::{Look, dim, mix, part};
 use crate::own_hits::{Target, num_text, role_col, tip_line, word};
 use crate::spec::{
     Prim, TextOpts, domain, dressed, fmt_auto, fmt_fixed, local_num, r2, tick_decimals, unit_text,
 };
+use crate::visual_words;
 
 /// Most rows read.
 pub const MAX_ROWS: usize = 1000;
@@ -65,17 +67,17 @@ pub(crate) fn num_of(v: Option<&Value>) -> Option<f64> {
 /// as BIcraft writes numbers without one. A format `FORMAT` refuses keeps the digits and the
 /// currency, a negative value under a one-section format the sign before the formatted size
 /// (`-$40.00`), as the runtime's `formatNumber` writes it.
-pub(crate) fn fmt_num(v: f64, f: &str, fr: bool) -> String {
+pub(crate) fn fmt_num(v: f64, f: &str, lang: &str) -> String {
     let g: String = f.chars().take(200).collect();
     if g.trim().is_empty() {
-        return local_num(&fmt_auto(v), if fr { "fr" } else { "en" });
+        return local_num(&fmt_auto(v), lang);
     }
-    let loc = crate::fmt::Locale::new(if fr { "fr-FR" } else { "en-US" });
+    let loc = crate::fmt::Locale::new(visual_words::culture_of(lang).name);
     if let Some(s) = super::gauge::full_format(v, &g, &loc) {
         return s;
     }
     if v < 0.0 && !g.contains(';') {
-        return format!("-{}", fmt_num(-v, &g, fr));
+        return format!("-{}", fmt_num(-v, &g, lang));
     }
     let col = crate::fmt::ColFmt {
         fmt: g,
@@ -95,33 +97,16 @@ pub(crate) fn signed(v: f64, s: String) -> String {
 }
 
 /// A change as a signed percentage with one decimal.
-pub(crate) fn pct_text(p: f64, fr: bool) -> String {
-    let s = fmt_fixed(p * 100.0, 1);
-    signed(
-        p,
-        if fr {
-            format!("{}\u{a0}%", s.replacen('.', ",", 1))
-        } else {
-            format!("{s}%")
-        },
-    )
+pub(crate) fn pct_text(p: f64, lang: &str) -> String {
+    let s = local_num(&fmt_fixed(p * 100.0, 1), lang);
+    signed(p, visual_words::percent(&s, lang))
 }
 
 /// A value axis tick with `d` decimals, its digits grouped and its decimals marked by the
 /// culture: `1,000.5` in English, `1 000,5` in French (a no-break space, as the runtime's
 /// `formatNumber` groups them).
-pub(crate) fn tick_text(t: f64, d: u32, fr: bool) -> String {
-    let s = fmt_fixed(t, d);
-    if !fr {
-        return s;
-    }
-    s.chars()
-        .map(|c| match c {
-            ',' => '\u{a0}',
-            '.' => ',',
-            c => c,
-        })
-        .collect()
+pub(crate) fn tick_text(t: f64, d: u32, lang: &str) -> String {
+    local_num(&fmt_fixed(t, d), lang)
 }
 
 /// Whether a subtotal flag cell is set: true, a number other than 0, or a text other than "",
@@ -156,7 +141,7 @@ fn hl_at(input: &Value, i: usize, m: usize) -> Option<f64> {
 }
 
 /// The steps, subtotals and total of the input.
-fn items_of(input: &Value, o: &Value, fr: bool) -> Vec<Item> {
+fn items_of(input: &Value, o: &Value, lang: &str) -> Vec<Item> {
     let rows = rows_of(input, MAX_ROWS);
     let mut nm = 0usize;
     for r in &rows {
@@ -173,7 +158,7 @@ fn items_of(input: &Value, o: &Value, fr: bool) -> Vec<Item> {
         })
         .collect();
     let every = opt_num(o, "subtotalEvery", 0.0, 100.0, 0.0).floor() as usize;
-    let sub_name = if fr { "Sous-total" } else { "Subtotal" };
+    let sub_name = visual_words::word(lang, "Subtotal");
     let mut items: Vec<Item> = Vec::new();
     let mut run = 0.0;
     let mut steps = 0usize;
@@ -299,7 +284,7 @@ fn items_of(input: &Value, o: &Value, fr: bool) -> Vec<Item> {
         }
         items.push(Item {
             kind: "total",
-            label: "Total".into(),
+            label: visual_words::word(lang, "Total").into(),
             value: run,
             start: 0.0,
             end: run,
@@ -388,22 +373,34 @@ fn back_label(prims: &mut Vec<Prim>, at: usize, back: &(String, f64)) {
     prims.insert(at, chip);
 }
 
+/// What tells a fall from a rise in high contrast: it is hatched, a rise and a total are plain.
+fn told(it: &Item) -> Ink {
+    if it.kind == "step" && it.value < 0.0 {
+        Ink::Hatch(1)
+    } else {
+        Ink::Plain
+    }
+}
+
 /// The label of an item for the label mode (`value`, `percent`, `both`, `none`).
-fn label_of(input: &Value, it: &Item, mode: &str, fr: bool, t: &TextOpts, max_abs: f64) -> String {
+fn label_of(input: &Value, it: &Item, mode: &str, lang: &str, t: &TextOpts, max_abs: f64) -> String {
     if mode == "none" {
         return String::new();
     }
-    let f = format_at(input, FIRST_MEASURE + it.measure);
+    let k = FIRST_MEASURE + it.measure;
+    let own = usize::try_from(it.row)
+        .ok()
+        .and_then(|r| super::own_format(input, k, r));
+    let f = own.map_or_else(|| format_at(input, k), str::to_string);
     // the Data labels card's display units and decimals, when set, over the field's format
-    let lang = if fr { "fr" } else { "en" };
-    let num = unit_text(t, it.value, max_abs, lang, fmt_num(it.value, &f, fr));
+    let num = unit_text(t, it.value, max_abs, lang, fmt_num(it.value, &f, lang));
     let v = if it.kind == "step" {
         signed(it.value, num)
     } else {
         num
     };
     let p = if it.kind == "step" && it.start != 0.0 {
-        pct_text(it.value / it.start.abs(), fr)
+        pct_text(it.value / it.start.abs(), lang)
     } else {
         String::new()
     };
@@ -446,9 +443,9 @@ fn item_hit(i: usize, it: &Item) -> Value {
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
     let k = look_of(input);
-    let fr = is_fr(input);
+    let lang = lang_of(input);
     let mut out = Out::default();
-    let items = items_of(input, o, fr);
+    let items = items_of(input, o, lang);
     let Some(last) = items.last() else {
         return out;
     };
@@ -523,15 +520,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     };
     let dec = tick_decimals(dom.step);
     let max_abs = dom.lo.abs().max(dom.hi.abs());
-    let lang = if fr { "fr" } else { "en" };
     let ticks: Vec<String> = dom
         .ticks
         .iter()
-        .map(|t| unit_text(&tval, *t, max_abs, lang, tick_text(*t, dec, fr)))
+        .map(|t| unit_text(&tval, *t, max_abs, lang, tick_text(*t, dec, lang)))
         .collect();
     let labels: Vec<String> = items
         .iter()
-        .map(|it| label_of(input, it, mode, fr, &tl, max_abs))
+        .map(|it| label_of(input, it, mode, lang, &tl, max_abs))
         .collect();
     k.push_card(&mut out.prims, w, h);
     let fin = last.end;
@@ -540,18 +536,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if has_target {
         let f = format_at(input, FIRST_MEASURE);
         let diff = fin - target;
-        header = format!(
-            "{}{}",
-            if fr {
-                "Écart à la cible : "
-            } else {
-                "vs target: "
-            },
-            signed(diff, fmt_num(diff, &f, fr))
-        );
+        header = signed(diff, fmt_num(diff, &f, lang));
         if target != 0.0 {
-            header.push_str(&format!(" ({})", pct_text(diff / target.abs(), fr)));
+            header.push_str(&format!(" ({})", pct_text(diff / target.abs(), lang)));
         }
+        header = visual_words::fill(lang, "vs target: {0}", &[&header]);
     }
     let mut top = PAD + if header.is_empty() { 0.0 } else { k.name + 8.0 };
     if !header.is_empty() {
@@ -665,15 +654,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             out.hit(it.row, item_hit(i, it));
             let mark = outlined(k.bar(cx - bw / 2.0, y, bw, bh, &fill, sq), o, &k);
             let step = it.kind == "step";
-            out.prims.push(if lit && step { dim(mark) } else { mark });
+            out.prims.push(if lit && step {
+                dim(mark).inked(Ink::Empty)
+            } else {
+                mark.inked(told(it))
+            });
             if let Some(hv) = part(it.value, it.hl.filter(|_| lit && step)) {
                 let c = y_of(it.start + hv);
                 out.hit(it.row, item_hit(i, it));
-                out.prims.push(outlined(
-                    k.bar(cx - bw / 2.0, a.min(c), bw, (a - c).abs().max(1.0), &fill, ""),
-                    o,
-                    &k,
-                ));
+                out.prims.push(
+                    outlined(
+                        k.bar(cx - bw / 2.0, a.min(c), bw, (a - c).abs().max(1.0), &fill, ""),
+                        o,
+                        &k,
+                    )
+                    .inked(told(it)),
+                );
             }
             if connectors && i + 1 < n {
                 let ly = y_of(it.end);
@@ -788,15 +784,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         out.hit(it.row, item_hit(i, it));
         let mark = outlined(k.bar(x, cy - bh / 2.0, bw, bh, &fill, sq), o, &k);
         let step = it.kind == "step";
-        out.prims.push(if lit && step { dim(mark) } else { mark });
+        out.prims.push(if lit && step {
+            dim(mark).inked(Ink::Empty)
+        } else {
+            mark.inked(told(it))
+        });
         if let Some(hv) = part(it.value, it.hl.filter(|_| lit && step)) {
             let c = x_of(it.start + hv);
             out.hit(it.row, item_hit(i, it));
-            out.prims.push(outlined(
-                k.bar(a.min(c), cy - bh / 2.0, (a - c).abs().max(1.0), bh, &fill, ""),
-                o,
-                &k,
-            ));
+            out.prims.push(
+                outlined(
+                    k.bar(a.min(c), cy - bh / 2.0, (a - c).abs().max(1.0), bh, &fill, ""),
+                    o,
+                    &k,
+                )
+                .inked(told(it)),
+            );
         }
         if connectors && i + 1 < n {
             let lx = x_of(it.end);
@@ -855,7 +858,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
 /// What each hit selects and shows, as `waterfall_visual.ts` `point` does: a step its row (none
 /// with several measures), a subtotal, the total, the target and the variance only a tooltip.
 pub(crate) fn targets(input: &Value, out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
-    let fr = ctx.ui_lang.to_ascii_lowercase().starts_with("fr");
+    let lang = visual_words::lang_of(&ctx.ui_lang);
     let names: Vec<String> = input
         .get("names")
         .and_then(Value::as_array)
@@ -879,7 +882,7 @@ pub(crate) fn targets(input: &Value, out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> 
             .get(m)
             .filter(|n| !n.is_empty())
             .cloned()
-            .unwrap_or_else(|| word(ctx, "Value", "Valeur"))
+            .unwrap_or_else(|| word(ctx, "Value"))
     };
     let num = |h: &Value, k: &str| h.get(k).and_then(Value::as_f64).unwrap_or(f64::NAN);
     let mut list = Vec::new();
@@ -907,10 +910,17 @@ pub(crate) fn targets(input: &Value, out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> 
             .is_none_or(|c| c.fmt.trim().is_empty());
         let value = |x: f64| {
             if unformatted && x.is_finite() {
-                fmt_num(x, "", fr)
+                fmt_num(x, "", lang)
             } else {
                 num_text(ds, col, x, ctx)
             }
+        };
+        // a step's own value, with its own format when its measure's is dynamic
+        let step = |x: f64| match (row, col) {
+            (Some(r), Some(c)) if ds.cols.get(c).is_some_and(crate::data::Col::has_own_formats) => {
+                crate::own_hits::cell_text(ds, c, r, ctx).unwrap_or_else(|| value(x))
+            }
+            _ => value(x),
         };
         let kind = h.get("kind").and_then(Value::as_str).unwrap_or("");
         let mut tip: Vec<(String, String)> = Vec::new();
@@ -921,14 +931,14 @@ pub(crate) fn targets(input: &Value, out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> 
                     tip.extend(tip_line(ds, role_col(ds, "group"), r, ctx));
                 } else {
                     let label = h.get("label").and_then(Value::as_str).unwrap_or("").to_string();
-                    tip.push((word(ctx, "Step", "Étape"), label));
+                    tip.push((word(ctx, "Step"), label));
                 }
                 let v = num(h, "value");
-                tip.push((value_name(m), signed(v, value(v))));
-                tip.push((word(ctx, "Running total", "Cumul"), value(num(h, "end"))));
+                tip.push((value_name(m), signed(v, step(v))));
+                tip.push((word(ctx, "Running total"), value(num(h, "end"))));
                 let start = num(h, "start");
                 if start != 0.0 && start.is_finite() {
-                    tip.push((word(ctx, "Change", "Variation"), pct_text(v / start.abs(), fr)));
+                    tip.push((word(ctx, "Change"), pct_text(v / start.abs(), lang)));
                 }
                 if let Some(r) = row {
                     tip.extend(super::tooltip_lines(ds, r, ctx));
@@ -937,9 +947,9 @@ pub(crate) fn targets(input: &Value, out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> 
             "sub" | "total" => {
                 let label = h.get("label").and_then(Value::as_str).unwrap_or("").to_string();
                 let name = if kind == "total" {
-                    "Total".to_string()
+                    word(ctx, "Total")
                 } else {
-                    word(ctx, "Subtotal", "Sous-total")
+                    word(ctx, "Subtotal")
                 };
                 tip.push((name, label));
                 tip.push((value_name(0), value(num(h, "value"))));
@@ -947,15 +957,15 @@ pub(crate) fn targets(input: &Value, out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> 
             "target" | "variance" => {
                 let t = num(h, "target");
                 let t = if t.is_finite() { t } else { num(h, "value") };
-                tip.push((word(ctx, "Target", "Cible"), value(t)));
+                tip.push((word(ctx, "Target"), value(t)));
                 let total = num(h, "total");
-                tip.push(("Total".to_string(), value(total)));
+                tip.push((word(ctx, "Total"), value(total)));
                 let diff = total - t;
                 let mut s = signed(diff, value(diff));
                 if t != 0.0 {
-                    s.push_str(&format!(" ({})", pct_text(diff / t.abs(), fr)));
+                    s.push_str(&format!(" ({})", pct_text(diff / t.abs(), lang)));
                 }
-                tip.push((word(ctx, "Variance", "Écart"), s));
+                tip.push((word(ctx, "Variance"), s));
             }
             _ => continue,
         }
@@ -966,6 +976,7 @@ pub(crate) fn targets(input: &Value, out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> 
             tip,
             faded: false,
             send: None,
+            stop: None,
         });
     }
     list
@@ -976,7 +987,7 @@ mod tests {
     use super::*;
 
     fn kinds(input: Value) -> Vec<(String, f64)> {
-        items_of(&input, options_of(&input), false)
+        items_of(&input, options_of(&input), "en")
             .into_iter()
             .map(|i| (format!("{}:{}", i.kind, i.label), i.value))
             .collect()
@@ -1025,18 +1036,18 @@ mod tests {
 
     #[test]
     fn numbers_take_their_format() {
-        assert_eq!(fmt_num(1234.5, "", false), "1,234.50");
+        assert_eq!(fmt_num(1234.5, "", "en"), "1,234.50");
         // without a format string, French marks in French (Desktop 2.160.1151.0 showed the
         // English `1,490` on a French canvas, 2026-12-02)
-        assert_eq!(fmt_num(1490.0, "", true), "1 490");
-        assert_eq!(fmt_num(-1234.5, "", true), "-1 234,50");
-        assert_eq!(fmt_num(1234.5, "#,0", false), "1,235");
+        assert_eq!(fmt_num(1490.0, "", "fr"), "1 490");
+        assert_eq!(fmt_num(-1234.5, "", "fr"), "-1 234,50");
+        assert_eq!(fmt_num(1234.5, "#,0", "en"), "1,235");
         // scaling commas, at the end of the digits or after the decimals, and quoted text
-        assert_eq!(fmt_num(1_234_567.0, "#,##0,\"K\"", false), "1,235K");
-        assert_eq!(fmt_num(7_433_915.0, "$#,0.00,,\"M\"", false), "$7.43M");
-        assert_eq!(fmt_num(-7_433_915.0, "$#,0.0,,\"M\"", false), "-$7.4M");
+        assert_eq!(fmt_num(1_234_567.0, "#,##0,\"K\"", "en"), "1,235K");
+        assert_eq!(fmt_num(7_433_915.0, "$#,0.00,,\"M\"", "en"), "$7.43M");
+        assert_eq!(fmt_num(-7_433_915.0, "$#,0.0,,\"M\"", "en"), "-$7.4M");
         assert_eq!(signed(3.0, "3".into()), "+3");
         assert_eq!(signed(-3.0, "-3".into()), "-3");
-        assert_eq!(pct_text(-0.4, false), "-40.0%");
+        assert_eq!(pct_text(-0.4, "en"), "-40.0%");
     }
 }

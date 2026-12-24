@@ -353,6 +353,12 @@ fn document(bytes: &[u8]) -> Result<roxmltree::Document<'_>, ConnectError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| protocol("the answer is not UTF-8 text"))?
         .trim_start_matches('\u{feff}');
+    if !bicraft_opc::xml_fits(text) {
+        return Err(ConnectError::new(
+            ConnectErrorKind::Limit,
+            format!("{PRODUCT}: the answer has too many XML attributes or namespaces"),
+        ));
+    }
     let opts = roxmltree::ParsingOptions {
         allow_dtd: false,
         nodes_limit: MAX_NODES,

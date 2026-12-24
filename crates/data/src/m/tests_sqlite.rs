@@ -171,6 +171,15 @@ fn committed_frames_of_the_wal_are_read() {
         conn(&path)
     );
     eq(&opts, &format!("Table.RowCount({kv})"), "3");
+    // the cap of a text source is not the log's, as it is not the database's
+    let small = SourceOptions {
+        limits: crate::Limits {
+            max_bytes: 1000,
+            ..opts.limits
+        },
+        ..opts.clone()
+    };
+    eq(&small, &format!("Table.RowCount({kv})"), "3");
     drop(con);
 }
 
@@ -285,12 +294,11 @@ fn the_navigator_lists_tables_and_views() {
     // the query loads as written
     let t = super::load_m_with(&people.m, &opts).unwrap();
     assert_eq!(t.row_count(), 3);
-    // a BLOB column does not load into the model, as any binary column
-    assert!(
-        items[1].error.as_deref().is_some_and(|e| e.contains("binary")),
-        "{:?}",
-        items[1]
-    );
+    // a BLOB column is left out of the load, as any binary column
+    assert!(items[1].error.is_none(), "{:?}", items[1]);
+    let files = super::load_m_with(&items[1].m, &opts).unwrap();
+    assert!(!files.left_out().is_empty() && files.row_count() > 0);
+    assert!(files.left_out().iter().all(|n| files.column(n).is_none()));
     // nor does text in a NUMERIC column: the value is not coerced
     assert!(
         items[2].error.as_deref().is_some_and(|e| e.contains("n/a")),
@@ -299,4 +307,235 @@ fn the_navigator_lists_tables_and_views() {
     );
     assert!(items[5].error.is_none(), "{:?}", items[5]);
     assert!(items[6].error.is_none(), "{:?}", items[6]);
+}
+
+/// A folder holding `made.db`, written by SQLite from `sql`.
+fn made(label: &str, sql: &str) -> (crate::tempdir::TempDir, SourceOptions, rusqlite::Connection) {
+    let dir = crate::tempdir::TempDir::new(label);
+    let con = rusqlite::Connection::open(dir.join("made.db")).unwrap();
+    con.execute_batch(sql).unwrap();
+    let opts = SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    (dir, opts, con)
+}
+
+/// The `Data` of an item of `made.db`.
+fn item(dir: &crate::tempdir::TempDir, name: &str, kind: &str) -> String {
+    let db = conn(&dir.join("made.db"));
+    format!("Odbc.DataSource({db}){{[Name = \"{name}\", Kind = \"{kind}\"]}}[Data]")
+}
+
+#[test]
+fn virtual_generated_columns_are_computed() {
+    let (dir, opts, _con) = made(
+        "mq-sqlite-generated",
+        // `next` reads `twice`, declared after it; `half` has REAL affinity, `whole` INTEGER
+        "CREATE TABLE t (a INTEGER, b TEXT, next AS (twice + 1), twice INTEGER AS (a * 2) VIRTUAL,
+                         label TEXT GENERATED ALWAYS AS (upper(b) || '-' || a), half REAL AS (a / 2),
+                         whole INTEGER AS (a / 2.0), kept INTEGER AS (a + 100) STORED,
+                         odd AS (json_array(a)), txt TEXT AS (a));
+         INSERT INTO t (a, b) VALUES (1, 'x'), (4, NULL), (NULL, 'z');
+         CREATE VIEW v AS SELECT twice, label FROM t WHERE twice > 2;",
+    );
+    let t = item(&dir, "t", "Table");
+    for (column, values) in [
+        ("twice", "{2, 8, null}"),
+        ("next", "{3, 9, null}"),
+        ("label", "{\"X-1\", null, null}"),
+        ("half", "{0, 2, null}"),
+        ("whole", "{0.5, 2, null}"),
+        ("kept", "{101, 104, null}"),
+        ("txt", "{\"1\", \"4\", null}"),
+    ] {
+        eq(&opts, &format!("{t}[{column}]"), values);
+    }
+    // an expression outside the SQL subset: error cells naming the column and why, not blanks
+    eq(
+        &opts,
+        &format!(
+            "let m = (try {t}{{0}}[odd])[Error][Message] in {{Text.Contains(m, \"`odd`\"), Text.Contains(m, \"JSON_ARRAY\")}}"
+        ),
+        "{true, true}",
+    );
+    eq(
+        &opts,
+        &format!("Table.ToRows({})", item(&dir, "v", "View")),
+        "{{8, null}}",
+    );
+}
+
+#[test]
+fn a_transaction_that_never_committed_is_not_read() {
+    let (dir, opts, con) = made(
+        "mq-sqlite-journal",
+        "PRAGMA page_size = 1024; PRAGMA cache_size = 5; CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 800)
+         INSERT INTO t SELECT i, printf('%0100d', i) FROM n;
+         BEGIN; UPDATE t SET s = 'changed';",
+    );
+    // the files as a crash at this point leaves them
+    let left = crate::tempdir::TempDir::new("mq-sqlite-journal-left");
+    for f in ["made.db", "made.db-journal"] {
+        std::fs::copy(dir.join(f), left.join(f)).unwrap();
+    }
+    con.execute_batch("ROLLBACK").unwrap();
+    let opts = SourceOptions {
+        file_roots: vec![left.to_path_buf()],
+        ..opts
+    };
+    let t = item(&left, "t", "Table");
+    eq(&opts, &format!("List.Contains({t}[s], \"changed\")"), "false");
+    eq(&opts, &format!("Table.RowCount({t})"), "800");
+}
+
+#[test]
+fn full_text_and_strict_tables_load() {
+    let (dir, opts, _con) = made(
+        "mq-sqlite-fts",
+        "CREATE VIRTUAL TABLE notes USING fts5(title, body);
+         INSERT INTO notes VALUES ('one', 'first'), ('two', NULL);
+         CREATE VIEW titles AS SELECT title FROM notes WHERE body IS NULL;
+         CREATE TABLE s (a INTEGER, c ANY) STRICT; INSERT INTO s VALUES (1, 'x'), (2, 2.5);",
+    );
+    eq(
+        &opts,
+        &format!("Table.ToRows({})", item(&dir, "notes", "Table")),
+        "{{\"one\", \"first\"}, {\"two\", null}}",
+    );
+    eq(
+        &opts,
+        &format!("{}[title]", item(&dir, "titles", "View")),
+        "{\"two\"}",
+    );
+    // a STRICT table's ANY keeps each value as it was given
+    let q = item(&dir, "s", "Table");
+    let t = super::load_m_with(&q, &opts).unwrap();
+    assert_eq!(
+        t.columns()[1].values,
+        [CellValue::Text("x".into()), CellValue::Text("2.5".into())]
+    );
+}
+
+#[test]
+fn views_over_a_collated_column_compare_it_as_sqlite_does() {
+    let (dir, opts, con) = made(
+        "mq-sqlite-collate",
+        "CREATE TABLE t (k TEXT COLLATE NOCASE, n INTEGER, b TEXT COLLATE BINARY);
+         INSERT INTO t VALUES ('B', 1, 'x'), ('a', 2, 'X'), ('A', 3, 'x');
+         CREATE VIEW ok_all AS SELECT * FROM t WHERE n > 1;
+         CREATE VIEW ok_text AS SELECT upper(k) AS u, n FROM t WHERE b = 'x' ORDER BY n;
+         CREATE VIEW by_where AS SELECT n FROM t WHERE k = 'a';
+         CREATE VIEW by_order AS SELECT k AS z, n FROM t ORDER BY 1;
+         CREATE VIEW by_group AS SELECT k, count(*) AS c FROM t GROUP BY k;
+         CREATE VIEW by_distinct AS SELECT DISTINCT * FROM t;
+         CREATE VIEW by_max AS SELECT max(k) AS m FROM t;
+         CREATE VIEW by_in AS SELECT n FROM t WHERE 'a' IN (SELECT k FROM t);
+         CREATE VIEW by_in_star AS SELECT n FROM t WHERE 'a' IN (SELECT * FROM named);
+         CREATE VIEW named (p) AS SELECT k FROM t;
+         CREATE VIEW by_named AS SELECT p FROM named WHERE p = 'A';
+         CREATE VIEW by_inner AS SELECT n FROM (SELECT k AS q, n FROM t) WHERE q = 'a';",
+    );
+    let views: Vec<String> = con
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'view'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(views.len(), 12);
+    let answer = |v: &str| -> Vec<Vec<CellValue>> {
+        let mut st = con.prepare(&format!("SELECT * FROM {v}")).unwrap();
+        let n = st.column_count();
+        let mut rows = st.query([]).unwrap();
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().unwrap() {
+            let cell = |i| match r.get_ref(i).unwrap() {
+                rusqlite::types::ValueRef::Integer(i) => CellValue::Int(i),
+                rusqlite::types::ValueRef::Text(t) => CellValue::Text(String::from_utf8(t.to_vec()).unwrap()),
+                other => panic!("{other:?}"),
+            };
+            out.push((0..n).map(cell).collect());
+        }
+        out
+    };
+    for v in &views {
+        let got = super::load_m_with(&item(&dir, v, "View"), &opts).unwrap();
+        let rows: Vec<Vec<CellValue>> = (0..got.row_count())
+            .map(|r| got.columns().iter().map(|c| c.values[r].clone()).collect())
+            .collect();
+        assert_eq!(rows, answer(v), "{v}");
+    }
+    // a collation of the application's own, which SQLite alone does not know
+    con.execute_batch(
+        "PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET sql = replace(sql, 'NOCASE', 'french') WHERE name = 't';",
+    )
+    .unwrap();
+    for v in &views {
+        let got = super::load_m_with(&item(&dir, v, "View"), &opts);
+        if v.starts_with("by_") {
+            let e = got.unwrap_err().to_string();
+            assert!(e.contains("does not follow"), "{v}: {e}");
+        } else {
+            assert!(got.is_ok(), "{v}");
+        }
+    }
+}
+
+/// A table read straight into columns is the one the SQL evaluator's rows make, whatever each cell
+/// stores: whole numbers of every length, reals, texts, blobs and blanks, rows shorter than the table.
+#[test]
+fn a_table_read_by_column_is_the_one_its_rows_make() {
+    let dir = crate::tempdir::TempDir::new("mq-sqlite-columns");
+    let path = dir.join("any.db");
+    let con = rusqlite::Connection::open(&path).unwrap();
+    con.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, a, r REAL, n NUMERIC, s TEXT)")
+        .unwrap();
+    let mut rng = super::tests_fastexcel::Rng(0x0123_4567_89ab_cdef);
+    let mut value = || match rng.below(7) {
+        0 => "NULL".to_string(),
+        1 => (rng.next() as i64 >> rng.below(64)).to_string(),
+        2 => rng
+            .pick(&["999999999999999", "-1000000000000000", "9007199254740993"])
+            .into(),
+        3 => format!("{}.5", rng.below(1000)),
+        4 => format!("'é{}'", rng.below(50)),
+        5 => "''".into(),
+        _ => format!("x'{:02x}'", rng.below(256)),
+    };
+    con.execute_batch("BEGIN").unwrap();
+    for i in 0..600 {
+        if i == 300 {
+            // the rows before hold no value for it
+            con.execute_batch("ALTER TABLE t ADD COLUMN later DEFAULT 7")
+                .unwrap();
+        }
+        let row = [value(), value(), value(), value()].join(", ");
+        con.execute_batch(&format!("INSERT INTO t (a, r, n, s) VALUES ({row})"))
+            .unwrap();
+    }
+    con.execute_batch("COMMIT").unwrap();
+    drop(con);
+    let opts = SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    let read = format!("Odbc.DataSource({}){{[Name = \"t\"]}}[Data]", conn(&path));
+    let query = format!("Odbc.Query({}, \"SELECT * FROM t\")", conn(&path));
+    // the values, and the texts that tell a decimal from a double
+    let shown = "each List.Transform(Table.ToRows(_), each List.Transform(_, each if _ is binary then \
+                 Binary.ToText(_) else {_, Text.From(_)}))";
+    eq(
+        &opts,
+        &format!("({shown})({read})"),
+        &format!("({shown})({query})"),
+    );
+    eq(
+        &opts,
+        &format!("Table.Schema({read})[[Name], [TypeName]]"),
+        &format!("Table.Schema({query})[[Name], [TypeName]]"),
+    );
+    eq(&opts, &format!("Table.RowCount({read})"), "600");
 }

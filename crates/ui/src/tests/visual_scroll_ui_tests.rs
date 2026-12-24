@@ -592,3 +592,165 @@ fn a_selected_chart_scrolls_instead_of_moving() {
     assert_eq!(view_along(&h, "cols", true).1, before);
     assert!(h.state().cmd.visual.as_ref().is_some_and(|v| v.visual == "cols"));
 }
+
+/// From right to left (G256) the first column or category is at the right: the thumb starts there, and
+/// a drag, a click on the track or a key to the left goes on.
+#[test]
+fn a_visual_read_from_right_to_left_scrolls_from_its_right() {
+    let mut h = charts_app();
+    let ltr = thumb_across(&h, "cols");
+    let page = h.state().loaded.as_ref().unwrap().snap["report"]["pages"][0]["name"].clone();
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "page.set_direction",
+            params: json!({"page": page, "direction": "rtl"}),
+        },
+        crate::app::Then::Nothing,
+    );
+    settle(&mut h);
+    steps(&mut h, 3);
+    for name in ["cols", "wide"] {
+        let thumb = thumb_across(&h, name);
+        assert_eq!(first_across(&h, name), 0, "{name}");
+        drag(&mut h, thumb, thumb - vec2(60.0, 0.0), Modifiers::NONE);
+        settle(&mut h);
+        assert!(
+            first_across(&h, name) > 0,
+            "{name}: {}",
+            view_along(&h, name, true).0
+        );
+        assert!(thumb_across(&h, name).x < thumb.x, "{name}");
+        let there = thumb_across(&h, name);
+        drag(&mut h, there, there + vec2(90.0, 0.0), Modifiers::NONE);
+        settle(&mut h);
+        assert_eq!(first_across(&h, name), 0, "{name}");
+    }
+    let thumb = thumb_across(&h, "cols");
+    assert!(thumb.x > ltr.x);
+    let (_, bar) = view_along(&h, "cols", true);
+    let end = screen(&h, pos2(bar.min.x + 14.0, bar.center().y));
+    click_with(&mut h, end, Modifiers::NONE);
+    settle(&mut h);
+    let paged = first_across(&h, "cols");
+    assert!(paged > 0);
+    h.query_all_by_label_contains("Scroll the categories")
+        .next()
+        .unwrap()
+        .focus();
+    h.step();
+    h.step();
+    h.key_press(Key::ArrowRight);
+    settle(&mut h);
+    let back = first_across(&h, "cols");
+    assert!(back < paged, "{back} {paged}");
+    h.key_press(Key::ArrowLeft);
+    settle(&mut h);
+    assert_eq!(first_across(&h, "cols"), paged);
+}
+
+/// A column chart `cols` of 30 categories and 30 series in a 500 × 300 px box: its categories and
+/// its legend both overflow.
+fn legend_session() -> Session {
+    let mut s = Session::new();
+    let rows: Vec<String> = (0..30)
+        .flat_map(|g| (0..30).map(move |k| format!("{{\"G{g:02}\", \"Series {k:02}\", {}}}", g + k + 1)))
+        .collect();
+    let m = format!(
+        "let Source = #table(type table [Grp = text, Kind = text, Qty = number], {{{}}}) in Source",
+        rows.join(", ")
+    );
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run(&mut s, "model.new", json!({"name": "Stock"}));
+    run(&mut s, "table.import", json!({"name": "Items", "m": m}));
+    run(&mut s, "report.new", json!({}));
+    let page = s
+        .report
+        .as_ref()
+        .map(|r| r.pages[0].name.clone())
+        .unwrap_or_default();
+    run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "columnChart", "x": 40, "y": 60, "width": 500, "height": 300,
+               "fields": [{"role": "Category", "field": "Items[Grp]"}, {"role": "Series", "field": "Items[Kind]"},
+                          {"role": "Y", "field": "Sum(Items[Qty])"}]}),
+    );
+    if let Some(v) = s
+        .report
+        .as_mut()
+        .and_then(|r| r.pages.first_mut())
+        .and_then(|p| p.visuals.last_mut())
+    {
+        v.name = "cols".into();
+    }
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+/// The chart's scroll bar of `unit`: what the renderer applied, and where it is.
+fn bar_of(h: &Harness<'_, App>, unit: &str) -> (Value, Rect) {
+    let Some((_, Ok(img))) = h.state().shown.as_ref() else {
+        return (Value::Null, Rect::NOTHING);
+    };
+    img.hits
+        .iter()
+        .find_map(|x| match &x.action {
+            HitAction::Menu(m) if m["kind"] == "scroll_view" && m["unit"] == unit => {
+                let (x0, y0, w, hh) = x.shape.bounds();
+                Some((m.clone(), Rect::from_min_size(pos2(x0, y0), vec2(w, hh))))
+            }
+            _ => None,
+        })
+        .unwrap_or((Value::Null, Rect::NOTHING))
+}
+
+#[test]
+fn a_long_legend_scrolls_by_wheel_and_keys_apart_from_the_categories() {
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, legend_session)).with_sync_render();
+    app.prefs.panes.data = false;
+    app.prefs.panes.build = false;
+    app.prefs.panes.filters = false;
+    app.open_path(Path::new("stock.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    for _ in 0..40 {
+        h.step();
+        if h.state().shown.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    let first = |h: &Harness<'_, App>, unit: &str| bar_of(h, unit).0["first"].as_u64();
+    assert_eq!(
+        (first(&h, "entries"), first(&h, "categories")),
+        (Some(0), Some(0))
+    );
+    // the wheel over the legend scrolls it alone, the wheel over the columns the categories alone
+    let (_, legend) = bar_of(&h, "entries");
+    let over = screen(&h, legend.center() - vec2(0.0, 8.0));
+    wheel(&mut h, over, -120.0);
+    let entry = first(&h, "entries");
+    assert!(entry > Some(0), "{}", bar_of(&h, "entries").0);
+    assert_eq!(first(&h, "categories"), Some(0));
+    // at the legend's end too
+    wheel(&mut h, over, -9000.0);
+    wheel(&mut h, over, -9000.0);
+    let entry = first(&h, "entries");
+    assert_eq!(entry, bar_of(&h, "entries").0["last"].as_u64());
+    assert_eq!(first(&h, "categories"), Some(0));
+    let plot = screen(&h, bar_of(&h, "categories").1.center() - vec2(0.0, 80.0));
+    wheel(&mut h, plot, -120.0);
+    assert!(first(&h, "categories") > Some(0));
+    assert_eq!(first(&h, "entries"), entry);
+    // its bar, a labelled scroll bar, takes the focus and the keys
+    h.get_by_label_contains("Scroll the legend of").focus();
+    h.step();
+    h.step();
+    h.key_press(Key::Home);
+    settle(&mut h);
+    assert_eq!(first(&h, "entries"), Some(0));
+    h.key_press(Key::End);
+    settle(&mut h);
+    assert_eq!(first(&h, "entries"), entry);
+    sent_nothing(&h);
+}

@@ -25,7 +25,7 @@ use crate::app::clip;
 use crate::i18n::Lang;
 use crate::ribbon::{self, VisualSel};
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The commands the Analytics tab runs (the coverage test reads it).
 pub const COMMANDS: &[&str] = &["visual.analytics", "visual.props"];
@@ -307,6 +307,13 @@ const BAND_STYLES: &[(&str, &str, &str)] = &[
     ("fillLine", "Fill and line", "Remplissage et ligne"),
 ];
 
+const BOUND_FORMATS: &[(&str, &str, &str)] = &[
+    ("absolute", "Bounds", "Bornes"),
+    ("relativeNumeric", "Distance", "Écart"),
+    ("relativePercentage", "Distance (%)", "Écart (%)"),
+    ("range", "Range", "Plage"),
+];
+
 const NAME: Opt = ("label", "Name", "Nom", Ctl::Text);
 const COLOR: Opt = ("color", "Color", "Couleur", Ctl::Color);
 const TRANSPARENCY: Opt = (
@@ -383,6 +390,12 @@ const FORECAST_OPTS: &[Opt] = &[
         "Intervalle de confiance",
         Ctl::Num(0.01, 0.999, 0.95, 3),
     ),
+    (
+        "seasonality",
+        "Season length (points, 0: none)",
+        "Durée d'une saison (points, 0 : aucune)",
+        Ctl::Num(0.0, 100_000.0, 0.0, 0),
+    ),
     NAME,
     COLOR,
     STYLE,
@@ -413,6 +426,12 @@ const ERROR_OPTS: &[Opt] = &[
         "Forme des marqueurs",
         Ctl::Choice(SHAPES),
     ),
+    (
+        "marker_size",
+        "Marker size",
+        "Taille des marqueurs",
+        Ctl::Num(1.0, 50.0, 8.0, 0),
+    ),
     ("band", "Band", "Bande", Ctl::Bool(false)),
     (
         "band_style",
@@ -428,6 +447,20 @@ const ERROR_OPTS: &[Opt] = &[
         Ctl::Num(0.0, 100.0, 70.0, 0),
     ),
     DATA_LABEL,
+    (
+        "label_format",
+        "Label shows",
+        "L'étiquette affiche",
+        Ctl::Choice(BOUND_FORMATS),
+    ),
+    ("label_color", "Label color", "Couleur de l'étiquette", Ctl::Color),
+    ("tooltip", "In tooltips", "Dans les info-bulles", Ctl::Bool(true)),
+    (
+        "tooltip_format",
+        "Tooltip shows",
+        "L'info-bulle affiche",
+        Ctl::Choice(BOUND_FORMATS),
+    ),
 ];
 const ANOMALY_SHAPES: &[(&str, &str, &str)] = &[
     ("circle", "Circle", "Cercle"),
@@ -547,6 +580,8 @@ struct Cx<'a> {
     swatches: &'a [String],
     drafts: &'a mut BTreeMap<String, (String, String)>,
     enabled: Result<(), String>,
+    /// What the visual's analytics do not show (`data.analytics_limits`).
+    limits: Vec<bicraft_render::limits::Limit>,
     /// The new list to send this frame.
     send: Option<Vec<Value>>,
 }
@@ -644,6 +679,10 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
         swatches: &swatches,
         drafts: &mut drafts,
         enabled,
+        limits: v
+            .get("data")
+            .map(bicraft_render::limits::of_data)
+            .unwrap_or_default(),
         send: None,
     };
     egui::ScrollArea::vertical()
@@ -754,6 +793,36 @@ fn card_ui(
                     .color(t.text_dim),
                 );
             }
+            if k.kind == "forecast" {
+                ui.label(
+                    egui::RichText::new(l.t(
+                        "BIcraft estimate: the forecast and its interval come from exponential \
+                         smoothing computed by BIcraft, not from Power BI. It needs a date or number \
+                         axis with even steps; a season is used only when its length is set.",
+                        "Estimation BIcraft : la prévision et son intervalle viennent d'un lissage \
+                         exponentiel calculé par BIcraft, pas de Power BI. Il faut un axe de dates ou \
+                         de nombres à pas réguliers ; une saison n'est prise en compte que si sa durée \
+                         est indiquée.",
+                    ))
+                    .small()
+                    .color(t.text_dim),
+                );
+            }
+            // what is set here and not shown, and why
+            let mut said: Vec<&str> = Vec::new();
+            for limit in cx.limits.iter().filter(|x| {
+                !items.is_empty() && x.kind == k.kind && (x.code != "constant_x") == (k.axis != Some("x"))
+            }) {
+                let text = l.t(limit.text(false), limit.text(true));
+                if !said.contains(&text) {
+                    said.push(text);
+                    ui.horizontal_wrapped(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                        crate::icons::paint(ui.painter(), r, crate::icons::Icon::Warning, t.text, false);
+                        ui.label(egui::RichText::new(text).small().color(t.text));
+                    });
+                }
+            }
             for (n, i) in items.iter().enumerate() {
                 item_ui(ui, cx, k, *i, n + 1);
             }
@@ -821,10 +890,8 @@ fn add_ui(
     let r = ui.add_enabled(ok, egui::Button::new(format!("+ {}", l.t("Add", "Ajouter"))));
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ok, &label));
     let r = match (&cx.enabled, ready) {
-        (Err(why), _) => {
-            r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why))
-        }
-        (_, false) => r.on_disabled_hover_text(l.t(
+        (Err(why), _) => r.why_disabled(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why)),
+        (_, false) => r.why_disabled(l.t(
             "Pick an upper or a lower bound first.",
             "Choisissez d'abord une borne supérieure ou inférieure.",
         )),
@@ -863,7 +930,7 @@ fn item_ui(ui: &mut Ui, cx: &mut Cx<'_>, k: &KindSpec, i: usize, n: usize) {
         ui.label(egui::RichText::new(shown).strong().color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let name = crate::tr!(l, "Remove {head}", "Supprimer {head}", head);
-            if remove_button(ui, l, &name, cx.enabled.is_ok()) {
+            if remove_button(ui, l, &name, &cx.enabled) {
                 cx.send = Some(without(&cx.list, i));
             }
         });
@@ -874,6 +941,7 @@ fn item_ui(ui: &mut Ui, cx: &mut Cx<'_>, k: &KindSpec, i: usize, n: usize) {
         ui.label(egui::RichText::new(l.t("Show", "Afficher")).small());
         let name = crate::tr!(l, "{head} Show", "{head} Afficher", head);
         let r = widgets::switch(ui, on, cx.enabled.is_ok(), &name);
+        let r = crate::panes::reason(r, l, &cx.enabled);
         if r.clicked() && cx.enabled.is_ok() {
             cx.send = Some(with_option(
                 &cx.list,
@@ -898,7 +966,7 @@ fn option_ui(ui: &mut Ui, cx: &mut Cx<'_>, i: usize, head: &str, item: &Value, (
     let mut set: Option<Value> = None;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(l.t(en, fr)).small());
-        ui.add_enabled_ui(ok, |ui| match ctl {
+        let r = ui.add_enabled_ui(ok, |ui| match ctl {
             Ctl::Bool(def) => {
                 let on = cur.as_bool().unwrap_or(def);
                 if widgets::switch(ui, on, ok, &name).clicked() {
@@ -964,7 +1032,7 @@ fn option_ui(ui: &mut Ui, cx: &mut Cx<'_>, i: usize, head: &str, item: &Value, (
                     .filter(|d| d.0 == cx.visual)
                     .map_or(now.clone(), |d| d.1.clone());
                 let r = ui.add(
-                    egui::TextEdit::singleline(&mut text)
+                    crate::text_box::TextEdit::singleline(&mut text)
                         .char_limit(200)
                         .desired_width(140.0),
                 );
@@ -1009,6 +1077,7 @@ fn option_ui(ui: &mut Ui, cx: &mut Cx<'_>, i: usize, head: &str, item: &Value, (
                 }
             }
         });
+        crate::panes::reason(r.response, l, &cx.enabled);
     });
     if let Some(v) = set {
         cx.send = Some(with_option(&cx.list, i, key, v));
@@ -1017,7 +1086,8 @@ fn option_ui(ui: &mut Ui, cx: &mut Cx<'_>, i: usize, head: &str, item: &Value, (
 
 /// A Remove button (the bin icon and the word), labelled `name` for assistive technologies: true
 /// when clicked.
-fn remove_button(ui: &mut Ui, l: Lang, name: &str, ok: bool) -> bool {
+fn remove_button(ui: &mut Ui, l: Lang, name: &str, st: &Result<(), String>) -> bool {
+    let ok = st.is_ok();
     let r = widgets::small_button(
         ui,
         crate::icons::Icon::Delete,
@@ -1026,7 +1096,11 @@ fn remove_button(ui: &mut Ui, l: Lang, name: &str, ok: bool) -> bool {
         false,
     );
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ok, name));
-    r.on_hover_text(name).clicked() && ok
+    if st.is_err() {
+        crate::panes::reason(r, l, st);
+        return false;
+    }
+    r.on_hover_text(name).clicked()
 }
 
 /// A list of measures to pick from (or none): the pick, when one was made (`Some(None)`: none).
@@ -1090,7 +1164,7 @@ fn raw_card(ui: &mut Ui, cx: &mut Cx<'_>, raw: &[usize]) {
                         object,
                         n = n + 1
                     );
-                    if remove_button(ui, l, &name, cx.enabled.is_ok()) {
+                    if remove_button(ui, l, &name, &cx.enabled) {
                         cx.send = Some(without(&cx.list, *i));
                     }
                 });

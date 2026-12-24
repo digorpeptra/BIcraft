@@ -392,6 +392,9 @@ pub fn read_script(text: &str) -> Result<Script, Error> {
             members,
         });
     }
+    if let Some((line, what)) = declared_twice(&entries) {
+        return Err(syntax(line, format!("{what} is declared twice in the script")));
+    }
     // `ref table T` with members reads as a partial `table T`
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut rewritten = String::with_capacity(text.len());
@@ -408,6 +411,41 @@ pub fn read_script(text: &str) -> Result<Script, Error> {
     }
     let model = crate::read_documents(&[(FILE.to_string(), rewritten)])?;
     Ok(Script { entries, model })
+}
+
+/// The first object of a script declared a second time: its line and what it is. One of the two
+/// would be lost. A table may be declared in parts, each with members of its own.
+fn declared_twice(entries: &[ScriptEntry]) -> Option<(usize, String)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut again = |owner: &str, kind: &str, name: Option<&String>, line: usize| {
+        let name = name?;
+        let key = (owner.to_lowercase(), kind.to_string(), name.to_lowercase());
+        let shown: String = name.chars().take(100).collect();
+        (!seen.insert(key)).then(|| (line, format!("{kind} `{shown}`")))
+    };
+    for e in entries {
+        if !e.is_ref
+            && e.kind != "table"
+            && let Some(found) = again("", &e.kind, e.name.as_ref(), e.line)
+        {
+            return Some(found);
+        }
+        let owner = e.name.as_deref().unwrap_or_default();
+        for m in &e.members {
+            if !m.is_ref
+                && let Some(found) = again(&format!("{owner}\n"), &m.kind, m.name.as_ref(), m.line)
+            {
+                return Some(found);
+            }
+            let member = format!("{owner}\n{}\n{}", m.kind, m.name.as_deref().unwrap_or_default());
+            for c in &m.children {
+                if let Some(found) = again(&member, &c.kind, c.name.as_ref(), c.line) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The object a script entry declares, as [`script`] writes it (`None` for one it does not).

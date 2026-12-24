@@ -267,7 +267,12 @@ pub(crate) fn function_add(s: &mut Session, p: &Value) -> Result<Value, String> 
 }
 
 /// What [`put_function`] would do to `m`: `added`, `updated` or `unchanged`.
-pub(crate) fn put_action(m: &bicraft_model::SemanticModel, name: &str, expression: &str) -> &'static str {
+pub(crate) fn put_action(
+    m: &bicraft_model::SemanticModel,
+    name: &str,
+    expression: &str,
+    doc: &str,
+) -> &'static str {
     match functions(m)
         .iter()
         .find(|f| name_of(f).eq_ignore_ascii_case(name))
@@ -277,7 +282,11 @@ pub(crate) fn put_action(m: &bicraft_model::SemanticModel, name: &str, expressio
             let same = f
                 .get("expression")
                 .and_then(udf::expression_text)
-                .is_some_and(|x| x.trim() == expression.trim());
+                .is_some_and(|x| x.trim() == expression.trim())
+                && (doc.is_empty()
+                    || f.get("description")
+                        .and_then(udf::expression_text)
+                        .is_some_and(|d| d == doc));
             if same { "unchanged" } else { "updated" }
         }
     }
@@ -285,13 +294,14 @@ pub(crate) fn put_action(m: &bicraft_model::SemanticModel, name: &str, expressio
 
 /// Adds the function `name` with `expression`, or replaces the expression of the model's
 /// function of that name (its other properties kept), for `dax.apply_define`'s `DEFINE
-/// FUNCTION`; the definition is checked by `e`. Recursion is refused; a new function raises the
+/// FUNCTION`; `doc`, its `///` comment when it has one, becomes the description; the definition is checked by `e`. Recursion is refused; a new function raises the
 /// compatibility level like `function.add`.
 pub(crate) fn put_function(
     m: &mut bicraft_model::SemanticModel,
     e: &mut Edit,
     name: &str,
     expression: &str,
+    doc: &str,
 ) -> Result<(), String> {
     check_function_name(name)?;
     if m.tables.is_empty() {
@@ -307,12 +317,18 @@ pub(crate) fn put_function(
                 .and_then(Value::as_object_mut)
                 .ok_or("internal: function index out of range")?;
             f.insert("expression".into(), json!(expression));
+            if !doc.is_empty() {
+                f.insert("description".into(), json!(doc));
+            }
             f.get("name").and_then(Value::as_str).unwrap_or(name).to_string()
         }
         Err(_) => {
             raise_level(m, &mut e.notes);
             let mut f = Map::new();
             f.insert("name".into(), json!(name));
+            if !doc.is_empty() {
+                f.insert("description".into(), json!(doc));
+            }
             f.insert("expression".into(), json!(expression));
             f.insert("lineageTag".into(), json!(edit::new_guid()));
             match m.extra.get_mut("functions") {

@@ -926,6 +926,14 @@ impl<'m> Binder<'_, 'm> {
                 self.terms(lhs, negated, out)?;
                 self.terms(rhs, negated != (op == "-"), out)
             }
+            Expr::Chain { operands, ops, .. } if ops.iter().all(|op| matches!(*op, "+" | "-")) => {
+                let signs = std::iter::once(false).chain(ops.iter().map(|op| *op == "-"));
+                for (x, minus) in operands.iter().zip(signs) {
+                    self.tick()?;
+                    self.terms(x, negated != minus, out)?;
+                }
+                Some(())
+            }
             _ => {
                 let (m, k) = self.value(e)?;
                 out.push((if negated { format!("-({m})") } else { m }, k));

@@ -156,3 +156,83 @@ fn the_quick_queries_refuse_what_they_cannot_write() {
         .unwrap();
     assert_eq!(s.revision, before);
 }
+
+/// The session with `Tax` (documented), `Net` calling it, and `TopTwo` returning a table.
+fn with_functions() -> Session {
+    let mut s = session();
+    for (name, expression, description) in [
+        (
+            "Tax",
+            "(amount : NUMERIC, rate : NUMERIC = 0.1) => amount * rate",
+            "The tax\n@param {NUMERIC} amount - before tax",
+        ),
+        ("Net", "(m : MEASUREREF, label : STRING) => m - Tax(m)", ""),
+        ("TopTwo", "(t : TABLEREF) => TOPN(2, t)", ""),
+    ] {
+        let p = json!({"name": name, "expression": expression, "description": description});
+        s.execute("function.add", &p).unwrap_or_else(|e| panic!("{e}"));
+    }
+    s
+}
+
+fn quick(s: &mut Session, p: Value) -> String {
+    let r = s
+        .execute("daxq.quick_query", &p)
+        .unwrap_or_else(|e| panic!("{p}: {e}"));
+    r["query"].as_str().unwrap().to_string()
+}
+
+/// G97: every quick query of a function runs, with an argument of the kind each parameter
+/// takes; the define kinds carry the definitions, the called functions first, and doc comments.
+#[test]
+fn the_quick_queries_of_a_function_run() {
+    let mut s = with_functions();
+    let q = quick(&mut s, json!({"kind": "evaluate_function", "function": "tax"}));
+    assert!(!q.contains("DEFINE"), "{q}");
+    assert_eq!(rows(&mut s, &q)[0]["[Tax]"], json!(0.1));
+    // a table function is evaluated as a table
+    let q = quick(&mut s, json!({"kind": "evaluate_function", "function": "TopTwo"}));
+    assert_eq!(rows(&mut s, &q).len(), 2, "{q}");
+    let q = quick(&mut s, json!({"kind": "define_function", "function": "Net"}));
+    assert!(q.contains("FUNCTION Net") && !q.contains("FUNCTION Tax"), "{q}");
+    assert_eq!(rows(&mut s, &q)[0]["[Net]"], json!(112.5));
+    let q = quick(
+        &mut s,
+        json!({"kind": "define_function_with_references", "function": "Net"}),
+    );
+    let (tax, net) = (q.find("FUNCTION Tax").unwrap(), q.find("FUNCTION Net").unwrap());
+    assert!(tax < net && !q.contains("FUNCTION TopTwo"), "{q}");
+    assert!(q.contains("/// @param {NUMERIC} amount - before tax\n"), "{q}");
+    assert_eq!(rows(&mut s, &q)[0]["[Net]"], json!(112.5));
+    let q = quick(&mut s, json!({"kind": "define_functions"}));
+    assert_eq!(q.matches("FUNCTION ").count(), 3, "{q}");
+    rows(&mut s, &q);
+    // a new one: a name the model does not have, saved by Update model with its description
+    let q = quick(&mut s, json!({"kind": "define_new_function"}));
+    assert_eq!(rows(&mut s, &q).len(), 1);
+    let r = s.execute("dax.apply_define", &json!({"query": q})).unwrap();
+    assert_eq!(r["added"], 1, "{r}");
+    let again = quick(&mut s, json!({"kind": "define_new_function"}));
+    assert!(again.contains("FUNCTION NewFunction2"), "{again}");
+    for p in [
+        json!({"kind": "evaluate_function"}),
+        json!({"kind": "define_function", "function": "Nope"}),
+    ] {
+        assert!(s.execute("daxq.quick_query", &p).is_err(), "{p}");
+    }
+}
+
+/// G97: a function that needs an object the model does not have says which.
+#[test]
+fn a_function_that_cannot_be_called_says_why() {
+    let mut s = with_functions();
+    let p = json!({"name": "OnCal", "expression": "(k : CALENDARREF) => NAMEOF(k)"});
+    s.execute("function.add", &p).unwrap();
+    let e = s
+        .execute(
+            "daxq.quick_query",
+            &json!({"kind": "evaluate_function", "function": "OnCal"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("calendar") && e.contains("`k`"), "{e}");
+}

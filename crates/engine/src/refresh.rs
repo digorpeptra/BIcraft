@@ -1268,7 +1268,8 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         format!("{}: {e}", path.display())
     })?;
 
-    let mut warnings: Vec<String> = Vec::new();
+    let queried = loaded.iter().filter(|l| l.origin == "m");
+    let mut warnings = crate::pbix_struct::binary_columns_blank(model, queried.map(|l| l.name.as_str()));
     if !git_ignores_snapshot(&path, s.server_config().map(crate::ServerConfig::root)) {
         warnings.push(format!(
             "no .gitignore between the project and its git repository ignores the snapshot, which              holds the source's rows: add `**/.pbi/{SNAPSHOT_FILE}` (as `**/.pbi/cache.abf` is)"

@@ -241,10 +241,11 @@ fn at(t: Option<&f64>, d: f64, s: f64) -> bool {
 /// ticks remain. A plot from 150 to 300 px ticks the step for 3.2 intervals, one notch coarser
 /// when an end tick on the domain's end is half a step or more from the data, or when the
 /// domain crosses zero in three steps, and the coarser step still gives two ticks. Longer
-/// plots, set starts or ends and log axes keep [`scale`]'s rule (not refitted on this axis).
+/// plots take [`scale`]'s rule over the same widened data (15 of the 20 recorded at 525 px); set
+/// starts or ends and log axes keep it as it is (not refitted on this axis).
 pub(crate) fn secondary(lo: f64, hi: f64, len: f32, px: f32, ax: Option<&Axis>) -> Ticks {
     let set = ax.is_some_and(|a| a.log || a.min.is_some() || a.max.is_some());
-    if set || len >= 300.0 || !(lo.is_finite() && hi.is_finite()) {
+    if set || !(lo.is_finite() && hi.is_finite()) {
         return scale(lo, hi, len, true, px, ax);
     }
     let (lo, hi) = (lo.min(hi), hi.max(lo));
@@ -257,6 +258,9 @@ pub(crate) fn secondary(lo: f64, hi: f64, len: f32, px: f32, ax: Option<&Axis>) 
         let d = lo.abs() * 0.2;
         (lo - d, hi + d)
     };
+    if len >= 300.0 {
+        return scale(dl, dh, len, true, px, ax);
+    }
     let (mut a, mut b) = (dl, dh);
     for _ in 0..2 {
         let s = d3_step(b - a, 3.2);
@@ -339,6 +343,44 @@ pub(crate) fn label_unit(tk: &Ticks, units: Option<f64>) -> f64 {
     }
 }
 
+// --- the plot's room ----------------------------------------------------------------------------
+
+/// The room between a Fluent 2 plot's right end and the edge of the visual's content.
+const PLOT_RIGHT: f32 = 2.0;
+
+/// The room of a vertical chart's value axis beside its plot, its widest label `widest` px wide:
+/// the label and 10 px, the label's width rounded up under Fluent 2. Power BI Desktop 2.161 left
+/// 44 px and that rounded width of a chart's width outside its plot (the 32 px of padding, these
+/// 10 px and [`PLOT_RIGHT`]) on column and line charts of 240 and 300 px
+/// (`crates/engine/tests/desktop/overflow_g165.json`) and on waterfalls and columns of 250 to
+/// 1,240 px (`rendertest.json`), docs/render.md "The plot's margins under Fluent 2".
+pub(crate) fn value_room(ctx: &Ctx<'_>, widest: f32) -> f32 {
+    10.0 + if crate::charts::fluent2_bars(ctx) {
+        widest.ceil()
+    } else {
+        widest
+    }
+}
+
+/// Where a vertical chart's plot starts without a value axis: at the content's edge under Fluent 2
+/// (Desktop 2.161's first column was 2 px left of BIcraft's, G334), 2 px in otherwise.
+pub(crate) fn bare_room(ctx: &Ctx<'_>) -> f32 {
+    if crate::charts::fluent2_bars(ctx) {
+        0.0
+    } else {
+        2.0
+    }
+}
+
+/// The room a vertical chart keeps at the right of its plot ([`PLOT_RIGHT`] under Fluent 2).
+pub(crate) fn right_room(ctx: &Ctx<'_>) -> f32 {
+    if crate::charts::fluent2_bars(ctx) {
+        PLOT_RIGHT
+    } else {
+        0.0
+    }
+}
+
 // --- category bands --------------------------------------------------------------------------
 
 /// Categories along an axis: d3 v3's `rangeBands(len, inner, 0.4)` (ported from
@@ -381,18 +423,20 @@ impl Bands {
         let inner = clampf(inner, 0.0, 0.9);
         let total = total.max(1);
         let pad = 2.0 * OUTER_PAD - inner;
+        // the classic look of Desktop 2.158 keeps one category fewer than fit (572 px: 27 at
+        // 20 px, not 28); under Fluent 2, Desktop 2.161.851.0 shows `⌊len / min_w − 0.6⌋` whatever
+        // the category gap (183 px: 8, 230 px: 10, 236 px: 11, its columns' gap 50 % and its
+        // lines' 20 %; `crates/engine/tests/desktop/overflow_g165.json`), as a waterfall's steps
+        // ([`Bands::stepped`])
         let mut n = total;
         let mut step = len.max(1.0) / (n as f32 + pad);
-        if step < min_w && n > 1 {
-            // the classic look of Desktop 2.158 keeps one category fewer than fit (572 px: 27 at
-            // 20 px, not 28); under Fluent 2, Desktop 2.161.851.0 keeps every one that fits
-            // (183 px: 8, 230 px: 10, 236 px: 11;
-            // `crates/engine/tests/desktop/overflow_g165.json`), as a
-            // waterfall's steps ([`Bands::stepped`])
-            let fewer = if fluent2 { 0.0 } else { 1.0 };
-            n = (((len / min_w - pad).floor() - fewer).max(1.0) as usize).min(total);
-            step = len.max(1.0) / (n as f32 + pad);
+        if fluent2 && min_w > 0.0 {
+            let room = (len / min_w - (2.0 * OUTER_PAD - INNER_PAD)).floor().max(1.0) as usize;
+            n = total.min(room);
+        } else if step < min_w && n > 1 {
+            n = (((len / min_w - pad).floor() - 1.0).max(1.0) as usize).min(total);
         }
+        step = step.max(len.max(1.0) / (n as f32 + pad));
         let bar = if fluent2 {
             len.max(1.0) * (1.0 - inner) / (n as f32 + 2.0 * OUTER_PAD)
         } else {
@@ -658,11 +702,12 @@ pub(crate) fn words_wrap(ctx: &Ctx<'_>, s: &str, w: f32, px: f32) -> Option<Vec<
 /// How Desktop lays out category labels under columns: flat when every label fits its
 /// category, else word-wrapped when every word fits (within the label room), else turned 35°
 /// (90° when categories are narrower than two label heights), cut with an ellipsis to the label
-/// room (`maxMarginFactor` of the chart height).
+/// room (`maxMarginFactor` of the chart height). `scrolls`: the chart shows some of its categories
+/// only.
 pub(crate) fn cat_labels(
     ctx: &Ctx<'_>,
     cats: &[String],
-    step: f32,
+    (step, scrolls): (f32, bool),
     px: f32,
     chart_h: f32,
     f: &Fmt,
@@ -707,10 +752,15 @@ pub(crate) fn cat_labels(
     }
     // 90° on 20 px categories at 8 pt, still 35° on 24.2 px ones at 9 pt (Desktop 2.158): the
     // switch lies between 1.88 and 2.02 font sizes. A scrolling chart decides on its preferred
-    // category width (20 px), not on the slightly wider step it lays the bands out with (a
-    // 28-product chart at 8 pt turns its labels 90°).
+    // category width (20 px), not on the wider step it lays the bands out with (a 28-product
+    // chart at 8 pt turns its labels 90°; so did Desktop 2.161.851.0's 240 px charts of 8
+    // categories 22 px apart, G227).
     let min_w = min_cat(f);
-    let w = if step < min_w * 1.1 { step.min(min_w) } else { step };
+    let w = if scrolls || step < min_w * 1.1 {
+        step.min(min_w)
+    } else {
+        step
+    };
     let deg = if w < px * 1.9 || f.x.upright {
         90.0f32
     } else {
@@ -784,6 +834,10 @@ pub(crate) fn tick_labels(px: f32, widest: f32) -> CatLabels {
     }
 }
 
+/// How much higher a row of upright category labels sits under Fluent 2: Power BI Desktop 2.161 drew
+/// 14 px names 4 px above BIcraft's under columns of the same height (G334, one chart measured).
+const ROW_RISE: f32 = 4.0;
+
 #[allow(clippy::too_many_arguments)]
 /// Draws [`cat_labels`] under the plot (`bottom`), the categories `shown` (wrapped labels
 /// counted from its start), category `i` centred at `x_of(i)`.
@@ -800,19 +854,31 @@ pub(crate) fn draw_cat_labels(
 ) {
     let px = cl.px;
     let lh = line_h(px);
+    // the top of an upright row's first line
+    let row = bottom + 2.8
+        - if crate::charts::fluent2_bars(ctx) {
+            ROW_RISE
+        } else {
+            0.0
+        };
     let start = shown.start;
-    for i in shown.start..shown.end.min(cats.len()) {
+    // upright labels closer than their height: one in every few
+    let every = match cl.mode {
+        CatMode::Turn(deg) if deg >= 90.0 => ((px * 0.95 / step.max(0.1)).ceil() as usize).max(1),
+        _ => 1,
+    };
+    for i in (shown.start..shown.end.min(cats.len())).step_by(every) {
         let c = cats.get(i).map(String::as_str).unwrap_or("");
         let x = x_of(i);
         match &cl.mode {
             CatMode::Flat => {
                 let t = fit(ctx, c, step.max(px), px);
-                tx(cv, ctx, x, bottom + 2.8 + lh / 2.0, &t, px, color, Anchor::Middle);
+                tx(cv, ctx, x, row + lh / 2.0, &t, px, color, Anchor::Middle);
             }
             CatMode::Wrap(all) => {
                 let lines = all.get(i.saturating_sub(start)).cloned().unwrap_or_default();
                 let k = lines.len().max(1) as f32;
-                let top = bottom + 2.8 + lh / 2.0 + (k - 1.0) * 7.7 - (k - 1.0) * lh / 2.0;
+                let top = row + lh / 2.0 + (k - 1.0) * 7.7 - (k - 1.0) * lh / 2.0;
                 for (j, l) in lines.iter().enumerate() {
                     tx(cv, ctx, x, top + j as f32 * lh, l, px, color, Anchor::Middle);
                 }
@@ -1001,6 +1067,22 @@ pub(crate) struct Label {
     pub anchor: Anchor,
     pub bg: Option<(Rgb, f32)>,
     pub px: f32,
+    /// Another height for the label when another label holds its place (a line's label: under its
+    /// point).
+    pub other: Option<f32>,
+}
+
+impl Label {
+    /// The ink of the label's digits drawn at height `y`: left, top, right, bottom.
+    fn ink(&self, ctx: &Ctx<'_>, y: f32) -> (f32, f32, f32, f32) {
+        let w = tw(ctx, &self.text, self.px);
+        let x0 = match self.anchor {
+            Anchor::Start => self.x,
+            Anchor::End => self.x - w,
+            Anchor::Middle => self.x - w / 2.0,
+        };
+        (x0, y - self.px * 0.4, x0 + w, y + self.px * 0.4)
+    }
 }
 
 /// An inside label's colour: the series' or the visual's colour as set, else the theme's
@@ -1013,13 +1095,99 @@ pub(crate) fn inside_color(st: &LabelStyle, bg: Rgb) -> Rgb {
     st.color.unwrap_or(bg)
 }
 
-pub(crate) fn draw_labels(cv: &mut Canvas, ctx: &Ctx<'_>, labels: &[Label]) {
-    for l in labels {
-        if let Some(bg) = l.bg {
-            label_box(cv, ctx, l.x, l.y, &l.text, l.px, l.anchor, bg);
+/// A plot lower or narrower than this gives up what surrounds it ([`lighter`]).
+pub(crate) const CRAMPED: f32 = 16.0;
+
+/// `f` without the next thing around a plot too low (`low`) or too narrow (`thin`) to be read, or
+/// `None` when nothing is left to give up: under the plot the axis title, the axis labels, then
+/// the legend; beside it the axis title, then the axis labels; last the data labels. `horiz`:
+/// the categories run down the side (bars). BIcraft's choice (what Desktop gives up first was not
+/// observed): a small chart without its axis says more than an empty box.
+pub(crate) fn lighter(f: &Fmt, low: bool, thin: bool, horiz: bool) -> Option<Fmt> {
+    let mut g = f.clone();
+    let off = |g: &mut Fmt, under: bool| -> bool {
+        let ax = if under == horiz { &mut g.y } else { &mut g.x };
+        if ax.title {
+            ax.title = false;
+        } else if ax.show {
+            ax.show = false;
+        } else if !under && g.y2.show {
+            g.y2.show = false;
+        } else {
+            return false;
         }
-        tx(cv, ctx, l.x, l.y, &l.text, l.px, l.color, l.anchor);
+        true
+    };
+    let mut changed = low && off(&mut g, true);
+    changed |= thin && off(&mut g, false);
+    if !changed && low && g.legend_show != Some(false) {
+        g.legend_show = Some(false);
+        changed = true;
     }
+    let labelled = g.labels == Some(true) || !get(&g.raw, "series_labels").is_null();
+    if !changed && (low || thin) && labelled {
+        g.labels = Some(false);
+        if let Some(o) = g.raw.as_object_mut() {
+            o.remove("series_labels");
+        }
+        changed = true;
+    }
+    changed.then_some(g)
+}
+
+/// How far two labels may run into each other sideways and still both be read (px).
+const LABEL_TOUCH: f32 = 1.0;
+
+/// Draws the data labels in their order, none over another: a label whose place is taken goes to
+/// its other one ([`Label::other`]) or is left out (G146: which ones Desktop leaves out was not
+/// observed, the order is BIcraft's choice).
+pub(crate) fn draw_labels(cv: &mut Canvas, ctx: &Ctx<'_>, labels: &[Label]) {
+    // the labels drawn, by the 64 px columns of the plot they reach
+    let mut taken: std::collections::HashMap<i32, Vec<(f32, f32, f32, f32)>> =
+        std::collections::HashMap::new();
+    let cells = |b: &(f32, f32, f32, f32)| ((b.0 / 64.0).floor() as i32)..=((b.2 / 64.0).floor() as i32);
+    let width = cv.pm.width() as f32 / cv.scale.max(0.01);
+    for l in labels {
+        // a centred label at the visual's side is moved in rather than cut
+        let mut l = l.clone();
+        let half = tw(ctx, &l.text, l.px) / 2.0;
+        if l.anchor == Anchor::Middle && half * 2.0 < width {
+            l.x = clampf(l.x, half, width - half);
+        }
+        let mut at = None;
+        for y in std::iter::once(l.y).chain(l.other) {
+            let b = l.ink(ctx, y);
+            let free = cells(&b)
+                .filter_map(|k| taken.get(&k))
+                .flatten()
+                .all(|q| b.2.min(q.2) - b.0.max(q.0) <= LABEL_TOUCH || b.3.min(q.3) - b.1.max(q.1) <= 0.0);
+            if free {
+                at = Some((y, b));
+                break;
+            }
+        }
+        let Some((y, b)) = at else { continue };
+        for k in cells(&b) {
+            taken.entry(k).or_default().push(b);
+        }
+        if let Some(bg) = l.bg {
+            label_box(cv, ctx, l.x, y, &l.text, l.px, l.anchor, bg);
+        }
+        tx(cv, ctx, l.x, y, &l.text, l.px, l.color, l.anchor);
+    }
+}
+
+/// A value label cut to `w`: empty rather than its ellipsis alone, which says nothing.
+pub(crate) fn fit_value(ctx: &Ctx<'_>, t: &str, w: f32, px: f32) -> String {
+    let t = crate::charts::fit(ctx, t, w, px);
+    if t == "…" { String::new() } else { t }
+}
+
+/// One tick label in how many is drawn on a vertical axis `len` px long with `n` ticks, so that
+/// two of them never run into each other.
+pub(crate) fn tick_every(len: f32, n: usize, px: f32) -> usize {
+    let gap = len / n.saturating_sub(1).max(1) as f32;
+    ((px * 0.95 / gap.max(0.1)).ceil() as usize).max(1)
 }
 
 /// A data label's background (`labels.background`): a rounded box 8 px beyond the text `t`

@@ -4,7 +4,8 @@
 // `FormattingGroup`, `SimpleVisualFormattingSlice` and the `FormattingComponent` names).
 "use strict";
 
-import { pick } from "./strings";
+import { DIRECTIONS } from "./direction";
+import { word } from "./strings";
 import { Look, PALETTES, PRESETS } from "./style";
 
 export type Slice = { [k: string]: any };
@@ -78,32 +79,38 @@ export function dropdown(objectName: string, propertyName: string, displayName: 
     return slice("Dropdown", objectName, propertyName, displayName, cur, { items });
 }
 
-const PRESET_NAMES: { [k: string]: { en: string; fr: string } } = {
-    modern: { en: "Modern", fr: "Moderne" },
-    minimal: { en: "Minimal", fr: "Sobre" },
-    bold: { en: "Bold", fr: "Affirmé" },
+const PRESET_NAMES: { [k: string]: string } = {
+    modern: "Modern",
+    minimal: "Minimal",
+    bold: "Bold",
 };
-const PALETTE_NAMES: { [k: string]: { en: string; fr: string } } = {
-    theme: { en: "Report theme", fr: "Thème du rapport" },
-    bicraft: { en: "BIcraft colors", fr: "Couleurs BIcraft" },
+const PALETTE_NAMES: { [k: string]: string } = {
+    theme: "Report theme",
+    bicraft: "BIcraft colors",
+};
+const DIRECTION_NAMES: { [k: string]: string } = {
+    ltr: "Left to right",
+    rtl: "Right to left",
+    auto: "Follow the language",
 };
 
 /**
  * The Style card's look settings (docs/formats/visual-look.md), in the format object `style`:
- * the preset, the palette and the switches, showing the look `k` drawn with (`palette` the
- * palette option as set: `theme` or `bicraft`).
+ * the preset, the palette, the switches and the reading direction, showing the look `k` drawn
+ * with (`palette` and `direction` the options as set: `theme` or `bicraft`, DIRECTIONS).
  */
-export function lookGroup(locale: string, k: Look, palette: string): Group {
-    const L = (en: string, fr: string) => pick(locale, { en, fr });
-    return group("look_group", L("Look", "Apparence"), [
-        dropdown("style", "preset", L("Preset", "Préréglage"), k.preset, PRESETS.map((v) => ({ value: v, displayName: pick(locale, PRESET_NAMES[v]) }))),
-        dropdown("style", "palette", L("Colors", "Couleurs"), palette === "bicraft" ? "bicraft" : "theme", PALETTES.map((v) => ({ value: v, displayName: pick(locale, PALETTE_NAMES[v]) }))),
-        toggle("style", "rounded", L("Rounded corners", "Coins arrondis"), k.rounded),
-        toggle("style", "gradient", L("Gradient", "Dégradé"), k.gradient),
-        toggle("style", "shadow", L("Shadow", "Ombre"), k.shadow),
-        toggle("style", "animation", L("Animation", "Animation"), k.motion),
-        toggle("style", "card", L("Card background", "Fond en carte"), k.card),
-        toggle("style", "pills", L("Value chips", "Pastilles de valeur"), k.pills),
+export function lookGroup(locale: string, k: Look, palette: string, direction: any): Group {
+    const L = (text: string) => word(locale, text);
+    return group("look_group", L("Look"), [
+        dropdown("style", "preset", L("Preset"), k.preset, PRESETS.map((v) => ({ value: v, displayName: word(locale, PRESET_NAMES[v]) }))),
+        dropdown("style", "palette", L("Colors"), palette === "bicraft" ? "bicraft" : "theme", PALETTES.map((v) => ({ value: v, displayName: word(locale, PALETTE_NAMES[v]) }))),
+        toggle("style", "rounded", L("Rounded corners"), k.rounded),
+        toggle("style", "gradient", L("Gradient"), k.gradient),
+        toggle("style", "shadow", L("Shadow"), k.shadow),
+        toggle("style", "animation", L("Animation"), k.motion),
+        toggle("style", "card", L("Card background"), k.card),
+        toggle("style", "pills", L("Value chips"), k.pills),
+        dropdown("style", "direction", L("Reading direction"), direction, DIRECTIONS.map((v) => ({ value: v, displayName: word(locale, DIRECTION_NAMES[v]) }))),
     ]);
 }
 
@@ -111,13 +118,13 @@ export function lookGroup(locale: string, k: Look, palette: string): Group {
  * `cards` with the look settings: in the visual's own `style` card when it has one (after its
  * settings), else in a new Style card at the end.
  */
-export function withLook(cards: Card[], locale: string, k: Look, palette: string): Card[] {
-    const g = lookGroup(locale, k, palette);
+export function withLook(cards: Card[], locale: string, k: Look, palette: string, direction: any): Card[] {
+    const g = lookGroup(locale, k, palette, direction);
     const own = cards.filter((c) => c.uid === "style")[0];
     if (own) {
         return cards.map((c) => (c === own ? card(c.uid, c.displayName, c.groups.concat([g])) : c));
     }
-    return cards.concat([card("style", pick(locale, { en: "Style", fr: "Style" }), [g])]);
+    return cards.concat([card("style", word(locale, "Style"), [g])]);
 }
 
 export function group(uid: string, displayName: string, slices: Slice[]): Group {

@@ -127,7 +127,7 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
   GET only; interactions keep the token, `Origin` and `Sec-Fetch-Site` checks.
 - **Headers.** The page: `Cache-Control: no-store` and its own CSP
   (`bicraft_view::webui::APP_CONTENT_SECURITY_POLICY`: `script-src 'self' 'wasm-unsafe-eval'`, no
-  inline script, `connect-src 'self'`, `frame-ancestors 'none'`). The files: gzip-compressed when
+  inline script, `connect-src 'self'`, `frame-src blob:` for the PDF Print prints, `frame-ancestors 'none'`). The files: gzip-compressed when
   the client accepts it (stored compressed in the binary, inflated for clients that do not),
   `ETag` + `Cache-Control: no-cache` (a reload costs a 304), `Cross-Origin-Resource-Policy:
   same-origin`, `nosniff`.
@@ -170,19 +170,61 @@ visually hidden part of the page (`#bicraft_words` in `crates/view/src/webui/app
 
 - a heading naming the page shown, then for each visual, in the order the keyboard visits them, a
   heading with its title and type, its alt text, a text box's text, and its values as a table whose
-  columns and cells read as the visual draws them (the first 50 rows, the caption says of how many);
-- a polite live region with the window's message: an error, or that the access has ended, when
+  columns and cells read as the visual draws them (50 rows at a time, the caption says which and of how many);
+- the page tabs, when the view shows them, as buttons, and the items of a list, dropdown or tile
+  slicer as check boxes (radio buttons when only one can be picked), in place of its values; using
+  one does what a click on the drawing does. They are not in the Tab order, which goes through the
+  canvas: a screen reader reaches them where it reads. The focus stays on the control used when the
+  words are written again, so its new state is read, or goes to its visual's heading when it is gone;
+- the same way, for each visual: its data points as toggle buttons that say what their tooltip says
+  (one adds the point to the selection or takes it off); its levels (drill up, down on the one point
+  selected, next level, expand) and the pages it drills through to; for a slicer that takes a range,
+  dates, a relative date or a text, its boxes with **Apply** and **Clear**. Rows, items and data points
+  come 50 at a time, with **Next** and **Previous**: a table's rows and a slicer's items go on to
+  their last, those past the snapshot's read as when the visual is scrolled there; a chart's rows to
+  the last the snapshot holds, its data points to the last the drawing shows;
+- a polite live region with the name of a page just shown, or the window's message: an error, or that the access has ended, when
   nothing of the report stays in the page;
+- an assertive live region (`#bicraft_words_focus`) with what the keyboard reached, in the full app too (below);
 - the page's name as the label of the text input that holds the keyboard focus.
 
 `crates/ui/src/outline.rs` makes it from the snapshot the page is drawn from, so it holds what the
 reader's model roles let them see and nothing more, and `apps/bicraft-web` writes it in the page as
-text, never as HTML, each time the snapshot, the page or the message changes. The full app does not
-have it: its panes and dialogs stay out of a screen reader's reach in the browser (the desktop app
-gives them through AccessKit). Left: the copy is read, not operated (a page change, a slicer or a
-selection goes through the canvas's own keys, and what the focus is on is not announced); a visual in focus
-mode, and the rows scrolled past the snapshot's, are described as the page has them. Tested on the
-outline (`the_outline_says_what_the_page_draws`); not tried with a screen reader (G84).
+text, never as HTML, each time the snapshot, the page or the message changes.
+
+**What the focus is on**, in the full app and in the reading views: `crates/ui/src/spoken.rs` reads the
+accessibility tree egui builds for each frame and says the control the keyboard reached (its name,
+kind, state, value and place, and the dialog when the focus enters one), the state a key changed
+there, and the live regions whose text changed, each once. The page writes it in its assertive
+region. The tree is built only while the keyboard moves the focus or the window is read in words (next
+paragraph): with the pointer, a frame costs what it did.
+
+**The full app's panes in words** (2026-12-23, G84). `crates/ui/src/window_words.rs` makes from the same tree
+a copy of the window that a reader's own keys walk, in `#bicraft_words_window`:
+
+- a heading for each section, in the order Ctrl+F6 visits them, then what it shows: texts, lists (the
+  items of a tree or a list), buttons, check boxes, radio buttons and links with their state; a list, a
+  slider or a text box is a button that says its kind and its value. A visual is a heading of its own,
+  whose button gives it the keyboard; the values of the one selected are a table;
+- an open dialog stands alone, under its title; an open menu comes first;
+- a control used there does what a click on the drawn one does; a text box, a slider or a visual
+  takes the keyboard, which goes back to the canvas, as it does when a dialog opens over the control used;
+- it is not built for a window used with the pointer, which has one button in its place, *Show the window's
+  panes and controls to the screen reader*. That button or the keyboard's first move (Tab, an arrow, Ctrl+F6)
+  brings the copy; a press of the pointer takes it away unless the button asked for it;
+- it is in no live region and out of the Tab order, so nothing of it is said by itself; a control used there
+  says its new state itself, and the assertive region does not repeat it. Elements that did not change stay in the
+  page, so the reader keeps its place.
+
+At most 4,000 elements are listed, and the copy says when there are more. The reading views have the report in words
+instead, not the viewer's own panes. In the reading views too, Ctrl+Right enters
+a focused visual's data points or a slicer's items (`reading::keys`). Left: a what-if
+parameter's slider, one row of a matrix expanded or collapsed and the points a chart scrolls out of view
+have no control in the words; a visual in focus mode is described as the page has it. Tested on the
+outline (`the_outline_says_what_the_page_draws`, `the_outlines_controls_operate_the_report`,
+`tests/outline_ui_tests.rs`) and on the
+tree (`tests/spoken_ui_tests.rs`, `tests/window_words_ui_tests.rs`), and in Chromium with real key presses
+(`apps/bicraft-cli/tests/browser_control.rs`, [ci.md](ci.md#the-browser-tests)); not tried with a screen reader (G84).
 
 ## Building and embedding
 
@@ -198,7 +240,7 @@ cargo build --release -p bicraft-cli
 ```
 
 - `cargo xtask webui` builds `bicraft-web` for wasm32 with the `webui` profile (release, fat
-  LTO), runs wasm-bindgen (`--target web`), optionally `wasm-opt -Oz` (binaryen, when installed),
+  LTO), runs wasm-bindgen (`--target web`), optionally `wasm-opt -Oz` ([below](#wasm-opt)),
   and prints the sizes against the budget (8 MB gzip).
 - The wasm-bindgen CLI must be exactly the version of the `wasm-bindgen` crate in Cargo.lock
   (`apps/bicraft-web/Cargo.toml` pins it with `=`); xtask checks it and prints the install line.
@@ -210,7 +252,7 @@ cargo build --release -p bicraft-cli
   makes a missing bundle a build error. `bicraft-cli build-info` (JSON) says whether a binary embeds
   it (`webui.embedded`).
 - **Release binaries always embed it**: `cargo xtask dist` builds the bundle once (or takes
-  `--webui DIR`), passes it to the Windows build and to the WSL Linux build, builds with
+  `--webui DIR`), passes it to the Windows build and to the Linux build, builds with
   `BICRAFT_REQUIRE_WEBUI=1` and refuses a binary whose `build-info` says otherwise; the release
   workflow does the same per target; the container image (`deploy/docker/Dockerfile`) installs
   the wasm32 target and the wasm-bindgen CLI (`ARG WASM_BINDGEN_VERSION`), runs
@@ -238,8 +280,32 @@ Measured on Windows, 2026-10-29, `cargo xtask webui` (profile `webui`, no wasm-o
 On 2026-12-22, with seven interface languages: 28.46 MB, 9.60 MB in gzip, over the budget (v0.11.1:
 9.26 MB). Since G259 (2026-12-23, without `wasm-opt`): 20.87 MB, 7.17 MB in gzip.
 With the app as the viewer (2026-12-23): 21.19 MB, 7.30 MB in gzip.
+Measured on Linux the same day, without `wasm-opt`: 21.45 MB, 7.33 MB in gzip; with the maps' detailed layers
+loaded when a map needs them (G92): 21.27 MB, 7.16 MB. Later that day 21.61 MB, 7.29 MB; with the faces for
+Calibri loaded when a text needs them: 20.79 MB, 6.96 MB.
 
 A browser downloads it once; later loads revalidate (304).
+
+### wasm-opt
+
+Not part of the build: tried on 2026-12-23 (binaryen 134) on the 21.44 MB module, it hardly makes the
+download smaller, and the app starts later. The start is from the navigation to an answer through the
+control channel, the server on the same machine, so without a download: median and range of 7 starts in
+turns in headless Chromium, drawn on the CPU, 4 cores on Linux; the same order in a second series.
+
+| Module | Size | gzip | Start |
+|---|---|---|---|
+| as wasm-bindgen writes it | 21.44 MB | 7.25 MB | 0.61 s (0.60–0.69) |
+| `-Oz` | 19.78 MB | 7.21 MB | 0.77 s (0.75–0.81) |
+| `-O3` | 19.94 MB | 7.19 MB | 0.76 s (0.66–0.79) |
+
+`-Os` and `-O1` give 7.21 and 7.20 MB. The speed of the pages' drawing was not compared.
+
+To try it again: install binaryen (Apache-2.0; its releases, a system package, or the npm package
+`binaryen`, whose `wasm-opt` is itself WebAssembly and took 10 min or more here beside other builds), then
+`cargo xtask webui --wasm-opt` with `wasm-opt` on `PATH` or named by `BICRAFT_WASM_OPT`. It fails when
+`wasm-opt` does. `cargo xtask dist` runs it only when `BICRAFT_WASM_OPT` is set, so a release would need
+no more than that variable and the install.
 
 ### What each part weighs
 
@@ -251,9 +317,10 @@ the figures do not add up exactly. Before G259 everything was in the first downl
 | Code | 21.56 MB | 6.44 MB | in the module; `bicraft-ui` compiled for size |
 | Fonts egui brings: Ubuntu Light, Hack, Noto Emoji, an icon font | 1.35 MB | 0.74 MB | Hack (0.14 MB) in the module; the server sends the glyphs of the others |
 | The interface in five languages (English and French are in the code) | 1.64 MB | 0.48 MB | loaded: one, when chosen |
-| Fonts with Calibri's widths (Carlito, four faces) | 0.82 MB | 0.33 MB | in the module |
+| Fonts with Calibri's widths (Carlito, four faces) | 0.82 MB | 0.33 MB | loaded, each face alone: a text in Calibri |
 | Noto subsets (symbols, Greek, Cyrillic, mathematics, emoji) | 0.46 MB | 0.24 MB | in the module |
-| Detailed map (1:50m) | 0.31 MB | 0.22 MB | in the module |
+| Detailed map (1:50m) | 0.31 MB | 0.22 MB | loaded: a map that needs it |
+| Regions, states and names of countries (since 2026-12-23) | 1.16 MB | 0.74 MB | loaded: a map with names of places |
 | The templates' names and pictures | 0.20 MB | 0.20 MB | loaded: the gallery of templates |
 | The icon gallery | 0.15 MB | 0.15 MB | loaded: Insert › Icons, the icons of values |
 | Selawik, four faces | 0.17 MB | 0.09 MB | in the module |
@@ -282,7 +349,7 @@ another crate counts for the library):
 unchanged and asks for nothing. In the browser the first use of a part asks for it, once:
 
 ```text
-GET parts/icons.bin | templates.bin | lang-<tag>.txt     beside the page's own files (…/app/, …/embed/)
+GET parts/icons.bin | templates.bin | basemap.bin | regions.bin | lang-<tag>.txt | metric-sans-<face>.ttf     beside the page's own files (…/app/, …/embed/)
 ```
 
 - `cargo xtask webui` writes them into `parts/` of the bundle, `crates/view/build.rs` embeds them in the
@@ -291,6 +358,14 @@ GET parts/icons.bin | templates.bin | lang-<tag>.txt     beside the page's own f
 - Until a list is here, its place says "Loading from the server…"; when the server cannot give it, a
   message says so with a "Try again" button. The interface stays in English until its language is here,
   and a message says when it cannot be had.
+- A map drawn before `basemap.bin` (1:50m countries, lakes, cities) or `regions.bin` (regions, states,
+  names of countries) has come shows the countries and says "Loading the map…" at its corner; the
+  page is drawn again when the part comes. A map at latitude and longitude over the whole world asks for neither.
+  When the server cannot give one, the map says so: loading the page again asks again.
+- Text in Calibri is drawn at once with the next face of its list (Selawik, wider), and the page again
+  with Calibri's widths when the face it needs has come: regular, bold, italic and bold italic are four
+  parts (`FaceSource::Part`, `crates/render/src/fonts.rs`). When the server cannot give one, a message says
+  so once and the text stays in the wider face.
 - **Characters.** The interface draws none of its own words with Ubuntu Light, Noto Emoji or the icon font:
   only a reader's data needs them (emoji, extended Greek and Latin). The app asks the server for such characters
   as for any it lacks ([below](#characters-the-bundled-faces-lack-2026-12-22-g43)), and `bicraft-cli`
@@ -728,11 +803,37 @@ Hebrew or Arabic in it is laid out again with its lines in visual order
 read. Labels, buttons, lists, menus and tooltips need nothing for it; what a screen reader is given
 does not change; other texts are not touched.
 
-A text box is left as egui draws it. Its caret and selection are placed on egui's own layout, which
-counts more glyphs than characters in a word written from right to left (egui 0.38.1, tested:
-`egui_counts_more_characters_than_a_right_to_left_word_has`), so they are already beside the wrong letter; they
-would be further off a reordered line. A label being selected is left so too, until the
-selection ends. Both are in [G254](gaps-open.md#g254-text-written-from-right-to-left-is-not-reordered-2026-12-22).
+A label being selected with the pointer is left as egui draws it until the selection ends
+([G254](gaps-open.md#g254-text-written-from-right-to-left-is-not-reordered-2026-12-22)).
+
+### Text boxes (2026-12-23)
+
+egui places a text box's caret, selection and clicks by counting one glyph a character from left to right,
+and gives a word written from right to left more glyphs than it has characters (egui 0.38.1, tested:
+`egui_counts_more_characters_than_a_right_to_left_word_has`). Every text box of the app is therefore
+`text_box::TextEdit` (`crates/ui/src/text_box.rs`), with egui's settings under the same names. **Use it, never
+`egui::TextEdit`.** For a text without Hebrew or Arabic it is egui's own box and nothing else. For the others it
+wraps egui's box, without a fork:
+
+- **Layout** (`bidi::editable`). The text is drawn in visual order, and egui is given one glyph a character in the
+  order they are read, each with the place it is drawn at. The letters of a ligature share its width; a mark
+  has none.
+- **Keys** (`caret.rs`). Left and Right go where they point, one character as it is drawn; with Ctrl (Alt on
+  macOS) to the side of the next word. Home and End are where reading starts and ends. The wrapper works out the
+  place and hands egui a selection to make. A key that follows a change of the text in the same frame waits for the
+  next one, when that text is laid out.
+- **Where the direction changes** a place of the text is drawn at two spots. After typing, the caret is beside
+  the character typed; after an arrow, beside the one crossed; after End, at the end of the line.
+- **Mouse.** A click takes the nearest side of the character under it, two clicks its word, three its line; a drag
+  goes on by the same unit.
+- **The text** is stored, copied, cut, pasted, deleted and undone by egui, in the order it is read.
+- **Formulas and scripts** (`bidi_code.rs`, `.code_editor()`, `.code(…)`). The syntax stays from left to right.
+  Each string, quoted or bracketed name, bare name and comment is in its own direction, its quotes and brackets
+  where the syntax puts them. In M, brackets that hold a record are syntax.
+- **Accessibility.** The value and the selection are in the order the text is read; each row has the direction
+  of its paragraph and the place of each character.
+
+The order follows the Unicode bidirectional algorithm ([UAX #9](https://www.unicode.org/reports/tr9/)).
 
 ## Parity checklist: page.html → egui (desktop and browser)
 

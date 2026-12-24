@@ -23,8 +23,10 @@
 mod tempdir;
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bicraft_engine::{
     COMMANDS, Command, ExternalOpener, Kind, Obj, ServerConfig, Session, SnowflakeTokenSource, TokenSource,
@@ -541,8 +543,9 @@ fn session(k: Kind3, template: &Path, tmp: &Path) -> Session {
     s
 }
 
-/// Nothing is launched and no token is ever found.
-fn harmless(s: &mut Session) {
+/// Nothing is launched, what is printed goes to `dir`, and no token is ever found.
+fn harmless(s: &mut Session, dir: &Path) {
+    s.print_dir = Some(dir.join("printed"));
     s.external_opener = Some(ExternalOpener(Arc::new(|_| Ok(()))));
     // sign-ins are remembered in memory, never in the user's credential store
     s.sign_ins = bicraft_engine::signin::SignIns::with_store(Arc::new(
@@ -585,62 +588,93 @@ fn check_valid(s: &mut Session, k: Kind3, problems: &mut Vec<String>, id: &str) 
     let _ = s.snapshot();
 }
 
-fn sweep(k: Kind3, template: &Path, root: &Path) -> (Vec<String>, usize) {
+/// What one command did in one kind of session.
+struct Swept {
+    kind: Kind3,
+    id: &'static str,
+    problems: Vec<String>,
+    runs: usize,
+    oks: usize,
+    took: Duration,
+}
+
+/// Every parameter set of a command, in a session of its own.
+fn sweep(k: Kind3, c: &Command, template: &Path, dir: &Path) -> Swept {
     let mut problems = Vec::new();
-    let mut runs = 0usize;
-    let mut never_ok = Vec::new();
-    let started = std::time::Instant::now();
-    for (i, c) in COMMANDS.iter().enumerate() {
-        let t0 = std::time::Instant::now();
-        let mut oks = 0usize;
-        let dir = root.join(format!("{k:?}-{i}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut s = session(k, template, &dir);
-        let n = names(&s);
-        for (j, p) in variants(c, &n, &dir).into_iter().enumerate() {
-            harmless(&mut s);
-            let shown = p.to_string();
-            let short: String = shown.chars().take(160).collect();
-            set_current(format!("{k:?} `{}` variant {j} {short}", c.id));
-            let before = panic_count();
-            if k == Kind3::Reader && s.reader_check(c.id, &p).is_err() {
-                continue;
-            }
-            runs += 1;
-            let r = s.execute(c.id, &p);
-            oks += usize::from(r.is_ok());
-            if let Err(e) = &r
-                && e.starts_with("internal error")
-            {
-                problems.push(format!("{k:?} `{}` {short}: {e}", c.id));
-            }
-            if panic_count() != before {
-                problems.push(format!("{k:?} `{}` {short}: panicked", c.id));
-            }
-        }
-        harmless(&mut s);
-        set_current(format!("{k:?} validity after `{}`", c.id));
+    let (mut runs, mut oks) = (0usize, 0usize);
+    let t0 = Instant::now();
+    std::fs::create_dir_all(dir).unwrap();
+    let mut s = session(k, template, dir);
+    let n = names(&s);
+    for (j, p) in variants(c, &n, dir).into_iter().enumerate() {
+        harmless(&mut s, dir);
+        let shown = p.to_string();
+        let short: String = shown.chars().take(160).collect();
+        set_current(format!("{k:?} `{}` variant {j} {short}", c.id));
         let before = panic_count();
-        check_valid(&mut s, k, &mut problems, c.id);
+        if k == Kind3::Reader && s.reader_check(c.id, &p).is_err() {
+            continue;
+        }
+        runs += 1;
+        let r = s.execute(c.id, &p);
+        oks += usize::from(r.is_ok());
+        if let Err(e) = &r
+            && e.starts_with("internal error")
+        {
+            problems.push(format!("{k:?} `{}` {short}: {e}", c.id));
+        }
         if panic_count() != before {
-            problems.push(format!("{k:?} after `{}`: the validity checks panicked", c.id));
-        }
-        drop(s);
-        let _ = std::fs::remove_dir_all(&dir);
-        if oks == 0 {
-            never_ok.push(c.id);
-        }
-        let took = t0.elapsed();
-        if took.as_secs() >= 5 {
-            eprintln!("{k:?}: `{}` took {took:.1?}", c.id);
+            problems.push(format!("{k:?} `{}` {short}: panicked", c.id));
         }
     }
-    eprintln!(
-        "{k:?}: {runs} runs in {:.1?}; no run succeeded for {} commands: {never_ok:?}",
-        started.elapsed(),
-        never_ok.len()
-    );
-    (problems, runs)
+    harmless(&mut s, dir);
+    set_current(format!("{k:?} validity after `{}`", c.id));
+    let before = panic_count();
+    check_valid(&mut s, k, &mut problems, c.id);
+    if panic_count() != before {
+        problems.push(format!("{k:?} after `{}`: the validity checks panicked", c.id));
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+    Swept {
+        kind: k,
+        id: c.id,
+        problems,
+        runs,
+        oks,
+        took: t0.elapsed(),
+    }
+}
+
+/// The commands in the four kinds of session, shared by one thread per core: a kind whose
+/// commands take long does not wait on one thread while the others are done. Each command has a
+/// session and a folder of its own, so the order changes nothing.
+fn sweep_all(template: &Path, root: &Path) -> Vec<Swept> {
+    let kinds = [Kind3::Pbix, Kind3::Sample, Kind3::Empty, Kind3::Reader];
+    let tasks: Vec<(Kind3, usize)> = kinds
+        .into_iter()
+        .flat_map(|k| (0..COMMANDS.len()).map(move |i| (k, i)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, usize::from).max(4);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|n| {
+                let (tasks, next) = (&tasks, &next);
+                std::thread::Builder::new()
+                    .name(format!("sweep {n}"))
+                    .spawn_scoped(scope, move || {
+                        let mut done = Vec::new();
+                        while let Some(&(k, i)) = tasks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            done.push(sweep(k, &COMMANDS[i], template, &root.join(format!("{k:?}-{i}"))));
+                        }
+                        done
+                    })
+                    .unwrap()
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+    })
 }
 
 #[test]
@@ -662,24 +696,12 @@ fn every_command_survives_empty_and_hostile_params() {
     let template = tmp.path().join("template");
     std::fs::create_dir_all(&template).unwrap();
     build_sample(&template);
-    let template: PathBuf = template;
-    let results: Vec<(Kind3, Vec<String>, usize)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = [Kind3::Empty, Kind3::Sample, Kind3::Pbix, Kind3::Reader]
-            .into_iter()
-            .map(|k| {
-                let template = template.clone();
-                let root = tmp.path().join(format!("{k:?}"));
-                std::thread::Builder::new()
-                    .name(format!("{k:?}"))
-                    .spawn_scoped(scope, move || {
-                        let (p, n) = sweep(k, &template, &root);
-                        (k, p, n)
-                    })
-                    .unwrap()
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+    let mut results = sweep_all(&template, tmp.path());
+    assert_eq!(
+        results.len(),
+        4 * COMMANDS.len(),
+        "every command ran in every kind of session"
+    );
     let cwd_after = listing(&cwd);
     let written: Vec<&String> = cwd_after.iter().filter(|f| !cwd_before.contains(f)).collect();
     assert!(
@@ -689,18 +711,32 @@ fn every_command_survives_empty_and_hostile_params() {
     );
     let panics = PANICS.lock().unwrap().clone();
     let mut report = String::new();
-    for (k, problems, runs) in &results {
-        eprintln!("{k:?}: {runs} runs, {} problems", problems.len());
-        for p in problems.iter().take(200) {
-            report.push_str(&format!("{p}\n"));
-        }
+    for k in [Kind3::Empty, Kind3::Sample, Kind3::Pbix, Kind3::Reader] {
+        let of: Vec<&Swept> = results.iter().filter(|r| r.kind == k).collect();
+        let runs: usize = of.iter().map(|r| r.runs).sum();
+        let never_ok: Vec<&str> = of.iter().filter(|r| r.oks == 0).map(|r| r.id).collect();
+        eprintln!(
+            "{k:?}: {runs} runs, {} problems; no run succeeded for {} commands: {never_ok:?}",
+            of.iter().map(|r| r.problems.len()).sum::<usize>(),
+            never_ok.len()
+        );
+    }
+    results.sort_by_key(|r| std::cmp::Reverse(r.took));
+    for r in results.iter().take(12) {
+        eprintln!(
+            "{:?} `{}`: {} runs, {} ok, {:.1?}",
+            r.kind, r.id, r.runs, r.oks, r.took
+        );
+    }
+    for p in results.iter().flat_map(|r| &r.problems).take(200) {
+        report.push_str(&format!("{p}\n"));
     }
     for p in panics.iter().take(200) {
         report.push_str(&format!("{p}\n"));
     }
     let _ = std::panic::take_hook();
     assert!(
-        panics.is_empty() && results.iter().all(|(_, p, _)| p.is_empty()),
+        panics.is_empty() && results.iter().all(|r| r.problems.is_empty()),
         "{} panics:\n{report}",
         panics.len()
     );

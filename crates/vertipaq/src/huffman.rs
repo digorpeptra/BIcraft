@@ -23,7 +23,13 @@ pub struct HuffmanCode {
     counts: [u16; 16],
     /// Symbols sorted by (length, value).
     symbols: Vec<u8>,
+    /// For the next [`PEEK`] bits of a stream: the symbol they start with and its codeword's length,
+    /// 0 when it is longer (or no codeword starts so).
+    peek: Vec<(u8, u8)>,
 }
+
+/// Bits looked up at once by [`HuffmanCode::decode`].
+const PEEK: u8 = 11;
 
 impl HuffmanCode {
     /// Builds the code from the 128-byte nibble-packed length array of a page.
@@ -58,10 +64,25 @@ impl HuffmanCode {
         }
         let mut symbols: Vec<u8> = (0..=255u8).filter(|&s| lengths[usize::from(s)] != 0).collect();
         symbols.sort_by_key(|&s| (lengths[usize::from(s)], s));
+        // canonical codes in order fill the table from its start
+        let mut peek = vec![(0u8, 0u8); 1 << PEEK];
+        let mut at = 0usize;
+        for &s in &symbols {
+            let len = lengths[usize::from(s)];
+            if len > PEEK {
+                break;
+            }
+            let more = 1usize << (PEEK - len);
+            if let Some(slots) = peek.get_mut(at..at + more) {
+                slots.fill((s, len));
+            }
+            at += more;
+        }
         Ok(HuffmanCode {
             lengths: *lengths,
             counts,
             symbols,
+            peek,
         })
     }
 
@@ -108,28 +129,51 @@ impl HuffmanCode {
         let mut out = Vec::with_capacity(usize::try_from((end - start) / 2).unwrap_or(0).min(1 << 20));
         let mut pos = start;
         while pos < end {
-            let mut code: u32 = 0;
-            let mut first: u32 = 0;
-            let mut index: u32 = 0;
-            let mut found = None;
-            for len in 1..=usize::from(MAX_CODE_LEN) {
-                if pos >= end {
-                    return Err("codeword runs past the end of the string");
-                }
-                code |= u32::from(read_bit(stream, pos).ok_or("bit offset past the buffer")?);
-                pos += 1;
-                let count = u32::from(self.counts[len]);
-                if code < first + count {
-                    found = self.symbols.get((index + code - first) as usize).copied();
-                    break;
-                }
-                index += count;
-                first = (first + count) << 1;
-                code <<= 1;
+            let (symbol, len) = self.peeked(stream, pos).unwrap_or_default();
+            if len > 0 && u64::from(len) <= end - pos {
+                out.push(symbol);
+                pos += u64::from(len);
+            } else {
+                out.push(self.symbol(stream, &mut pos, end)?);
             }
-            out.push(found.ok_or("invalid codeword")?);
         }
         Ok(out)
+    }
+
+    /// The symbol whose codeword the bits from `pos` start with, and its length (0: a longer one);
+    /// `None` within the last 32 bits of the stream.
+    #[inline]
+    fn peeked(&self, stream: &[u8], pos: u64) -> Option<(u8, u8)> {
+        let at = usize::try_from(pos / 16).ok()?.checked_mul(2)?;
+        let &[b0, b1, b2, b3] = stream.get(at..)?.first_chunk::<4>()?;
+        let bits = u32::from_be_bytes([b1, b0, b3, b2]) << (pos % 16);
+        self.peek.get((bits >> (32 - PEEK)) as usize).copied()
+    }
+
+    /// The symbol at bit `pos`, read bit by bit; `pos` is moved past it.
+    fn symbol(&self, stream: &[u8], pos: &mut u64, end: u64) -> Result<u8, &'static str> {
+        let mut code: u32 = 0;
+        let mut first: u32 = 0;
+        let mut index: u32 = 0;
+        for len in 1..=usize::from(MAX_CODE_LEN) {
+            if *pos >= end {
+                return Err("codeword runs past the end of the string");
+            }
+            code |= u32::from(read_bit(stream, *pos).ok_or("bit offset past the buffer")?);
+            *pos += 1;
+            let count = u32::from(self.counts[len]);
+            if code < first + count {
+                return self
+                    .symbols
+                    .get((index + code - first) as usize)
+                    .copied()
+                    .ok_or("invalid codeword");
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("invalid codeword")
     }
 }
 
@@ -144,11 +188,13 @@ pub fn read_bit(stream: &[u8], pos: u64) -> Option<bool> {
     Some((byte >> (7 - in_word % 8)) & 1 == 1)
 }
 
-/// Writes codewords in the page bit-stream layout (for tests and future writers).
+/// Writes codewords in the page bit-stream layout.
 #[derive(Debug, Default, Clone)]
 pub struct BitWriter {
     bytes: Vec<u8>,
-    bits: u64,
+    /// The last bits written, fewer than 16, which do not fill a word yet.
+    word: u64,
+    pending: u32,
 }
 
 impl BitWriter {
@@ -158,28 +204,28 @@ impl BitWriter {
 
     /// Current length in bits (the next string's bit offset).
     pub fn bit_len(&self) -> u64 {
-        self.bits
+        self.bytes.len() as u64 * 8 + u64::from(self.pending)
     }
 
-    /// Appends the low `len` bits of `code`, most significant first.
+    /// Appends the low `len` bits (at most 32) of `code`, most significant first.
+    #[inline]
     pub fn push(&mut self, code: u32, len: u8) {
-        for i in (0..len).rev() {
-            let bit = (code >> i) & 1 == 1;
-            let word = (self.bits / 16) as usize;
-            let in_word = (self.bits % 16) as u32;
-            let byte_index = word * 2 + if in_word < 8 { 1 } else { 0 };
-            if self.bytes.len() < word * 2 + 2 {
-                self.bytes.resize(word * 2 + 2, 0);
-            }
-            if bit && let Some(b) = self.bytes.get_mut(byte_index) {
-                *b |= 1 << (7 - in_word % 8);
-            }
-            self.bits += 1;
+        let len = u32::from(len.min(32));
+        self.word = (self.word << len) | (u64::from(code) & ((1 << len) - 1));
+        self.pending += len;
+        while self.pending >= 16 {
+            self.pending -= 16;
+            let word = (self.word >> self.pending) as u16;
+            self.bytes.extend_from_slice(&word.to_le_bytes());
         }
+        self.word &= (1 << self.pending) - 1;
     }
 
     /// The written bytes, padded to whole 16-bit words.
-    pub fn into_bytes(self) -> Vec<u8> {
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        if self.pending > 0 {
+            self.push(0, 16 - self.pending as u8);
+        }
         self.bytes
     }
 }
@@ -321,5 +367,90 @@ mod tests {
         }
         let bits = w.bit_len();
         assert_eq!(code.decode(&w.into_bytes(), 0, bits).unwrap(), text);
+    }
+
+    /// The words written are those of a stream written bit by bit.
+    #[test]
+    fn codewords_written_at_once_are_those_written_bit_by_bit() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..300 {
+            let mut w = BitWriter::new();
+            let mut bits: Vec<bool> = Vec::new();
+            for _ in 0..seed % 90 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                // bits over the length are not the codeword's
+                let (code, len) = ((seed >> 20) as u32, (seed % 33) as u8);
+                w.push(code, len);
+                bits.extend((0..len).rev().map(|i| (code >> i) & 1 == 1));
+                assert_eq!(w.bit_len(), bits.len() as u64);
+            }
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let stream = w.into_bytes();
+            assert_eq!(stream.len(), bits.len().div_ceil(16) * 2);
+            for pos in 0..stream.len() as u64 * 8 {
+                let bit = bits.get(pos as usize).copied().unwrap_or(false);
+                assert_eq!(read_bit(&stream, pos), Some(bit), "bit {pos}");
+            }
+        }
+    }
+
+    /// Reading several bits at once gives the symbols and the errors of reading bit by bit: codes
+    /// of every length, streams cut anywhere, ends inside a codeword, bits that start no codeword.
+    #[test]
+    fn codewords_read_at_once_are_those_read_bit_by_bit() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) % n
+        };
+        let (mut read, mut failed) = (0, 0);
+        for _ in 0..3_000 {
+            // lengths that leave codewords unused, or not
+            let mut lengths = [0u8; 256];
+            let mut room = 1u32 << MAX_CODE_LEN;
+            for _ in 0..1 + below(60) {
+                let len = 1 + below(15) as u8;
+                let symbol = below(256) as usize;
+                if room >= 1 << (MAX_CODE_LEN - len) && lengths[symbol] == 0 {
+                    lengths[symbol] = len;
+                    room -= 1 << (MAX_CODE_LEN - len);
+                }
+            }
+            let code = HuffmanCode::from_lengths(&lengths).unwrap();
+            let mut stream: Vec<u8> = (0..below(24)).map(|_| below(256) as u8).collect();
+            if below(2) == 0 && !code.symbols.is_empty() {
+                // a stream of codewords
+                let mut w = BitWriter::new();
+                for _ in 0..below(40) {
+                    let s = code.symbols[below(code.symbols.len() as u64) as usize];
+                    let (c, l) = code.codeword(s).unwrap();
+                    w.push(c, l);
+                }
+                stream = w.into_bytes();
+            }
+            let bits = stream.len() as u64 * 8;
+            let start = below(bits / 2 + 1);
+            let end = start + below(bits + 20 - start);
+            let mut by_bit = Ok(Vec::new());
+            let mut pos = start;
+            while let Ok(out) = &mut by_bit
+                && pos < end
+            {
+                match code.symbol(&stream, &mut pos, end) {
+                    Ok(s) => out.push(s),
+                    Err(e) => by_bit = Err(e),
+                }
+            }
+            read += usize::from(by_bit.as_ref().is_ok_and(|s| s.len() > 3));
+            failed += usize::from(by_bit.is_err());
+            assert_eq!(code.decode(&stream, start, end), by_bit);
+        }
+        assert!(read > 150 && failed > 150, "{read} read, {failed} failed");
     }
 }

@@ -63,6 +63,9 @@ pub const BICRAFT_VISUAL_ICONS: &[&str] = &[
     "bicraftLineAreaPlus",
     "bicraftWaterfallPlus",
     "bicraftGaugeKpi",
+    "bicraftCard",
+    "bicraftListSlicer",
+    "bicraftMatrix",
 ];
 
 /// The drawing of BIcraft's visual named `name` (its `pbiviz.json` name, ignoring case), `None`
@@ -86,7 +89,10 @@ pub fn bicraft_visual_icon(name: &str) -> Option<Vec<Mark>> {
         "bicraftScatterPlus" => scatter_plus(),
         "bicraftLineAreaPlus" => line_area_plus(),
         "bicraftWaterfallPlus" => waterfall(),
-        _ => gauge(),
+        "bicraftGaugeKpi" => gauge(),
+        "bicraftCard" => card(),
+        "bicraftListSlicer" => list_slicer(),
+        _ => matrix(),
     })
 }
 
@@ -422,6 +428,51 @@ fn gauge() -> Vec<Mark> {
         stroke: None,
     });
     v.push(line(&[at(5.0, 0.86), at(9.8, 0.86)], 1.0, Tone::Ink(0.6)));
+    v
+}
+
+/// Two cards, each a value over its label.
+fn card() -> Vec<Mark> {
+    let mut v = Vec::new();
+    for (y, tone) in [(3.5, ACC), (13.0, Tone::Accent(0.55))] {
+        v.push(Mark::Rect {
+            min: (3.0, y),
+            max: (21.0, y + 7.5),
+            radius: 1.6,
+            fill: None,
+            stroke: Some(Tone::Ink(0.85)),
+        });
+        v.push(bar(5.5, y + 1.8, 13.0, y + 3.8, tone));
+        v.push(line(&[(5.8, y + 5.5), (17.5, y + 5.5)], 0.9, Tone::Ink(0.6)));
+    }
+    v
+}
+
+/// A list of three check boxes, one chosen.
+fn list_slicer() -> Vec<Mark> {
+    let mut v = Vec::new();
+    for (y, on) in [(3.0, false), (9.5, true), (16.0, false)] {
+        v.push(Mark::Rect {
+            min: (3.0, y),
+            max: (8.0, y + 5.0),
+            radius: 1.0,
+            fill: on.then_some(ACC),
+            stroke: Some(if on { ACC } else { Tone::Ink(0.85) }),
+        });
+        v.push(line(&[(11.0, y + 2.5), (21.0, y + 2.5)], 1.3, Tone::Ink(0.7)));
+    }
+    v
+}
+
+/// A grid with its headers inked, a row one level in and a total.
+fn matrix() -> Vec<Mark> {
+    let mut v = vec![bar(3.0, 3.0, 21.0, 7.0, Tone::Ink(0.8))];
+    for (y, x) in [(9.5, 3.5), (13.5, 5.5), (17.5, 3.5)] {
+        v.push(line(&[(x, y + 1.0), (9.5, y + 1.0)], 1.3, Tone::Ink(0.7)));
+        let tone = if y > 17.0 { ACC } else { Tone::Accent(0.5) };
+        v.push(bar(11.5, y, 15.5, y + 2.2, tone));
+        v.push(bar(17.0, y, 21.0, y + 2.2, tone));
+    }
     v
 }
 

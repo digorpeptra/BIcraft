@@ -2,7 +2,8 @@
 //! (AGENTS.md §2).
 //!
 //! The files checked: everything under `assets/`, `crates/lucide/vendor/` (the vendored icons),
-//! `crates/render/geo/` (the bundled map data) and
+//! `crates/templates/templates/` (the report templates), `crates/render/geo/` (the bundled map
+//! data) and
 //! `docs/images/` (the README's screenshots), the fonts the app and the renderer bundle
 //! (`crates/ui/fonts/`, `crates/render/fonts/`), and the UI's icons, which are drawn in code
 //! (`crates/ui/src/icons.rs`, and the drawings of BIcraft's visuals, `crates/visuals/src/icons.rs`).
@@ -27,11 +28,12 @@
 
 use std::path::Path;
 
-/// Folders whose every file is an asset (the vendored icons, the renderer's bundled map data and
+/// Folders whose every file is an asset (the vendored icons, the report templates, the renderer's bundled map data and
 /// the README's images included).
 const ASSET_DIRS: &[&str] = &[
     "assets",
     "crates/lucide/vendor",
+    "crates/templates/templates",
     "crates/render/geo",
     "docs/images",
 ];
@@ -53,9 +55,12 @@ const SCRIPT_PLACES: &[(&str, &[&str])] = &[
     ("crates/engine/src/bvis/", &["ts", "css"]),
     ("crates/engine/src/chart_pack/", &["ts", "css"]),
     ("crates/engine/src/spec_visual/", &["ts", "css"]),
+    ("crates/engine/src/table_pack/", &["ts", "css"]),
     ("crates/engine/src/visual_runtime/", &["ts", "css"]),
     ("crates/view/src/page.html", &[]),
     ("crates/view/src/webui/", &["html", "js", "css"]),
+    // the workspace controller's page for a frame whose workspace sleeps (docs/embedding.md)
+    ("crates/controller/src/waiting.html", &[]),
     ("crates/scripts/src/wrapper.py", &[]),
 ];
 
@@ -68,7 +73,7 @@ pub fn cmd() -> Result<(), String> {
     let stray = stray_scripts(&crate::conflicts::tracked(&root)?);
     if problems.is_empty() && stray.is_empty() {
         println!(
-            "assets: no stray script; {} files under assets/ and docs/images/, the vendored icons, the map data, the bundled fonts and the UI's icons, each with an ATTRIBUTION.md row",
+            "assets: no stray script; {} files under assets/ and docs/images/, the vendored icons, the report templates, the map data, the bundled fonts and the UI's icons, each with an ATTRIBUTION.md row",
             files.len()
         );
         return Ok(());

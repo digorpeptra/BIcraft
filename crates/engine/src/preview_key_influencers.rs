@@ -22,7 +22,7 @@ use bicraft_model::SemanticModel;
 use bicraft_report::{FieldBinding, FieldRef, Page, Report, Visual};
 use serde_json::{Map, Value, json};
 
-use super::{PreviewLimits, State, compute, data_type_name, filters, hash_of, visual_hash};
+use super::{PreviewLimits, State, compute_values, data_type_name, filters, hash_of, visual_hash};
 use crate::Session;
 use stats::{Cell, FieldCells, Goal, Influencer, Key, What};
 
@@ -99,6 +99,12 @@ pub(crate) struct Spec {
     /// The class a categorical target is analysed for, as saved (`targetValue`).
     pub class: Option<String>,
     pub top_segments: bool,
+    /// Whether each influencer shows the share of the rows it holds (`allowKeyDriversCounting`),
+    /// that share taken against the largest (`countType` relative), and the influencers sorted by
+    /// it (`selectedSort` count).
+    pub counts: bool,
+    pub relative_counts: bool,
+    pub by_count: bool,
 }
 
 fn is_numeric_type(t: &str) -> bool {
@@ -141,6 +147,9 @@ impl Spec {
             goal,
             class: option(&o, "targetValue").filter(|_| categorical),
             top_segments: option(&o, "selectedAnalysis").as_deref() == Some("topProfiles"),
+            counts: option(&o, "allowKeyDriversCounting").as_deref() == Some("true"),
+            relative_counts: option(&o, "countType").as_deref() == Some("relative"),
+            by_count: option(&o, "selectedSort").as_deref() == Some("count"),
         }
     }
 }
@@ -156,6 +165,9 @@ pub(crate) fn describe(v: &Visual, model: Option<&SemanticModel>, estimate_on: b
         "target_kind": if spec.categorical { "categorical" } else { "numeric" },
         "goal": match spec.goal { Goal::Increase => "increase", Goal::Decrease => "decrease", Goal::Class => "class" },
         "class": spec.class,
+        "counts": spec.counts,
+        "count_type": if spec.relative_counts { "relative" } else { "absolute" },
+        "sort": if spec.counts && spec.by_count { "count" } else { "impact" },
         "mode": if estimate_on { "estimate" } else { "placeholder" },
     })
 }
@@ -292,7 +304,7 @@ fn query(
     let d = match st.results.get(&key) {
         Some(d) => d.clone(),
         None => {
-            let d = compute(s, st, &sv, applied, &lim);
+            let d = compute_values(s, st, &sv, applied, &lim);
             if d.get("status").and_then(Value::as_str) == Some("ok") {
                 st.results.insert(key, d.clone());
             }
@@ -501,6 +513,33 @@ fn measure_cells(
     Ok(Some(out))
 }
 
+/// The column that identifies a row of `table`: its key (`isKey`), else the column at the `one`
+/// side of a relationship.
+fn row_key(model: &SemanticModel, table: &str) -> Option<FieldRef> {
+    let t = model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table))?;
+    let column = t
+        .columns
+        .iter()
+        .find(|c| c.extra.get("isKey").and_then(Value::as_bool) == Some(true))
+        .map(|c| c.name.clone())
+        .or_else(|| {
+            let one = |c: &Option<String>, default: &str| c.as_deref().unwrap_or(default) == "one";
+            model.relationships.iter().find_map(|r| {
+                if r.to_table.eq_ignore_ascii_case(table) && one(&r.to_cardinality, "one") {
+                    Some(r.to_column.clone())
+                } else if r.from_table.eq_ignore_ascii_case(table) && one(&r.from_cardinality, "many") {
+                    Some(r.from_column.clone())
+                } else {
+                    None
+                }
+            })
+        })?;
+    Some(FieldRef::Column {
+        table: t.name.clone(),
+        column,
+    })
+}
+
 /// The estimate of one visual: `Ok` complete (cached), `Err` cut by the time budget.
 #[allow(clippy::too_many_arguments)]
 fn estimate(
@@ -575,6 +614,24 @@ fn estimate(
         );
     }
 
+    // without Expand by, a measure in Explain by is evaluated per row of the analysed column's
+    // table, as Microsoft Learn describes it, when a column of the table identifies its rows
+    let (levels, by_row) = match (&target, details.is_empty()) {
+        (FieldRef::Column { table, column }, true) => (
+            row_key(model, table).into_iter().collect::<Vec<_>>(),
+            (!spec.categorical).then(|| FieldRef::Aggregation {
+                table: table.clone(),
+                column: column.clone(),
+                function: "Avg".into(),
+            }),
+        ),
+        _ => (details.clone(), None),
+    };
+    let row_read = by_row.map(|value| Read::PerRow {
+        details: levels.clone(),
+        value,
+    });
+
     // the class of a categorical target: as saved, else the first value in order
     let mut class = String::new();
     let mut classes: Vec<Value> = Vec::new();
@@ -598,8 +655,16 @@ fn estimate(
             .filter(|x| !x.is_null())
             .take(MAX_CLASSES)
             .collect();
+        // the saved class as the data spells it
+        let keys = crate::datasrc::member_keys(s.model.as_ref());
+        let known = |c: &String| {
+            let texts = || classes.iter().map(key_text);
+            texts()
+                .find(|x| x == c)
+                .or_else(|| texts().find(|x| keys.equivalent(x, c)))
+        };
         class = match &spec.class {
-            Some(c) if classes.iter().any(|x| key_text(x) == *c) => c.clone(),
+            Some(c) if let Some(x) = known(c) => x,
             Some(c) => {
                 notes.push(format!(
                     "the saved class `{c}` is not in the data: the first class is used"
@@ -634,13 +699,14 @@ fn estimate(
         }
         let Some(x) = field(*i) else { continue };
         if matches!(x, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }) {
-            if details.is_empty() {
+            if levels.is_empty() {
                 notes.push(format!(
-                    "field {i}: a measure in Explain by is analyzed only with an Expand by field: its rows are the observations"
+                    "field {i}: a measure in Explain by is analyzed only with an Expand by field, or when the analyzed column's table has a key column: its rows are the observations"
                 ));
                 continue;
             }
-            match measure_cells(s, st, v, &applied, limits, base, &read, &details, &x, &class) {
+            let how = row_read.as_ref().unwrap_or(&read);
+            match measure_cells(s, st, v, &applied, limits, base, how, &levels, &x, &class) {
                 Ok(Some(nums)) => {
                     let total = nums.iter().fold(Cell::default(), |a, (_, c)| a.merge(c));
                     if total.n > overall.n {
@@ -713,7 +779,11 @@ fn estimate(
         return Ok(none("no_rows", "no rows to analyze"));
     }
     let results: Vec<stats::FieldResult> = analysed.iter().map(|a| a.2.clone()).collect();
-    let ranked = stats::rank(&results, spec.goal, MAX_INFLUENCERS);
+    let mut ranked = stats::rank(&results, spec.goal, MAX_INFLUENCERS);
+    if spec.counts && spec.by_count {
+        // the influencers found, those of most rows first (ties keep the order of their effects)
+        ranked.sort_by(|a, b| b.count.total_cmp(&a.count));
+    }
     let tests: usize = results.iter().map(|r| r.tests).sum();
 
     // top segments: the strongest fields first, then the others in order
@@ -795,7 +865,14 @@ fn estimate(
             .and_then(|a| a.3.iter().find(|x| key_text(x) == key).cloned())
             .unwrap_or_else(|| json!(key))
     };
-    let influencers: Vec<Value> = ranked.iter().map(|i| influencer_json(i, &raw_of)).collect();
+    let influencers: Vec<Value> = ranked
+        .iter()
+        .map(|i| {
+            let mut x = influencer_json(i, &raw_of);
+            x["share"] = number((i.count / overall.n).min(1.0));
+            x
+        })
+        .collect();
     let fields: Vec<Value> = analysed
         .iter()
         .map(|(i, numeric, r, _)| {

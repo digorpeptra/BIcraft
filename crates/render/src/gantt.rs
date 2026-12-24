@@ -10,11 +10,14 @@
 //! schema 2.159. Sizes, default colours and transparencies are BIcraft's own choices, not
 //! measured on Desktop's drawing.
 
+use std::collections::HashMap;
+
+use bicraft_locale::collation::TextIdentity;
 use serde_json::Value;
 
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text};
 use crate::charts::Bx;
-use crate::data::{Col, Ctx, Dataset, PT, arr, clampf, fin, get, sk};
+use crate::data::{CellFormats, Col, Ctx, Dataset, PT, SelKey, arr, clampf, fin, get, sel_key, sk};
 use crate::fonts::Font;
 use crate::hits::{self, HitShape, Point};
 
@@ -297,7 +300,7 @@ fn cell(ds: &Dataset, row: usize, col: Option<usize>) -> &Value {
 
 /// Whether the visual's saved state collapses the category `path` (its last member at
 /// `path.len() - 1`): a `row` entry naming it, else the whole-visual `row.isCollapsed`.
-fn collapsed(v: &Value, roles: &Roles, path: &[Value]) -> bool {
+fn collapsed(v: &Value, roles: &Roles, path: &[Value], same: TextIdentity) -> bool {
     let level = path.len().saturating_sub(1);
     let mut out = flag(opt(v, "row", "collapsed"), false);
     for e in arr(get(get(v, "format"), "gantt_rows")).iter().take(500) {
@@ -314,7 +317,7 @@ fn collapsed(v: &Value, roles: &Roles, path: &[Value]) -> bool {
                 .take(level + 1)
                 .position(|x| Some(*x as u64) == c)
                 .and_then(|k| path.get(k))
-                .is_some_and(|m| hits::same(m, get(p, "v")))
+                .is_some_and(|m| hits::same(same, m, get(p, "v")))
         });
         if names_level && all_match && !pairs.is_empty() {
             out = flag(get(e, "collapsed"), out);
@@ -324,29 +327,45 @@ fn collapsed(v: &Value, roles: &Roles, path: &[Value]) -> bool {
 }
 
 /// The engine's row of the category `path` at `level` (`data.subtotals`, the level keeping
-/// `level + 1` category fields): its `Columns` values in the category's filter context.
-fn category_row<'a>(ds: &'a Dataset, roles: &Roles, level: usize, path: &[Value]) -> Option<&'a Vec<Value>> {
+/// `level + 1` category fields): its `Columns` values in the category's filter context, with
+/// their formats and its place among them.
+fn category_row<'a>(
+    ds: &'a Dataset,
+    roles: &Roles,
+    level: usize,
+    path: &[Value],
+    same: TextIdentity,
+) -> Option<(&'a Vec<Value>, &'a CellFormats, usize)> {
     let lv = ds.subtotals.iter().find(|l| l.rows == level + 1 && l.cols == 0)?;
-    lv.data.iter().find(|r| {
+    let k = lv.data.iter().position(|r| {
         roles
             .cats
             .iter()
             .take(level + 1)
             .zip(path)
-            .all(|(c, m)| r.get(*c).is_some_and(|x| hits::same(x, m)))
-    })
+            .all(|(c, m)| r.get(*c).is_some_and(|x| hits::same(same, x, m)))
+    })?;
+    Some((lv.data.get(k)?, &lv.fmts, k))
 }
 
 /// The lines of the list: categories in the order their first task comes, each followed by its
 /// members unless collapsed; tasks in data order.
-fn lines(v: &Value, ds: &Dataset, roles: &Roles) -> Vec<Line> {
+fn lines(v: &Value, ds: &Dataset, roles: &Roles, same: TextIdentity) -> Vec<Line> {
     let rows: Vec<usize> = (0..ds.rows.len().min(MAX_ROWS)).collect();
     let mut out = Vec::new();
-    group(v, ds, roles, &rows, &mut Vec::new(), &mut out);
+    group(v, ds, roles, &rows, &mut Vec::new(), same, &mut out);
     out
 }
 
-fn group(v: &Value, ds: &Dataset, roles: &Roles, rows: &[usize], path: &mut Vec<Value>, out: &mut Vec<Line>) {
+fn group(
+    v: &Value,
+    ds: &Dataset,
+    roles: &Roles,
+    rows: &[usize],
+    path: &mut Vec<Value>,
+    same: TextIdentity,
+    out: &mut Vec<Line>,
+) {
     let level = path.len();
     let Some(&col) = roles.cats.get(level) else {
         for &r in rows {
@@ -368,9 +387,11 @@ fn group(v: &Value, ds: &Dataset, roles: &Roles, rows: &[usize], path: &mut Vec<
     };
     // members in the order of their first row
     let mut members: Vec<(Value, Vec<usize>)> = Vec::new();
+    let mut places: HashMap<SelKey, usize> = HashMap::new();
     for &r in rows {
         let m = cell(ds, r, Some(col));
-        match members.iter_mut().find(|(x, _)| hits::same(x, m)) {
+        let at = *places.entry(sel_key(same, m)).or_insert(members.len());
+        match members.get_mut(at) {
             Some((_, list)) => list.push(r),
             None => members.push((m.clone(), vec![r])),
         }
@@ -383,7 +404,7 @@ fn group(v: &Value, ds: &Dataset, roles: &Roles, rows: &[usize], path: &mut Vec<
             .filter_map(|r| serial(cell(ds, *r, roles.end)).or_else(|| serial(cell(ds, *r, roles.start))));
         let start = starts.fold(None, |a: Option<f64>, x| Some(a.map_or(x, |a| a.min(x))));
         let end = ends.fold(None, |a: Option<f64>, x| Some(a.map_or(x, |a| a.max(x))));
-        let shut = collapsed(v, roles, path);
+        let shut = collapsed(v, roles, path, same);
         out.push(Line {
             kind: Kind::Category {
                 level,
@@ -397,7 +418,7 @@ fn group(v: &Value, ds: &Dataset, roles: &Roles, rows: &[usize], path: &mut Vec<
             y: 0.0,
         });
         if !shut {
-            group(v, ds, roles, &list, path, out);
+            group(v, ds, roles, &list, path, same, out);
         }
         path.pop();
     }
@@ -419,7 +440,7 @@ fn bound(x: &Value) -> Option<f64> {
 /// The layout of a Gantt whose snapshot visual is `v` and data `ds`, in a body of `w` × `h`,
 /// scrolled to its first line and showing its whole time line.
 pub fn layout(v: &Value, ds: &Dataset, w: f32, h: f32) -> Layout {
-    layout_in(v, ds, w, h, View::default())
+    layout_in(v, ds, w, h, View::default(), TextIdentity::default())
 }
 
 /// The width a month needs for auto-scale to show months (Desktop 2.160.1233.0 showed years at
@@ -439,10 +460,10 @@ fn auto_unit(span: f64, width: f32) -> Unit {
 }
 
 /// [`layout`] under the reader's `view`: the lines from `view.first` on, and the time line's
-/// window when zoomed.
-pub fn layout_in(v: &Value, ds: &Dataset, w: f32, h: f32, view: View) -> Layout {
+/// window when zoomed. `same`: which texts are one member ([`Ctx::identity`]).
+pub fn layout_in(v: &Value, ds: &Dataset, w: f32, h: f32, view: View, same: TextIdentity) -> Layout {
     let roles = Roles::of(&ds.cols);
-    let lines = lines(v, ds, &roles);
+    let lines = lines(v, ds, &roles, same);
     // the task list: the task column, then each detail column, all as wide as
     // `columnHeaders.defaultColumnWidth` (Desktop 2.160 applied it to the task column too and
     // drew no per-column `columnWidth`); the panel is `columnPanel.width`, else the columns'
@@ -672,7 +693,7 @@ fn tip(lay: &Layout, ds: &Dataset, l: &Line, ctx: &Ctx<'_>) -> Vec<(String, Stri
         let x = cell(ds, row, Some(c));
         match ds.cols.get(c) {
             _ if x.is_null() => ctx.blank(),
-            Some(col) => hits::cell(x, col, ctx),
+            Some(col) => hits::cell_as(x, &col.cf_as(ds.fmts.get(row, c)), ctx),
             None => String::new(),
         }
     };
@@ -721,7 +742,7 @@ fn point(lay: &Layout, l: &Line) -> Point {
 /// The colour a `row` entry with a data selector gives the category member it names (and the
 /// lines under it), the most specific entry first: Desktop 2.160 colours that member's row and
 /// its tasks' bars with it, whatever `colorByCategory` says (docs/formats/gantt.md).
-fn member_color(v: &Value, roles: &Roles, path: &[Value]) -> Option<Rgb> {
+fn member_color(v: &Value, roles: &Roles, path: &[Value], same: TextIdentity) -> Option<Rgb> {
     let mut best: Option<(usize, Rgb)> = None;
     for e in arr(get(get(v, "format"), "gantt_rows")).iter().take(500) {
         let Some(c) = color_of(get(e, "color")) else {
@@ -736,7 +757,7 @@ fn member_color(v: &Value, roles: &Roles, path: &[Value]) -> Option<Rgb> {
                     .iter()
                     .position(|x| Some(*x as u64) == col)
                     .and_then(|k| path.get(k))
-                    .is_some_and(|m| hits::same(m, get(p, "v")))
+                    .is_some_and(|m| hits::same(same, m, get(p, "v")))
             });
         if names && best.is_none_or(|(n, _)| pairs.len() >= n) {
             best = Some((pairs.len(), c));
@@ -748,7 +769,7 @@ fn member_color(v: &Value, roles: &Roles, path: &[Value]) -> Option<Rgb> {
 /// The row colour of a line: its category member's, else `row.color`, else the theme's first
 /// colour (`colorByCategory` alone changes no colour in Desktop 2.160).
 fn row_color(v: &Value, ctx: &Ctx<'_>, roles: &Roles, l: &Line) -> Rgb {
-    member_color(v, roles, &l.path)
+    member_color(v, roles, &l.path, ctx.identity)
         .or_else(|| color_of(opt(v, "row", "color")))
         .unwrap_or_else(|| ctx.color(0))
 }
@@ -873,7 +894,7 @@ fn milestone_shape(
 /// drawn (scrolled out above or below the body); `None` when it has no task field to list.
 pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) -> Option<usize> {
     let view = ctx.gantt.get(sk(v, "name")).copied().unwrap_or_default();
-    let lay = layout_in(v, ds, b.w, b.h, view);
+    let lay = layout_in(v, ds, b.w, b.h, view, ctx.identity);
     lay.roles.task?;
     let (w, h) = (b.w, b.h);
     let rows_bottom = lay.rows_bottom;
@@ -1181,16 +1202,16 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
         );
         // a task's detail values, or a category's evaluated for the category (Desktop 2.160)
         let values = match l.kind {
-            Kind::Task { row } => ds.rows.get(row),
-            Kind::Category { level, .. } => category_row(ds, &lay.roles, level, &l.path),
+            Kind::Task { row } => ds.rows.get(row).map(|r| (r, &ds.fmts, row)),
+            Kind::Category { level, .. } => category_row(ds, &lay.roles, level, &l.path, ctx.identity),
         };
-        if let Some(values) = values {
+        if let Some((values, fmts, row)) = values {
             let mut dx = lay.task_w;
             for (c, cw) in lay.roles.details.iter().zip(&lay.detail_w) {
                 let x = values.get(*c).unwrap_or(&Value::Null);
                 let s = match ds.cols.get(*c) {
                     _ if x.is_null() => String::new(),
-                    Some(col) => hits::cell(x, col, ctx),
+                    Some(col) => hits::cell_as(x, &col.cf_as(fmts.get(row, *c)), ctx),
                     None => String::new(),
                 };
                 let num = ds.cols.get(*c).is_some_and(Col::is_num_type);

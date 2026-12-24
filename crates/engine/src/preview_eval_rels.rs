@@ -164,8 +164,8 @@ fn build(src: &ColData, dst: &ColData, keys: &bicraft_vertipaq::system::TextStor
 }
 
 /// [`build`] for whole-number keys in a dense range (surrogate keys): a table indexed by key
-/// instead of a hash of every key. Keys within ±2^53 only, where two keys are the same exactly
-/// when their [`Key`]s are (`Key::of` keys numbers by their double). `None`: other keys.
+/// instead of a hash of every key. Keys within ±2^53 only (identifiers past them are never dense).
+/// `None`: other keys.
 fn build_ints(src: &ColData, dst: &ColData) -> Option<RelMap> {
     const EXACT: u64 = 1 << 53;
     let ints = |d: &ColData| {

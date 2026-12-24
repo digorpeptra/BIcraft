@@ -290,7 +290,7 @@ fn clean_name(name: &str, l: Lang) -> Result<String, String> {
 
 /// The New folder or Rename dialog, when open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.panes.folder_dialog.clone() else {
+    let Some(mut d) = app.panes.folder_dialog.take() else {
         return;
     };
     let Some(tv) = table_value(app, &d.table) else {
@@ -320,7 +320,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let lr = ui.label(label);
                 let r = ui
                     .add(
-                        egui::TextEdit::singleline(&mut d.name)
+                        crate::text_box::TextEdit::singleline(&mut d.name)
                             .char_limit(256)
                             .desired_width(340.0),
                     )
@@ -408,7 +408,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
             close |= footer.cancel.clicked();
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     if let Some(calls) = send {

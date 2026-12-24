@@ -29,10 +29,11 @@ const APP: &str = include_str!("webui/app.html");
 const BOOT: &str = include_str!("webui/boot.js");
 
 /// The app page's `Content-Security-Policy`: scripts from this origin only, WebAssembly
-/// compilation allowed, no inline script, requests to this origin only.
+/// compilation allowed, no inline script, requests to this origin only, and in a frame only what the
+/// app itself made (the PDF that Print prints).
 pub const APP_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
-     style-src 'unsafe-inline'; img-src data: 'self'; connect-src 'self'; base-uri 'none'; \
-     form-action 'none'; frame-ancestors 'none'";
+     style-src 'unsafe-inline'; img-src data: 'self'; connect-src 'self'; frame-src blob:; \
+     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// The embed page's `Content-Security-Policy` (docs/embedding.md): the app page's, with
 /// `frame-ancestors` naming `origins` (the server's `--embed-origin` list, already checked), or
@@ -431,7 +432,15 @@ mod tests {
         let boot = file("boot.js", None, None).unwrap();
         assert_eq!(boot.status, Status::Ok);
         assert!(String::from_utf8_lossy(&boot.body).contains("bicraft_web_bg.wasm"));
-        for part in [bicraft_parts::ICONS, bicraft_parts::TEMPLATES] {
+        for part in [
+            bicraft_parts::ICONS,
+            bicraft_parts::TEMPLATES,
+            bicraft_parts::BASEMAP,
+            bicraft_parts::REGIONS,
+        ]
+        .into_iter()
+        .chain(bicraft_parts::CALIBRI_FACES)
+        {
             assert!(file(part, None, None).is_none(), "{part}: under parts/ only");
             let raw = file(&format!("parts/{part}"), None, None).unwrap();
             assert!(

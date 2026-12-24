@@ -24,6 +24,30 @@ pub trait ArchiveSource: Send + Sync + std::fmt::Debug {
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Option<io::Result<u32>> {
         None
     }
+
+    /// The archive opened once for reads at several places. `None`: this source cannot.
+    fn positional(&self) -> Option<io::Result<Box<dyn ReadAt>>> {
+        None
+    }
+}
+
+/// An open archive read at any place, from several threads at once.
+pub trait ReadAt: Send + Sync {
+    /// Reads exactly `buf.len()` bytes at `offset`; an error when the archive changed.
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+}
+
+/// An open file, checked after each read to be the one its [`FileSource`] recorded.
+struct OpenFile {
+    file: std::fs::File,
+    source: FileSource,
+}
+
+impl ReadAt for OpenFile {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        crate::parread::fill(&self.file, offset, buf)?;
+        self.source.check(&self.file)
+    }
 }
 
 /// A package file on disk. Opening it again fails when the file changed since it was read (its
@@ -53,6 +77,12 @@ impl FileSource {
     /// The file, opened again; an error when it changed since it was recorded.
     fn reopen(&self) -> io::Result<std::fs::File> {
         let file = std::fs::File::open(&self.path)?;
+        self.check(&file)?;
+        Ok(file)
+    }
+
+    /// An error when `file` is not as it was recorded.
+    fn check(&self, file: &std::fs::File) -> io::Result<()> {
         let meta = file.metadata()?;
         if meta.len() != self.len || meta.modified().ok() != self.modified {
             return Err(io::Error::other(format!(
@@ -60,7 +90,7 @@ impl FileSource {
                 self.path.display()
             )));
         }
-        Ok(file)
+        Ok(())
     }
 }
 
@@ -74,6 +104,16 @@ impl ArchiveSource for FileSource {
             self.reopen()
                 .and_then(|_| crate::parread::read_at(&self.path, offset, buf)),
         )
+    }
+
+    fn positional(&self) -> Option<io::Result<Box<dyn ReadAt>>> {
+        let open = |file| -> Box<dyn ReadAt> {
+            Box::new(OpenFile {
+                file,
+                source: self.clone(),
+            })
+        };
+        Some(self.reopen().map(open))
     }
 }
 
@@ -191,14 +231,12 @@ mod tests {
 
     #[test]
     fn a_changed_file_is_refused() {
-        let dir = std::env::temp_dir().join(format!("bicraft-opc-src-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new("opc-src");
         let path = dir.join("a.bin");
         std::fs::write(&path, b"abc").unwrap();
         let src = FileSource::new(&path).unwrap();
         assert!(src.open().is_ok());
         std::fs::write(&path, b"abcd").unwrap();
         assert!(src.open().is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

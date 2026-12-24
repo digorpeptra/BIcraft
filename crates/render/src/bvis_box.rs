@@ -5,11 +5,11 @@
 //! `crates/engine/src/bvis/box_plot.ts`.
 
 use super::{
-    Data, Opts, PAD, TITLE_H, Units, axis_domain, axis_title, density, gutter_extra, label_width, lang_in,
-    path, poly, row_extra, scale, text_at, x_axis, y_grid, y_labels,
+    Data, Opts, PAD, Units, axis_domain, density, gutter_extra, label_width, lang_in, names_of, path,
+    plot_back, poly, row_extra, scale, text_at, value_text, x_axis, x_grid, y_grid, y_labels,
 };
-use crate::look::mix;
-use crate::spec::{Prim, clip, dressed, inside, line, text};
+use crate::look::{clip_to, mix};
+use crate::spec::{Prim, dressed, est, inside, line, text, unit_text};
 
 /// Most boxes drawn.
 pub const MAX_BOXES: usize = 100;
@@ -115,7 +115,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let median_c = o.color("colors", "median", &median_c);
     let mean_c = o.color("colors", "mean", k.label);
     let out_c = o.color("colors", "outliers", &fill);
-    let grid = o.color("colors", "grid", k.grid);
+    let ln = o.lines(&k);
     let show_mean = o.flag("box", "mean", true);
     let show_out = o.flag("box", "outliers", true);
     let horizontal = o.flag("box", "horizontal", false);
@@ -134,6 +134,9 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let tx = text_at(o.0, "x", k.tick, k.text);
     let ty = text_at(o.0, "y", k.tick, k.text);
     let show_x = has_cat && tx.shown(true);
+    // the medians' values, beside their boxes
+    let tl = text_at(o.0, "labels", k.value, k.label);
+    let labels = tl.shown(false);
     let mut vals = Vec::new();
     for (_, s, _, _) in &boxes {
         vals.push(s.low);
@@ -150,30 +153,30 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             vals.extend(s.outliers.iter().take(MAX_OUTLIERS));
         }
     }
-    let ax = o.axis();
+    let ax = o.axis(true);
     let dom = axis_domain(&ax, &vals, false);
-    // the value axis's title (the values' name): turned on the left, below when horizontal
-    let title = match d.col("value", 0) {
-        Some(c) if ax.title && !c.name.is_empty() => c.name.as_str(),
-        _ => "",
-    };
-    let th = if title.is_empty() { 0.0 } else { TITLE_H };
+    let most = dom.lo.abs().max(dom.hi.abs());
+    // the axis titles: the values' name at the left and the categories' below, or the other way
+    // round when horizontal
+    let vt = o.title("yTitle", "y", &k, names_of(d, &["value"]), ax.title);
+    let ct = o.title("xTitle", "x", &k, names_of(d, &["category"]), false);
+    let (side, foot) = if horizontal { (ct, vt) } else { (vt, ct) };
     // horizontal: the category names in a column on the left, the values along the bottom
-    let names: Vec<String> = boxes.iter().map(|(n, _, _, _)| clip(n, 24)).collect();
+    let names: Vec<String> = boxes.iter().map(|(n, _, _, _)| clip_to(n, 24)).collect();
     let lw = if horizontal && show_x {
         label_width(&names, tx.set.size, (w - 2.0 * PAD) * 0.4)
     } else {
         0.0
     };
     let left = if horizontal {
-        PAD + lw
+        PAD + side.h + lw
     } else {
-        PAD + th + 36.0 + gutter_extra(&k, &ty, &dom, lang, "")
+        PAD + side.h + 36.0 + gutter_extra(&k, &ty, &dom, lang, "")
     };
     let right = w - PAD;
     let top = if horizontal { PAD } else { PAD + 6.0 };
     let bottom = if horizontal {
-        h - PAD - 18.0 - row_extra(&k, &ty) - th
+        h - PAD - 18.0 - row_extra(&k, &ty) - foot.h
     } else {
         h - PAD
             - if show_x {
@@ -181,6 +184,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             } else {
                 0.0
             }
+            - foot.h
     };
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
@@ -198,13 +202,11 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         line(a.0, a.1, b.0, b.1, &fill, width)
     };
     k.push_card(out, w, h);
+    plot_back(out, &ln, left, right, top, bottom);
     if ax.gridlines && horizontal {
-        for t in &dom.ticks {
-            let x = scale(&dom, left, right, *t);
-            out.push(line(x, top, x, bottom, &grid, 1.0));
-        }
+        x_grid(out, &ln, &dom, left, right, top, bottom);
     } else if ax.gridlines {
-        y_grid(out, &grid, &dom, left, right, top, bottom);
+        y_grid(out, &ln, &dom, left, right, top, bottom);
     }
     let step = if horizontal { bottom - top } else { right - left } / boxes.len() as f64;
     // with violins, each violin as wide as 80 % of its band (at most 96 px), the box a quarter of it
@@ -298,6 +300,33 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                 out.push(k.dot(q.0, q.1, r, &out_c, a));
             }
         }
+        if labels {
+            // clear of the box (or violin) and of the next one, else left out
+            let s2 = unit_text(
+                &tl,
+                s.median,
+                most,
+                lang,
+                value_text(d, &["value"], s.median, lang),
+            );
+            let size = tl.set.size;
+            let wide = est(&s2, size);
+            let half2 = if violin { vw } else { bw } / 2.0;
+            let at = pt(s.median, c + half2 + 4.0);
+            let free = if g + 1 < boxes.len() {
+                step - 2.0 * half2 - 8.0
+            } else {
+                step / 2.0 - half2 - 4.0
+            };
+            if (if horizontal { size } else { wide }) <= free {
+                let (x, y, anchor) = if horizontal {
+                    (inside(at.0, &s2, size, w), at.1 + size / 2.0, "middle")
+                } else {
+                    (at.0, at.1, "start")
+                };
+                out.push(dressed(text(x, y, s2, size, k.label, anchor, 0.0), &tl));
+            }
+        }
         // the box first: it takes the keyboard focus
         let marks: Vec<usize> = std::iter::once(bx)
             .chain((first..out.len()).filter(|p| *p != bx))
@@ -316,19 +345,9 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     }
     let size = tx.set.size;
     if horizontal {
-        x_axis(out, &k, &dom, left, right, bottom, w, &ty, lang, "");
-        if !title.is_empty() {
-            axis_title(
-                out,
-                &k,
-                title,
-                (left + right) / 2.0,
-                h - PAD - TITLE_H / 2.0,
-                right - left,
-                0.0,
-                &ty,
-            );
-        }
+        x_axis(out, &k, &ln.axis, &dom, left, right, bottom, w, &ty, lang, "");
+        foot.below(out, &k, left, right, h - PAD);
+        side.beside(out, &k, top, bottom);
         if show_x {
             for (g, name) in names.iter().enumerate() {
                 let y = top + step * (g as f64 + 0.5);
@@ -339,19 +358,9 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         return;
     }
     y_labels(out, &k, &dom, left - 4.0, top, bottom, &ty, lang, "");
-    if !title.is_empty() {
-        axis_title(
-            out,
-            &k,
-            title,
-            PAD + TITLE_H / 2.0,
-            (top + bottom) / 2.0,
-            bottom - top,
-            -90.0,
-            &ty,
-        );
-    }
-    out.push(line(left, bottom, right, bottom, k.axis, 1.0));
+    side.beside(out, &k, top, bottom);
+    foot.below(out, &k, left, right, h - PAD);
+    out.push(line(left, bottom, right, bottom, &ln.axis, 1.0));
     if show_x {
         for (g, (name, _, _, _)) in boxes.iter().enumerate() {
             let cx = left + step * (g as f64 + 0.5);

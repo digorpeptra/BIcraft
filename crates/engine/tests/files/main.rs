@@ -48,6 +48,11 @@ mod recovery {
     mod tests;
 }
 #[path = "."]
+mod import_fields {
+    #[path = "import_fields_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 mod readers {
     #[path = "readers_tests.rs"]
     mod tests;
@@ -55,5 +60,10 @@ mod readers {
 #[path = "."]
 mod redact {
     #[path = "redact_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+mod redact_places {
+    #[path = "redact_places_tests.rs"]
     mod tests;
 }

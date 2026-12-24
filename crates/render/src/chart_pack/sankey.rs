@@ -16,10 +16,11 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, cell_label, cell_num, cell_text, est, fit, highlighted, hl_num, is_fr, look_of, opt_bool,
+    Out, PAD, cell_label, cell_num, cell_text, est, fit, highlighted, hl_num, lang_of, look_of, opt_bool,
     opt_color, opt_num, options_of, poly, rect, rows_of, text, text_in,
 };
 use crate::look::text_w;
+use crate::visual_words;
 
 /// Most link rows read.
 pub const MAX_ROWS: usize = 3000;
@@ -256,12 +257,11 @@ fn reorder(nodes: &[Node], links: &[Seg], list: &mut Vec<usize>, by: &[Vec<usize
 }
 
 /// The note under a drawing that left links out.
-fn note(n: usize, fr: bool) -> String {
-    match (fr, n == 1) {
-        (false, true) => "1 link in a cycle not drawn".into(),
-        (false, false) => format!("{n} links in cycles not drawn"),
-        (true, true) => "1 lien en boucle non dessiné".into(),
-        (true, false) => format!("{n} liens en boucle non dessinés"),
+fn note(n: usize, lang: &str) -> String {
+    if n == 1 {
+        visual_words::word(lang, "1 link in a cycle not drawn").to_string()
+    } else {
+        visual_words::fill(lang, "{0} links in cycles not drawn", &[&n.to_string()])
     }
 }
 
@@ -304,7 +304,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         _ => "source",
     };
     let fixed = opt_color(o, "linkFill", FIXED_LINK);
-    let fr = is_fr(input);
+    let lang = lang_of(input);
     let k = look_of(input);
     // the nodes' names: 11 in Minimal, a step larger with the modern look's value labels
     let tl = text_in(
@@ -865,7 +865,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     if with_note {
-        let msg = fit(&note(broken, fr), k.tick, iw);
+        let msg = fit(&note(broken, lang), k.tick, iw);
         if !msg.is_empty() {
             out.prims
                 .push(text(PAD, h - PAD - 5.0, msg, k.tick, k.text, "start"));

@@ -22,9 +22,10 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::actions::Call;
 use crate::app::{Then, clip};
+use crate::bidi_code::Code;
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const ADD: &str = "visual.calculation.add";
 pub const SET: &str = "visual.calculation.set";
@@ -300,7 +301,7 @@ pub fn preview_answer(app: &mut App, asked: &str, r: Result<Value, String>) {
 
 /// Draws the open window.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut e) = app.cmd.viscalc.clone() else {
+    let Some(mut e) = app.cmd.viscalc.take() else {
         return;
     };
     let l = app.lang;
@@ -323,7 +324,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 app.run(c, Then::VisualCalcPreview(e.live.asked.clone()));
             }
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     app.cmd.viscalc = (open && !close).then_some(e);
@@ -545,7 +546,7 @@ fn formula_bar(ui: &mut Ui, e: &mut Editor, fs: &[Value], l: Lang, t: &Tokens) {
         let r = ui.label(l.t("Name", "Nom"));
         let n = ui
             .add(
-                egui::TextEdit::singleline(&mut e.name)
+                crate::text_box::TextEdit::singleline(&mut e.name)
                     .char_limit(200)
                     .desired_width(220.0),
             )
@@ -564,7 +565,11 @@ fn formula_bar(ui: &mut Ui, e: &mut Editor, fs: &[Value], l: Lang, t: &Tokens) {
             egui::Button::new(format!("{} ▾", l.t("Templates", "Modèles"))),
         );
         let label = l.t("Templates", "Modèles");
-        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, first.is_some(), label));
+        let b = b.why(
+            first.is_some(),
+            l.t("The visual has no field.", "Le visuel n'a pas de champ."),
+        );
         if let Some(field) = first {
             egui::Popup::menu(&b).show(|ui| {
                 for (en, fr, pattern) in TEMPLATES {
@@ -585,12 +590,13 @@ fn formula_bar(ui: &mut Ui, e: &mut Editor, fs: &[Value], l: Lang, t: &Tokens) {
         ui.fonts_mut(|f| f.layout_job(job))
     };
     let label = l.t("Formula", "Formule");
-    let o = egui::TextEdit::multiline(&mut e.expression)
+    let o = crate::text_box::TextEdit::multiline(&mut e.expression)
         .char_limit(32_000)
         .desired_rows(3)
         .desired_width(560.0)
         .font(crate::formula::mono())
         .hint_text(l.t("RUNNINGSUM([Sales Amount])", "RUNNINGSUM([Montant des ventes])"))
+        .code(Code::Dax)
         .layouter(&mut layouter)
         .show(ui);
     let r = &o.response.response;
@@ -599,7 +605,7 @@ fn formula_bar(ui: &mut Ui, e: &mut Editor, fs: &[Value], l: Lang, t: &Tokens) {
         e.caret = Some(c.primary.index.0);
     }
     // a field of the list dragged in: a caret where it would land, and dropped, inserted there
-    let at_pointer = |p: egui::Pos2| o.galley.cursor_from_pos(p - o.galley_pos).index.0;
+    let at_pointer = |p: egui::Pos2| crate::caret::cursor_at(&o.galley, p - o.galley_pos).index.0;
     if r.dnd_hover_payload::<FieldDrag>().is_some()
         && let Some(p) = ui.ctx().pointer_hover_pos()
     {

@@ -6,8 +6,9 @@
 //! Role: export pdf page
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use bicraft_render::{FontBook, RenderOptions};
 use serde_json::{Value, json};
@@ -336,6 +337,9 @@ pub(crate) fn pdf_on(
 /// PDF viewer that locks them).
 const MAX_PRINT_NAMES: usize = 50;
 
+/// How long a printed PDF stays in the print folder ([`remove_old_prints`]).
+const PRINT_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// A file name for `title`: letters, digits, spaces, `-` and `_` kept, the rest `_`.
 fn safe_stem(title: &str) -> String {
     let s: String = title
@@ -353,11 +357,41 @@ fn safe_stem(title: &str) -> String {
     if s.is_empty() { "report".into() } else { s }
 }
 
-/// Where a print's PDF goes on the desktop: `<temp>/bicraft-print/<title>.pdf`, or the first
+/// The folder of the printed PDFs. It stays, and so does each PDF for a day: the application that
+/// prints it reads it after the command has answered, and after BIcraft has closed.
+fn print_dir(s: &Session) -> PathBuf {
+    s.print_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("bicraft-print"))
+}
+
+/// Removes the PDFs of `dir` (the print folder) not written for a day at `now`; one still open
+/// in an application that locks it stays until a later print.
+fn remove_old_prints(dir: &Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        // the entry itself, not what a link points to
+        let old = e.metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.modified()
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age >= PRINT_KEPT)
+        });
+        if old && path.extension().is_some_and(|x| x == "pdf") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Where a print's PDF goes on the desktop: `<title>.pdf` in the print folder `dir`, or the first
 /// `<title> (n).pdf` that is free or can be replaced.
-fn print_path(title: &str) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("bicraft-print");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+fn print_path(dir: &Path, title: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    remove_old_prints(dir, SystemTime::now());
     let stem = safe_stem(title);
     for n in 1..=MAX_PRINT_NAMES {
         let name = if n == 1 {
@@ -420,11 +454,14 @@ pub(crate) fn report_print(s: &Session, p: &Value) -> Result<Value, String> {
                     .to_string(),
                 None => "report".into(),
             });
-            print_path(&stem)?
+            print_path(&print_dir(s), &stem)?
         }
     };
     q.insert("out".into(), json!(out.display().to_string()));
-    let mut r = report_export_pdf(s, &Value::Object(q))?;
+    let mut r = report_export_pdf(s, &Value::Object(q)).inspect_err(|_| {
+        // nothing printed: an empty print folder does not stay (one with files is not removed)
+        let _ = std::fs::remove_dir(print_dir(s));
+    })?;
     let path = PathBuf::from(r.get("path").and_then(Value::as_str).unwrap_or_default());
     let open = !dry_run && !server;
     if open {

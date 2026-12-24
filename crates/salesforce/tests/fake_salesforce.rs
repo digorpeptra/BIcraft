@@ -102,6 +102,8 @@ fn query(table: &str) -> RemoteQuery {
         group: None,
         joins: vec![],
         union: vec![],
+        having: vec![],
+        join_limits: vec![],
     }
 }
 

@@ -112,7 +112,7 @@ fn a_visual_waiting_for_its_rows_says_so_without_blinking() {
 }
 
 /// Steps until no command waits and the page drawn is the latest.
-fn settle(h: &mut Harness<'_, App>) {
+pub(super) fn settle(h: &mut Harness<'_, App>) {
     for _ in 0..80 {
         h.step();
         if h.state().calls_pending() == 0 {
@@ -241,7 +241,7 @@ fn the_end_of_100000_rows_reads_one_window_not_the_table() {
 
 /// Big(N, R) of `n` rows, N 0 to `n - 1` and R = N div 99; on the page the visuals `visuals`
 /// (name, type, fields), 400 × 250 px side by side, each expanded (a matrix's every level).
-fn session_of(n: usize, visuals: &[(&str, &str, Value)]) -> Session {
+pub(super) fn session_of(n: usize, visuals: &[(&str, &str, Value)]) -> Session {
     let mut s = Session::new();
     let big = format!(
         r#"Table.AddColumn(Table.FromColumns({{List.Numbers(0, {n})}}, {{"N"}}), "R", each Number.IntegerDivide([N], 99))"#
@@ -306,7 +306,7 @@ fn app_of(n: usize, visuals: &'static [(&'static str, &'static str, &'static str
 }
 
 /// The app over the session `make` gives, its page drawn and its commands answered.
-fn app_with(make: impl Fn() -> Session + 'static) -> Harness<'static, App> {
+pub(super) fn app_with(make: impl Fn() -> Session + 'static) -> Harness<'static, App> {
     let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
     app.prefs.panes.data = false;
     app.prefs.panes.build = false;

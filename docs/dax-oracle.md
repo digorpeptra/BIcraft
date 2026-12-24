@@ -464,7 +464,8 @@ The first recording showed three behaviors BIcraft then adopted:
   products). The viewer keeps the visual's outer filters, as before.
 - **`DEFINE TABLE`** is a new table: its columns lose the lineage of the model columns, so
   `SUMX(T, Sales[Amount])` over it is the engine's "a single value for column … cannot be
-  determined" error, while a `DEFINE VAR` table keeps the lineage.
+  determined" error, while a `DEFINE VAR` table keeps the lineage. Since 2026-12-23 its columns are
+  `T[c]`, of a table of the query's own (G347).
 - **`DEFINE MEASURE` with a model measure's name** replaces it for the query's own references
   only: model measures that use it keep the model's definition. BIcraft refuses such a query
   (the one refused entry) rather than evaluate it differently; redefining a measure no model
@@ -642,6 +643,7 @@ number, G205); since 2026-12-21, when a variable got its expression's type, **16
 | `crates/engine/tests/visual_calculations/resets.bim` | Synthetic model, ours: `Sales` (category, product, region, amount; 16 rows, one product with no sale in one region) |
 | `crates/engine/tests/visual_calculations/expected.json` | Each visual as the engine's visual-calculation query (`TABLE … WITH VISUAL SHAPE`, its axes, totals and densified cells) and the rows it returned, or `error` when the engine refused it. On `shop.bim`: a table (18 calculations) and a matrix (14), Power BI Desktop 2.160.1151.0. On `trend.bim` (`engine_version` 2.160.1233.0, recorded 2026-12-10): a two-column table, two matrices, a column chart, a line chart with a legend, a column chart with small multiples and one with a legend and small multiples (94 calculations), and 16 calculations the engine refuses, one query each. On `resets.bim` (2.160.1233.0, recorded 2026-12-13): a matrix with two row levels and one column level (64 calculations: ranks and row numbers under every reset, running sums and moving averages with relative resets over `ROWS COLUMNS` and `COLUMNS ROWS`, `COLLAPSE` and `EXPAND` over both axes) and a column chart with small multiples (10, over `ROWS ROWPAGES`), and 18 calculations the engine refuses |
 | `calculations_match_the_engine` in `crates/engine/src/preview_viscalc_tests.rs` | Builds the same visuals with `visual.calculation.add` (and the hidden flags a query lists), evaluates them and compares every data, subtotal and total cell with the engine's row of the same keys; engine rows the visual does not show (densified cells, collapsed levels, a chart's totals) are counted, not compared; a refused calculation must have a `reason` |
+| `visual_shape_queries_match_the_engine` in `crates/engine/tests/model/dax_query_tests.rs` | Runs the recorded queries themselves with `dax.evaluate` (since 2026-12-23): every row, the totals and densified ones included, every column in its order and its type agree; the refused ones are refused |
 
 The query form follows SQLBI's public description of the queries Desktop sends for visual
 calculations. Result on 2026-12-02: **240 cells agree**, none differ; 6 engine cells are not
@@ -701,9 +703,9 @@ Tests (`cargo test -p bicraft-dax --test oracle -- --nocapture signatures`):
 - `catalogue_arity_matches_the_engine`: measured 467 of 472 functions have the engine's minimum
   and maximum; the 5 others are the justified deviations of G19 (`TRUE`, `FALSE`, `NOT`,
   `USERNAME`, `RANK`), listed in `ARITY_DEVIATIONS` with their reasons.
-- `binder_matches_the_engine_on_signature_probes`: measured 3750 of 3807 probes agree (98.5 %),
-  442 of 472 functions on every probe. The 57 disagreements (56 accepted by BIcraft and refused
-  by the engine, 1 the reverse) are all covered by the 33 entries of `PROBE_DEVIATIONS`, each with
+- `binder_matches_the_engine_on_signature_probes`: measured 3784 of 3807 probes agree (99.4 %),
+  455 of 472 functions on every probe (2026-12-23; 3750 and 442 on 2026-11-23). The 23 disagreements
+  (22 accepted by BIcraft and refused by the engine, 1 the reverse) are all covered by the 17 entries of `PROBE_DEVIATIONS`, each with
   its reason; the test fails on any other disagreement and on an entry that no longer matches.
   A `runtime-*` warning of BIcraft on a probe the engine evaluates counts as a disagreement.
 
@@ -950,6 +952,9 @@ Measured on the recording:
   re-measured with the sixth lot's script: 344 missing by name and 13 outside connectors are the
   tenth lot's 345 and 14 less this function; outside that rule `Python.Execute` and `R.Execute`
   are left.
+- 2026-12-23 (G108, twelfth lot): `DeltaLake.Table` from `library_only`
+  ([formats/data-sources.md](formats/data-sources.md) "Delta Lake tables"), with the counts
+  `#shared` gave (1 and 2). `DeltaLake.Metadata` stays there: its page names no column.
 - 2026-12-13 (G108, scripts): `Python.Execute` and `R.Execute` run with the user's own Python
   (pandas) or R when the caller names `python` or `r` in `allow_connectors`, never in server mode
   ([formats/scripts.md](formats/scripts.md)): tables in as data frames named by their field, a
@@ -957,6 +962,41 @@ Measured on the recording:
   (`bicraft-scripts`), outside the library table, so the counts above do not change; they are
   no longer left outside the connector rule. Python tested with pandas 3.0.6 on Python 3.12; R not run; nothing
   compared with Desktop.
+- 2026-12-23 (G108, the names left, sorted): no function added. Measured by name, 340 of the 941
+  functions `#shared` listed have no line in BIcraft's M catalogue (the `library_only` names of
+  the corpus less the catalogue's 608 functions; the signature test finds 192 later functions
+  with the counts `#shared` gave and still 416 of 416 in agreement).
+
+  | Group | Names |
+  |---|---|
+  | Connectors that run when the caller allows them, so outside the catalogue (`family_of` in `crates/engine/src/refresh.rs`, `Python.Execute`, `R.Execute`) | 86 |
+  | Functions of a named product or service, or of a database driver, that BIcraft does not run | 233 |
+  | Functions not named after an outside service, listed below | 21 |
+  | `Text`, `Number`, `Date*`, `Time`, `Duration`, `Record`, `Binary`, `BinaryFormat`, `Type`, `Function`, `Splitter`, `Combiner`, `Replacer`, `Comparer`, `Logical`, `Lines` | 0 |
+
+  The 21, sorted by their names and earlier lots' notes, not by their reference pages
+  (learn.microsoft.com was not reachable from the session that counted):
+  - `List` (1), `Table` (2) and `Value` (3): `List.ConformToPageReader`,
+    `Table.ConformToPageReader`, `Table.ClearDown`, `Value.Alternates`, `Value.Firewall`,
+    `Value.ResourceExpression`;
+  - identity and access: `Identity.From`, `Identity.IsMemberOf`, `IdentityProvider.Default`,
+    `AccessControlEntry.ConditionToIdentities`, `Resource.Access`;
+  - the host or a driver: `Embedded.Value`, `Progress.DataSourceProgress`,
+    `DirectQueryCapabilities.From`, `Odbc.InferOptions`, `WebAction.Request`;
+  - data read from a value or a file: `DeltaLake.Table`, `DeltaLake.Metadata`,
+    `Cdm.MapToEntity`, `Excel.ShapeTable`, `Graph.Nodes`.
+
+  Left: read the reference pages of the last group and implement those that describe a behaviour.
+- 2026-12-23 (G108, second pass): `Table.ClearDown` from `library_only`, with the counts `#shared`
+  gave (2 and 2). 338 names left: 86 connectors, 233 of services or drivers, 19 others. The pages of
+  the 19 were read: internal use only (`List.ConformToPageReader`, `Table.ConformToPageReader`,
+  `Value.Firewall`, `Value.Alternates`, `Embedded.Value`, `Progress.DataSourceProgress`,
+  `DirectQueryCapabilities.From`, `Excel.ShapeTable`, `Graph.Nodes`), no page
+  (`Value.ResourceExpression`, `Resource.Access`, `Cdm.MapToEntity`), a host's identities or a
+  driver (`Identity.*`, `IdentityProvider.Default`, `AccessControlEntry.ConditionToIdentities`,
+  `Odbc.InferOptions`), a web action disabled in most hosts (`WebAction.Request`), and
+  `DeltaLake.Metadata`, whose page names no column. `BinaryFormat.Choice`'s last parameter is a
+  function (`combineFunction`), as its page now says; `#shared` gave its count only.
 
 The probe query also showed that BIcraft's M parser refused `type type` (the primitive type of
 types); fixed, with the regression test `type_type_is_the_primitive_type_of_types`.

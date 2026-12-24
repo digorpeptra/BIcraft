@@ -182,6 +182,46 @@ size, the legend switch) gives way to the text card's.
   text widths for a font family (widths are estimated from character counts). Not yet opened in
   Power BI Desktop: the 13 visuals' new cards and options.
 
+## State on 2026-12-23 (G151)
+
+What each visual's Format pane offers, read from its capabilities and its two layouts. "yes": a
+Format pane option does it; **new**: added on 2026-12-23 (it was missing, or in the spec's JSON
+only); "–": the visual draws no such thing. "font" is the family, size, colour, bold, italic and
+underline.
+
+| Option | Spec | Hist | Bul | Box | Dum | Org | Venn | Mek | Cal | San | Sc+ | LA+ | Wf+ | G/K+ |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Data labels: show, font | yes | yes | yes | **new** (medians) | yes | yes | yes | yes | **new** (days) | yes (names) | yes (names) | yes | yes | yes |
+| Data labels: units, decimals | yes | yes | yes | **new** | yes | yes | yes | decimals (shares) | **new** | – | – | yes | yes | yes |
+| Category axis: show, font | yes | yes | yes | yes | yes | – | – | yes | yes (months, weekdays) | – | yes | yes | yes | – |
+| Value axis: show, font, units, decimals | yes | yes | yes | yes | yes | – | – | yes (shares) | – | – | yes | yes | yes | font (scale labels) |
+| Category axis title: show, font | yes | show; font **new** | **new** | **new** | **new** | – | – | **new** | – | – | yes | **new** | yes | – |
+| Value axis title: show, font | yes | **new** | **new** | show; font **new** | **new** | – | – | **new** | – | – | yes | **new** | yes | – |
+| Value axis range | **new** | yes | **new** | yes | yes | – | – | – (0 to 100 %) | – | – | yes (both) | yes | yes | yes |
+| Gridlines: show | **new** | yes | **new** (off) | yes | yes | – | – | yes | – | – | yes | yes | yes | – |
+| Gridlines: colour | no | yes | **new** | yes | yes | – | – | yes | – | – | yes | yes | yes | – |
+| Gridlines: width, style | no | **new** | **new** | **new** | **new** | – | – | yes | – | – | yes | yes | yes | – |
+| Axis line colour | no | **new** | **new** | **new** | **new** | – | – | yes | – | – | yes | yes | yes | yes (trend) |
+| Plot area background | no | **new** | **new** | **new** | **new** (dumbbell) | – | – | yes | – | – | yes | yes | yes | – |
+| Border of the marks | no | **new** | **new** | – (a box is its outline) | – | – | – | yes | – | – | yes | – | yes | – |
+| Legend: show, font | yes | – | – | – | yes | – | yes | yes | yes | – | yes | yes | – | – |
+| Legend: position | **new** | – | – | – | **new** | – | yes | yes | **new** | – | yes | yes | – | – |
+
+All fourteen share the runtime for the rest: tooltips, selection by the keyboard, no motion when
+the system asks for less of it, the host's colours in high contrast
+([community-visuals.md](../community-visuals.md) "Runtime").
+
+- **Unset, nothing moves.** No earlier golden layout changed but for the word `role: plot` on a plot
+  area's background; `frame_*` and `legend_below*` are the new cases, equal in both drawers.
+- **Titles** take the font of their own axis's labels until they have one of their own, so the
+  histogram's and box plot's older Title option (`axis.title`) draws as it did; the switch in the X
+  axis or Y axis card wins over it.
+- **Box plot labels** write each median beside its box, and are left out where they would reach the
+  next one. **Calendar labels** write a day's value where it fits its cell, not while the visual is
+  highlighted.
+- **Still missing.** Gridline, axis line, plot area and border options on the Spec visual; legend
+  titles; legends at the left or right.
+
 ## Kept on purpose
 
 - **Small sizes.** BIcraft's visuals keep drawing at very small sizes: axes, labels and legends

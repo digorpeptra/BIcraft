@@ -3,13 +3,14 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 use super::SourceOptions;
 use super::ast::{BinOp, Bindings, Expr, Handler, ListItem, Param, TypeExpr, UnOp};
 use super::convert::CultureInfo;
+use super::described::Meta;
 use super::lib;
 use super::value::{
     Flow, Func, Kind, MError, MType, Num, Record, Res, Table, Value, err, expr_err, fatal, unsupported,
@@ -17,13 +18,19 @@ use super::value::{
 use crate::Error;
 
 pub(crate) mod blocks;
+pub(crate) mod carried;
 mod prefix;
 pub(crate) mod reuse;
 mod shared;
 mod step_keys;
 mod stream;
 
-pub(crate) const MS_PER_DAY: i64 = 86_400_000;
+/// The unit of M's dates, times and durations: 100 ns (the M specification's ticks).
+pub(crate) const TICKS_PER_MS: i64 = 10_000;
+pub(crate) const TICKS_PER_SECOND: i64 = 1_000 * TICKS_PER_MS;
+pub(crate) const TICKS_PER_MINUTE: i64 = 60 * TICKS_PER_SECOND;
+pub(crate) const TICKS_PER_HOUR: i64 = 60 * TICKS_PER_MINUTE;
+pub(crate) const TICKS_PER_DAY: i64 = 24 * TICKS_PER_HOUR;
 
 enum Slot {
     Pending(Rc<Expr>),
@@ -103,6 +110,8 @@ pub(crate) struct Interp {
     steps: u64,
     deadline: Option<Instant>,
     depth: usize,
+    /// The memory the database files read whole hold, until the evaluation ends.
+    pub(crate) held: Vec<crate::csvscan::Budget>,
     /// Lazily bound frames; their slots are cleared at the end to break `Rc` cycles.
     lazy_frames: Vec<Weak<Frame>>,
     compact_at: usize,
@@ -111,6 +120,8 @@ pub(crate) struct Interp {
     /// `#shared` and `#sections` once built (`shared`): their fields never change during an
     /// evaluation.
     shared_record: Option<Value>,
+    /// Whether a value of this evaluation has been given metadata (`described`).
+    pub(crate) describes: bool,
     sections_record: Option<Value>,
 }
 
@@ -190,7 +201,10 @@ impl Interp {
     pub fn new(opts: &SourceOptions, shared: Vec<(Rc<str>, Rc<Expr>)>) -> Self {
         let millis = opts.limits.max_millis;
         let mut me = Self {
-            culture: CultureInfo::from_name(opts.culture.as_deref().unwrap_or("en-US")),
+            culture: CultureInfo {
+                local_offset: opts.clock_local_offset_minutes,
+                ..CultureInfo::from_name(opts.culture.as_deref().unwrap_or("en-US"))
+            },
             file_roots: opts.file_roots.clone(),
             limits: opts.limits,
             connectors: opts.connectors.clone(),
@@ -217,11 +231,13 @@ impl Interp {
             steps: 0,
             deadline: (millis > 0).then(|| Instant::now() + std::time::Duration::from_millis(millis)),
             depth: 0,
+            held: Vec::new(),
             lazy_frames: Vec::new(),
             compact_at: 1024,
             globals: None,
             lib: lib::table(),
             shared_record: None,
+            describes: false,
             sections_record: None,
         };
         if !shared.is_empty() {
@@ -368,13 +384,18 @@ impl Interp {
         }
         self.note_step(frame, i);
         let (expr, env) = Self::initializer(frame, i, &expr);
-        let r = self.eval(expr, &env);
+        let r = self.eval_whole(expr, &env);
         let carried = self.firewall.as_mut().map_or(0, |f| f.leave());
         let stored = Value::store(r)?;
         if let Ok(mut slot) = cell.try_borrow_mut() {
             *slot = Slot::Done(stored.clone(), carried);
         }
         stored.check()
+    }
+
+    /// A list or record just made, the metadata of its items beside it (`described`).
+    fn gather(&self, made: Value) -> Value {
+        if self.describes { made.gathered() } else { made }
     }
 
     /// Binding `i` of `frame`'s initializer `expr`, and the scope it is evaluated in: the
@@ -459,7 +480,19 @@ impl Interp {
         }
     }
 
+    /// The value of `e` without its metadata: what an operator reads.
     pub fn eval(&mut self, e: &Expr, env: &Env) -> Res<Value> {
+        // written where the caller reads it, not moved: every expression passes here
+        let mut r = self.eval_whole(e, env);
+        if self.describes {
+            bare_result(&mut r);
+        }
+        r
+    }
+
+    /// The value of `e` with its metadata (`described`): where it is only passed on.
+    #[inline]
+    pub(crate) fn eval_whole(&mut self, e: &Expr, env: &Env) -> Res<Value> {
         self.enter()?;
         let r = self.eval_inner(e, env);
         self.depth = self.depth.saturating_sub(1);
@@ -477,14 +510,14 @@ impl Interp {
             Expr::Ident(name) => self.lookup(env, name, false),
             Expr::Inclusive(name) => self.lookup(env, name, true),
             // a binding's own initializer is evaluated by `force`; anywhere else it is its value
-            Expr::HidesOwnName(e) => self.eval(e, env),
+            Expr::HidesOwnName(e) => self.eval_whole(e, env),
             Expr::Let(bindings, body) => {
                 let frame = self.lazy_frame(bindings, env);
-                self.eval(body, &Some(frame))
+                self.eval_whole(body, &Some(frame))
             }
             Expr::If(c, t, f) => match self.eval(c, env)? {
-                Value::Logical(true) => self.eval(t, env),
-                Value::Logical(false) => self.eval(f, env),
+                Value::Logical(true) => self.eval_whole(t, env),
+                Value::Logical(false) => self.eval_whole(f, env),
                 v => expr_err(format!(
                     "We cannot convert the value {} to type Logical.",
                     self.show(&v)
@@ -510,29 +543,38 @@ impl Interp {
                 }
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.eval(a, env)?);
+                    vals.push(self.eval_whole(a, env)?);
                 }
-                self.call(&f, vals)
+                self.call_whole(&f, vals)
             }
             Expr::Field(target, name, opt) => {
-                let v = self.eval(target, env)?;
-                self.field(&v, name, *opt)
+                let v = self.eval_whole(target, env)?;
+                if !v.has_described_items() {
+                    return self.field(v.plain(), name, *opt);
+                }
+                self.described_field(&v, name, *opt)
             }
             Expr::Project(target, names, opt) => {
-                let v = self.eval(target, env)?;
-                self.project(&v, names, *opt)
+                let v = self.eval_whole(target, env)?;
+                if !v.has_described_items() {
+                    return self.project(v.plain(), names, *opt);
+                }
+                self.described_project(&v, names, *opt)
             }
             Expr::Item(target, index, opt) => {
-                let v = self.eval(target, env)?;
+                let v = self.eval_whole(target, env)?;
                 let i = self.eval(index, env)?;
-                self.item(&v, &i, *opt)
+                if !v.has_described_items() {
+                    return self.item(v.plain(), &i, *opt);
+                }
+                self.described_item(&v, &i, *opt)
             }
             Expr::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
                     match it {
                         ListItem::One(e) => {
-                            let v = self.eval(e, env);
+                            let v = self.eval_whole(e, env);
                             out.push(Value::store(v)?);
                         }
                         ListItem::Range(a, b) => {
@@ -543,7 +585,7 @@ impl Interp {
                     }
                     self.check_rows(out.len())?;
                 }
-                Ok(Value::list(out))
+                Ok(self.gather(Value::list(out)))
             }
             Expr::Record(fields) => {
                 let frame = self.lazy_frame(fields, env);
@@ -553,16 +595,17 @@ impl Interp {
                     values.push(Value::store(v)?);
                 }
                 let names: Vec<Rc<str>> = fields.iter().map(|(n, _)| n.clone()).collect();
-                for (i, n) in names.iter().enumerate() {
-                    if names.iter().take(i).any(|m| m == n) {
+                let mut seen: HashSet<&str> = HashSet::with_capacity(names.len());
+                for n in &names {
+                    if !seen.insert(n) {
                         return expr_err(format!("The field '{n}' already exists in the record."));
                     }
                 }
-                Ok(Value::Record(Rc::new(Record {
+                Ok(self.gather(Value::Record(Rc::new(Record {
                     names: Rc::new(names),
                     view_error: false,
                     values,
-                })))
+                }))))
             }
             Expr::Unary(op, x) => {
                 let v = self.eval(x, env)?;
@@ -604,6 +647,16 @@ impl Interp {
                 Value::Null => self.eval(b, env),
                 v => Ok(v),
             },
+            // the items of joined lists and records are the operands': they keep their metadata
+            Expr::Binary(BinOp::Concat, a, b) => {
+                let a = self.eval_whole(a, env)?;
+                let b = self.eval_whole(b, env)?;
+                if !self.describes {
+                    return self.binary(BinOp::Concat, a, b);
+                }
+                self.binary(BinOp::Concat, a.woven(), b.woven())
+                    .map(Value::gathered)
+            }
             Expr::Binary(op, a, b) => {
                 let a = self.eval(a, env)?;
                 let b = self.eval(b, env)?;
@@ -628,14 +681,9 @@ impl Interp {
                 }
             }
             Expr::Meta(x, m) => {
-                let v = self.eval(x, env)?;
-                match self.eval(m, env)? {
-                    Value::Record(_) => Ok(v),
-                    other => expr_err(format!(
-                        "We cannot convert the value {} to type Record.",
-                        self.show(&other)
-                    )),
-                }
+                let v = self.eval_whole(x, env)?;
+                let m = self.eval_whole(m, env)?;
+                self.describe(v, &m)
             }
             Expr::Type(t) => Ok(Value::ty(self.eval_type(t, env)?)),
             Expr::Error(x) => {
@@ -644,22 +692,24 @@ impl Interp {
             }
             Expr::Try(x, handler) => {
                 // a lazy table is read here, so `try` catches the error of reading it
-                let r = match self.eval(x, env) {
-                    Ok(Value::Lazy(l)) => l.force(self).map(Value::Table),
+                let r = match self.eval_whole(x, env) {
+                    Ok(v) => match v.plain() {
+                        Value::Lazy(l) => l.force(self).map(|t| Value::Table(t).with_metadata(v.metadata())),
+                        _ => Ok(v),
+                    },
                     r => r,
                 };
                 match (r, handler) {
                     (Err(Flow::Fatal(f)), _) => Err(Flow::Fatal(f)),
-                    (Ok(v), Handler::None) => Ok(Value::record(vec![
-                        ("HasError", Value::Logical(false)),
-                        ("Value", v),
-                    ])),
+                    (Ok(v), Handler::None) => {
+                        Ok(Value::record(vec![("HasError", Value::Logical(false)), ("Value", v)]).gathered())
+                    }
                     (Ok(v), _) => Ok(v),
                     (Err(Flow::Err(e)), Handler::None) => Ok(Value::record(vec![
                         ("HasError", Value::Logical(true)),
                         ("Error", error_record(&e)),
                     ])),
-                    (Err(Flow::Err(_)), Handler::Otherwise(o)) => self.eval(o, env),
+                    (Err(Flow::Err(_)), Handler::Otherwise(o)) => self.eval_whole(o, env),
                     (Err(Flow::Err(e)), Handler::Catch(params, body)) => {
                         let f = Value::Function(Rc::new(Func::Closure {
                             params: params.clone(),
@@ -671,7 +721,7 @@ impl Interp {
                         } else {
                             vec![error_record(&e)]
                         };
-                        self.call(&f, args)
+                        self.call_whole(&f, args)
                     }
                 }
             }
@@ -683,6 +733,76 @@ impl Interp {
         }
     }
 
+    /// [`Interp::field`] of a value whose items have metadata (`described`), the field's kept. These
+    /// are apart from `eval_inner`, whose frame every nested expression pays for.
+    #[cold]
+    fn described_field(&mut self, v: &Value, name: &str, opt: bool) -> Res<Value> {
+        let got = self.field(v.plain(), name, opt)?;
+        Ok(match v.plain() {
+            Value::Record(r) => v.described_item(r.index(name), got),
+            // the column's cells, row by row
+            Value::Table(t) => {
+                let (width, column) = (t.columns.len().max(1), t.index(name));
+                v.described_items(got, |at| (Some(at % width) == column).then_some(at / width))
+            }
+            _ => got,
+        })
+    }
+
+    /// [`Interp::project`] of a value whose items have metadata, that of the kept ones with them.
+    #[cold]
+    fn described_project(&mut self, v: &Value, names: &[Rc<str>], opt: bool) -> Res<Value> {
+        let got = self.project(v.plain(), names, opt)?;
+        Ok(match v.plain() {
+            Value::Record(r) => v.described_items(got, |at| {
+                let name = r.names.get(at)?;
+                names.iter().position(|n| n == name)
+            }),
+            Value::Table(t) => {
+                let width = t.columns.len().max(1);
+                v.described_items(got, |at| {
+                    let name = &t.columns.get(at % width)?.name;
+                    let column = names.iter().position(|n| n == name)?;
+                    Some((at / width) * names.len() + column)
+                })
+            }
+            _ => got,
+        })
+    }
+
+    /// [`Interp::item`] of a value whose items have metadata, the item's kept.
+    #[cold]
+    fn described_item(&mut self, v: &Value, i: &Value, opt: bool) -> Res<Value> {
+        let got = self.item(v.plain(), i, opt)?;
+        Ok(match (v.plain(), i) {
+            (Value::List(_), Value::Number(n)) => v.described_item(index_of(n.f())?, got),
+            (Value::Table(t), i) => {
+                let row = match i {
+                    Value::Number(n) => index_of(n.f())?,
+                    Value::Record(key) => self.row_of_key(t, key)?,
+                    _ => None,
+                };
+                let width = t.columns.len().max(1);
+                v.described_items(got, |at| (Some(at / width) == row).then_some(at % width))
+            }
+            _ => got,
+        })
+    }
+
+    /// `v meta m`: the value with `m` merged into the metadata it has.
+    #[cold]
+    fn describe(&mut self, v: Value, m: &Value) -> Res<Value> {
+        if !matches!(m.plain(), Value::Record(_)) {
+            return expr_err(format!(
+                "We cannot convert the value {} to type Record.",
+                self.show(m.plain())
+            ));
+        }
+        self.describes = true;
+        let merged = self.binary(BinOp::Concat, v.metadata().woven(), m.woven())?;
+        Ok(v.with_metadata(merged.gathered()))
+    }
+
     fn error_from_value(&mut self, v: Value) -> Res<MError> {
         match v {
             Value::Text(t) => Ok(MError {
@@ -692,6 +812,7 @@ impl Interp {
                 parameters: Value::Null,
                 code: Value::Null,
                 view: false,
+                described: false,
             }),
             Value::Record(r) => {
                 let text = |v: Option<&Value>| match v {
@@ -705,6 +826,7 @@ impl Interp {
                     parameters: r.get("Message.Parameters").cloned().unwrap_or(Value::Null),
                     code: r.get("ErrorCode").cloned().unwrap_or(Value::Null),
                     view: r.view_error,
+                    described: r.index("Message.Format").is_some(),
                 })
             }
             other => expr_err(format!(
@@ -771,18 +893,51 @@ impl Interp {
         })
     }
 
-    /// Invokes a function value.
+    /// Invokes a function value; its result without its metadata.
     pub fn call(&mut self, f: &Value, args: Vec<Value>) -> Res<Value> {
-        let Value::Function(func) = f else {
+        let mut r = self.call_whole(f, args);
+        if self.describes {
+            bare_result(&mut r);
+        }
+        r
+    }
+
+    /// Invokes a function value; its result with its metadata (`described`).
+    #[inline]
+    pub(crate) fn call_whole(&mut self, f: &Value, args: Vec<Value>) -> Res<Value> {
+        let Value::Function(func) = f.plain() else {
             return expr_err(format!(
                 "We cannot convert the value {} to type Function.",
-                self.show(f)
+                self.show(f.plain())
             ));
         };
         self.enter()?;
         let r = self.call_inner(func, args);
         self.depth = self.depth.saturating_sub(1);
         r
+    }
+
+    /// Leaves in `args` what `meta` gives a library function of their metadata; the argument whose
+    /// items' the table it makes will have ([`Meta::Rows`]).
+    #[cold]
+    fn give(meta: Meta, args: &mut [Value]) -> Option<Value> {
+        let mut rows = None;
+        for (i, a) in args.iter_mut().enumerate() {
+            if let Value::Described(_) = a {
+                let v = match meta {
+                    Meta::Whole => continue,
+                    Meta::Items(passed) if passed.contains(&i) => continue,
+                    Meta::Items(_) => a.woven(),
+                    Meta::Nested => a.woven_twice(),
+                    _ => a.plain().clone(),
+                };
+                let whole = std::mem::replace(a, v);
+                if meta == Meta::Rows(i) {
+                    rows = Some(whole);
+                }
+            }
+        }
+        rows
     }
 
     fn call_inner(&mut self, func: &Func, mut args: Vec<Value>) -> Res<Value> {
@@ -795,13 +950,24 @@ impl Interp {
         let closure = matches!(func, Func::Closure { .. });
         let unread =
             |v: &Value| matches!(v, Value::QueryRef(_)) || (!closure && matches!(v, Value::Deferred(_)));
+        let mut described = None;
         if args.iter().any(unread) {
             for a in &mut args {
                 if unread(a) {
-                    let r = self.read(std::mem::replace(a, Value::Null));
+                    let r = match std::mem::replace(a, Value::Null) {
+                        v @ Value::QueryRef(_) => self.resolve(v),
+                        v => self.read(v),
+                    };
                     *a = Value::store(r)?;
                 }
             }
+        }
+        if self.describes {
+            described = match func {
+                Func::Closure { .. } | Func::Library(_) => None,
+                Func::Builtin(b) => Self::give(b.meta, &mut args),
+                _ => Self::give(Meta::Dropped, &mut args),
+            };
         }
         match func {
             Func::Closure { params, body, env } => {
@@ -816,9 +982,11 @@ impl Interp {
                 args.resize(params.len(), Value::Null);
                 for (p, v) in params.iter().zip(&args) {
                     if let Some(t) = &p.ty
-                        && !(matches!(v, Value::Error(_)) || (p.optional && v.is_null()) || conforms(v, t))
+                        && !(matches!(v, Value::Error(_))
+                            || (p.optional && v.plain().is_null())
+                            || conforms(v, t))
                     {
-                        return lib::conv_err(v, lib::kind_title(t.kind));
+                        return lib::conv_err(v.plain(), lib::kind_title(t.kind));
                     }
                 }
                 let frame = Rc::new(Frame {
@@ -828,7 +996,7 @@ impl Interp {
                     sealed: false,
                     hides: None,
                 });
-                self.eval(body, &Some(frame))
+                self.eval_whole(body, &Some(frame))
             }
             Func::Builtin(b) => {
                 if args.len() < b.min || args.len() > b.max {
@@ -847,7 +1015,19 @@ impl Interp {
                     super::remote::force_args(self, &mut args)?;
                 }
                 lib::check_args(b, &args)?;
-                (b.f)(self, &args)
+                let mut made = (b.f)(self, &args);
+                // (a function it called may have been the first to describe a value)
+                if self.describes
+                    && let Ok(v) = &mut made
+                {
+                    let plain = std::mem::replace(v, Value::Null);
+                    *v = match (&described, b.meta) {
+                        (Some(rows), _) => Value::describing_cells_of(rows, plain),
+                        (None, Meta::Items(_) | Meta::Nested) => plain.gathered(),
+                        _ => plain,
+                    };
+                }
+                made
             }
             Func::Native(n) => {
                 super::remote::force_args(self, &mut args)?;
@@ -861,7 +1041,7 @@ impl Interp {
                 {
                     return unsupported(format!("M function `{name}` is not supported by bicraft"));
                 }
-                self.call(&f, args)
+                self.call_whole(&f, args)
             }
         }
     }
@@ -985,40 +1165,41 @@ impl Interp {
                     ),
                 }
             }
-            (Value::Table(t), Value::Record(key)) => {
-                let mut cols = Vec::with_capacity(key.names.len());
-                for n in key.names.iter() {
-                    match t.index(n) {
-                        Some(c) => cols.push(c),
-                        None => return expr_err(format!("The column '{n}' of the table wasn't found.")),
-                    }
-                }
-                let mut hit: Option<&Vec<Value>> = None;
-                for r in &t.rows {
-                    self.tick(1)?;
-                    let matches = cols
-                        .iter()
-                        .zip(key.values.iter())
-                        .all(|(c, kv)| r.get(*c).is_some_and(|cell| values_equal(cell, kv)));
-                    if matches {
-                        if hit.is_some() {
-                            return expr_err("The key matched more than one row in the table.");
-                        }
-                        hit = Some(r);
-                    }
-                }
-                match hit {
-                    Some(r) => Ok(row_record(t, r)),
-                    None if opt => Ok(Value::Null),
-                    None => expr_err("The key didn't match any rows in the table."),
-                }
-            }
+            (Value::Table(t), Value::Record(key)) => match self.row_of_key(t, key)? {
+                Some(k) => Ok(row_record(t, &t.rows.row(k))),
+                None if opt => Ok(Value::Null),
+                None => expr_err("The key didn't match any rows in the table."),
+            },
             (a, b) => expr_err(format!(
                 "We cannot apply operator {{}} to types {} and {}.",
                 title(a.type_name()),
                 title(b.type_name())
             )),
         }
+    }
+
+    /// The row of `t` whose cells are the fields of `key`; `None` when there is none, an error when
+    /// there are several.
+    fn row_of_key(&mut self, t: &Table, key: &Record) -> Res<Option<usize>> {
+        let mut cols = Vec::with_capacity(key.names.len());
+        for n in key.names.iter() {
+            match t.index(n) {
+                Some(c) => cols.push(c),
+                None => return expr_err(format!("The column '{n}' of the table wasn't found.")),
+            }
+        }
+        let mut hit = None;
+        for (i, r) in t.rows.iter().enumerate() {
+            self.tick(1)?;
+            let matches = cols
+                .iter()
+                .zip(key.values.iter())
+                .all(|(c, kv)| r.get(*c).is_some_and(|cell| values_equal(cell, kv)));
+            if matches && hit.replace(i).is_some() {
+                return expr_err("The key matched more than one row in the table.");
+            }
+        }
+        Ok(hit)
     }
 
     fn range(&mut self, a: &Value, b: &Value, out: &mut Vec<Value>) -> Res<()> {
@@ -1170,11 +1351,13 @@ impl Interp {
                 V::Record(Rc::new(Record::new(fields)))
             }
             (BinOp::Concat, V::Table(x), V::Table(y)) => lib::table::combine(self, &[x.clone(), y.clone()])?,
-            (BinOp::Concat, V::Date(d), V::Time(t)) => V::DateTime(date_ms(*d)?.saturating_add(*t)),
+            (BinOp::Concat, V::Date(d), V::Time(t)) => V::DateTime(date_ticks(*d)?.saturating_add(*t)),
             (BinOp::Add, V::Date(d), V::Duration(x)) | (BinOp::Add, V::Duration(x), V::Date(d)) => {
-                V::Date(d.saturating_add(x.div_euclid(MS_PER_DAY)))
+                V::Date(d.saturating_add(x.div_euclid(TICKS_PER_DAY)))
             }
-            (BinOp::Sub, V::Date(d), V::Duration(x)) => V::Date(d.saturating_sub(x.div_euclid(MS_PER_DAY))),
+            (BinOp::Sub, V::Date(d), V::Duration(x)) => {
+                V::Date(d.saturating_sub(x.div_euclid(TICKS_PER_DAY)))
+            }
             (BinOp::Add, V::DateTime(d), V::Duration(x)) | (BinOp::Add, V::Duration(x), V::DateTime(d)) => {
                 V::DateTime(d.saturating_add(*x))
             }
@@ -1185,25 +1368,27 @@ impl Interp {
             }
             (BinOp::Sub, V::DateTimeZone(d, o), V::Duration(x)) => V::DateTimeZone(d.saturating_sub(*x), *o),
             (BinOp::Add, V::Time(t), V::Duration(x)) | (BinOp::Add, V::Duration(x), V::Time(t)) => {
-                V::Time(t.saturating_add(*x).rem_euclid(MS_PER_DAY))
+                V::Time(t.saturating_add(*x).rem_euclid(TICKS_PER_DAY))
             }
-            (BinOp::Sub, V::Time(t), V::Duration(x)) => V::Time(t.saturating_sub(*x).rem_euclid(MS_PER_DAY)),
-            (BinOp::Add, V::Duration(x), V::Duration(y)) => V::Duration(x.saturating_add(*y)),
-            (BinOp::Sub, V::Duration(x), V::Duration(y)) => V::Duration(x.saturating_sub(*y)),
+            (BinOp::Sub, V::Time(t), V::Duration(x)) => {
+                V::Time(t.saturating_sub(*x).rem_euclid(TICKS_PER_DAY))
+            }
+            (BinOp::Add, V::Duration(x), V::Duration(y)) => duration(x.checked_add(*y))?,
+            (BinOp::Sub, V::Duration(x), V::Duration(y)) => duration(x.checked_sub(*y))?,
             (BinOp::Sub, V::Date(x), V::Date(y)) => {
-                V::Duration(x.saturating_sub(*y).saturating_mul(MS_PER_DAY))
+                V::Duration(x.saturating_sub(*y).saturating_mul(TICKS_PER_DAY))
             }
             (BinOp::Sub, V::DateTime(x), V::DateTime(y)) => V::Duration(x.saturating_sub(*y)),
             (BinOp::Sub, V::Time(x), V::Time(y)) => V::Duration(x.saturating_sub(*y)),
             (BinOp::Sub, V::DateTimeZone(x, ox), V::DateTimeZone(y, oy)) => {
-                let ux = x.saturating_sub(i64::from(*ox) * 60_000);
-                let uy = y.saturating_sub(i64::from(*oy) * 60_000);
+                let ux = x.saturating_sub(i64::from(*ox) * TICKS_PER_MINUTE);
+                let uy = y.saturating_sub(i64::from(*oy) * TICKS_PER_MINUTE);
                 V::Duration(ux.saturating_sub(uy))
             }
             (BinOp::Mul, V::Duration(x), V::Number(n)) | (BinOp::Mul, V::Number(n), V::Duration(x)) => {
-                V::Duration(ms_from_f64(*x as f64 * n.f())?)
+                V::Duration(ticks_from_f64(*x as f64 * n.f())?)
             }
-            (BinOp::Div, V::Duration(x), V::Number(n)) => V::Duration(ms_from_f64(*x as f64 / n.f())?),
+            (BinOp::Div, V::Duration(x), V::Number(n)) => V::Duration(ticks_from_f64(*x as f64 / n.f())?),
             (BinOp::Div, V::Duration(x), V::Duration(y)) => V::num(*x as f64 / *y as f64),
             _ => return self.op_error(sym, &a, &b),
         };
@@ -1229,6 +1414,14 @@ impl Interp {
     }
 }
 
+/// Drops the metadata of a result ([`Value::bare`]).
+#[cold]
+fn bare_result(r: &mut Res<Value>) {
+    if let Ok(v @ Value::Described(_)) = r {
+        *v = std::mem::replace(v, Value::Null).bare();
+    }
+}
+
 /// OLE day numbers of 0001-01-01 and 9999-12-31.
 pub(crate) const MIN_DAY: i64 = -657_434;
 pub(crate) const MAX_DAY: i64 = 2_958_465;
@@ -1239,7 +1432,7 @@ pub(crate) fn in_range(v: Value) -> Res<Value> {
     let ok = match &v {
         Value::Date(d) => (MIN_DAY..=MAX_DAY).contains(d),
         Value::DateTime(ms) | Value::DateTimeZone(ms, _) => {
-            (MIN_DAY * MS_PER_DAY..(MAX_DAY + 1) * MS_PER_DAY).contains(ms)
+            (MIN_DAY * TICKS_PER_DAY..(MAX_DAY + 1) * TICKS_PER_DAY).contains(ms)
         }
         _ => true,
     };
@@ -1267,17 +1460,22 @@ pub(crate) fn title(s: &str) -> String {
     }
 }
 
-/// The record `try` shows for an error. An error that carries message parameters or an error
-/// code (`Error.Record`'s last two arguments) also shows `Message.Format` (its message),
-/// `Message.Parameters` and `ErrorCode`.
+/// The record `try` shows for an error. One raised from an `Error.Record` also shows
+/// `Message.Format` (its message, null without parameters or a code), `Message.Parameters` and
+/// `ErrorCode`, as the examples of `Error.Record`'s page do.
 pub(crate) fn error_record(e: &MError) -> Value {
     let mut fields = vec![
         ("Reason", Value::text(e.reason.as_str())),
         ("Message", Value::text(e.message.as_str())),
         ("Detail", e.detail.clone()),
     ];
-    if !e.parameters.is_null() || !e.code.is_null() {
-        fields.push(("Message.Format", Value::text(e.message.as_str())));
+    if e.described {
+        let format = if e.parameters.is_null() && e.code.is_null() {
+            Value::Null
+        } else {
+            Value::text(e.message.as_str())
+        };
+        fields.push(("Message.Format", format));
         fields.push(("Message.Parameters", e.parameters.clone()));
         fields.push(("ErrorCode", e.code.clone()));
     }
@@ -1307,17 +1505,25 @@ pub(crate) fn whole(n: f64) -> Option<i64> {
     (n.is_finite() && n.fract() == 0.0 && n.abs() < 9.0e15).then_some(n as i64)
 }
 
-pub(crate) fn ms_from_f64(x: f64) -> Res<i64> {
+pub(crate) fn ticks_from_f64(x: f64) -> Res<i64> {
     let r = x.round();
-    if r.is_finite() && r.abs() < 9.0e18 {
+    if r.is_finite() && r.abs() < 9.2e18 {
         Ok(r as i64)
     } else {
         err("Expression.Error", "The duration is out of range.")
     }
 }
 
-pub(crate) fn date_ms(d: i64) -> Res<i64> {
-    d.checked_mul(MS_PER_DAY)
+/// A duration of the ticks computed; `None`: more than it holds.
+fn duration(ticks: Option<i64>) -> Res<Value> {
+    match ticks {
+        Some(t) => Ok(Value::Duration(t)),
+        None => err("Expression.Error", "The duration is out of range."),
+    }
+}
+
+pub(crate) fn date_ticks(d: i64) -> Res<i64> {
+    d.checked_mul(TICKS_PER_DAY)
         .map_or_else(|| err("Expression.Error", "The date is out of range."), Ok)
 }
 
@@ -1333,7 +1539,8 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
         (V::Date(x), V::Date(y)) | (V::DateTime(x), V::DateTime(y)) => x == y,
         (V::Time(x), V::Time(y)) | (V::Duration(x), V::Duration(y)) => x == y,
         (V::DateTimeZone(x, ox), V::DateTimeZone(y, oy)) => {
-            x.saturating_sub(i64::from(*ox) * 60_000) == y.saturating_sub(i64::from(*oy) * 60_000)
+            x.saturating_sub(i64::from(*ox) * TICKS_PER_MINUTE)
+                == y.saturating_sub(i64::from(*oy) * TICKS_PER_MINUTE)
         }
         (V::Binary(x), V::Binary(y)) => match (x.get(), y.get()) {
             (Ok(p), Ok(q)) => p == q,
@@ -1411,10 +1618,15 @@ pub(crate) fn compare_same(a: &Value, b: &Value) -> Option<Ordering> {
         (V::Date(x), V::Date(y)) | (V::DateTime(x), V::DateTime(y)) => x.cmp(y),
         (V::Time(x), V::Time(y)) | (V::Duration(x), V::Duration(y)) => x.cmp(y),
         (V::DateTimeZone(x, ox), V::DateTimeZone(y, oy)) => x
-            .saturating_sub(i64::from(*ox) * 60_000)
-            .cmp(&y.saturating_sub(i64::from(*oy) * 60_000)),
+            .saturating_sub(i64::from(*ox) * TICKS_PER_MINUTE)
+            .cmp(&y.saturating_sub(i64::from(*oy) * TICKS_PER_MINUTE)),
         _ => return None,
     })
+}
+
+/// Two numbers in order, `NaN` among them; -0 and 0 are one number.
+pub(crate) fn cmp_number(x: f64, y: f64) -> Ordering {
+    (x + 0.0).total_cmp(&(y + 0.0))
 }
 
 /// Total order used by sorting, `List.Min`/`Max` and grouping: null first,
@@ -1425,7 +1637,7 @@ pub(crate) fn compare_values(a: &Value, b: &Value, ignore_case: bool) -> Orderin
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
         (Value::Text(x), Value::Text(y)) if ignore_case => cmp_text(x, y, true),
-        (Value::Number(x), Value::Number(y)) => x.f().total_cmp(&y.f()),
+        (Value::Number(x), Value::Number(y)) => cmp_number(x.f(), y.f()),
         _ => compare_same(a, b).unwrap_or_else(|| (a.kind() as u8).cmp(&(b.kind() as u8))),
     }
 }

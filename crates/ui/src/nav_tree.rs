@@ -374,7 +374,7 @@ pub fn show(ui: &mut Ui, n: &mut Nav, l: Lang, t: &Tokens) -> Option<usize> {
                     b,
                     CornerRadius::same(2),
                     if on && ok { t.accent } else { t.field_bg },
-                    Stroke::new(1.0, if ok { t.border } else { t.text_faint }),
+                    Stroke::new(1.0, if ok { t.border } else { t.disabled }),
                     StrokeKind::Inside,
                 );
                 if on {
@@ -386,7 +386,7 @@ pub fn show(ui: &mut Ui, n: &mut Nav, l: Lang, t: &Tokens) -> Option<usize> {
                             pos2(c.x - s * 0.15, c.y + s * 0.45),
                             pos2(c.x + s * 0.6, c.y - s * 0.45),
                         ],
-                        Stroke::new(1.6, if ok { t.accent_text } else { t.text_faint }),
+                        Stroke::new(1.6, if ok { t.accent_text } else { t.disabled }),
                     );
                 }
                 p.text(

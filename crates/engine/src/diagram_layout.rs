@@ -2,7 +2,7 @@
 //! the PBIP `<Name>.SemanticModel/diagramLayout.json`; docs/formats/diagram-layout.md).
 //!
 //! The file's layout is kept as it is until a command edits it (`diagram.move`, the layout tabs'
-//! `diagram.add`, `diagram.rename`, `diagram.remove`, and `table.rename` for its nodes); it then keeps the
+//! `diagram.add`, `diagram.rename`, `diagram.remove`, the cards' options `diagram.set`, and `table.rename` for its nodes); it then keeps the
 //! edited text in [`Session::diagram_layout`], which the undo history snapshots with the model
 //! (`history.rs`), and `file.save` / `file.save_as` write it back (UTF-16LE in a package, UTF-8 in
 //! a project). Every other member of the layout (other diagrams, zoom, flags, unknown members)
@@ -13,7 +13,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::commands::model;
-use crate::params::{allow, opt_str, str_param};
+use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::{Session, Source};
 
 /// The package part.
@@ -114,8 +114,9 @@ fn num(v: Option<&Value>) -> Option<f64> {
 }
 
 /// The snapshot's `model.diagram`: `{name, diagrams: [names], nodes: [{table, x, y}], layouts:
-/// [{name, all, nodes}]}`: the selected diagram's name and nodes, then every layout tab (`all`:
-/// the one that shows every table); `None` when the file has no usable layout.
+/// [{name, all, nodes, …}]}`: the selected diagram's name and nodes, then every layout tab (`all`:
+/// the one that shows every table) with its cards' options ([`CARD_OPTIONS`]); `None` when the
+/// file has no usable layout.
 pub(crate) fn snapshot(s: &Session) -> Option<Value> {
     let text = current_text(s).ok()??;
     let layout = serde_json::from_str::<Value>(&text).ok()?;
@@ -157,7 +158,12 @@ pub(crate) fn snapshot(s: &Session) -> Option<Value> {
         .map(|(k, d)| {
             let nodes = node_list(d, budget);
             budget = budget.saturating_sub(nodes.len());
-            json!({"name": diagram_name(d), "all": k == all, "nodes": nodes})
+            let mut v = json!({"name": diagram_name(d), "all": k == all, "nodes": nodes});
+            for (param, member, opposite) in CARD_OPTIONS {
+                let on = d.get(member).and_then(Value::as_bool).unwrap_or(false) != opposite;
+                v[param] = json!(on);
+            }
+            v
         })
         .collect();
     Some(json!({
@@ -505,6 +511,64 @@ pub(crate) fn diagram_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     layout.insert("selectedDiagram".into(), json!(name));
     store(s, layout)?;
     Ok(json!({"diagram": name, "tables": tables.len()}))
+}
+
+/// How a layout's cards show: the parameter of `diagram.set` (and the snapshot's field), the
+/// diagram's member, and whether the member says the opposite of the parameter.
+const CARD_OPTIONS: [(&str, &str, bool); 3] = [
+    ("show_database", "showExtraHeaderInfo", false),
+    ("related_when_collapsed", "hideKeyFieldsWhenCollapsed", true),
+    ("related_on_top", "pinKeyFieldsToTop", false),
+];
+
+/// `diagram.set {diagram?, show_database?, related_when_collapsed?, related_on_top?}`: how the
+/// cards of a layout tab (the selected one by default) show. One undo step.
+pub(crate) fn diagram_set(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(
+        p,
+        &[
+            "diagram",
+            "show_database",
+            "related_when_collapsed",
+            "related_on_top",
+        ],
+    )?;
+    let want = opt_str(p, "diagram")?;
+    let mut changes = Vec::new();
+    for (param, member, opposite) in CARD_OPTIONS {
+        if let Some(on) = opt_bool(p, param)? {
+            changes.push((member, on != opposite));
+        }
+    }
+    if changes.is_empty() {
+        return Err(
+            "pass `show_database`, `related_when_collapsed` or `related_on_top` (true or false)".into(),
+        );
+    }
+    model(s)?;
+    let mut layout = load(s)?;
+    let i = match want {
+        Some(n) => named_index(diagrams_mut(&mut layout)?, n)?,
+        None => diagram_index(&layout, None).ok_or("the model diagram has no diagram")?,
+    };
+    let d = diagrams_mut(&mut layout)?
+        .get_mut(i)
+        .and_then(Value::as_object_mut)
+        .ok_or("the layout is not a JSON object")?;
+    for (member, value) in changes {
+        d.insert(member.into(), json!(value));
+    }
+    let mut out = Map::new();
+    out.insert(
+        "diagram".into(),
+        json!(d.get("name").and_then(Value::as_str).unwrap_or("")),
+    );
+    for (param, member, opposite) in CARD_OPTIONS {
+        let on = d.get(member).and_then(Value::as_bool).unwrap_or(false) != opposite;
+        out.insert(param.into(), json!(on));
+    }
+    store(s, layout)?;
+    Ok(Value::Object(out))
 }
 
 /// `diagram.rename {name, new_name}`: renames a layout tab; `selectedDiagram` and

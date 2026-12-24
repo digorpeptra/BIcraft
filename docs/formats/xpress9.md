@@ -262,6 +262,9 @@ the rest left compressed.
   one walk back is enough. The matches found are then copied, first to last.
 - Decoded jobs are kept, up to 32 MiB, with the matches not copied yet.
 - Anything the fast decoder does not read is an error here: the caller decompresses the whole part.
+- The compressed bytes come from a `PartSource`, in memory or in the package file: opening reads the
+  chunk envelopes and block headers, decoding a job the bytes of its blocks, whose headers must be those
+  seen when it was opened.
 
 **Checking a written part** (`verify_datamodel(part, expected)`). It answers
 `decompress_datamodel(part, expected.len())? == expected` without building the output:

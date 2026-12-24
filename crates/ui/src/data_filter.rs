@@ -13,7 +13,7 @@ use crate::app::clip;
 use crate::data_view::{self, Col};
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// A column's filter in the Data view.
 #[derive(Debug, Clone, PartialEq)]
@@ -265,11 +265,15 @@ fn test_row(ui: &mut Ui, id: &str, kind: Kind, test: &mut (String, String), opti
         let value_label = crate::tr!(l, "{what}: value", "{what} : valeur", what);
         let r = ui.add_enabled(
             needs_value,
-            egui::TextEdit::singleline(&mut test.1)
+            crate::text_box::TextEdit::singleline(&mut test.1)
                 .hint_text(hint)
                 .desired_width(160.0),
         );
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, needs_value, &value_label));
+        r.why(
+            needs_value,
+            l.t("This test takes no value.", "Ce test ne prend pas de valeur."),
+        );
     });
 }
 
@@ -323,7 +327,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             }
             close |= footer.cancel.clicked();
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     if let Some(f) = apply {

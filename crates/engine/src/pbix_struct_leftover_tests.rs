@@ -132,11 +132,16 @@ fn hierarchies_are_added_and_removed_in_a_pbix() {
     assert!(editor(&path).changes(&back).is_empty());
 }
 
-const T_QUERY: &str = "#table(type table [K = Int64.Type, L = text, X = number], {{1, \"a\", 1.5}, {2, \"b\", 2.5}, {3, \"a\", 3.5}})";
-
 /// A table `T` whose `m` partition returns K, L and X, stored with only K and L, its rows in
-/// the order `keys` (the query's are 1, 2, 3).
-fn import_table_without_x(dir: &TempDir, keys: &[i64]) -> std::path::PathBuf {
+/// the order `keys` (the query's are 1, 2, 3), each key counted from `base`.
+fn import_table_without_x(dir: &TempDir, base: i64, keys: &[i64]) -> std::path::PathBuf {
+    let k = |n: i64| format!("Int64.From(\"{}\")", base + n);
+    let query = format!(
+        "#table(type table [K = Int64.Type, L = text, X = number], {{{{{}, \"a\", 1.5}}, {{{}, \"b\", 2.5}}, {{{}, \"a\", 3.5}}}})",
+        k(1),
+        k(2),
+        k(3)
+    );
     let path = synthetic(dir, "Query.pbix");
     let pkg = Package::open(&path).unwrap();
     let part = &pkg.get(bicraft_pbix::DATA_MODEL).unwrap().data;
@@ -157,7 +162,7 @@ fn import_table_without_x(dir: &TempDir, keys: &[i64]) -> std::path::PathBuf {
             name: "T".into(),
             mode: Some("import".into()),
             source_type: "m".into(),
-            expression: Some(T_QUERY.into()),
+            expression: Some(query),
             ..Default::default()
         }],
         ..Default::default()
@@ -170,7 +175,7 @@ fn import_table_without_x(dir: &TempDir, keys: &[i64]) -> std::path::PathBuf {
                 ColumnValues {
                     name: "K".into(),
                     values: bicraft_vertipaq::CodedColumn::from_values(
-                        keys.iter().map(|&k| CellValue::Int(k)).collect(),
+                        keys.iter().map(|&k| CellValue::Int(base + k)).collect(),
                     )
                     .unwrap(),
                 },
@@ -196,7 +201,7 @@ fn import_table_without_x(dir: &TempDir, keys: &[i64]) -> std::path::PathBuf {
 fn data_column_added_to_an_import_table_is_read_from_its_query() {
     // Stored in the query's order.
     let dir = TempDir::new("engine-struct-addcol");
-    let path = import_table_without_x(&dir, &[1, 2, 3]);
+    let path = import_table_without_x(&dir, 0, &[1, 2, 3]);
     let mut s = open(&path);
     run(
         &mut s,
@@ -216,7 +221,7 @@ fn data_column_added_to_an_import_table_is_read_from_its_query() {
 
     // Stored in another order: the new values follow the stored rows.
     let dir = TempDir::new("engine-struct-addcol-order");
-    let path = import_table_without_x(&dir, &[3, 1, 2]);
+    let path = import_table_without_x(&dir, 0, &[3, 1, 2]);
     let mut s = open(&path);
     run(
         &mut s,
@@ -233,9 +238,29 @@ fn data_column_added_to_an_import_table_is_read_from_its_query() {
         vec![CellValue::Real(3.5), CellValue::Real(1.5), CellValue::Real(2.5)]
     );
 
+    // Keys of 19 digits that share their nearest double are told apart.
+    let dir = TempDir::new("engine-struct-addcol-large");
+    let base = 1 << 60;
+    let path = import_table_without_x(&dir, base, &[3, 1, 2]);
+    let mut s = open(&path);
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "T", "name": "X", "data_type": "double"}),
+    );
+    run(&mut s, "file.save", json!({"backup": false}));
+    assert_eq!(
+        stored(&path, "T", "K"),
+        [3, 1, 2].map(|k| CellValue::Int(base + k))
+    );
+    assert_eq!(
+        stored(&path, "T", "X"),
+        vec![CellValue::Real(3.5), CellValue::Real(1.5), CellValue::Real(2.5)]
+    );
+
     // The query no longer returns the stored rows: refused, nothing written.
     let dir = TempDir::new("engine-struct-addcol-stale");
-    let path = import_table_without_x(&dir, &[1, 2, 9]);
+    let path = import_table_without_x(&dir, 0, &[1, 2, 9]);
     let bytes = std::fs::read(&path).unwrap();
     let mut s = open(&path);
     run(

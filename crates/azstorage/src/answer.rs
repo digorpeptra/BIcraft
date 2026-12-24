@@ -75,6 +75,9 @@ fn utf8(body: &[u8]) -> Result<&str, String> {
 }
 
 fn document(text: &str) -> Result<roxmltree::Document<'_>, String> {
+    if !bicraft_opc::xml_fits(text) {
+        return Err("the answer has too many XML attributes or namespaces".into());
+    }
     let opts = roxmltree::ParsingOptions {
         allow_dtd: false,
         nodes_limit: MAX_NODES,

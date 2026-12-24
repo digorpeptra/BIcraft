@@ -16,10 +16,10 @@ built the same way, have their own note ([waterfall-gauge.md](waterfall-gauge.md
 |---|---|---|---|---|---|
 | display name | BIcraft Org Chart | BIcraft Venn | BIcraft Marimekko | BIcraft Calendar Heatmap | BIcraft Sankey |
 | guid (visual type) | `bicraftOrgChart3C8E1A6F2D4B9E7A5C1F0D2B` | `bicraftVenn9A2E4C6B8D1F3A5E7C9B0D2F` | `bicraftMarimekko5D7F9B1E3A6C8E0B2D4F6A` | `bicraftCalendarHeatmap1E3B5D7F9A2C4E6B8D0F` | `bicraftSankey7B3D5F1A9C2E4B6D8F0A1C3E` |
-| version | 1.4.5.0 (1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, 2026-12-03, the connector line colour and width and the expand button's colours in the format pane, G151; 1.4.3.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.2.0, 2026-12-02, French marks in its values and in numeric ids, "French marks" below; 1.4.1.0, 2026-12-02, only the runtime it bundles, whose tooltips write a date field in its format; 1.4.0.0 images, 2026-12-02) | 1.4.5.0 (1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, 2026-12-03, the combination matrix's bar and empty dot colours in the format pane, G151; 1.4.3.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.2.0 French marks in its counts; 1.4.1.0 as the org chart; 1.4.0.0 the combination matrix of five sets or more, 2026-12-02; 1.3.7.0 four sets, 2026-12-01) | 1.3.13.0 (1.3.13.0, a default segment colour and segment colours from a measure (fx, G151), 2026-12-03; 1.3.12.0, the Tooltips well (G151), 2026-12-03; 1.3.11.0, 2026-12-03, the gridlines, axis line, plot area and segment outline in the format pane, G151; 1.3.10.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.3.9.0 French marks in its shares and percent axes, `25 %`; 1.3.8.0 as the org chart) | 1.3.11.0 (1.3.11.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.3.10.0, 2026-12-03, the colour of the line between months in the format pane, G151; 1.3.9.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.3.8.0 French marks in its legend's values; 1.3.7.0 as the org chart; 1.3.6.0 week ranges and fiscal years, 2026-12-01) | 1.4.5.0 (1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.3.0, 2026-12-02, only the shared code it bundles, whose numeric node names take French marks; 1.4.2.0, 2026-12-02, a node swatch selector of one identity and the runtime as the org chart, "The 2026-12-02 changes in Desktop"; 1.4.1.0 a colour per node, 2026-12-02; 1.4.0.0 steps, multi-level paths, 2026-12-02; 1.3.9.0 and before: each raised again on 2026-12-02 for the text cards, G119, [bicraft-visuals-format-gaps.md](bicraft-visuals-format-gaps.md) "Added on 2026-12-02"; each raised on 2026-11-25 for the runtime's text settings it bundles, G119, nothing it draws changed; the Sankey's 1.3.7.0, 2026-11-26, places its labels beside the plot, below; each raised again on 2026-11-27 for the runtime's number formatting, which reads commas right after the last decimal placeholder as scaling commas) |
+| version | 1.4.10.0 (1.4.10.0, 2026-12-23, a tree larger than the visual is moved, small subtrees spread evenly, G109; 1.4.8.0, G311 seven languages, G312 marks in high contrast; each value's own dynamic format string (G345), 2026-12-23; 1.4.9.0, only the shared code it bundles (G315); wide Japanese and Chinese characters (G311), 2026-12-23; 1.4.8.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.4.7.0, the shared runtime's high contrast and selection, 2026-12-23; 1.4.6.0, the reading direction (G274), 2026-12-23; 1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, 2026-12-03, the connector line colour and width and the expand button's colours in the format pane, G151; 1.4.3.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.2.0, 2026-12-02, French marks in its values and in numeric ids, "French marks" below; 1.4.1.0, 2026-12-02, only the runtime it bundles, whose tooltips write a date field in its format; 1.4.0.0 images, 2026-12-02) | 1.4.9.0 (1.4.9.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.4.7.0, the shared runtime's high contrast and selection, 2026-12-23; 1.4.6.0, the reading direction (G274), 2026-12-23; 1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, 2026-12-03, the combination matrix's bar and empty dot colours in the format pane, G151; 1.4.3.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.2.0 French marks in its counts; 1.4.1.0 as the org chart; 1.4.0.0 the combination matrix of five sets or more, 2026-12-02; 1.3.7.0 four sets, 2026-12-01) | 1.3.17.0 (1.3.17.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.3.15.0, the axis titles (G151) and the shared runtime's high contrast and selection, 2026-12-23; 1.3.14.0, the reading direction (G274), 2026-12-23; 1.3.13.0, a default segment colour and segment colours from a measure (fx, G151), 2026-12-03; 1.3.12.0, the Tooltips well (G151), 2026-12-03; 1.3.11.0, 2026-12-03, the gridlines, axis line, plot area and segment outline in the format pane, G151; 1.3.10.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.3.9.0 French marks in its shares and percent axes, `25 %`; 1.3.8.0 as the org chart) | 1.3.15.0 (1.3.15.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.3.13.0, the legend above the days and the days' values (G151) and the shared runtime's high contrast and selection, 2026-12-23; 1.3.12.0, the reading direction (G274), 2026-12-23; 1.3.11.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.3.10.0, 2026-12-03, the colour of the line between months in the format pane, G151; 1.3.9.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.3.8.0 French marks in its legend's values; 1.3.7.0 as the org chart; 1.3.6.0 week ranges and fiscal years, 2026-12-01) | 1.4.9.0 (1.4.9.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.4.7.0, the shared runtime's high contrast and selection, 2026-12-23; 1.4.6.0, the reading direction (G274), 2026-12-23; 1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.3.0, 2026-12-02, only the shared code it bundles, whose numeric node names take French marks; 1.4.2.0, 2026-12-02, a node swatch selector of one identity and the runtime as the org chart, "The 2026-12-02 changes in Desktop"; 1.4.1.0 a colour per node, 2026-12-02; 1.4.0.0 steps, multi-level paths, 2026-12-02; 1.3.9.0 and before: each raised again on 2026-12-02 for the text cards, G119, [bicraft-visuals-format-gaps.md](bicraft-visuals-format-gaps.md) "Added on 2026-12-02"; each raised on 2026-11-25 for the runtime's text settings it bundles, G119, nothing it draws changed; the Sankey's 1.3.7.0, 2026-11-26, places its labels beside the plot, below; each raised again on 2026-11-27 for the runtime's number formatting, which reads commas right after the last decimal placeholder as scaling commas) |
 | data roles (at most one field each) | `id`, `parent` (Grouping, required), `label` (Grouping), `value` (Measure), `image` (Grouping, since 1.4.0.0) | `item`, `set` (Grouping, required) | `category` (Grouping, required), `series` (Grouping), `value` (Measure, required), `tooltips` (Measure, up to 10 fields, since 1.3.12.0) | `date` (Grouping, required), `value` (Measure, required) | `source`, `destination` (Grouping, required), `weight` (Measure, required), `steps` (Grouping, up to four fields, since 1.4.0.0) |
 | data view | categorical: categories `id`, `parent`, `label`, `image` (top 1,000), values `value` | categorical: categories `item`, `set` (top 5,000) | categorical: categories `category`, `series` (top 3,000), values `value` | categorical: category `date` (top 4,000), values `value` | categorical: categories `source`, `destination`, `steps` (top 3,000), values `weight` |
-| format objects | `nodes`: `fill`, `fontColor`, `fontSize`, `showValues`; `tree`: `levels`, `toggled`, `compact`, `leftToRight`, since 1.4.4.0 `buttonColor`, `buttonSign`; `links` (since 1.4.4.0): `color`, `width` | `sets`: `color1`–`color4` (`color4` since 1.3.6.0), `proportional`, `many` (since 1.4.0.0: enumeration `matrix`, `largest`), since 1.4.4.0 `comboColor`, `emptyDotColor`; `labels`: `show`, `fontSize` | `colors`: `series1`–`series6`; `labels`: `show`, `fontSize`; `legend`: `show`; `columns`: `sort`, `widthAxis`; since 1.3.11.0 `valueAxis`: `gridlineShow`, `gridlineColor`, `gridlineThickness`, `gridlineStyle`, `axisColor`; `plotArea`: `color`, `transparency`; `outline`: `show`, `color`, `width` | `colors`: `low`, `high`, `empty`, since 1.3.10.0 `monthEdge`; `legend`: `show`; `range`: `months`, `sundayFirst`, `weeks`, `fiscalStart` (both since 1.3.5.0) | `nodes`: `width`, `padding`; `colors` (since 1.3.4.0): `node1`–`node12`, and since 1.4.1.0 `sourceFill`, `destinationFill`, `step1Fill`–`step4Fill` (set with a row's identity as selector); `links`: `colorBy` (enumeration `source`, `destination`, `fixed`), `fill`, `opacity`; `labels`: `show`, `fontSize` |
+| format objects | `nodes`: `fill`, `fontColor`, `fontSize`, `showValues`; `tree`: `levels`, `toggled`, `compact`, `leftToRight`, since 1.4.4.0 `buttonColor`, `buttonSign`; `links` (since 1.4.4.0): `color`, `width` | `sets`: `color1`–`color4` (`color4` since 1.3.6.0), `proportional`, `many` (since 1.4.0.0: enumeration `matrix`, `largest`), since 1.4.4.0 `comboColor`, `emptyDotColor`; `labels`: `show`, `fontSize` | `colors`: `series1`–`series20` (`series7` and up since 1.3.17.0); `labels`: `show`, `fontSize`; `legend`: `show`; `columns`: `sort`, `widthAxis`; since 1.3.11.0 `valueAxis`: `gridlineShow`, `gridlineColor`, `gridlineThickness`, `gridlineStyle`, `axisColor`; `plotArea`: `color`, `transparency`; `outline`: `show`, `color`, `width` | `colors`: `low`, `high`, `empty`, since 1.3.10.0 `monthEdge`; `legend`: `show`; `range`: `months`, `sundayFirst`, `weeks`, `fiscalStart` (both since 1.3.5.0) | `nodes`: `width`, `padding`; `colors` (since 1.3.4.0): `node1`–`node12`, and since 1.4.1.0 `sourceFill`, `destinationFill`, `step1Fill`–`step4Fill` (set with a row's identity as selector); `links`: `colorBy` (enumeration `source`, `destination`, `fixed`), `fill`, `opacity`; `labels`: `show`, `fontSize` |
 | look (all five, since 1.1.0.0) | `style`: `preset`, `palette`, `rounded`, `gradient`, `shadow`, `animation`, `card`, `pills` (since 1.2.0.0), the layouts' options `stylePreset` … `stylePills`, and the input's `theme` (`{colors, background?}`); see [visual-look.md](visual-look.md). A colour left unset is the look's (the theme's first colours); Minimal draws what 1.0.3.0 drew | | | | |
 
 Each package holds `src/visual.ts` (the `IVisual` class, `chart_pack/<kind>_visual.ts` in the
@@ -71,7 +71,7 @@ Each layout exists twice, in `crates/render/src/chart_pack/<kind>.rs` and
 `rows` holds one array per data row with the cells of the kind's roles in the order of the table
 above (null for an unbound role); `options` the format properties under their layout keys
 (`color`, `textColor`, `fontSize`, `showValues`, `levels`, `toggled`, `compact`, `leftToRight`; `color1`–`color4`,
-`proportional`, `manySets`, `showCounts`, `fontSize`; `color1`–`color6`, `showLabels`, `fontSize`, `showLegend`, `sortColumns`,
+`proportional`, `manySets`, `showCounts`, `fontSize`; `color1`–`color20`, `showLabels`, `fontSize`, `showLegend`, `sortColumns`,
 `widthAxis`; `low`, `high`, `empty`, `showLegend`, `monthsOnly`, `sundayFirst`, `weeksOnly`, `fiscalStart`; `nodeWidth`,
 `nodePadding`, `nodeColor1`–`nodeColor12`, `linkColor`, `linkFill`, `linkOpacity`, `showLabels`, `fontSize`); `lang` is `fr` for a French host locale (BIcraft's renderer: the snapshot's UI
 language), else `en`. In Power BI the visual builds it from the data view (a `Date` as ISO text on
@@ -87,8 +87,8 @@ is written with it in `lang`, as `dateLabel` / `bicraft_render::date_label` writ
 are still told apart by their value. The calendar draws its own month and day names.
 
 Since 1.0.3.0 the data roles and format names have a `displayNameKey` and the package carries
-their English and French `stringResources` ([bicraft-visuals.md](bicraft-visuals.md) "Names in
-English and French").
+their `stringResources` in seven languages ([bicraft-visuals.md](bicraft-visuals.md) "Names in
+seven languages").
 
 **French marks** (2026-12-02): every number a layout writes takes the marks of `lang`, as the
 Waterfall+ axis did since 1.0.1.0: a no-break space between thousands and a decimal comma in
@@ -104,12 +104,13 @@ a comma grouping thousands, seen failing on both drawers first. Not yet opened i
 
 Both return the same primitives (`rect`, `line`, `poly`, `circle`, `text`, rounded half up to hundredths)
 and hits (`{row, prim, …}`: the drawn element of a data point, its first data row). Text widths
-are estimated as `characters × size × 0.55`; numbers are written by our own code. Selection,
+are estimated as `characters × size × 0.55`, a Japanese or Chinese character counting two; numbers are written by our own code. Selection,
 tooltips, focus and high contrast change only attributes of the drawn elements, so BIcraft's
 renderer draws a visual unselected as Power BI draws it.
 
 Common layout: 8 px padding; legends are a row of 10 px swatches and 11 px names (cut with an
-ellipsis at 140 px, dropped once the row is full); texts in `#333333` or `#555555`; BIcraft's
+ellipsis at 140 px; a row whose names do not all fit shows them from the input's `legendFirst`, then
+"+7" for those out of view, and scrolls: `runtime/legend.ts`, `crates/render/src/legends.rs`); texts in `#333333` or `#555555`; BIcraft's
 eight palette colours with a text colour per colour of at least 4.5:1 contrast.
 
 ### Organization chart
@@ -124,7 +125,11 @@ eight palette colours with a text colour per colour of at least 4.5:1 contrast.
 - Compact tidy tree (`tree.compact`, on by default, since 1.0.2.0): children before parents,
   each node's visible children are placed left to right, each subtree as far left as its
   contour allows (one unit between any two nodes of a level, compared depth by depth with the
-  subtrees already placed), and the node sits at the middle of its first and last child; the
+  subtrees already placed). Since 1.4.9.0 (2026-12-23) small subtrees between larger ones no
+  longer pack to the left: each subtree is also packed as far right as those after it allow
+  without widening the row; one with no play between its two places holds, as do the first and the
+  last, and the `k`-th of the `n − 1` subtrees between two that hold takes `k / n` of its play,
+  never closer to those before it than their contours allow. The width does not change. The node sits at the middle of its first and last child; the
   roots are placed the same way. A narrow subtree beside a wide one thus takes less room than a
   leaf per slot. With `compact` off, the visible leaves take equal slots left to right in
   depth-first order and a parent sits at the middle of its first and last visible child. The
@@ -149,9 +154,30 @@ eight palette colours with a text colour per colour of at least 4.5:1 contrast.
   PNG, JPEG, GIF or WebP picture in Base64 (at most 500,000 characters): such a picture needs no
   web access, so the package keeps `privileges: []`. Any other text (an `https` address, which a
   custom visual may fetch only with the WebAccess privilege the pack does not ask for, an SVG
-  picture, a name) keeps the placeholder. BIcraft's renderer (`report.render`, PDF export, the app)
-  draws the placeholder for every image, pictures inside the URL included: its primitives have no
-  picture yet, and it never fetches anything from the network.
+  picture, a name) keeps the placeholder. The node's hit says
+  which cells are pictures (`picture`, since 1.4.9.0). BIcraft's renderer (`report.render`, PDF
+  export, the app; since 2026-12-23) draws the same pictures, their middle square clipped to the
+  circle: read from the URL's bytes, whatever type it names, but never an SVG; at most 16 million
+  pixels and 16,384 pixels a side each, and 64 million decoded for one chart, the nodes past them
+  and the pictures that do not decode keeping their placeholder. Nothing is fetched. A photo's EXIF
+  orientation is not read.
+- A tree larger than its visual (since 1.4.9.0, 2026-12-23): the tree is shrunk to fit as long as
+  its boxes keep 32 px in width and the height of a label (`fontSize` + 4, 16 at least). Past that
+  it is drawn with boxes of 72 px in width and the height of a label and its value (30 px at least)
+  or more, and is moved: scroll bars (10 px, `scroll` in the layout's result, `unit: tree`, steps of
+  8 px) along the sides it overflows, the input's `first` (down) and `firstAcross` the steps moved;
+  without them it opens on its first root, in the middle. Boxes and connectors are cut at the edge
+  of the room; a cut box shows no text, picture or button. Once moved, a labelled button at the top
+  ("Back to the start" / "Revenir au début") takes it back. The option `whole` draws all of the tree,
+  as small as it takes (a room smaller than one box does so too); `still` leaves the button out (a
+  file). In Power BI (`chart_pack/pan.ts`) the reader drags the tree, turns the wheel (Shift:
+  sideways), uses the bars (drag, click, arrows, Page Up / Page Down, Home, End) or Page Up / Page
+  Down on a node (Shift: sideways). In BIcraft the same bars are the app's
+  (`crates/ui/src/visual_scroll.rs`), and a drag moves the tree in Reading view and focus mode; in
+  the Report view a drag moves the visual, as any other. The place is the visual's or the app's
+  state for the session: nothing is written to the report. A file (`report.render`, PDF) shows the
+  tree as it is on screen, like a table that scrolls; the live viewer's HTML page, which cannot
+  redraw a moved tree, draws all of it (`RenderOptions::whole_trees`).
 - Left to right (`tree.leftToRight`, off by default, since 1.3.3.0): the same placement with the
   axes swapped. The slots run down (slot height `(h − 16) / units`) and the levels across (level
   width `(w − 16) / levels`); boxes `min(160, 0.75 × level)` × `min(44, 0.85 × slot)`, at the left
@@ -247,8 +273,9 @@ region (`P ∩ Q (not R)`) and its count, not selectable.
   in it when it fits (the colour's text colour, `fontSize` default 10).
 - Colours: series k takes the look's palette colour k (the report theme's, or BIcraft's with the
   Style card's BIcraft colors, as the other visuals; since 1.1.0.0), and since 1.3.3.0 the first
-  six series take `colors.series1`–`series6` when set (layout options `color1`–`color6`; an
-  invalid colour is ignored); the format pane shows each with the palette colour as its default.
+  six series take `colors.series1`–`series6` when set, since 1.3.17.0 (2026-12-23) every series
+  drawn its own up to `series20` (layout options `color1`–`color20`; an
+  invalid colour is ignored; Power BI's format pane lists the series the chart has, six at least); the format pane shows each with the palette colour as its default.
   Since 1.3.13.0 (G151) `colors.default` (layout option `segmentFill`) replaces the palette for
   every series a `colors.seriesN` does not set, and it can be bound to a measure (fx): written as PBIR writes a conditional colour: the
   `colors` entry whose selector is a data view wildcard (`matchingOption` 0) and whose value is `solid.color.expr.Measure`, the measure's text (`#RRGGBB`) evaluated in each row's filters; a segment takes the colour of its first row, else the option's.
@@ -423,7 +450,7 @@ identity per row of the categories, as for the Venn diagram); both cross-filter 
 Added 2026-11-24 at the user's request: a scatter chart for many points, with the textbook
 additions (hexagonal binning, marginal distributions, least-squares fit, quadrants); no scatter
 visual's code, text or drawing was looked at. Display name BIcraft Scatter+, guid
-`bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F`, version 1.0.11.0 (1.0.11.0, one marker colour and marker colours from a measure (fx, G151), 2026-12-03; 1.0.10.0, the Tooltips well (G151), 2026-12-03; 1.0.9.0, 2026-12-03, the gridlines, axis line, plot area, marker border, density, marginal, trend and quadrant colours in the format pane, G151, "Format panes against Power BI's own" below; 1.0.8.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.7.0, 2026-12-02, French marks in its axes, notes, quadrant shares and R², "French marks"; 1.0.6.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.5.0, 2026-12-02, the text cards, legend position and axis ranges, G119; 1.0.1.0 and 1.0.0.0 until
+`bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F`, version 1.0.16.0 (1.0.16.0, each value's own dynamic format string (G345), 2026-12-23; 1.0.15.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.14.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.13.0, the shared runtime's high contrast and selection, 2026-12-23; 1.0.12.0, the reading direction (G274), 2026-12-23; 1.0.11.0, one marker colour and marker colours from a measure (fx, G151), 2026-12-03; 1.0.10.0, the Tooltips well (G151), 2026-12-03; 1.0.9.0, 2026-12-03, the gridlines, axis line, plot area, marker border, density, marginal, trend and quadrant colours in the format pane, G151, "Format panes against Power BI's own" below; 1.0.8.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.7.0, 2026-12-02, French marks in its axes, notes, quadrant shares and R², "French marks"; 1.0.6.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.5.0, 2026-12-02, the text cards, legend position and axis ranges, G119; 1.0.1.0 and 1.0.0.0 until
 2026-11-25; 1.0.2.0 changes only its package icon, G111; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0,
 2026-11-27, only the runtime's scaling commas after the decimals).
 
@@ -490,7 +517,7 @@ visual's code, text or drawing was looked at. Display name BIcraft Scatter+, gui
 Added 2026-11-24 at the user's request: lines and areas with the additions report authors
 build by hand (bands, thresholds, forecast stretches, line-end names); no line visual's code,
 text or drawing was looked at. Display name BIcraft Line / Area+, guid
-`bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A`, version 1.0.12.0 (1.0.12.0, the Tooltips well (G151), 2026-12-03; 1.0.11.0, 2026-12-03, the gridlines, axis line, plot area and forecast line colour in the format pane, G151, "Format panes against Power BI's own" below; 1.0.10.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.9.0, 2026-12-02, French marks in its value and numeric axes, threshold values and labels, "French marks"; 1.0.8.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.7.0, 2026-12-02, stacking to 100 %, the band when stacked, three thresholds and three rules, a colour per series, G116; 1.0.6.0, 2026-12-02, the text cards, legend position and the value axis range, G119; 1.0.5.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.0.4.0 only the runtime it bundles, G119; 1.0.3.0, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until
+`bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A`, version 1.0.17.0 (1.0.17.0, each value's own dynamic format string (G345), 2026-12-23; 1.0.16.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.15.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.14.0, the axis titles (G151) and the shared runtime's high contrast and selection, 2026-12-23; 1.0.13.0, the reading direction (G274), 2026-12-23; 1.0.12.0, the Tooltips well (G151), 2026-12-03; 1.0.11.0, 2026-12-03, the gridlines, axis line, plot area and forecast line colour in the format pane, G151, "Format panes against Power BI's own" below; 1.0.10.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.9.0, 2026-12-02, French marks in its value and numeric axes, threshold values and labels, "French marks"; 1.0.8.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.7.0, 2026-12-02, stacking to 100 %, the band when stacked, three thresholds and three rules, a colour per series, G116; 1.0.6.0, 2026-12-02, the text cards, legend position and the value axis range, G119; 1.0.5.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.0.4.0 only the runtime it bundles, G119; 1.0.3.0, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until
 2026-11-25; 1.0.3.0 changes only its package icon, G111).
 
 - Roles: `axis` (Grouping, required), `series` (Grouping: one line per value, at most 12),
@@ -569,12 +596,18 @@ text or drawing was looked at. Display name BIcraft Line / Area+, guid
   where 1.0.0.0 drew nothing for it ("Seen in Desktop").
 
 Both new visuals share the kit's `dashes` (dashed polylines as `line` primitives, at most 4,000
-dashes) and `compact` (K, M, B suffixes); `base.ts` draws the `path` primitive as an SVG
+dashes) and `compact` (thousands, millions, billions with the culture's suffixes); `base.ts` draws the `path` primitive as an SVG
 polyline since that release, so the other five were rebuilt as 1.3.1.0 (the calendar's month
 outlines, `path` primitives, now show in Power BI too); the Sankey, Marimekko, org chart and Venn
 are 1.3.2.0 since, for their label size ("Seen in Desktop").
 
 ## Format panes against Power BI's own (G151)
+
+Since 2026-12-23 the Marimekko and the Line / Area+ take axis titles (the X axis and Y axis cards' Title
+switch: the fields' names, the value's above the plot and the category's at its foot, as the
+Waterfall+), and the calendar `legend.position` (`Top` or `Bottom`, the default) and the Data labels
+card, which writes each day's value in its cell where it fits (off by default). The state of every
+visual is in [bicraft-visuals-format-gaps.md](bicraft-visuals-format-gaps.md) "State on 2026-12-23".
 
 Since 2026-12-03 every colour these visuals draw from a fixed ink can be set in the format pane;
 the Waterfall+ and Gauge / KPI+ are in [waterfall-gauge.md](waterfall-gauge.md). Each new
@@ -654,6 +687,17 @@ one `visual.format` (Default, or an empty box, removes the property).
 
 ## Checks
 
+- 2026-12-23 (G109, org chart 1.4.9.0, Marimekko 1.3.17.0): golden cases `org_spread`,
+  `org_picture_urls`, `org_moves`, `org_moves_moved_fr`, `org_moves_end`, `org_moves_rtl`,
+  `org_moves_ltr_minimal`, `org_moves_in_a_file`, `org_whole` and `mekko_twenty_colors`; the cases
+  that moved: `org_wide` (forty nodes in 420 px: too small to be read, now moved), and `org_images` and
+  `org_images_bold_ltr` in their hits only (`picture`). `look_minimal_tests.rs` lays trees out with
+  `whole`: Minimal still draws what it drew. In the renderer (`chart_pack_org_tests.rs`): even gaps
+  between two large subtrees, no overlap over 118 random trees, every node of a tree reached whole
+  along its bars and nothing drawn outside, pictures drawn round on a page and in a PDF, broken ones
+  not, the pixel budget. `tests/fuzz_smoke.rs`, `org_pictures`: 2,400 mutated pictures and URLs. The
+  packaged visual under Node: bars, wheel, drag, keys, button, the drag from right to left, nothing
+  persisted. In the app: `tree_move_ui_tests.rs`. Not opened in Power BI Desktop.
 - `crates/render/src/chart_pack_tests.rs`: the tidy tree's boxes never overlap and parents centre
   over their children, collapse and levels, cycles and repeated ids, Venn region counts and the
   fixed circles, Marimekko areas as shares of the whole, the calendar's days and French months,

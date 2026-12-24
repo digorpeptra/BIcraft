@@ -143,7 +143,8 @@ pub fn refused(ora: u8) -> Option<String> {
 
 /// The M type of a column and whether Oracle compares its values as M does (folded filters and
 /// sorts): numbers and dates do; text does not (BIcraft does not know the session's linguistic
-/// sort), nor single floats.
+/// sort), nor single floats. A type BIcraft does not read ([`refused`]) is `any`, but for the
+/// large objects of bytes, `binary` as Oracle documents them.
 pub fn remote(ora: u8) -> (RemoteType, bool) {
     use ora::*;
     match ora {
@@ -151,7 +152,7 @@ pub fn remote(ora: u8) -> (RemoteType, bool) {
         BINARY_FLOAT => (RemoteType::Single, false),
         BINARY_DOUBLE => (RemoteType::Double, true),
         VARCHAR | CHAR | LONG => (RemoteType::Text, false),
-        RAW | LONG_RAW => (RemoteType::Binary, false),
+        RAW | LONG_RAW | BLOB | BFILE => (RemoteType::Binary, false),
         DATE | TIMESTAMP | TIMESTAMP_LTZ => (RemoteType::DateTime, false),
         TIMESTAMP_TZ => (RemoteType::DateTimeZone, false),
         BOOLEAN => (RemoteType::Logical, false),

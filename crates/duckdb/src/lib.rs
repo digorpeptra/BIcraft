@@ -6,7 +6,7 @@
 //!
 //! Input files are hostile: every length, offset and count read from the file is bounded
 //! before use, every block checksum is checked, and what this reader does not decode
-//! (a compression no release writes, types such as GEOMETRY, newer storage versions) is refused by name, never
+//! (a compression no release writes, types such as VARIANT, newer storage versions) is refused by name, never
 //! guessed.
 
 #![deny(
@@ -26,6 +26,8 @@ mod catalog;
 mod chimp;
 mod compress;
 mod fsst;
+mod geometry;
+mod groups;
 mod roaring;
 mod serial;
 mod table;
@@ -35,6 +37,7 @@ mod zstd;
 
 pub use block::{Header, LATEST_STORAGE_VERSION, STORAGE_VERSION};
 pub use catalog::{ColumnInfo, Database, TableInfo, ViewInfo};
+pub use groups::{Column, ColumnValues, Groups};
 pub use table::Rows;
 pub use value::{MAX_DECIMAL_BIGNUM_BYTES, Type, Value, bignum_decimal};
 

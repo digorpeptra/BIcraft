@@ -86,6 +86,7 @@ fn literal(v: &Val) -> Option<String> {
     Some(match v {
         Val::Null => return None,
         Val::Num(x) if x.is_finite() => format!("{x}"),
+        Val::Whole(n) => n.to_string(),
         Val::Num(_) => return None,
         Val::Text(t) => text_lit(t),
         Val::Bool(b) => if *b { "TRUE()" } else { "FALSE()" }.to_string(),

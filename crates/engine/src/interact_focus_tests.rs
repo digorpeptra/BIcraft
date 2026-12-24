@@ -156,8 +156,44 @@ fn hostile_focus_params_are_errors() {
         json!({"action": "show_table", "page": page, "visual": chart, "on": "yes"}),
         json!({"action": "show_table", "page": [], "visual": chart}),
         json!({"action": "show_table", "page": page, "visual": {"x": 1}}),
+        json!({"action": "show_table", "page": page, "visual": chart, "layout": "left"}),
+        json!({"action": "show_table", "page": page, "visual": chart, "layout": true}),
     ] {
         assert!(s.execute("view.interact", &p).is_err(), "{p} accepted");
     }
     assert_eq!(run(&mut s, "view.interactions", json!({})), before);
+}
+
+/// Where the table goes is the reader's choice, kept for the next visual shown as a table and
+/// dropped by `reset`; the report never changes.
+#[test]
+fn the_table_goes_under_or_beside_the_visual() {
+    let (mut s, page, _, chart) = session();
+    let report = s.report.clone();
+    let show = |s: &mut Session, more: Value| {
+        let mut p = json!({"action": "show_table", "page": page, "visual": chart});
+        if let (Some(o), Value::Object(m)) = (p.as_object_mut(), more) {
+            o.extend(m);
+        }
+        run(s, "view.interact", p)
+    };
+    show(&mut s, json!({}));
+    assert_eq!(interaction(&s)["table_layout"], "under");
+    assert_eq!(show(&mut s, json!({"layout": "beside"}))["changed"], true);
+    assert_eq!(interaction(&s)["table_layout"], "beside");
+    assert_eq!(interaction(&s)["show_table"], true);
+    // left, and shown again without a layout: as it was
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "focus", "page": page, "visual": null}),
+    );
+    show(&mut s, json!({}));
+    assert_eq!(interaction(&s)["table_layout"], "beside");
+    assert_eq!(show(&mut s, json!({"layout": "under"}))["changed"], true);
+    assert_eq!(interaction(&s)["table_layout"], "under");
+    show(&mut s, json!({"layout": "beside"}));
+    run(&mut s, "view.interact", json!({"action": "reset"}));
+    assert_eq!(interaction(&s)["table_layout"], "under");
+    assert_eq!(s.report, report);
 }

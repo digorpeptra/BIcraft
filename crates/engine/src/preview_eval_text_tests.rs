@@ -186,8 +186,7 @@ fn a_visual_sorted_by_a_text_column_and_its_export_follow_desktop() {
         )
         .unwrap();
     let v = v["visual"].as_str().unwrap().to_string();
-    let dir = std::env::temp_dir().join(format!("bicraft-col-sort-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("col-sort");
     let mut wrong = Vec::new();
     for (direction, key) in [("asc", "visual_asc"), ("desc", "visual_desc")] {
         s.execute(
@@ -257,7 +256,6 @@ fn a_visual_sorted_by_a_text_column_and_its_export_follow_desktop() {
             ));
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 

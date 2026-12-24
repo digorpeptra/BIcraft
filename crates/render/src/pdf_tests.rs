@@ -254,16 +254,14 @@ fn selawik_with_fs_type(fs: u16) -> Vec<u8> {
 
 #[test]
 fn a_face_whose_licence_forbids_embedding_is_drawn_as_outlines_and_stays_searchable() {
-    let dir = std::env::temp_dir().join(format!("bicraft-pdf-fstype-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("pdf-fstype");
     std::fs::write(dir.join("restricted.ttf"), selawik_with_fs_type(0x0002)).unwrap();
-    let fonts = FontBook::with(vec![dir.clone()], false);
+    let fonts = FontBook::with(vec![dir.to_path_buf()], false);
     let s = report(
         json!([{"name": "p1", "display_name": "P", "width": 640, "height": 360,
         "visuals": [textbox("t", "Restricted face")]}]),
     );
     let doc = render_pdf(&s, &[0], &HashMap::<String, Vec<u8>>::new(), &fonts, &opts(), "T").unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     let info = pdf_read::inspect(&doc.bytes).unwrap();
     // the restricted face is listed as not embedded; the text is invisible Helvetica over the
     // outlines, so a search still finds it
@@ -865,10 +863,9 @@ fn cff_face() -> Vec<u8> {
 
 #[test]
 fn a_cff_face_is_embedded_whole_as_opentype() {
-    let dir = std::env::temp_dir().join(format!("bicraft-pdf-cff-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("pdf-cff");
     std::fs::write(dir.join("cefftest.otf"), cff_face()).unwrap();
-    let fonts = FontBook::with(vec![dir.clone()], false);
+    let fonts = FontBook::with(vec![dir.to_path_buf()], false);
     let mut t = textbox("t", "Cff Text");
     t["text"]["paragraphs"][0]["runs"][0]["font_family"] = json!("Cefftest");
     let s = report(json!([{"name": "p1", "display_name": "P", "width": 640, "height": 360, "visuals": [t]}]));
@@ -886,7 +883,6 @@ fn a_cff_face_is_embedded_whole_as_opentype() {
         both,
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     let info = pdf_read::inspect(&doc.bytes).unwrap();
     assert!(
         doc.fonts

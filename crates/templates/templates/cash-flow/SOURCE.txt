@@ -1,0 +1,10 @@
+Built-in report template `cash-flow` (docs/templates.md). Our own work, written for BIcraft in
+2026-12: synthetic data for a fictional wholesaler and invented customers, its model, measures,
+theme and report pages, as BIcraft command batches (en.json, fr.json, one engine command per line)
+that `template.new` replays. The data (invoices, payment habits, weekly cash and its forecast) comes
+from a seeded random generator of our own; the page backgrounds (*.svg) are ruled lines drawn in
+code. Nothing comes from Power BI Desktop, its samples, themes or images, or from anyone else's
+report.
+
+thumb.png and thumb-fr.png are the first page rendered by BIcraft's own renderer
+(`cargo xtask templates thumbs`).

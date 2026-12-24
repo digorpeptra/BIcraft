@@ -7,9 +7,12 @@
 //!
 //! Role: render visual value (ui, desktop-compatible)
 
-use egui::{Align, Color32, Context, Id, Layout, Pos2, RichText, Sense, Ui, vec2};
+use bicraft_render::PageImage;
+use bicraft_render::hover::{Hover, Plot, Stop};
+use egui::{Align, Color32, Context, Id, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::Value;
 
+use crate::App;
 use crate::app::clip;
 use crate::theme;
 
@@ -20,8 +23,12 @@ const DEFAULT_PT: f32 = 9.0;
 /// The box's padding and the series dot's diameter, in points (Desktop: 16 and 10 CSS px).
 const PADDING: i8 = 16;
 const DOT: f32 = 10.0;
+/// Radius of the dot at each line's value, in report pixels.
+const GUIDE_DOT: f32 = 4.5;
+/// Between two columns of the box.
+const GAP: f32 = 12.0;
 /// Most rows shown.
-const MAX_ROWS: usize = 12;
+const MAX_ROWS: usize = bicraft_render::hover::MAX_ROWS;
 
 /// The look of a report's tooltips.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,6 +82,8 @@ pub struct Tip<'a> {
     pub head: Option<&'a str>,
     pub rows: &'a [(String, String)],
     pub marks: &'a [Option<[u8; 3]>],
+    /// Of a visual that reads from right to left: the dots and labels at the right of the values.
+    pub rtl: bool,
 }
 
 /// Shows `tip` over everything with its top-left corner at `at` (screen points).
@@ -86,59 +95,136 @@ pub fn show_at(ctx: &Context, id: Id, at: Pos2, look: &Look, tip: Tip<'_>) {
         .show(ctx, |ui| show(ui, look, tip));
 }
 
+/// What the pointer at `at` (report pixels) reads of the page (`bicraft_render::hover`); nothing
+/// on the data table of Show as a table (crate::focus).
+pub fn read(img: &PageImage, at: Pos2) -> Option<Hover<'_>> {
+    img.hover(at.x, at.y)
+        .filter(|h| h.visual != crate::focus::TABLE_VISUAL)
+}
+
+/// Shows the tooltip of what the pointer at `p` (a screen point) reads.
+pub fn show_hover(app: &App, ui: &Ui, h: &Hover<'_>, p: Pos2) {
+    let (head, rows, marks) = h.tip();
+    if rows.is_empty() {
+        return;
+    }
+    let look = app.loaded.as_ref().map(|l| look(&l.snap)).unwrap_or_default();
+    let tip = Tip {
+        head,
+        rows,
+        marks,
+        rtl: app.reads_rtl(h.visual),
+    };
+    show_at(
+        ui.ctx(),
+        Id::unique("bicraft-tip"),
+        p + vec2(16.0, 16.0),
+        &look,
+        tip,
+    );
+}
+
+/// Draws a line chart's category being read over the page at `rect` (`zoom` screen points per
+/// report pixel): a thin line down the plot and a dot at each line's value. The colours are the
+/// drawing's own (`bicraft_render::hover::Plot::guide`), so they stand out on the report's
+/// background and in high contrast.
+pub fn guide(ui: &Ui, rect: Rect, zoom: f32, stop: Option<(&Plot, &Stop)>) {
+    let Some((plot, stop)) = stop else { return };
+    let color = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    let at = |x: f32, y: f32| pos2(rect.min.x + x * zoom, rect.min.y + y * zoom);
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let (x, y, w, h) = plot.area;
+    if stop.x >= x && stop.x <= x + w {
+        painter.line_segment(
+            [at(stop.x, y), at(stop.x, y + h)],
+            Stroke::new(1.0, color(plot.guide)),
+        );
+    }
+    for (y, c) in &stop.dots {
+        painter.circle_filled(at(stop.x, *y), GUIDE_DOT * zoom, color(*c));
+    }
+}
+
 /// Draws a tooltip's rows: the head (bold, in the value colour), then each (label, value) row
 /// with its series dot when `marks` gives one.
 pub fn show(ui: &mut Ui, look: &Look, tip: Tip<'_>) {
-    let Tip { head, rows, marks } = tip;
+    let Tip {
+        head,
+        rows,
+        marks,
+        rtl,
+    } = tip;
     let rows: Vec<(String, String)> = rows
         .iter()
         .take(MAX_ROWS)
         .map(|(k, v)| (clip(k, 80), clip(v, 120)))
         .collect();
     let font = theme::font(look.size);
-    // the labels' column is as wide as its widest label, each label against its right edge
-    let label_w = rows
-        .iter()
-        .map(|(k, _)| ui.fonts_mut(|f| f.layout_no_wrap(k.clone(), font.clone(), look.label).size().x))
-        .fold(0.0_f32, f32::max);
+    // the labels' column is as wide as its widest label, each label against its right edge (from
+    // right to left it is the values', at the left, that are)
+    let widest = |ui: &mut Ui, text: fn(&(String, String)) -> &String| {
+        rows.iter()
+            .map(|r| {
+                ui.fonts_mut(|f| {
+                    f.layout_no_wrap(text(r).clone(), font.clone(), look.label)
+                        .size()
+                        .x
+                })
+            })
+            .fold(0.0_f32, f32::max)
+    };
+    let label_w = widest(ui, |r| &r.0);
+    let value_w = if rtl { widest(ui, |r| &r.1) } else { 0.0 };
+    let to_the_right = |ui: &mut Ui, w: f32, text: RichText| {
+        ui.allocate_ui_with_layout(vec2(w, look.size), Layout::right_to_left(Align::Center), |ui| {
+            ui.set_min_width(w);
+            ui.label(text);
+        });
+    };
     egui::Frame::NONE
         .fill(look.background)
         .inner_margin(egui::Margin::same(PADDING))
         .shadow(ui.style().visuals.popup_shadow)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-            if let Some(h) = head {
-                ui.label(
-                    RichText::new(clip(h, 120))
-                        .font(theme::bold(look.size))
-                        .color(look.value),
-                );
-            }
             let dots = marks.iter().any(Option::is_some);
+            if let Some(h) = head {
+                let h = RichText::new(clip(h, 120))
+                    .font(theme::bold(look.size))
+                    .color(look.value);
+                if rtl {
+                    let dot_w = if dots { DOT + GAP } else { 0.0 };
+                    to_the_right(ui, value_w + GAP + label_w + dot_w, h);
+                } else {
+                    ui.label(h);
+                }
+            }
             egui::Grid::new("bicraft-data-tip")
                 .num_columns(if dots { 3 } else { 2 })
-                .spacing(vec2(12.0, 4.0))
+                .spacing(vec2(GAP, 4.0))
                 .show(ui, |ui| {
-                    for (i, (k, v)) in rows.iter().enumerate() {
-                        if dots {
-                            let (r, p) = ui.allocate_painter(vec2(DOT, look.size), Sense::hover());
-                            if let Some([red, green, blue]) = marks.get(i).copied().flatten() {
-                                p.circle_filled(
-                                    r.rect.center(),
-                                    DOT / 2.0,
-                                    Color32::from_rgb(red, green, blue),
-                                );
-                            }
+                    let dot = |ui: &mut Ui, i: usize| {
+                        let (r, p) = ui.allocate_painter(vec2(DOT, look.size), Sense::hover());
+                        if let Some([red, green, blue]) = marks.get(i).copied().flatten() {
+                            p.circle_filled(r.rect.center(), DOT / 2.0, Color32::from_rgb(red, green, blue));
                         }
-                        ui.allocate_ui_with_layout(
-                            vec2(label_w, look.size),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
-                                ui.set_min_width(label_w);
-                                ui.label(RichText::new(k).font(font.clone()).color(look.label));
-                            },
-                        );
-                        ui.label(RichText::new(v).font(font.clone()).color(look.value));
+                    };
+                    for (i, (k, v)) in rows.iter().enumerate() {
+                        let label = RichText::new(k).font(font.clone()).color(look.label);
+                        let value = RichText::new(v).font(font.clone()).color(look.value);
+                        if rtl {
+                            to_the_right(ui, value_w, value);
+                            ui.label(label);
+                            if dots {
+                                dot(ui, i);
+                            }
+                        } else {
+                            if dots {
+                                dot(ui, i);
+                            }
+                            to_the_right(ui, label_w, label);
+                            ui.label(value);
+                        }
                         ui.end_row();
                     }
                 });

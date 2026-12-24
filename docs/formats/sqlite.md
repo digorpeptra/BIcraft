@@ -42,13 +42,13 @@ read like a table.
 | Payloads | Table-leaf local size: with usable size U and payload P, X = U-35, M = ((U-12)\*32/255)-23, K = M+((P-M) mod (U-4)); local = P if P ≤ X, else K if K ≤ X, else M. Overflow pages: 4-byte next-page number then U-4 content bytes. |
 | Records | Varints (1 to 9 bytes); serial types 0 to 9, even ≥ 12 blob, odd ≥ 13 text; 10 and 11 are rejected. Text is decoded per the database encoding; invalid sequences become U+FFFD. |
 | `WITHOUT ROWID` tables (2026-12-14) | Their index b-tree walked in key order: B-tree pages (every interior cell holds a row, after its left child's rows), a cell being the payload size varint and the payload (an interior cell has its 4-byte left child first), the local part as for index cells (X = ((U-12)\*64/255)-23, same M and K). A record holds the `PRIMARY KEY` columns first, in the key's order, then the other stored columns in declaration order; the reader maps them back to declaration order. Such rows have rowid 0. A table whose key names an undeclared column, or a column twice, is `Error::Schema`. Checked against SQLite (`tests/user_files.rs`: 512-byte pages, interior levels, overflowing key cells, a `DESC` key, a VIRTUAL generated column). |
-| Rows | In rowid order. An `INTEGER PRIMARY KEY` column reads as the rowid. Columns with REAL affinity read stored integers as reals (SQLite stores integral reals as integers). Records shorter than the table (rows written before `ALTER TABLE ADD COLUMN`) take the column's literal `DEFAULT`, with affinity applied, else NULL. |
+| Rows | In rowid order. An `INTEGER PRIMARY KEY` column reads as the rowid. Columns with REAL affinity read stored integers as reals (SQLite stores integral reals as integers). Records shorter than the table (rows written before `ALTER TABLE ADD COLUMN`) take the column's constant `DEFAULT`, with affinity applied, else NULL: a number, text or blob, in any parentheses and after any sign, `TRUE` and `FALSE`, or a word, quoted or not, which is its text (checked with SQLite 3.55.0, 2026-12-23). |
 | Schema | `CREATE TABLE` parsing: `TEMP`, `IF NOT EXISTS`, `schema.name`; quoted identifiers `"x"`, `[x]`, `` `x` `` and `'x'`; `--` and `/* */` comments; type names of several words with `(n)` / `(n, m)`; column and table constraints (skipped except for `PRIMARY KEY`, `DEFAULT` and generated columns); `WITHOUT ROWID` and `STRICT` options. `decl_type` is the type text as written. |
 
 ### Rowid alias rules
 
 A column is an alias for the rowid when the table is a rowid table, the primary key has exactly one
-column, and that column's declared type is exactly `INTEGER` (any case). `INTEGER PRIMARY KEY DESC`
+column, and that column's declared type is exactly `INTEGER` (any case; between quotes or brackets too, `[Id] [INTEGER]`). `INTEGER PRIMARY KEY DESC`
 written as a *column* constraint is the documented exception and is not an alias; the same column
 named in a table constraint `PRIMARY KEY (x DESC)` is. `INT PRIMARY KEY` is not an alias.
 
@@ -56,9 +56,9 @@ named in a table constraint `PRIMARY KEY (x DESC)` is. `INT PRIMARY KEY` is not 
 
 | Case | Behaviour |
 |---|---|
-| Virtual tables (`CREATE VIRTUAL TABLE`) | Listed with `kind = Virtual`; `rows()` returns `Error::Unsupported`. Their shadow tables are ordinary tables and readable. |
-| VIRTUAL generated columns | Not stored in the record; read as `Null` (expressions are not evaluated). STORED generated columns are read normally. |
-| Non-literal `DEFAULT` (`CURRENT_TIMESTAMP`, expressions) | Missing values read as `Null`. |
+| Virtual tables (`CREATE VIRTUAL TABLE`) | Listed with `kind = Virtual`. A full-text table (FTS3, FTS4, FTS5) reads as the rows of its `<name>_content` table, its columns those of the statement (2026-12-23); with `content=`, `compress=` or an option not known here, and for any other module, `rows()` returns `Error::Unsupported`. Their shadow tables are ordinary tables and readable. |
+| VIRTUAL generated columns | Not stored in the record; read as `Null` by this crate, which keeps their expression (`ColumnInfo::expression`) for the data source to compute ([As a data source](#as-a-data-source)). STORED generated columns are read normally. |
+| `DEFAULT` that is no constant (`CURRENT_TIMESTAMP`, an operation, a name in parentheses) | Missing values read as `Null`. |
 | Index b-trees | Not exposed (index names are in `schema()`). |
 | Rollback journal / freelist / pointer-map pages | Ignored. A hot `-journal` (an interrupted transaction in rollback mode) is not rolled back. A WAL-mode file (header versions 2/2) reads like any other once checkpointed; `Database` takes one image and never reads side files: the caller applies a `-wal` file with [`apply_wal`](#wal) (the `Odbc.DataSource` reader does). Freelist trunk and leaf pages and pointer-map pages are never reached from a b-tree, so databases with freelists and both auto-vacuum modes (full and incremental) read normally. |
 | `CREATE TABLE ... AS SELECT` text | SQLite never stores it (it stores a synthesised column list); if found, the table gets a `parse_error`. |
@@ -134,6 +134,27 @@ read (it only caches what the frames say). Tested against SQLite (`tests/user_fi
 connection left open with two transactions in the log; a torn last frame keeps only the first
 transaction) and by the `sqlite_wal` fuzz smoke test (mutated logs over a SQLite-written one).
 
+## Rollback journal
+
+`apply_journal(db, journal)` undoes a transaction that never committed (fileformat2 §3): SQLite
+writes pages of the database before the commit when a transaction outgrows its page cache, keeping
+the old ones in `<file>-journal`, and puts them back the next time it opens the file. The journal is
+a run of segments at sector boundaries, each a header (the magic `d9d505f920a163d7`, the record count,
+`-1` for all to the end; a checksum nonce; the database's pages before the transaction; the sector
+size; the page size) and its records (page number, the page as it was, the nonce plus every 200th
+byte of the page counted back from its end). Playback stops at a record that is cut short or whose
+checksum does not match, whose page was not yet overwritten; the first copy of a page is the one put
+back, and the image is cut to its size before. No header, a zeroed one or a count of 0 undoes
+nothing. A journal of a transaction over several files (it ends with the name of another journal) is
+`Error::Unsupported`. Tested on the files of a transaction SQLite had half written.
+
+## Reading a large table
+
+`Database::blocks(table)` gives a rowid table's leaf pages in rowid order, found from the interior pages
+alone and cut into blocks of about 4 MiB that several threads may read at once; a row's values are
+borrowed from the page, copied only when they run on to overflow pages or are UTF-16. The set of pages
+reached is shared by the threads, so a page two rows share is still an error.
+
 ## As a data source
 
 Power BI Desktop has no SQLite connector: people reach SQLite through its ODBC connector with a
@@ -158,14 +179,20 @@ on the maintainers' machine, and installing one needs the maintainer's OK. A pat
 | Area | Rule |
 |---|---|
 | Drivers | `Odbc.DataSource` and `Odbc.Query` run only when `driver=` names one of `SQLite3 ODBC Driver`, `SQLite ODBC Driver`, `SQLite ODBC (UTF-8) Driver` (the names Christian Werner's SQLite ODBC driver registers) or `Devart ODBC Driver for SQLite`, compared without regard to case, braces allowed. `database=` names the file. Any other driver, or a `dsn=`, is an external source BIcraft never runs (`Error::ExternalSource`); a SQLite driver without `database=` is a `DataSource.Error`. The connection may be a record of text fields. |
-| Paths | Absolute (Windows or POSIX), or relative to the first file root (Desktop's driver would resolve it from its working folder). Read as `File.Contents` reads a file: under the allowed roots, within the byte cap, stamped for the refresh cache, a `file` source for the privacy firewall and Data source settings. A missing file is a `DataSource.Error`, a file that is not SQLite a `DataFormat.Error`. |
-| WAL | A WAL-mode file (header bytes 18-19 = 2) has its `-wal` file's committed frames applied ([WAL](#wal)); the `-wal` path is stamped too, so a refresh sees a log that appears or changes. The log is capped like the file. |
+| Paths | Absolute (Windows or POSIX), or relative to the first file root (Desktop's driver would resolve it from its working folder). Read as `File.Contents` reads a file: under the allowed roots, within the memory a load may take, stamped for the refresh cache, a `file` source for the privacy firewall and Data source settings. A missing file is a `DataSource.Error`, a file that is not SQLite a `DataFormat.Error`. |
+| WAL | A WAL-mode file (header bytes 18-19 = 2) has its `-wal` file's committed frames applied ([WAL](#wal)); the `-wal` path is stamped too, so a refresh sees a log that appears or changes. The log is read within the memory a load may take, like the file. |
 | Navigation table | `Name`, `Data`, `Schema` (null), `Item` (the name), `Kind` (`Table`, then `View`, in schema order); SQLite's own `sqlite_` tables and every index are left out. Each `Data` is read when first used. Options `HierarchicalNavigation` and `CreateNavigationProperties` (logical) are accepted and change nothing; any other option is refused. |
 | Views | A view's `Data` runs its statement with BIcraft's SQL subset ([local-sql.md](local-sql.md): joins, filters, grouping, ordering, `UNION ALL`, SQLite's affinity and NULL rules) when it is first used, within the row cap; views it names are expanded. A view outside the subset is listed with a `Data` error naming the construct, so the Navigator marks it not loadable. |
 | `Odbc.Query` | Runs one statement of the same subset (names quoted or not, `main.` allowed, one trailing `;`, comments skipped); a statement outside it is refused as unsupported, naming the construct. |
-| Virtual tables | Listed; their `Data` is the error saying BIcraft does not read them. |
+| Virtual tables | Full-text tables load as their rows; any other lists with a `Data` error saying BIcraft does not read it. |
+| Generated columns | A `STORED` one is read, a `VIRTUAL` one computed by the same SQL subset, after the columns its expression reads, with its declared type's affinity (2026-12-23; its cells were blank before). An expression outside the subset gives error cells naming the column and the construct; so does one whose value for a single row is outside it, in every row of the column. |
+| Rollback journal | A `-journal` left by a transaction that never committed is undone before reading ([Rollback journal](#rollback-journal)); before 2026-12-23 BIcraft read that transaction's changes. |
+| Collations | A column's `COLLATE` changes no loaded value. A view or statement that compares, sorts, groups or tells apart the values of a column declaring one other than `BINARY` is refused by name ([local-sql.md](local-sql.md#collations)). |
 
 ### Types
+
+A table is read straight into the evaluator's columns, a value at a time, without an M value per
+cell (since 2026-12-23, G261; `read_table`, `crates/data/src/m/lib/odbc.rs`).
 
 The column's M type comes from its declared type through SQLite's affinity rules (datatype3 §3.1):
 
@@ -173,10 +200,11 @@ The column's M type comes from its declared type through SQLite's affinity rules
 |---|---|---|---|
 | contains `INT` (and the `INTEGER PRIMARY KEY` rowid) | INTEGER | `Int64.Type` | SQLite stores 64-bit integers |
 | contains `CHAR`, `CLOB` or `TEXT` | TEXT | `text` | |
-| contains `BLOB` | BLOB | `binary` | the model cannot load a binary column, so such a table's item says so |
+| contains `BLOB` | BLOB | `binary` | a load leaves the column out and says so ([data-sources.md](data-sources.md#binary-columns)) |
 | none | BLOB | `any` | a column without a type holds any storage class |
 | contains `REAL`, `FLOA` or `DOUB` | REAL | `number` | stored integers read as numbers, as SQLite reads them |
 | contains `DATE`, `TIME` or `BOOL` (no `INT`) | NUMERIC | `any` | SQLite keeps dates as text, Julian-day reals or Unix-time integers, and booleans as integers; there is no one conversion, so the values stay as stored for a type step to convert |
+| `ANY` (a STRICT table's) | none | `any` | each value kept as given |
 | anything else (`NUMERIC`, `DECIMAL(10,2)`, …) | NUMERIC | `number` | |
 
 A value whose storage class does not fit its column's type keeps its own type (text in a

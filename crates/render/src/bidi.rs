@@ -78,6 +78,11 @@ pub fn visual_runs(line: &str, paragraph: Option<bool>) -> Vec<Run> {
         .collect()
 }
 
+/// Whether `c` stays with the character it follows: a mark, a joiner or another invisible one.
+pub fn follows(c: char) -> bool {
+    matches!(bidi_class(c), BidiClass::NSM | BidiClass::BN)
+}
+
 /// Run `run` of `line` in pieces from left to right, for a shaper that is not told the direction
 /// and takes it from a piece's letters: a word is one piece (its letters join); in a run from right
 /// to left every other character is its own, to be drawn as [`mirrored`] says; in a run from left
@@ -97,10 +102,8 @@ pub fn pieces(line: &str, run: &Run) -> Vec<Range<usize>> {
         } else {
             Kind::Alone
         };
-        // marks and joiners stay with what they follow
-        let follows = matches!(bidi_class(c), BidiClass::NSM | BidiClass::BN);
         match out.last_mut() {
-            Some((last, r)) if follows || (kind == Kind::Word && *last == Kind::Word) => r.end = end,
+            Some((last, r)) if follows(c) || (kind == Kind::Word && *last == Kind::Word) => r.end = end,
             _ => out.push((kind, start..end)),
         }
     }

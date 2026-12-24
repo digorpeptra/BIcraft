@@ -306,7 +306,7 @@ pub fn ui(ui: &mut Ui, l: Lang, v: &Value, visual: &str, st: &Result<(), String>
         .filter(|d| d.of == of)
         .unwrap_or_else(|| read(&of, cur.as_deref()));
     let mut run = None;
-    ui.add_enabled_ui(st.is_ok(), |ui| {
+    let r = ui.add_enabled_ui(st.is_ok(), |ui| {
         let format_label = l.t("Format", "Format");
         let shown = TYPES
             .iter()
@@ -363,7 +363,7 @@ pub fn ui(ui: &mut Ui, l: Lang, v: &Value, visual: &str, st: &Result<(), String>
             let name = l.t("Format code", "Code de format");
             ui.label(RichText::new(name).small());
             let r = ui.add(
-                egui::TextEdit::singleline(&mut d.custom)
+                crate::text_box::TextEdit::singleline(&mut d.custom)
                     .char_limit(255)
                     .hint_text("#,0.00")
                     .desired_width(ui.available_width()),
@@ -390,6 +390,7 @@ pub fn ui(ui: &mut Ui, l: Lang, v: &Value, visual: &str, st: &Result<(), String>
             run = Some(params(&d, &role, index));
         }
     });
+    crate::panes::reason(r.response, l, st);
     if let Err(why) = st {
         ui.label(
             RichText::new(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why))

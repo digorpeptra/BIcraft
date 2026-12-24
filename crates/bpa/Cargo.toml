@@ -19,6 +19,8 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+# the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
 bicraft-tmsl.workspace = true
 
 [lints]

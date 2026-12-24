@@ -44,6 +44,11 @@ fn hl_col(role: &str, name: &str, values: Value, highlights: Value) -> Value {
     json!({"role": role, "name": name, "values": values, "highlights": highlights})
 }
 
+/// A value column with each row's own format string (a measure whose format is dynamic).
+fn own_col(role: &str, name: &str, values: Value, formats: Value) -> Value {
+    json!({"role": role, "name": name, "values": values, "formats": formats})
+}
+
 /// The cases: a kind, data, options and a size.
 pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64)> {
     let amounts: Vec<f64> = (0..30).map(|i| f64::from((i * 37) % 97) + 0.5).collect();
@@ -168,7 +173,168 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
     };
     let set = crate::chart_pack_tests::text_set;
     let hidden = crate::chart_pack_tests::text_hidden;
+    // the lines, plot area, border and titles of every chart (G151), in inks of their own
+    let frame = |o: Value| {
+        let mut o = o;
+        let all = json!({
+            "axis": {"gridlines": true, "gridWidth": 2, "gridStyle": "dashed", "color": "#0A0B0C"},
+            "colors": {"grid": "#1A1B1C"},
+            "plotArea": {"color": "#2A2B2C", "transparency": 40},
+            "outline": {"show": true, "color": "#3A3B3C", "width": 1.5},
+            "$text": {
+                "xTitle": {"show": true, "size": 14, "bold": true, "color": "#4A4B4C"},
+                "yTitle": {"show": true, "italic": true, "color": "#5A5B5C"}
+            }
+        });
+        for (k, v) in all.as_object().unwrap() {
+            o[k.as_str()] = v.clone();
+        }
+        o
+    };
     vec![
+        // each row's own dynamic format, the field's (or none) for a row without one
+        (
+            "own_dumbbell",
+            "dumbbell",
+            json!({"columns": [col("category", "K", json!(["a", "b", "c"])),
+                own_col("start", "Start", json!([1250000, 900000, 400000]), json!(["#,0.0,,\" M€\"", "$#,0", null])),
+                own_col("end", "End", json!([700000, 1500000, null]), json!(["#,0,\" k€\"", null, null]))]}),
+            json!({}),
+            600.0,
+            240.0,
+        ),
+        (
+            "own_slope",
+            "dumbbell",
+            json!({"columns": [col("category", "K", json!(["a", "b"])),
+                own_col("start", "Start", json!([12, 90]), json!(["0\" h\"", "$0"])),
+                own_col("end", "End", json!([70, 15]), json!([null, "0.0\" h\""]))]}),
+            json!({"style": {"slope": true}}),
+            500.0,
+            260.0,
+        ),
+        (
+            "own_bullet",
+            "bullet",
+            json!({"columns": [col("category", "K", json!(["a", "b", "c"])),
+                own_col("value", "V", json!([1250000, 900000, 400000]), json!(["#,0.0,,\" M€\"", "$#,0", null]))]}),
+            json!({}),
+            500.0,
+            240.0,
+        ),
+        (
+            "frame_hist",
+            "histogram",
+            hist.clone(),
+            frame(json!({})),
+            360.0,
+            240.0,
+        ),
+        (
+            "frame_hist_density_fr",
+            "histogram",
+            fr(&distinct),
+            frame(json!({"bins": {"density": true}})),
+            360.0,
+            240.0,
+        ),
+        // the older title switch, its text under the axis's own font
+        (
+            "frame_hist_title_font",
+            "histogram",
+            hist.clone(),
+            json!({"axis": {"title": true, "gridStyle": "dotted"}, "$text": {"x": {"size": 16, "color": "#4A4B4C"}}}),
+            360.0,
+            240.0,
+        ),
+        (
+            "frame_box",
+            "box_plot",
+            boxes.clone(),
+            frame(json!({})),
+            400.0,
+            260.0,
+        ),
+        (
+            "frame_box_horizontal",
+            "box_plot",
+            boxes.clone(),
+            frame(json!({"box": {"horizontal": true}})),
+            400.0,
+            260.0,
+        ),
+        (
+            "frame_box_medians",
+            "box_plot",
+            boxes.clone(),
+            json!({"$text": {"labels": {"show": true, "color": "#6A6B6C", "decimals": 1}}}),
+            400.0,
+            260.0,
+        ),
+        (
+            "frame_box_medians_horizontal_violin",
+            "box_plot",
+            boxes.clone(),
+            json!({"box": {"horizontal": true, "violin": true}, "$text": {"labels": {"show": true, "color": "#6A6B6C"}}}),
+            400.0,
+            420.0,
+        ),
+        (
+            "frame_box_medians_no_room",
+            "box_plot",
+            boxes.clone(),
+            json!({"$text": {"labels": {"show": true, "color": "#6A6B6C", "size": 60}}}),
+            200.0,
+            200.0,
+        ),
+        (
+            "frame_bullet",
+            "bullet",
+            bullets.clone(),
+            frame(json!({})),
+            400.0,
+            220.0,
+        ),
+        (
+            "frame_bullet_vertical",
+            "bullet",
+            bullets.clone(),
+            frame(json!({"style": {"vertical": true}})),
+            360.0,
+            260.0,
+        ),
+        (
+            "frame_bullet_range",
+            "bullet",
+            bullets.clone(),
+            json!({"axis": {"start": -200, "end": 600}}),
+            400.0,
+            220.0,
+        ),
+        (
+            "frame_dumbbell",
+            "dumbbell",
+            pairs.clone(),
+            frame(json!({"legend": {"position": "Bottom"}})),
+            420.0,
+            260.0,
+        ),
+        (
+            "frame_dumbbell_legend_below",
+            "dumbbell",
+            pairs.clone(),
+            json!({"legend": {"position": "Bottom"}, "$text": {"legend": {"size": 16}}}),
+            420.0,
+            260.0,
+        ),
+        (
+            "frame_slope",
+            "dumbbell",
+            pairs.clone(),
+            frame(json!({"style": {"slope": true}})),
+            420.0,
+            260.0,
+        ),
         // the text cards (G119): sizes, colours, fonts, units; then every element hidden
         (
             "text_hist",
@@ -1147,6 +1313,97 @@ fn every_drawn_colour_has_its_option() {
     );
 }
 
+/// Every chart takes its gridlines' width and style, axis line, plot area, bar border and axis
+/// titles (G151), each in the ink the case gives it, and the title turned along a vertical axis.
+#[test]
+fn every_chart_takes_its_lines_plot_area_border_and_titles() {
+    let r = rust_results();
+    let prims = |name: &str| r[name].as_array().unwrap().clone();
+    let mut errors = Vec::new();
+    for (name, border) in [
+        ("frame_hist", true),
+        ("frame_box", false),
+        ("frame_box_horizontal", false),
+        ("frame_bullet", true),
+        ("frame_bullet_vertical", true),
+        ("frame_dumbbell", false),
+    ] {
+        let l = prims(name);
+        let count = |f: &dyn Fn(&Value) -> bool| l.iter().filter(|p| f(p)).count();
+        for (what, n) in [
+            (
+                "dashed gridlines",
+                count(&|p| p["stroke"] == "#1A1B1C" && p["width"] == 2.0),
+            ),
+            ("the axis line", count(&|p| p["stroke"] == "#0A0B0C")),
+            (
+                "the plot area",
+                count(&|p| p["fill"] == "#2A2B2C" && p["role"] == "plot"),
+            ),
+            (
+                "the X title",
+                count(&|p| p["fill"] == "#4A4B4C" && p["size"] == 14.0 && p["weight"] == 700),
+            ),
+            (
+                "the Y title",
+                count(&|p| p["fill"] == "#5A5B5C" && p["italic"] == true),
+            ),
+            (
+                "one turned title",
+                count(&|p| p["t"] == "text" && p["rotate"] == -90.0),
+            ),
+        ] {
+            if n == 0 {
+                errors.push(format!("{name}: {what} not drawn"));
+            }
+        }
+        if border != (count(&|p| p["stroke"] == "#3A3B3C") > 0) {
+            errors.push(format!("{name}: the bars' border, expected {border}"));
+        }
+    }
+    let has = |name: &str, s: &str| prims(name).iter().any(|p| p["text"] == s);
+    for (name, s) in [
+        ("frame_hist", "Rows"),
+        ("frame_hist_density_fr", "Densité"),
+        ("frame_box", "Group"),
+        ("frame_bullet", "Region"),
+        ("frame_bullet", "Sales"),
+        ("frame_bullet_range", "-200"),
+        ("frame_bullet_range", "600"),
+        ("frame_dumbbell", "2015, 2025"),
+    ] {
+        if !has(name, s) {
+            errors.push(format!("{name}: no text {s:?}"));
+        }
+    }
+    // a legend below: its swatches under every dot
+    let dots = prims("frame_dumbbell_legend_below");
+    let low = |t: &str, k: &str| {
+        dots.iter()
+            .filter(|p| p["t"] == t)
+            .filter_map(|p| p[k].as_f64())
+            .fold(f64::MIN, f64::max)
+    };
+    let name = dots
+        .iter()
+        .find(|p| p["text"] == "2025")
+        .and_then(|p| p["y"].as_f64());
+    if name.is_none_or(|y| y <= low("circle", "cy")) {
+        errors.push(format!("frame_dumbbell_legend_below: the legend at {name:?}"));
+    }
+    // the medians beside their boxes, one a box, left out without room
+    let medians = |name: &str| prims(name).iter().filter(|p| p["fill"] == "#6A6B6C").count();
+    if (
+        medians("frame_box_medians"),
+        medians("frame_box_medians_horizontal_violin"),
+        medians("frame_box_medians_no_room"),
+    ) != (3, 3, 0)
+    {
+        errors.push("the medians' labels: one a box where there is room".into());
+    }
+    assert!(errors.is_empty(), "{}", errors.join("; "));
+}
+
 /// The histogram, box plot and dumbbell take their value axis's range (widened where it would
 /// hide a value), gridlines and title from the `axis` card (G146).
 #[test]
@@ -1504,7 +1761,14 @@ fn dumbbell_texts_stay_inside_the_visual() {
                 .and_then(|j| prims.get(j))
                 .is_some_and(|q| q["role"] == "pill");
             let pad = if pill { 5.0 } else { 0.0 };
-            let wd = s.chars().count() as f64 * p["size"].as_f64().unwrap_or(0.0) * 0.55;
+            let size = p["size"].as_f64().unwrap_or(0.0);
+            // a turned title is as wide as its text is tall
+            let turned = p["rotate"].as_f64().is_some_and(|r| r != 0.0);
+            let wd = if turned {
+                size
+            } else {
+                s.chars().count() as f64 * size * 0.55
+            };
             let x = p["x"].as_f64().unwrap_or(f64::NAN);
             let (a, b) = match p["anchor"].as_str() {
                 Some("start") => (x - pad, x + wd + pad),
@@ -1570,7 +1834,7 @@ fn the_typescript_layouts_match_the_rust_ones() {
          for (var i = 0; i < cases.length; i++) {\n\
            var c = cases[i]; var M = L[c.kind];\n\
            var o = {units: [], hits: []};\n\
-           try { out[c.name] = M.layout(M.dataFromJson(c.data), c.opts, c.w, c.h, o);\n\
+           try { out[c.name] = M.turn(M.layout(M.dataFromJson(c.data), c.opts, c.w, c.h, o), c.opts, c.data.locale || '', c.w);\n\
                  faded[c.name] = o.faded || [];\n\
                  var bad = o.hits.filter(function (h) { return h.prim >= out[c.name].length || h.unit >= o.units.length; });\n\
                  if (bad.length) { out[c.name] = {error: 'bad hits ' + JSON.stringify(bad)}; } }\n\

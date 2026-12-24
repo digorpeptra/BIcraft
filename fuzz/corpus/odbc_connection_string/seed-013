@@ -1,0 +1,1 @@
+DRIVER={Exasol Driver};EXAHOST=exa1..3/0a1b:8563;SSLCertificate=SSL_VERIFY_SERVER

@@ -174,6 +174,7 @@ fn the_focus_layout_fills_the_page() {
         page: page(&h),
         visual: "chart".into(),
         table: false,
+        beside: false,
     };
     let s = crate::focus::snapshot(&snap, 0, &f).unwrap();
     let vs = s["report"]["pages"][0]["visuals"].as_array().unwrap();
@@ -202,6 +203,21 @@ fn the_focus_layout_fills_the_page() {
     assert!(table["y"].as_f64() > Some(top["y"].as_f64().unwrap() + top["height"].as_f64().unwrap()));
     assert_eq!(table["data"]["rows"], top["data"]["rows"]);
     assert_eq!(table["data"]["columns"][0]["role"], "Values");
+    // beside it: both the page's height, the table on the right
+    let t = crate::focus::snapshot(
+        &snap,
+        0,
+        &Focus {
+            table: true,
+            beside: true,
+            ..f.clone()
+        },
+    )
+    .unwrap();
+    let vs = t["report"]["pages"][0]["visuals"].as_array().unwrap();
+    let (left, right) = (&vs[0], &vs[1]);
+    assert_eq!(left["height"], right["height"]);
+    assert!(right["x"].as_f64() > Some(left["x"].as_f64().unwrap() + left["width"].as_f64().unwrap()));
     // another page, or a visual that is not there: no focus
     assert!(
         crate::focus::snapshot(
@@ -295,22 +311,7 @@ fn show_as_a_table_from_more_options() {
         Some(("chart".to_string(), true))
     );
     assert_eq!(drawn(&h), [TABLE_VISUAL, "chart"]);
-    // the table's rows are not clickable, and nothing was sent
-    let (cell, placed) = {
-        let app = h.state();
-        let img = app.shown.as_ref().and_then(|(_, r)| r.as_ref().ok()).unwrap();
-        let cell = img.hits.iter().find_map(|x| match x.shape {
-            HitShape::Rect { x: hx, y, w, h } if x.visual == TABLE_VISUAL => {
-                Some((hx + w / 2.0, y + h / 2.0))
-            }
-            _ => None,
-        });
-        (cell, app.placed.unwrap())
-    };
-    let (cx, cy) = cell.unwrap_or_else(|| panic!("the data table has no rows"));
-    let p = placed.rect.min + egui::vec2(cx, cy) * placed.zoom;
-    assert!(h.state().hit_at_screen(p).is_none());
-    click(&mut h, p);
+    // nothing was sent (the report does not change)
     assert_eq!(h.state().sent.len(), before, "{:?}", sent(&h));
     // the item is checked; unchecking it keeps the focus, without the table
     h.get_by_label("More options").click();

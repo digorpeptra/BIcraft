@@ -2,6 +2,9 @@
 //! "Packages over 4 GiB"): streamed decoding, deferred parts, and a backup over 4 GiB held
 //! sparsely.
 
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
@@ -38,8 +41,7 @@ fn streamed_reads_match_the_in_memory_reader() {
 fn a_deferred_data_model_is_read_streamed_and_kept_on_save() {
     let pkg = synthetic::pbix(&metadata()).unwrap();
     let expected = read_model(&pkg).unwrap();
-    let dir = std::env::temp_dir().join(format!("bicraft-pbix-large-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempdir::TempDir::new("pbix-large");
     let path = dir.join("big.pbix");
     std::fs::write(&path, pkg.to_bytes().unwrap()).unwrap();
     let limits = ReadLimits {
@@ -61,7 +63,6 @@ fn a_deferred_data_model_is_read_streamed_and_kept_on_save() {
     // Report saves copy the part through.
     let back = Package::read_bytes(&open.to_bytes().unwrap()).unwrap();
     assert_eq!(back.get(DATA_MODEL), pkg.get(DATA_MODEL));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// head + zeros + tail, read back as one stream.

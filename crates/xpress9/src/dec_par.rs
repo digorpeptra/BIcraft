@@ -417,15 +417,6 @@ impl OwnedPiece {
         }
     }
 
-    /// The piece's bytes.
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.buf
-    }
-
-    pub(crate) fn jobs(&self) -> &[Job] {
-        &self.jobs
-    }
-
     /// Job `j`'s blocks as the decoder takes them, and the job renumbered over them.
     pub(crate) fn job(&self, j: usize) -> Option<(Vec<BlockRef<'_>>, Job)> {
         let job = self.jobs.get(j)?;

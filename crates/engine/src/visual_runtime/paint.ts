@@ -4,6 +4,8 @@
 // (crates/render/src/spec.rs `decorated`) as the animation's final frame.
 "use strict";
 
+import { baseDirection } from "./direction";
+
 const SVG = "http://www.w3.org/2000/svg";
 /** A prefix unique to this copy of the runtime, so two visuals' gradient ids never meet. */
 const PREFIX = "bc" + Math.floor(Math.random() * 1e9).toString(36);
@@ -14,6 +16,8 @@ type Prim = { [key: string]: any };
 interface State {
     defs: Element | null;
     ids: { [key: string]: string };
+    /** The visual is drawn from right to left. */
+    rtl: boolean;
 }
 
 const STATES = new WeakMap<Element, State>();
@@ -21,7 +25,7 @@ const STATES = new WeakMap<Element, State>();
 function stateOf(svg: Element): State {
     let s = STATES.get(svg);
     if (!s) {
-        s = { defs: null, ids: {} };
+        s = { defs: null, ids: {}, rtl: false };
         STATES.set(svg, s);
     }
     return s;
@@ -77,6 +81,40 @@ function shadow(svg: Element, size: number): string {
     return s.ids[key];
 }
 
+/**
+ * The id of a hatching (contrast.ts `Ink`): diagonals one way and the other, level lines, upright
+ * lines, crossed diagonals, dots, a grid; wider from the ninth on, where they start again with
+ * the empty fill. `back` empty: see-through.
+ */
+function hatching(svg: Element, n: number, ink: string, back: string): string {
+    const s = stateOf(svg);
+    const key = "h" + n + ink + back;
+    if (!s.ids[key]) {
+        const id = `${PREFIX}-${counter++}`;
+        const step = Math.floor(n / 8) % 2 === 1 ? 10 : 6;
+        const kind = n % 8;
+        const turn = kind === 1 || kind === 2 || kind === 5 ? 45 : 0;
+        const g = make("pattern", { id, width: step, height: step, patternUnits: "userSpaceOnUse", patternTransform: `rotate(${turn})` });
+        if (back !== "") {
+            g.appendChild(make("rect", { x: 0, y: 0, width: step, height: step, fill: back }));
+        }
+        const level = () => g.appendChild(make("rect", { x: 0, y: 0, width: step, height: 1.6, fill: ink }));
+        const upright = () => g.appendChild(make("rect", { x: 0, y: 0, width: 1.6, height: step, fill: ink }));
+        if (kind === 6) {
+            g.appendChild(make("circle", { cx: step / 2, cy: step / 2, r: 1.4, fill: ink }));
+        }
+        if (kind === 2 || kind === 3 || kind === 5 || kind === 7) {
+            level();
+        }
+        if (kind === 1 || kind === 4 || kind === 5 || kind === 7) {
+            upright();
+        }
+        defsOf(svg, s).appendChild(g);
+        s.ids[key] = id;
+    }
+    return s.ids[key];
+}
+
 /** A rectangle's outline with its corners rounded by `r` except the two on side `sq`. */
 export function cornerPath(x: number, y: number, w: number, h: number, r: number, sq: string): string {
     const k = Math.max(Math.min(r, w / 2, h / 2), 0);
@@ -125,9 +163,25 @@ export function decorate(svg: Element, p: Prim, el: Element | null): Element | n
     if ((p.t === "rect" || p.t === "circle") && typeof p.grad === "string" && p.grad !== "") {
         out.setAttribute("fill", `url(#${gradient(svg, p.grad, p.fill)})`);
     }
-    if ((p.t === "rect" || p.t === "circle") && typeof p.stroke === "string" && p.stroke !== "") {
+    if ((p.t === "rect" || p.t === "circle" || (p.t === "poly" && p.sw > 0)) && typeof p.stroke === "string" && p.stroke !== "") {
         out.setAttribute("stroke", p.stroke);
         out.setAttribute("stroke-width", String(p.sw > 0 ? p.sw : 1));
+    }
+    // high contrast (contrast.ts): a hatching, a line's dashes, an edge under the fill, a text's halo
+    if (p.hatch) {
+        out.setAttribute("fill", `url(#${hatching(svg, p.hatch.n, p.hatch.ink, p.hatch.back)})`);
+    }
+    if (p.t === "path" && p.dash) {
+        out.setAttribute("stroke-dasharray", p.dash);
+        out.setAttribute("stroke-linecap", "butt");
+    }
+    if (p.under || p.halo) {
+        out.setAttribute("paint-order", "stroke");
+    }
+    if (p.halo) {
+        out.setAttribute("stroke", p.halo);
+        out.setAttribute("stroke-width", "3");
+        out.setAttribute("stroke-linejoin", "round");
     }
     if ((p.t === "rect" || p.t === "circle") && p.shadow > 0) {
         out.setAttribute("filter", `url(#${shadow(svg, p.shadow)})`);
@@ -144,6 +198,14 @@ export function decorate(svg: Element, p: Prim, el: Element | null): Element | n
     }
     if (p.t === "text" && p.underline) {
         out.setAttribute("text-decoration", "underline");
+    }
+    if (p.t === "text" && stateOf(svg).rtl) {
+        // each text its own base direction; from right to left, SVG's `start` is the right end
+        const dir = baseDirection(String(p.text));
+        out.setAttribute("direction", dir);
+        if (dir === "rtl" && p.anchor !== "middle") {
+            out.setAttribute("text-anchor", p.anchor === "end" ? "start" : "end");
+        }
     }
     if (p.t === "rect" || p.t === "circle" || p.t === "poly") {
         // the entry animation: marks grow from their baseline (a dot from its centre)
@@ -200,8 +262,9 @@ export function hostTheme(host: any): { colors: string[]; background?: string } 
     return out;
 }
 
-/** Marks `svg` as drawn with BIcraft's look, playing the entry animation when `animate`. */
-export function lookSvg(svg: Element, animate: boolean): void {
+/** Marks `svg` as drawn with BIcraft's look, playing the entry animation when `animate`, its texts those of a visual read from right to left when `rtl`. */
+export function lookSvg(svg: Element, animate: boolean, rtl: boolean): void {
+    stateOf(svg).rtl = rtl;
     svg.setAttribute("class", animate ? "bicraft-look bicraft-anim" : "bicraft-look");
 }
 

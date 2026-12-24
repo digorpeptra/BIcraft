@@ -490,8 +490,7 @@ mod tests {
             assert!(serve_url(url, ws, view).is_err(), "{url} {ws:?} {view:?}");
         }
         // a serve token file and a workspace: the route, the token
-        let dir = std::env::temp_dir().join(format!("bicraft-ui-serve-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new("ui-serve");
         let file = dir.join("control-serve.json");
         std::fs::write(
             &file,
@@ -513,7 +512,6 @@ mod tests {
         // a desktop file with server options is a usage error
         std::fs::write(&file, r#"{"addr": "127.0.0.1:1", "token": "t"}"#).unwrap();
         assert!(Target::read(&file, &at).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -525,8 +523,7 @@ mod tests {
         assert!(http_reply(b"garbage").is_err());
         assert_eq!(unbase64("Zm9vYmFy").unwrap(), b"foobar");
         assert!(unbase64("**").is_none());
-        let dir = std::env::temp_dir().join(format!("bicraft-ui-cmd-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new("ui-cmd");
         let out = dir.join("shot.png");
         let mut reply = json!({"ok": true, "result": {"png": "iVBORw==", "width": 1}});
         save_png(&mut reply, &out).unwrap();
@@ -537,6 +534,5 @@ mod tests {
                 .unwrap()
                 .contains("4 bytes written")
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

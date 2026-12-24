@@ -529,6 +529,16 @@ impl Source for Call {
         )))
     }
 
+    /// The records and nested values of a listing, which a model load leaves out.
+    fn structured(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        Ok(self
+            .columns(path)?
+            .into_iter()
+            .filter(|c| matches!(c.ty, RemoteType::Record | RemoteType::Any))
+            .map(|c| c.name)
+            .collect())
+    }
+
     fn columns(&mut self, _: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         Ok(match self.opts.function {
             Function::Files => file_columns(RemoteType::Binary),
@@ -536,12 +546,12 @@ impl Source for Call {
         })
     }
 
-    fn fetch(&mut self, _: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+    fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         let r = self.read(max_rows)?;
         if r.rows.len() > max_rows {
             return Err(limit_rows(self.opts.function.name(), max_rows));
         }
-        Ok(r)
+        Ok(r.of_query(q))
     }
 
     fn root_is_table(&self) -> bool {

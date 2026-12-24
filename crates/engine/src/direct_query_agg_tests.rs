@@ -26,6 +26,13 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
         .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
 }
 
+/// A session whose visuals of one dimension join it at the source (`Settings::joined`).
+fn joining() -> Session {
+    let mut s = Session::new();
+    s.direct_query.joined = true;
+    s
+}
+
 /// ID, QTY, REGION, AMOUNT: blanks in QTY and AMOUNT, a region whose amounts are all blank.
 const ROWS: &[(i64, Option<i64>, &str, Option<&str>)] = &[
     (1, Some(1), "North", Some("10.00")),
@@ -102,6 +109,8 @@ const MEASURES: &[(&str, &str)] = &[
         "Share",
         "DIVIDE(SUM(Orders[AMOUNT]), CALCULATE(SUM(Orders[AMOUNT]), ALL(Orders)))",
     ),
+    ("Each", "DIVIDE([Total], [Rows]) + 1"),
+    ("Mid", "MEDIAN(Orders[QTY])"),
 ];
 
 /// A session with the DirectQuery table Orders (`query`, columns `names`: ID, QTY, REGION,
@@ -112,7 +121,7 @@ fn session(
     names: [&str; 4],
     visuals: &[(Value, bool)],
 ) -> (Session, Vec<String>) {
-    let mut s = Session::new();
+    let mut s = joining();
     run(&mut s, "model.new", json!({"name": "Agg"}));
     run(
         &mut s,
@@ -294,7 +303,8 @@ fn compare_paths(s: &mut Session, connector: &str, visuals: &[String]) -> Vec<Va
 }
 
 /// The visuals answered from groups: a table with every simple measure and implicit
-/// aggregations (averages and counts too), the same under `QTY >= 3`, and totals without any key.
+/// aggregations (averages and counts too), the same under `QTY >= 3`, totals without any key, and a
+/// share of every order, alone and under `QTY >= 3`.
 fn grouped_visuals() -> Vec<(Value, bool)> {
     let mut all = vec![
         json!({"role": "Values", "field": "Orders[REGION]"}),
@@ -303,12 +313,21 @@ fn grouped_visuals() -> Vec<(Value, bool)> {
         json!({"role": "Values", "field": "Avg(Orders[AMOUNT])"}),
         json!({"role": "Values", "field": "CountNonNull(Orders[QTY])"}),
     ];
-    for (m, _) in MEASURES.iter().filter(|(m, _)| *m != "Share") {
+    for (m, _) in MEASURES.iter().filter(|(m, _)| *m != "Mid" && *m != "Share") {
         all.push(json!({"role": "Values", "field": format!("[{m}]")}));
     }
     let totals = json!([{"role": "Values", "field": "[Rows]"}, {"role": "Values", "field": "[Avg]"},
                         {"role": "Values", "field": "[Lo]"}]);
-    vec![(json!(all.clone()), false), (json!(all), true), (totals, false)]
+    // it removes filters, so none is sent with it
+    let share = json!([{"role": "Values", "field": "Orders[REGION]"}, {"role": "Values", "field": "[Share]"},
+                       {"role": "Values", "field": "[Each]"}]);
+    vec![
+        (json!(all.clone()), false),
+        (json!(all), true),
+        (totals, false),
+        (share.clone(), false),
+        (share, true),
+    ]
 }
 
 #[test]
@@ -359,14 +378,95 @@ fn snowflake_groups_give_the_values_of_the_rows() {
     assert!(before_rows.is_none_or(|i| i > first_group), "{st:?}");
 }
 
+/// A measure's dynamic format string over a DirectQuery table is read from the groups with the
+/// values (G345), and gives the formats the rows give: one that reads the value alone, one that reads
+/// a column and another measure, one of a chart without totals; a format that needs the rows' median
+/// keeps them.
+#[test]
+fn dynamic_formats_come_with_the_groups() {
+    let dir = TempDir::new("engine-dq-agg-formats");
+    let server = FakeServer::start(account());
+    let by_region =
+        |m: &str| json!([{"role": "Values", "field": "Orders[REGION]"}, {"role": "Values", "field": m}]);
+    let visuals = vec![
+        (by_region("[Total]"), false),
+        (by_region("[Total]"), true),
+        (by_region("[Rows]"), false),
+        (by_region("[Avg]"), false),
+        (json!([{"role": "Values", "field": "[Total]"}]), false),
+        (by_region("[Cnt]"), false),
+    ];
+    let (mut s, mut names) = session(&dir, SNOWFLAKE_QUERY, ["ID", "QTY", "REGION", "AMOUNT"], &visuals);
+    names.push(
+        run(
+            &mut s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "columnChart", "x": 0, "y": 0, "width": 300, "height": 300,
+                   "fields": [{"role": "Category", "field": "Orders[REGION]"}, {"role": "Y", "field": "[Total]"}]}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
+    let formats = [
+        (
+            "Total",
+            r##"IF(SELECTEDVALUE(Orders[REGION]) = "North", "0.0 ""N""", IF([Rows] > 2, "#,0 ""many""", BLANK()))"##,
+        ),
+        ("Rows", r##"IF(SELECTEDMEASURE() > 2, "0 ""rows""", "0")"##),
+        (
+            "Avg",
+            r##"VAR x = SELECTEDMEASURE() - [Total] RETURN IF(ISBLANK([Total]), "0", IF(x < -20, "$#,0", "€#,0"))"##,
+        ),
+        (
+            "Cnt",
+            r##"IF(MEDIAN(Orders[QTY]) > 4.6, "0 ""above""", "0 ""under""")"##,
+        ),
+    ];
+    for m in s
+        .model
+        .as_mut()
+        .unwrap()
+        .tables
+        .iter_mut()
+        .flat_map(|t| &mut t.measures)
+    {
+        if let Some((_, f)) = formats.iter().find(|(n, _)| *n == m.name) {
+            m.extra
+                .insert("formatStringDefinition".into(), json!({"expression": f}));
+        }
+    }
+    snowflake(&mut s, &server);
+    run(
+        &mut s,
+        "view.set_direct_query",
+        json!({"allow_connectors": ["snowflake"]}),
+    );
+    let (median, grouped) = (names.remove(5), names);
+    let answers = compare_paths(&mut s, "snowflake", &grouped);
+    for d in &answers {
+        assert_eq!(path(d), "aggregate", "{d}");
+        assert!(
+            d["formats_reason"].is_null() && d["formats_done"].is_null(),
+            "{d}"
+        );
+        assert!(!d["formats"]["texts"].as_array().unwrap().is_empty(), "{d}");
+    }
+    let texts = |d: &Value| d["formats"]["texts"].to_string();
+    assert!(texts(&answers[0]).contains("N") && texts(&answers[0]).contains("many"));
+    let d = data(&s, &median);
+    assert_eq!(path(&d), "rows", "{d}");
+    assert!(texts(&d).contains("above") && texts(&d).contains("under"), "{d}");
+}
+
 #[test]
 fn a_visual_that_needs_more_than_groups_reads_the_rows() {
     let dir = TempDir::new("engine-dq-agg-rows");
     let server = FakeServer::start(account());
     let visuals = vec![
-        // a measure that removes filters
+        // a median, which no groups give
         (
-            json!([{"role": "Values", "field": "Orders[REGION]"}, {"role": "Values", "field": "[Share]"}]),
+            json!([{"role": "Values", "field": "Orders[REGION]"}, {"role": "Values", "field": "[Mid]"}]),
             false,
         ),
         // a median as an implicit aggregation (not sent)
@@ -618,7 +718,7 @@ mod sqlserver {
             srv.server()
         );
         let dir = TempDir::new("engine-dq-agg-sqlserver");
-        let mut s = Session::new();
+        let mut s = joining();
         run(&mut s, "model.new", json!({"name": "Agg"}));
         s.sql_settings = Some(crate::SqlSettings {
             extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
@@ -722,7 +822,7 @@ mod sqlserver {
              dbo_Orders = Source{{[Schema=\"dbo\",Item=\"Orders\"]}}[Data]\nin\n    dbo_Orders",
             srv.server()
         );
-        let mut s = Session::new();
+        let mut s = joining();
         run(&mut s, "model.new", json!({"name": "Agg"}));
         s.sql_settings = Some(crate::SqlSettings {
             extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
@@ -903,7 +1003,7 @@ mod postgres {
             srv.server()
         );
         let dir = TempDir::new("engine-dq-agg-postgres");
-        let mut s = Session::new();
+        let mut s = joining();
         run(&mut s, "model.new", json!({"name": "Agg"}));
         s.pg_settings = Some(crate::PgSettings {
             extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
@@ -1007,7 +1107,7 @@ mod postgres {
              public_orders = Source{{[Schema=\"public\",Item=\"orders\"]}}[Data]\nin\n    public_orders",
             srv.server()
         );
-        let mut s = Session::new();
+        let mut s = joining();
         run(&mut s, "model.new", json!({"name": "Agg"}));
         s.pg_settings = Some(crate::PgSettings {
             extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
@@ -1086,7 +1186,7 @@ mod postgres {
             srv.server()
         );
         let dir = TempDir::new("engine-dq-rows-columns-postgres");
-        let mut s = Session::new();
+        let mut s = joining();
         run(&mut s, "model.new", json!({"name": "Agg"}));
         s.pg_settings = Some(crate::PgSettings {
             extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
@@ -1333,7 +1433,7 @@ mod mysql {
             srv.server()
         );
         let dir = TempDir::new("engine-dq-agg-mysql");
-        let mut s = Session::new();
+        let mut s = joining();
         run(&mut s, "model.new", json!({"name": "Agg"}));
         s.mysql_settings = Some(crate::MySqlSettings {
             extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
@@ -1436,7 +1536,7 @@ mod mysql {
              shop_orders = Source{{[Schema=\"shop\",Item=\"orders\"]}}[Data]\nin\n    shop_orders",
             srv.server()
         );
-        let mut s = Session::new();
+        let mut s = joining();
         run(&mut s, "model.new", json!({"name": "Agg"}));
         s.mysql_settings = Some(crate::MySqlSettings {
             extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
@@ -1684,7 +1784,7 @@ mod kusto {
              Orders_Table = Source{{[Name=\"Orders\"]}}[Data]\nin\n    Orders_Table"
         );
         let dir = TempDir::new("engine-dq-agg-kusto");
-        let mut s = Session::new();
+        let mut s = joining();
         run(&mut s, "model.new", json!({"name": "Agg"}));
         s.kusto_settings = Some(crate::KustoSettings {
             encrypt: false,
@@ -1796,7 +1896,7 @@ fn snowflake_session(
     relationships: &[(&str, &str)],
     visuals: &[(Value, Vec<Value>)],
 ) -> (Session, Vec<String>) {
-    let mut s = Session::new();
+    let mut s = joining();
     run(&mut s, "model.new", json!({"name": "Agg"}));
     for (name, remote, columns) in tables {
         run(
@@ -2138,10 +2238,10 @@ fn visuals_over_a_dimension_of_the_same_source_send_one_joined_query() {
     let st = server.statements();
     assert!(
         st.iter().any(|q| q.contains(
-            " LEFT JOIN (SELECT \"CID\" AS \"bicraft_join0_key0\", \"CID\" AS \"bicraft_dq_d0_key\", \
+            " LEFT JOIN (SELECT \"CID\" AS \"bicraft_join0_key0\", \
              \"REGION\" AS \"bicraft_dq_d0_0\" FROM \"SALES\".\"PUBLIC\".\"CUSTOMERS\" WHERE \"CID\" IS NOT NULL) \
              AS \"bicraft_join0\" ON \"CUST\" = \"bicraft_join0_key0\""
-        ) && q.ends_with(" GROUP BY \"bicraft_dq_d0_key\", \"bicraft_dq_d0_0\"")),
+        ) && q.ends_with(" GROUP BY \"bicraft_dq_d0_0\"")),
         "{st:?}"
     );
     // the dimension's key was checked unique at the source first
@@ -2287,7 +2387,7 @@ mod sqlserver_text {
             srv.server()
         );
         let dir = TempDir::new(dir);
-        let mut s = Session::new();
+        let mut s = joining();
         run(&mut s, "model.new", json!({"name": "Text"}));
         s.sql_settings = Some(crate::SqlSettings {
             extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
@@ -2434,3 +2534,6 @@ mod iter_tests;
 
 #[path = "direct_query_fold_tests.rs"]
 mod fold_tests;
+
+#[path = "direct_query_live_tests.rs"]
+mod live_tests;

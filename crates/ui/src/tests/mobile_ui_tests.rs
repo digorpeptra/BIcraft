@@ -581,3 +581,29 @@ fn the_phone_canvas_selects_and_copies_a_tables_cells() {
         "not nudged"
     );
 }
+
+/// The phone layout read on a narrow window selects no visual: Shift and the arrows extend the
+/// selection from the cell clicked.
+#[test]
+fn a_narrow_windows_table_extends_its_cells_from_the_keyboard() {
+    let (mut h, table) = phone_table();
+    h.state_mut().mobile.on = false;
+    h.state_mut().prefs.mobile_narrow = true;
+    {
+        let p = &mut h.state_mut().prefs.panes;
+        (p.data, p.build, p.filters) = (false, false, false);
+    }
+    h.set_size(vec2(560.0, 900.0));
+    steps(&mut h, 6);
+    assert!(mobile::drawn(h.state()) && !mobile::editing(h.state()));
+    let first = cell_at(&h, &table, 0, 0);
+    click_at(&mut h, first, egui::PointerButton::Primary, Modifiers::NONE);
+    assert!(
+        crate::canvas::selection(h.state()).is_empty(),
+        "no visual selected"
+    );
+    key(&mut h, Key::ArrowDown, Modifiers::SHIFT);
+    key(&mut h, Key::ArrowRight, Modifiers::SHIFT);
+    let sel = h.state().cells.as_ref().expect("the selection");
+    assert_eq!((sel.visual.as_str(), sel.cells.len()), (table.as_str(), 4));
+}

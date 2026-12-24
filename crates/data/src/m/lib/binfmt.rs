@@ -90,13 +90,22 @@ pub(crate) enum Node {
     Binary(Option<Len>),
     Text(Len, Option<f64>),
     List(Rc<Fmt>, End),
-    Record(Vec<(Rc<str>, Rc<Fmt>)>),
-    Choice(Rc<Fmt>, Value),
+    Record(Vec<(Rc<str>, Field)>),
+    /// A format, the function that picks the next one, and the one that combines the two values.
+    Choice(Rc<Fmt>, Value, Option<Value>),
     Length(Rc<Fmt>, Len),
     Transform(Rc<Fmt>, Value),
     /// Little-endian (true) or big-endian (false) numbers inside.
     Order(Rc<Fmt>, bool),
     Group(Group),
+}
+
+/// A field of `BinaryFormat.Record`.
+#[derive(Debug)]
+pub(crate) enum Field {
+    Read(Rc<Fmt>),
+    /// A value that is not a format: it is the field's value, and reads nothing.
+    Echo(Value),
 }
 
 /// `BinaryFormat.Group`: items each introduced by a key.
@@ -236,8 +245,14 @@ fn make_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let mut fields = Vec::with_capacity(r.names.len());
     let mut d = 0;
     for (n, v) in r.names.iter().zip(r.values.iter()) {
-        let f = fmt_arg(&v.clone().check()?)?;
-        d = d.max(f.depth);
+        let v = v.clone().check()?;
+        let f = match as_fmt(&v) {
+            Some(f) => {
+                d = d.max(f.depth);
+                Field::Read(f)
+            }
+            None => Field::Echo(v),
+        };
         fields.push((n.clone(), f));
     }
     build(Node::Record(fields), d)
@@ -246,11 +261,12 @@ fn make_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn make_choice(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let f = fmt_arg(arg(a, 0))?;
     let choose = func(arg(a, 1))?.clone();
-    if matches!(arg(a, 3), Value::Logical(true)) {
-        return unsupported("`BinaryFormat.Choice` with combineFormats");
-    }
+    let combine = match arg(a, 3) {
+        Value::Null => None,
+        g => Some(func(g)?.clone()),
+    };
     let d = f.depth;
-    build(Node::Choice(f, choose), d)
+    build(Node::Choice(f, choose, combine), d)
 }
 
 fn make_length(_: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -580,15 +596,23 @@ fn read_inner(interp: &mut Interp, fmt: &Fmt, cur: &mut Cur) -> Res<Value> {
         Node::Record(fields) => {
             let mut out = Vec::with_capacity(fields.len());
             for (n, f) in fields {
-                out.push((n.clone(), read(interp, f, cur)?));
+                let v = match f {
+                    Field::Read(f) => read(interp, f, cur)?,
+                    Field::Echo(v) => v.clone(),
+                };
+                out.push((n.clone(), v));
             }
             Ok(Value::Record(Rc::new(crate::m::value::Record::new(out))))
         }
-        Node::Choice(f, choose) => {
+        Node::Choice(f, choose, combine) => {
             let v = read(interp, f, cur)?;
-            let chosen = interp.call(choose, vec![v])?;
+            let chosen = interp.call(choose, vec![v.clone()])?;
             let g = fmt_arg(&chosen)?;
-            read(interp, &g, cur)
+            let second = read(interp, &g, cur)?;
+            match combine {
+                Some(c) => interp.call(c, vec![v, second]),
+                None => Ok(second),
+            }
         }
         Node::Length(f, len) => {
             let n = read_len(interp, len, cur)?;
@@ -720,7 +744,11 @@ fn compress(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         Value::Null => return Ok(Value::Null),
         v => binary(v)?,
     };
-    let kind = opt_number(arg(a, 1))?.unwrap_or(-1.0);
+    let kind = opt_number(arg(a, 1))?;
+    if kind == Some(-1.0) {
+        return Ok(arg(a, 0).clone());
+    }
+    let kind = kind.unwrap_or(f64::NAN);
     if kind != 0.0 && kind != 1.0 {
         return unsupported("a `Binary.Compress` compression other than Deflate or GZip");
     }

@@ -90,6 +90,11 @@ pub(super) fn star_with(rows: u64, dirty: bool, packed: bool) -> Session {
 
 /// [`star_with`], the sales of each million rows sorted by quantity then store when `sorted`.
 pub(super) fn star_opts(rows: u64, dirty: bool, packed: bool, sorted: bool) -> Session {
+    star_products(rows, PRODUCTS, dirty, packed, sorted)
+}
+
+/// [`star_opts`] with `products` products.
+fn star_products(rows: u64, products: u64, dirty: bool, packed: bool, sorted: bool) -> Session {
     let fact = |c: ColData| -> ColData {
         if packed {
             ColData {
@@ -179,7 +184,7 @@ pub(super) fn star_opts(rows: u64, dirty: bool, packed: bool, sorted: bool) -> S
     }
 
     let mut p: [Vec<CellValue>; 5] = Default::default();
-    for k in 1..=PRODUCTS {
+    for k in 1..=products {
         let sub = 1 + splitmix(k ^ 0xAB) % SUBCATEGORIES;
         let cat = 1 + (sub - 1) % CATEGORIES;
         p[0].push(int(k));
@@ -192,7 +197,7 @@ pub(super) fn star_opts(rows: u64, dirty: bool, packed: bool, sorted: bool) -> S
     super::super::inject_table(
         &s,
         "Produit",
-        PRODUCTS as usize,
+        products as usize,
         vec![
             ("ProduitKey".into(), col(a)),
             ("Produit".into(), col(b)),
@@ -246,7 +251,7 @@ pub(super) fn star_opts(rows: u64, dirty: bool, packed: bool, sorted: bool) -> S
         let r = splitmix(k);
         let r2 = splitmix(r);
         let day = r % n_days as u64;
-        let mut product = 1 + (r >> 20) % PRODUCTS;
+        let mut product = 1 + (r >> 20) % products;
         let store = 1 + (r >> 40) % STORES;
         let customer = 1 + r2 % customers;
         let qty = 1 + (r2 >> 40) % 10;
@@ -404,18 +409,36 @@ pub(super) fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Products of the star the rankings run on: the reference evaluator computes each product's rank
+/// over every product, 15 s a query at the star's 1,000 products. `BICRAFT_RANK_PRODUCTS` sets
+/// another number (1,000 in the nightly run, `xtask/src/heavy.rs`).
+const RANK_PRODUCTS: u64 = 300;
+
 fn check(rows: u64, dirty: bool) {
-    check_with(rows, dirty, true);
-    check_with(rows, dirty, false);
+    check_with(rows, dirty, true, false);
+    check_with(rows, dirty, false, false);
 }
 
-fn check_with(rows: u64, dirty: bool, packed: bool) {
-    check_on(star_with(rows, dirty, packed), packed);
+/// Every query on a star of `rows` sales: the rankings on one of fewer products
+/// ([`RANK_PRODUCTS`]), the others on the bench's.
+fn check_with(rows: u64, dirty: bool, packed: bool, sorted: bool) {
+    let (ranks, others): (Vec<_>, Vec<_>) = bench_queries()
+        .into_iter()
+        .chain(edge_queries())
+        .partition(|(_, q)| q.contains("RANKX") || q.contains("[Rang produit]"));
+    assert!(ranks.len() >= 2 && others.len() > ranks.len());
+    check_on(star_opts(rows, dirty, packed, sorted), packed, others);
+    let products = env_rows("BICRAFT_RANK_PRODUCTS", RANK_PRODUCTS);
+    check_on(
+        star_products(rows, products, dirty, packed, sorted),
+        packed,
+        ranks,
+    );
 }
 
-fn check_on(mut s: Session, packed: bool) {
+fn check_on(mut s: Session, packed: bool, queries: Vec<(String, String)>) {
     let mut failures = Vec::new();
-    for (id, q) in bench_queries().into_iter().chain(edge_queries()) {
+    for (id, q) in queries {
         let reference = evaluate(&mut s, &q, false);
         let got = evaluate(&mut s, &q, true);
         match (&reference, &got) {
@@ -448,8 +471,8 @@ fn storage_engine_matches_the_reference_on_dirty_data() {
 /// that read runs (counts per run, first row per code, dead blocks) agree with the reference.
 #[test]
 fn storage_engine_matches_the_reference_on_sorted_runs() {
-    check_on(star_opts(3_000, true, true, true), true);
-    check_on(star_opts(3_000, false, true, true), true);
+    check_with(3_000, true, true, true);
+    check_with(3_000, false, true, true);
 }
 
 /// A smoke test of speed for the CI: every bench query on 20 k compressed rows answers, as the

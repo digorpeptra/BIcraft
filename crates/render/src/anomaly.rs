@@ -16,8 +16,8 @@
 pub const MIN_POINTS: usize = 4;
 /// Sensitivity used when the visual sets none (BIcraft's choice, in percent).
 pub const DEFAULT_SENSITIVITY: f64 = 70.0;
-/// Most points examined (more are left without an estimate).
-pub const MAX_POINTS: usize = 5000;
+/// Most points examined: a longer series has no estimate.
+pub const MAX_POINTS: usize = 100_000;
 
 /// One point's estimate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,9 +55,11 @@ pub fn threshold(sensitivity: f64) -> f64 {
 }
 
 /// The estimate of each value of `vals` (in order; `None` where a value is missing), or an empty
-/// list when fewer than [`MIN_POINTS`] values are present.
+/// list when fewer than [`MIN_POINTS`] values are present or more than [`MAX_POINTS`] are given.
 pub fn detect(vals: &[Option<f64>], sensitivity: f64) -> Vec<Option<Expected>> {
-    let vals = vals.get(..vals.len().min(MAX_POINTS)).unwrap_or(&[]);
+    if vals.len() > MAX_POINTS {
+        return Vec::new();
+    }
     let pts: Vec<(usize, f64)> = vals
         .iter()
         .enumerate()

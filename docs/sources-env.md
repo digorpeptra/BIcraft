@@ -30,7 +30,7 @@ role:
 | `url` | `Web.Contents`, `OData.Feed`, `SharePoint.Files/Contents/Tables`, `AzureStorage.DataLake`, `AzureStorage.BlobContents`, `AzureStorage.DataLakeContents`, `DocumentDB.Contents` (url, database), `AmazonS3.Storage`, `DeltaSharing.Contents`, `Fhir.Contents`, `Hdfs.Files/Contents`, `Salesforce.Data`, `Salesforce.Reports` (the login URL, when given) |
 | `account` | `AzureStorage.Blobs`, `AzureStorage.Tables`, `HdInsight.Containers`, `HdInsight.Contents`, `HdInsight.Files` |
 | `connection_string` | `Odbc.DataSource/Query`, `OleDb.DataSource/Query` |
-| `content` | `Excel.Workbook`, `Csv.Document`, `Json.Document`, `Xml.Tables/Document`, `Parquet.Document`, `Pdf.Tables`, `Lines.FromBinary`, `Access.Database` |
+| `content` | `Excel.Workbook`, `Csv.Document`, `Json.Document`, `Xml.Tables/Document`, `Parquet.Document`, `Pdf.Tables`, `Lines.FromBinary`, `Access.Database`, `DeltaLake.Table` |
 
 `GoogleBigQuery.Database` is listed with no argument: it names no server (its options record,
 `BillingProject` included, is not rewritten).

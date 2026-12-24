@@ -16,7 +16,7 @@ use crate::app::{Then, clip};
 use crate::get_data::Step;
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const ENTER: &str = "table.enter_data";
 pub const READ: &str = "table.entered_data";
@@ -347,7 +347,7 @@ enum Act {
 
 /// Draws the open grid.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut g) = app.cmd.enter_data.clone() else {
+    let Some(mut g) = app.cmd.enter_data.take() else {
         return;
     };
     let l = app.lang;
@@ -409,7 +409,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             footer(ui, &g, l, &t, &mut acts, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     for a in acts {
@@ -425,7 +425,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     g.busy = true;
                     g.problem = None;
                     let n = g.generation;
-                    app.cmd.enter_data = Some(g.clone());
+                    app.cmd.enter_data = Some(g);
                     app.run(c, Then::GetData(Step::Enter(n)));
                     return;
                 }
@@ -483,11 +483,22 @@ fn body(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
         let r = ui.add_sized([90.0, 20.0], egui::Label::new(l.t("Name", "Nom")));
         ui.add_enabled(
             editing && g.edit.is_none(),
-            egui::TextEdit::singleline(&mut g.name)
+            crate::text_box::TextEdit::singleline(&mut g.name)
                 .char_limit(1024)
                 .desired_width(300.0),
         )
-        .labelled_by(r.id);
+        .labelled_by(r.id)
+        .why(
+            editing && g.edit.is_none(),
+            if editing {
+                l.t(
+                    "Rename the table in the Data pane.",
+                    "Renommez la table dans le volet Données.",
+                )
+            } else {
+                l.t("Loading…", "Chargement…")
+            },
+        );
     });
     ui.label(
         RichText::new(crate::chord_label::label(
@@ -506,6 +517,19 @@ fn body(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
                 editing && g.columns.len() < MAX_COLUMNS,
                 egui::Button::new(l.t("Add column", "Ajouter une colonne")),
             )
+            .why(
+                editing && g.columns.len() < MAX_COLUMNS,
+                if editing {
+                    crate::tr!(
+                        l,
+                        "At most {max} columns.",
+                        "Au plus {max} colonnes.",
+                        max = MAX_COLUMNS
+                    )
+                } else {
+                    l.t("Loading…", "Chargement…").to_string()
+                },
+            )
             .clicked()
         {
             acts.push(Act::AddColumn);
@@ -514,6 +538,14 @@ fn body(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
             .add_enabled(
                 editing && g.rows.len() < MAX_ROWS,
                 egui::Button::new(l.t("Add row", "Ajouter une ligne")),
+            )
+            .why(
+                editing && g.rows.len() < MAX_ROWS,
+                if editing {
+                    crate::tr!(l, "At most {max} rows.", "Au plus {max} lignes.", max = MAX_ROWS)
+                } else {
+                    l.t("Loading…", "Chargement…").to_string()
+                },
             )
             .clicked()
         {
@@ -526,6 +558,14 @@ fn body(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
                     "Use first row as headers",
                     "Utiliser la première ligne pour les en-têtes",
                 )),
+            )
+            .why(
+                editing && !g.rows.is_empty(),
+                if editing {
+                    l.t("Add a row first.", "Ajoutez d'abord une ligne.")
+                } else {
+                    l.t("Loading…", "Chargement…")
+                },
             )
             .clicked()
         {
@@ -558,13 +598,15 @@ fn grid(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, editing: bool, acts: &mu
             ui.label("");
             for (c, col) in g.columns.iter_mut().enumerate() {
                 ui.vertical(|ui| {
-                    let r = ui.add_enabled(
-                        editing,
-                        egui::TextEdit::singleline(&mut col.name)
-                            .char_limit(1024)
-                            .desired_width(130.0)
-                            .font(theme::bold(13.0)),
-                    );
+                    let r = ui
+                        .add_enabled(
+                            editing,
+                            crate::text_box::TextEdit::singleline(&mut col.name)
+                                .char_limit(1024)
+                                .desired_width(130.0)
+                                .font(theme::bold(13.0)),
+                        )
+                        .why(editing, l.t("Loading…", "Chargement…"));
                     labelled(
                         r,
                         egui::Role::TextInput,
@@ -583,7 +625,9 @@ fn grid(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, editing: bool, acts: &mu
                             })
                             .response;
                         labelled(r, egui::Role::ComboBox, &label);
-                        let r = ui.add_enabled(editing, egui::Button::new("✕").small());
+                        let r = ui
+                            .add_enabled(editing, egui::Button::new("✕").small())
+                            .why(editing, l.t("Loading…", "Chargement…"));
                         let label = crate::tr!(
                             l,
                             "Remove column {name}",
@@ -603,7 +647,9 @@ fn grid(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, editing: bool, acts: &mu
             for (ri, row) in g.rows.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     let label = crate::tr!(l, "Remove row {row}", "Supprimer la ligne {row}", row = ri + 1);
-                    let r = ui.add_enabled(editing, egui::Button::new("✕").small());
+                    let r = ui
+                        .add_enabled(editing, egui::Button::new("✕").small())
+                        .why(editing, l.t("Loading…", "Chargement…"));
                     let r = labelled(r, egui::Role::Button, &label).on_hover_text(&label);
                     if r.clicked() {
                         acts.push(Act::RemoveRow(ri));
@@ -611,12 +657,14 @@ fn grid(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, editing: bool, acts: &mu
                     ui.label(RichText::new(format!("{}", ri + 1)).color(t.text_dim));
                 });
                 for (ci, cell) in row.iter_mut().enumerate() {
-                    let r = ui.add_enabled(
-                        editing,
-                        egui::TextEdit::singleline(cell)
-                            .char_limit(32_768)
-                            .desired_width(130.0),
-                    );
+                    let r = ui
+                        .add_enabled(
+                            editing,
+                            crate::text_box::TextEdit::singleline(cell)
+                                .char_limit(32_768)
+                                .desired_width(130.0),
+                        )
+                        .why(editing, l.t("Loading…", "Chargement…"));
                     let name = names.get(ci).map_or("", String::as_str);
                     let label = crate::tr!(l, "Row {row}, {name}", "Ligne {row}, {name}", row = ri + 1, name);
                     let r = labelled(r, egui::Role::TextInput, &label);

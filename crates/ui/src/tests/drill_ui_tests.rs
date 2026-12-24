@@ -680,10 +680,8 @@ fn hover_icons_draw_the_same_frames_on_desktop_and_in_the_browser() {
 
 /// Two projects of the drill session in a folder of their own: Source allows cross-report
 /// drillthrough; in Target, Detail is a cross-report drillthrough page.
-fn cross_projects() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-cross-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+fn cross_projects() -> crate::tempdir::TempDir {
+    let dir = crate::tempdir::TempDir::new("ui-cross");
     let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     let mut source = drill_session();
     run(

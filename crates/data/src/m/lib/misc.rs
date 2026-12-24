@@ -1,8 +1,12 @@
 //! `Record.*`, `Value.*`, `Binary.*`, `Text.FromBinary`, `Lines.*`,
 //! `Splitter.*`, `Combiner.*`, `Replacer.*`, `Comparer.*`, `Error.Record`.
 
+use crate::m::described::Meta;
 use std::rc::Rc;
 
+use super::misc_more::{
+    CharTest, opt_bool, rev, split_at_transitions, split_quoted, split_whitespace, splitter_steps,
+};
 use super::{
     Builtin, arg, b, conv_err, count, culture_arg, decimal_precision, func, items, list, mtype, names,
     native, opt_number, opt_text, record, text,
@@ -16,27 +20,27 @@ use crate::m::value::{
 };
 
 pub(crate) static FUNCS: &[Builtin] = &[
-    b("Record.Field", 2, 2, field),
-    b("Record.FieldOrDefault", 2, 3, field_or_default),
+    b("Record.Field", 2, 2, field).with(Meta::Items(&[])),
+    b("Record.FieldOrDefault", 2, 3, field_or_default).with(Meta::Items(&[2])),
     b("Record.FieldNames", 1, 1, field_names),
-    b("Record.FieldValues", 1, 1, field_values),
-    b("Record.ToList", 1, 1, field_values),
+    b("Record.FieldValues", 1, 1, field_values).with(Meta::Items(&[])),
+    b("Record.ToList", 1, 1, field_values).with(Meta::Items(&[])),
     b("Record.FieldCount", 1, 1, field_count),
     b("Record.HasFields", 2, 2, has_fields),
-    b("Record.AddField", 3, 4, add_field),
-    b("Record.RemoveFields", 2, 3, remove_fields),
-    b("Record.RenameFields", 2, 3, rename_fields),
-    b("Record.SelectFields", 2, 3, select_fields),
-    b("Record.TransformFields", 2, 3, transform_fields),
-    b("Record.Combine", 1, 1, record_combine),
+    b("Record.AddField", 3, 4, add_field).with(Meta::Items(&[2])),
+    b("Record.RemoveFields", 2, 3, remove_fields).with(Meta::Items(&[])),
+    b("Record.RenameFields", 2, 3, rename_fields).with(Meta::Items(&[])),
+    b("Record.SelectFields", 2, 3, select_fields).with(Meta::Items(&[])),
+    b("Record.TransformFields", 2, 3, transform_fields).with(Meta::Items(&[])),
+    b("Record.Combine", 1, 1, record_combine).with(Meta::Nested),
     b("Record.ToTable", 1, 1, record_to_table),
-    b("Record.FromList", 2, 2, record_from_list),
+    b("Record.FromList", 2, 2, record_from_list).with(Meta::Items(&[])),
     b("Record.FromTable", 1, 1, record_from_table),
     b("Value.Is", 2, 2, value_is),
     b("Value.As", 2, 2, value_as),
     b("Value.ReplaceType", 2, 2, replace_type),
-    b("Value.Metadata", 1, 1, metadata),
-    b("Value.RemoveMetadata", 1, 2, first_arg),
+    b("Value.Metadata", 1, 1, metadata).with(Meta::Whole),
+    b("Value.RemoveMetadata", 1, 2, remove_metadata).with(Meta::Whole),
     b("Value.FromText", 1, 2, value_from_text),
     b("Value.Add", 2, 3, value_add),
     b("Value.Subtract", 2, 3, value_subtract),
@@ -44,7 +48,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Value.Divide", 2, 3, value_divide),
     b("Diagnostics.Trace", 3, 4, trace),
     b("Error.Record", 1, 5, error_record),
-    b("Function.Invoke", 2, 2, invoke),
+    b("Function.Invoke", 2, 2, invoke).with(Meta::Items(&[])),
     b("Expression.Evaluate", 1, 2, evaluate),
     b("Comparer.FromCulture", 1, 2, comparer_from_culture),
     b("Comparer.Equals", 3, 3, comparer_equals),
@@ -84,6 +88,9 @@ fn field(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn field_or_default(_: &mut Interp, a: &[Value]) -> Res<Value> {
+    if arg(a, 0).is_null() {
+        return Ok(arg(a, 2).clone());
+    }
     let r = record(arg(a, 0))?;
     match r.get(text(arg(a, 1))?) {
         Some(v) => v.clone().check(),
@@ -156,13 +163,16 @@ fn rename_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
     } else {
         vec![pairs]
     };
-    let strict = missing(arg(a, 2))? == 0.0;
+    let mode = missing(arg(a, 2))?;
     for p in pairs {
         let old = text(p.first().unwrap_or(&Value::Null))?;
         let new = text(p.get(1).unwrap_or(&Value::Null))?;
         match f.iter_mut().find(|(n, _)| &**n == old) {
             Some(slot) => slot.0 = new.into(),
-            None if strict => return expr_err(format!("The field '{old}' of the record wasn't found.")),
+            None if mode == 0.0 => {
+                return expr_err(format!("The field '{old}' of the record wasn't found."));
+            }
+            None if mode == 2.0 => f.push((new.into(), Value::Null)),
             None => {}
         }
     }
@@ -193,14 +203,17 @@ fn transform_fields(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     } else {
         vec![ops]
     };
+    let mode = missing(arg(a, 2))?;
     for p in ops {
         let n = text(p.first().unwrap_or(&Value::Null))?;
         let fun = func(p.get(1).unwrap_or(&Value::Null))?.clone();
         match f.iter_mut().find(|(m, _)| &**m == n) {
             Some(slot) => {
                 let v = slot.1.clone().check()?;
-                slot.1 = Value::store(interp.call(&fun, vec![v]))?;
+                slot.1 = Value::store(interp.call_whole(&fun, vec![v]))?;
             }
+            None if mode == 2.0 => f.push((n.into(), Value::Null)),
+            None if mode == 1.0 => {}
             None => return expr_err(format!("The field '{n}' of the record wasn't found.")),
         }
     }
@@ -313,8 +326,28 @@ pub(crate) fn replace_type(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     }
 }
 
-fn metadata(_: &mut Interp, _: &[Value]) -> Res<Value> {
-    Ok(Value::Record(Rc::new(Record::new(Vec::new()))))
+/// `Value.Metadata(value)`: a web answer's (`Content.Type`, `Headers`, `Response.Status`); empty
+/// for every other value.
+fn metadata(_: &mut Interp, a: &[Value]) -> Res<Value> {
+    Ok(arg(a, 0).metadata())
+}
+
+/// `Value.RemoveMetadata(value, fields)`: without its metadata, or without those fields of it (a
+/// name or a list of names; one that is not there is let be).
+fn remove_metadata(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    let v = arg(a, 0);
+    interp.describes = true;
+    let kept = match arg(a, 1).plain() {
+        Value::Null => Vec::new(),
+        fields => {
+            let gone = names(fields)?;
+            let mut kept = fields_of(record(&v.metadata().woven())?);
+            kept.retain(|(n, _)| !gone.contains(n));
+            kept
+        }
+    };
+    let kept = Value::Record(Rc::new(Record::new(kept))).gathered();
+    Ok(v.clone().with_metadata(kept))
 }
 
 fn value_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -322,9 +355,7 @@ fn value_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(t) = opt_text(arg(a, 0))? else {
         return Ok(arg(a, 0).clone());
     };
-    if let Some(n) = convert::number_from_text(t, &c)
-        && !t.trim().ends_with('%')
-    {
+    if let Some(n) = convert::number_from_text(t, &c) {
         return Ok(Value::Number(n));
     }
     if let Some(b) = crate::value::parse_bool(t.trim()) {
@@ -333,17 +364,22 @@ fn value_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     if t.trim().is_empty() {
         return Ok(Value::Null);
     }
-    if let Some((ms, off)) = convert::datetime_from_text(t, &c) {
+    if let Some((ticks, off)) = convert::datetime_from_text(t, &c) {
         return Ok(match off {
-            Some(o) => Value::DateTimeZone(ms, o),
-            None if ms.rem_euclid(crate::m::eval::MS_PER_DAY) == 0 && !t.contains(':') => {
-                Value::Date(convert::split_ms(ms).0)
+            Some(o) => Value::DateTimeZone(ticks, o),
+            None if ticks.rem_euclid(crate::m::eval::TICKS_PER_DAY) == 0 && !t.contains(':') => {
+                Value::Date(convert::split_ticks(ticks).0)
             }
-            None => Value::DateTime(ms),
+            None => Value::DateTime(ticks),
         });
     }
-    if let Some(ms) = convert::time_from_text(t) {
-        return Ok(Value::Time(ms));
+    if let Some(ticks) = convert::time_from_text(t) {
+        return Ok(Value::Time(ticks));
+    }
+    if t.contains(':')
+        && let Some(ticks) = convert::duration_from_text(t)
+    {
+        return Ok(Value::Duration(ticks));
     }
     Ok(Value::text(t))
 }
@@ -434,13 +470,14 @@ fn error_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
         parameters,
         code,
         view: false,
+        described: true,
     }))
 }
 
 fn invoke(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let f = func(arg(a, 0))?.clone();
     let args = items(arg(a, 1))?;
-    interp.call(&f, args)
+    interp.call_whole(&f, args)
 }
 
 /// `Expression.Evaluate(document, optional environment)`: the text evaluated with only the
@@ -454,10 +491,9 @@ fn evaluate(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn comparer_from_culture(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let ci = matches!(arg(a, 1), Value::Logical(true));
     Ok(native(Native::Comparer {
-        ignore_case: ci,
-        ordinal: false,
+        ignore_case: matches!(arg(a, 1), Value::Logical(true)),
+        culture: Some(text(arg(a, 0))?.into()),
     }))
 }
 
@@ -558,7 +594,7 @@ pub(crate) fn binary_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::bytes(bytes))
 }
 
-fn binary_to_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
+pub(crate) fn binary_to_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let b = binary(arg(a, 0))?;
     if opt_number(arg(a, 1))? == Some(1.0) {
         return Ok(Value::text(
@@ -607,7 +643,10 @@ fn decompress(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         v => binary(v)?,
     };
     let data: &[u8] = &data;
-    let kind = opt_number(arg(a, 1))?.unwrap_or(-1.0);
+    let kind = opt_number(arg(a, 1))?.unwrap_or(f64::NAN);
+    if kind == -1.0 {
+        return Ok(arg(a, 0).clone());
+    }
     let max = interp.limits.max_bytes;
     let raw: &[u8] = if kind == 0.0 {
         // GZip: skip the header (RFC 1952) and the 8-byte trailer.
@@ -651,11 +690,12 @@ fn gzip_body(d: &[u8]) -> Option<&[u8]> {
     d.get(p..d.len().checked_sub(8)?)
 }
 
-/// Decodes bytes with a code page (65001 UTF-8, 1200/1201 UTF-16, 1252, 28591, 20127);
+/// Decodes bytes with a code page (65001 UTF-8, 1200/1201 UTF-16, 1252, 28591, 20127 and the
+/// other single-byte ones of [`crate::codepage`]);
 /// a BOM wins over the code page.
 pub(crate) fn decode(bytes: &[u8], code_page: Option<f64>) -> Res<String> {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return Ok(String::from_utf8_lossy(rest).into_owned());
+        return Ok(utf8(rest));
     }
     let utf16 = |b: &[u8], le: bool| -> String {
         let units: Vec<u16> = b
@@ -694,15 +734,24 @@ pub(crate) fn decode(bytes: &[u8], code_page: Option<f64>) -> Res<String> {
 /// [`decode`]'s text after the byte order mark. `None` for another code page.
 pub(crate) fn decode_part(bytes: &[u8], page: Option<i64>) -> Option<String> {
     Some(match page {
-        None | Some(65001) => String::from_utf8_lossy(bytes).into_owned(),
+        None | Some(65001) => utf8(bytes),
         Some(1252) => bytes.iter().map(|&b| cp1252(b)).collect(),
         Some(28591) => bytes.iter().map(|&b| char::from(b)).collect(),
         Some(20127) => bytes
             .iter()
             .map(|&b| if b < 128 { char::from(b) } else { '?' })
             .collect(),
-        _ => return None,
+        Some(page) => return crate::codepage::decode(bytes, page),
     })
+}
+
+/// UTF-8 text, a replacement character in place of what is not (checked first whether it all is:
+/// several times faster).
+fn utf8(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(t) => t.to_string(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 fn cp1252(b: u8) -> char {
@@ -732,34 +781,116 @@ fn text_from_binary(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     }
 }
 
-pub(crate) fn text_to_binary(_: &mut Interp, a: &[Value]) -> Res<Value> {
+/// `Text.ToBinary(text, encoding, includeByteOrderMark)`: a character a single-byte code page
+/// lacks is `?`. The Unicode encodings have a byte order mark, the others none.
+pub(crate) fn text_to_binary(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(t) = opt_text(arg(a, 0))? else {
         return Ok(Value::Null);
     };
-    let bytes = match opt_number(arg(a, 1))?.map(|c| c as i64) {
-        None | Some(65001) => t.as_bytes().to_vec(),
-        Some(1200) => t.encode_utf16().flat_map(u16::to_le_bytes).collect(),
-        Some(1201) => t.encode_utf16().flat_map(u16::to_be_bytes).collect(),
-        Some(other) => return unsupported(format!("text encoding (code page) {other}")),
+    interp.tick(t.len() as u64)?;
+    let page = opt_number(arg(a, 1))?.map_or(65001, |c| c as i64);
+    let mark =
+        |bom: &'static [u8]| -> Res<Vec<u8>> { Ok(if opt_bool(arg(a, 2))? { bom } else { &[] }.to_vec()) };
+    let bytes = match page {
+        65001 => [mark(&[0xEF, 0xBB, 0xBF])?, t.as_bytes().to_vec()].concat(),
+        1200 => {
+            let mut out = mark(&[0xFF, 0xFE])?;
+            out.extend(t.encode_utf16().flat_map(u16::to_le_bytes));
+            out
+        }
+        1201 => {
+            let mut out = mark(&[0xFE, 0xFF])?;
+            out.extend(t.encode_utf16().flat_map(u16::to_be_bytes));
+            out
+        }
+        page => {
+            // every character of the page, decoded once
+            let mut high = std::collections::HashMap::new();
+            for b in 0x80..=0xFFu8 {
+                let Some(s) = decode_part(&[b], Some(page)) else {
+                    return unsupported(format!("text encoding (code page) {page}"));
+                };
+                if let Some(c) = s.chars().next().filter(|c| !matches!(c, '?' | '\u{FFFD}')) {
+                    high.entry(c).or_insert(b);
+                }
+            }
+            t.chars()
+                .map(|c| match u8::try_from(c) {
+                    Ok(b) if b < 0x80 => b,
+                    _ => high.get(&c).copied().unwrap_or(b'?'),
+                })
+                .collect()
+        }
     };
     Ok(Value::bytes(bytes))
 }
 
-fn split_lines(t: &str) -> Vec<Value> {
+/// How `Lines.FromText` and `Lines.FromBinary` cut a text.
+struct LineOptions {
+    /// A line break between quotes does not end the line.
+    quoted: bool,
+    /// The delimiter a quote must follow, or start the line, to count; `None`: anywhere.
+    after: Option<char>,
+    /// The line breaks stay at the end of their lines.
+    separators: bool,
+    encoding: Option<f64>,
+}
+
+/// The options from `quoteStyle` (a `QuoteStyle`, or a record of every option), then
+/// `includeLineSeparators`. Quotes count anywhere unless `CsvStyle.QuoteAfterDelimiter` says
+/// otherwise, and a `CsvStyle` alone means `QuoteStyle.Csv`.
+fn line_options(style: &Value, separators: &Value) -> Res<LineOptions> {
+    let Value::Record(r) = style else {
+        return Ok(LineOptions {
+            quoted: opt_number(style)? == Some(1.0),
+            after: None,
+            separators: opt_bool(separators)?,
+            encoding: None,
+        });
+    };
+    if !separators.is_null() {
+        return expr_err("The options record cannot be used with includeLineSeparators.");
+    }
+    let get = |n: &str| r.get(n).unwrap_or(&Value::Null);
+    let csv_style = opt_number(get("CsvStyle"))?;
+    let delimiter = match opt_text(get("Delimiter"))? {
+        None => ',',
+        Some(d) => {
+            let mut it = d.chars();
+            match (it.next(), it.next()) {
+                (Some(c), None) => c,
+                _ => return expr_err("The Delimiter must be a single character."),
+            }
+        }
+    };
+    Ok(LineOptions {
+        quoted: opt_number(get("QuoteStyle"))?.map_or(csv_style.is_some(), |q| q == 1.0),
+        after: (csv_style == Some(0.0)).then_some(delimiter),
+        separators: opt_bool(get("IncludeLineSeparators"))?,
+        encoding: opt_number(get("Encoding"))?,
+    })
+}
+
+fn split_lines(t: &str, o: &LineOptions) -> Vec<Value> {
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut in_quotes = false;
     let mut chars = t.chars().peekable();
     while let Some(c) = chars.next() {
-        match c {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                out.push(Value::text(std::mem::take(&mut cur)));
-            }
-            '\n' => out.push(Value::text(std::mem::take(&mut cur))),
-            c => cur.push(c),
+        if c == '"' && o.quoted {
+            // a doubled quote closes and opens again, which changes nothing
+            in_quotes = !in_quotes && o.after.is_none_or(|d| cur.is_empty() || cur.ends_with(d));
         }
+        if in_quotes || !matches!(c, '\r' | '\n') {
+            cur.push(c);
+            continue;
+        }
+        let pair = c == '\r' && chars.next_if_eq(&'\n').is_some();
+        if o.separators {
+            cur.push(c);
+            cur.extend(pair.then_some('\n'));
+        }
+        out.push(Value::text(std::mem::take(&mut cur)));
     }
     if !cur.is_empty() {
         out.push(Value::text(cur));
@@ -768,12 +899,15 @@ fn split_lines(t: &str) -> Vec<Value> {
 }
 
 fn lines_from_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    Ok(Value::list(split_lines(text(arg(a, 0))?)))
+    let o = line_options(arg(a, 1), arg(a, 2))?;
+    Ok(Value::list(split_lines(text(arg(a, 0))?, &o)))
 }
 
 fn lines_from_binary(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let s = decode(&binary(arg(a, 0))?, opt_number(arg(a, 3))?)?;
-    Ok(Value::list(split_lines(&s)))
+    let o = line_options(arg(a, 1), arg(a, 2))?;
+    let encoding = opt_number(arg(a, 3))?.or(o.encoding);
+    let s = decode(&binary(arg(a, 0))?, encoding)?;
+    Ok(Value::list(split_lines(&s, &o)))
 }
 
 fn lines_to_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -812,19 +946,26 @@ fn split_by_any_delimiter(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(native(Native::SplitByAnyDelimiter(
         Rc::new(ds),
         quote_csv(arg(a, 1))?,
+        opt_bool(arg(a, 2))?,
     )))
 }
 
-fn positions(v: &Value) -> Res<Vec<usize>> {
+pub(super) fn positions(v: &Value) -> Res<Vec<usize>> {
     items(v)?.iter().map(count).collect()
 }
 
 fn split_by_positions(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    Ok(native(Native::SplitByPositions(Rc::new(positions(arg(a, 0))?))))
+    Ok(native(Native::SplitByPositions(
+        Rc::new(positions(arg(a, 0))?),
+        opt_bool(arg(a, 1))?,
+    )))
 }
 
 fn split_by_lengths(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    Ok(native(Native::SplitByLengths(Rc::new(positions(arg(a, 0))?))))
+    Ok(native(Native::SplitByLengths(
+        Rc::new(positions(arg(a, 0))?),
+        opt_bool(arg(a, 1))?,
+    )))
 }
 
 fn split_by_nothing(_: &mut Interp, _: &[Value]) -> Res<Value> {
@@ -922,22 +1063,19 @@ pub(crate) fn call_native(interp: &mut Interp, n: &Native, args: Vec<Value>) -> 
     let mut args = args.into_iter();
     let x = args.next().unwrap_or(Value::Null);
     match n {
-        Native::Comparer {
-            ignore_case,
-            ordinal: true,
-        } => {
-            // (x, y) → -1, 0 or 1, comparing texts by their UTF-16 code units
+        Native::Comparer { ignore_case, culture } => {
+            // (x, y) → -1, 0 or 1: the ordinal comparers compare texts by their UTF-16 code
+            // units, a culture's by its linguistic order
             let y = args.next().unwrap_or(Value::Null);
-            Ok(Value::num(
-                match crate::m::eval::compare_values(&x, &y, *ignore_case) {
-                    std::cmp::Ordering::Less => -1.0,
-                    std::cmp::Ordering::Equal => 0.0,
-                    std::cmp::Ordering::Greater => 1.0,
-                },
-            ))
-        }
-        Native::Comparer { ordinal: false, .. } => {
-            unsupported("calling a culture comparer function directly (culture order)")
+            let order = match (culture, &x, &y) {
+                (Some(c), Value::Text(x), Value::Text(y)) => culture_order(c, x, y, *ignore_case),
+                _ => crate::m::eval::compare_values(&x, &y, *ignore_case),
+            };
+            Ok(Value::num(match order {
+                std::cmp::Ordering::Less => -1.0,
+                std::cmp::Ordering::Equal => 0.0,
+                std::cmp::Ordering::Greater => 1.0,
+            }))
         }
         Native::SplitByNothing => Ok(Value::list(vec![x])),
         Native::CombineByDelimiter(..) | Native::CombineByEachDelimiter(..) | Native::CombineByRanges(..) => {
@@ -951,15 +1089,11 @@ pub(crate) fn call_native(interp: &mut Interp, n: &Native, args: Vec<Value>) -> 
                 };
             };
             let parts: Vec<String> = match (Split::of(n), n) {
-                (Some(by), _) => by.parts(t),
-                (
-                    _,
-                    Native::SplitByEachDelimiter(..)
-                    | Native::SplitByRanges(..)
-                    | Native::SplitByRepeatedLengths(..)
-                    | Native::SplitByWhitespace(_)
-                    | Native::SplitByTransition(_),
-                ) => super::misc_more::call_splitter(interp, n, t)?,
+                (Some(by), _) => {
+                    interp.tick(by.steps(t))?;
+                    by.parts(t)
+                }
+                (None, Native::SplitByTransition(tests)) => split_at_transitions(interp, tests, t)?,
                 _ => vec![t.to_string()],
             };
             interp.check_rows(parts.len())?;
@@ -969,32 +1103,97 @@ pub(crate) fn call_native(interp: &mut Interp, n: &Native, args: Vec<Value>) -> 
     }
 }
 
+/// Two texts in the linguistic order of a culture; texts that differ only by case are equal, or the
+/// lower-case letter comes first, as the reference page of `Comparer.FromCulture` shows.
+fn culture_order(culture: &str, x: &str, y: &str, ignore_case: bool) -> std::cmp::Ordering {
+    let order = bicraft_locale::collation::TextOrder::for_culture(Some(culture)).compare_without_case(x, y);
+    if ignore_case || order.is_ne() {
+        return order;
+    }
+    let differing = x.chars().zip(y.chars()).find(|(p, q)| p != q);
+    match differing {
+        Some((p, q)) if p.is_lowercase() != q.is_lowercase() => q.is_lowercase().cmp(&p.is_lowercase()),
+        _ => x.cmp(y),
+    }
+}
+
 /// A splitter of texts that any thread may run.
-pub(super) enum Split<'n> {
+pub(super) struct Split<'n> {
+    by: By<'n>,
+    /// From the end of the text.
+    end: bool,
+}
+
+enum By<'n> {
     /// The delimiters, and whether quotes are read and open a part anywhere ([`split_text`]).
     Delimiters(Vec<&'n str>, bool, bool),
     Positions(&'n [usize]),
     Lengths(&'n [usize]),
+    /// The delimiters as the text is read (from its end, each is reversed), whether quotes are read,
+    /// and whether each serves once, in order ([`split_quoted`]).
+    Quoted(Vec<String>, bool, bool),
+    Ranges(&'n [(usize, usize)]),
+    RepeatedLengths(usize),
+    Whitespace(bool),
+    /// Between a character of the first and one of the second.
+    Transition(&'n [char], &'n [char]),
 }
 
 impl<'n> Split<'n> {
+    /// `None`: no splitter, or one that calls functions.
     pub fn of(n: &'n Native) -> Option<Self> {
-        Some(match n {
-            Native::SplitByDelimiter(d, csv, always) => Split::Delimiters(vec![d], *csv, *always),
-            Native::SplitByAnyDelimiter(ds, csv) => {
-                Split::Delimiters(ds.iter().map(|d| &**d).collect(), *csv, false)
-            }
-            Native::SplitByPositions(ps) => Split::Positions(ps),
-            Native::SplitByLengths(ls) => Split::Lengths(ls),
+        let from = |end: bool, ds: &[Rc<str>]| -> Vec<String> {
+            let one = |d: &Rc<str>| if end { rev(d) } else { d.to_string() };
+            ds.iter().map(one).collect()
+        };
+        let (by, end) = match n {
+            Native::SplitByDelimiter(d, csv, always) => (By::Delimiters(vec![d], *csv, *always), false),
+            Native::SplitByAnyDelimiter(ds, csv, false) => (
+                By::Delimiters(ds.iter().map(|d| &**d).collect(), *csv, false),
+                false,
+            ),
+            Native::SplitByAnyDelimiter(ds, csv, true) => (By::Quoted(from(true, ds), *csv, false), true),
+            Native::SplitByEachDelimiter(ds, csv, end) => (By::Quoted(from(*end, ds), *csv, true), *end),
+            Native::SplitByPositions(ps, end) => (By::Positions(ps), *end),
+            Native::SplitByLengths(ls, end) => (By::Lengths(ls), *end),
+            Native::SplitByRanges(ranges, end) => (By::Ranges(ranges), *end),
+            Native::SplitByRepeatedLengths(len, end) => (By::RepeatedLengths(*len), *end),
+            Native::SplitByWhitespace(csv) => (By::Whitespace(*csv), false),
+            Native::SplitByTransition(tests) => match &**tests {
+                (CharTest::Chars(before), CharTest::Chars(after)) => (By::Transition(before, after), false),
+                _ => return None,
+            },
             _ => return None,
-        })
+        };
+        Some(Self { by, end })
+    }
+
+    /// The steps counted for splitting `t`, beside its parts.
+    pub fn steps(&self, t: &str) -> u64 {
+        let read = splitter_steps(t);
+        match &self.by {
+            By::Delimiters(..) => 0,
+            By::Positions(_) | By::Lengths(_) if !self.end => 0,
+            By::Transition(..) => read.saturating_add(t.chars().count() as u64),
+            _ => read,
+        }
     }
 
     pub fn parts(&self, t: &str) -> Vec<String> {
+        if !self.end {
+            return self.forward(t);
+        }
+        // the reversed text split, the parts reversed back
+        let mut parts: Vec<String> = self.forward(&rev(t)).iter().map(|p| rev(p)).collect();
+        parts.reverse();
+        parts
+    }
+
+    fn forward(&self, t: &str) -> Vec<String> {
         let chars = || t.chars().collect::<Vec<char>>();
-        match self {
-            Split::Delimiters(ds, csv, always) => split_text(t, ds, *csv, *always),
-            Split::Positions(ps) => {
+        match &self.by {
+            By::Delimiters(ds, csv, always) => split_text(t, ds, *csv, *always),
+            By::Positions(ps) => {
                 let c = chars();
                 let mut out = Vec::new();
                 for (i, &p) in ps.iter().enumerate() {
@@ -1004,7 +1203,7 @@ impl<'n> Split<'n> {
                 }
                 out
             }
-            Split::Lengths(ls) => {
+            By::Lengths(ls) => {
                 let c = chars();
                 let mut out = Vec::new();
                 let mut p = 0usize;
@@ -1014,6 +1213,35 @@ impl<'n> Split<'n> {
                     p = end;
                 }
                 out
+            }
+            By::Quoted(ds, csv, each) => split_quoted(t, ds, *csv, *each),
+            By::Ranges(ranges) => {
+                let c = chars();
+                let one = |&(offset, count): &(usize, usize)| {
+                    let start = offset.min(c.len());
+                    let stop = start.saturating_add(count).min(c.len());
+                    c.get(start..stop).unwrap_or_default().iter().collect()
+                };
+                ranges.iter().map(one).collect()
+            }
+            By::RepeatedLengths(len) => chars()
+                .chunks((*len).max(1))
+                .map(|c| c.iter().collect())
+                .collect(),
+            By::Whitespace(csv) => split_whitespace(t, *csv),
+            By::Transition(before, after) => {
+                let mut parts = Vec::new();
+                let mut part = String::new();
+                let mut previous = None;
+                for c in t.chars() {
+                    if previous.is_some_and(|p| before.contains(&p)) && after.contains(&c) {
+                        parts.push(std::mem::take(&mut part));
+                    }
+                    part.push(c);
+                    previous = Some(c);
+                }
+                parts.push(part);
+                parts
             }
         }
     }

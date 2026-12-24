@@ -44,7 +44,7 @@ use crate::formula::take_key;
 use crate::i18n::Lang;
 use crate::icons::Icon;
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// Most rows the Data pane lists.
 const MAX_ROWS: usize = 5000;
@@ -844,10 +844,11 @@ pub fn find_row(app: &mut App, ui: &mut Ui, pad: Pad) {
         let label = ui.label(RichText::new(l.t("Find", "Rechercher")).size(12.0).color(t.text));
         let r = ui
             .add(
-                egui::TextEdit::singleline(&mut f.needle)
+                crate::text_box::TextEdit::singleline(&mut f.needle)
                     .id(find_id)
                     .desired_width(150.0)
-                    .font(crate::formula::mono()),
+                    .font(crate::formula::mono())
+                    .code(crate::bidi_code::Code::Dax),
             )
             .labelled_by(label.id);
         crate::formula::keep_escape(&ctx, &r);
@@ -882,6 +883,7 @@ pub fn find_row(app: &mut App, ui: &mut Ui, pad: Pad) {
             n > 0,
             false,
         )
+        .why(n > 0, l.t("Nothing matches.", "Aucune correspondance."))
         .clicked();
         next |= widgets::icon_toggle(
             ui,
@@ -890,6 +892,7 @@ pub fn find_row(app: &mut App, ui: &mut Ui, pad: Pad) {
             n > 0,
             false,
         )
+        .why(n > 0, l.t("Nothing matches.", "Aucune correspondance."))
         .clicked();
         ui.checkbox(&mut f.case, l.t("Match case", "Respecter la casse"));
         ui.checkbox(&mut f.whole, l.t("Whole word", "Mot entier"));
@@ -901,10 +904,11 @@ pub fn find_row(app: &mut App, ui: &mut Ui, pad: Pad) {
         );
         let r = ui
             .add(
-                egui::TextEdit::singleline(&mut f.replacement)
+                crate::text_box::TextEdit::singleline(&mut f.replacement)
                     .id(replace_id)
                     .desired_width(130.0)
-                    .font(crate::formula::mono()),
+                    .font(crate::formula::mono())
+                    .code(crate::bidi_code::Code::Dax),
             )
             .labelled_by(label.id);
         crate::formula::keep_escape(&ctx, &r);
@@ -914,9 +918,11 @@ pub fn find_row(app: &mut App, ui: &mut Ui, pad: Pad) {
         }
         one = ui
             .add_enabled(n > 0, egui::Button::new(l.t("Replace", "Remplacer")))
+            .why(n > 0, l.t("Nothing matches.", "Aucune correspondance."))
             .clicked();
         all = ui
             .add_enabled(n > 0, egui::Button::new(l.t("Replace all", "Tout remplacer")))
+            .why(n > 0, l.t("Nothing matches.", "Aucune correspondance."))
             .clicked();
         close |= widgets::icon_toggle(
             ui,
@@ -1032,7 +1038,7 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
     let pane = &mut app.cmd.dax_query.data;
     let name = l.t("Search the fields", "Rechercher des champs");
     ui.add(
-        egui::TextEdit::singleline(&mut pane.search)
+        crate::text_box::TextEdit::singleline(&mut pane.search)
             .char_limit(MAX_SEARCH)
             .hint_text(l.t("Search", "Rechercher"))
             .desired_width(ui.available_width()),

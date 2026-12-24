@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::Session;
 use crate::commands::model;
 use crate::edit::{self, Edit};
-use crate::params::{allow, force, str_param};
+use crate::params::{allow, force, opt_bool, str_param};
 
 /// Largest script accepted.
 const MAX_SCRIPT_BYTES: usize = 64 * 1024 * 1024;
@@ -114,7 +114,7 @@ struct DaxCheck {
 
 /// 1-based line and column (in characters) of byte `at` of `text`, counted as a DAX diagnostic
 /// counts its start.
-fn line_col(text: &str, at: usize) -> (usize, usize) {
+pub(crate) fn line_col(text: &str, at: usize) -> (usize, usize) {
     let before = text.get(..at.min(text.len())).unwrap_or_default();
     let line = before.matches('\n').count().saturating_add(1);
     let start = before.rfind('\n').map_or(0, |i| i.saturating_add(1));
@@ -384,22 +384,83 @@ fn merge(next: &mut SemanticModel, script: &bicraft_tmdl::Script, lines: &[&str]
             }
         }
     }
-    let has_functions = next
-        .extra
-        .get("functions")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    if has_functions
-        && let Some(l) = next.compatibility_level
-        && l < crate::udf::UDF_COMPATIBILITY_LEVEL
-    {
-        next.compatibility_level = Some(crate::udf::UDF_COMPATIBILITY_LEVEL);
-        out.notes.push(format!(
-            "the compatibility level was raised from {l} to {} (user-defined functions need it)",
-            crate::udf::UDF_COMPATIBILITY_LEVEL
-        ));
-    }
     Ok(out)
+}
+
+/// A compatibility level a script needs and the model does not have.
+struct Upgrade {
+    from: u32,
+    to: u32,
+    needs: Vec<bicraft_tmdl::levels::Needs>,
+}
+
+impl Upgrade {
+    /// What the script `text` needs above the level of `next`, the model with the script merged.
+    fn of(text: &str, next: &SemanticModel) -> Option<Upgrade> {
+        let from = next.compatibility_level?;
+        let needs = bicraft_tmdl::levels::above(text, from);
+        let to = needs.iter().map(|n| n.level).max()?;
+        Some(Upgrade { from, to, needs })
+    }
+
+    /// `` function `F` (1702), … ``.
+    fn objects(&self) -> String {
+        let shown: Vec<String> = self
+            .needs
+            .iter()
+            .take(MAX_LISTED)
+            .map(|n| format!("{} ({})", n.object, n.level))
+            .collect();
+        match self.needs.len().saturating_sub(MAX_LISTED) {
+            0 => shown.join(", "),
+            more => format!("{} and {more} more", shown.join(", ")),
+        }
+    }
+
+    fn json(&self, lines: &[&str]) -> Value {
+        let objects: Vec<Value> = self
+            .needs
+            .iter()
+            .take(MAX_PREVIEWED)
+            .map(|n| {
+                json!({"object": n.object, "level": n.level, "line": n.line,
+                       "column": first_column(lines, n.line)})
+            })
+            .collect();
+        json!({"current": self.from, "required": self.to, "objects": objects})
+    }
+}
+
+/// The references and names the script breaks ([`crate::tmdl_effects::broken`]), each at the line
+/// of the object it is about.
+fn broken(
+    before: &SemanticModel,
+    next: &SemanticModel,
+    script: &bicraft_tmdl::Script,
+    lines: &[&str],
+) -> Vec<Problem> {
+    let line_of = |names: &[String]| {
+        let named = |n: Option<&String>, name: &str| n.is_some_and(|n| name_eq(n, name));
+        names
+            .iter()
+            .find_map(|name| {
+                script.entries.iter().find_map(|e| {
+                    let member = e.members.iter().find(|m| named(m.name.as_ref(), name));
+                    member
+                        .map(|m| m.line)
+                        .or_else(|| named(e.name.as_ref(), name).then_some(e.line))
+                })
+            })
+            .or_else(|| script.entries.first().map(|e| e.line))
+            .unwrap_or(1)
+    };
+    crate::tmdl_effects::broken(before, next)
+        .into_iter()
+        .map(|b| {
+            let line = line_of(&b.names);
+            (line, first_column(lines, line), b.message)
+        })
+        .collect()
 }
 
 fn merge_members(
@@ -1093,14 +1154,15 @@ impl Saved {
     }
 }
 
-/// `tmdl.apply {script, force?}`.
+/// `tmdl.apply {script, force?, upgrade?}`.
 pub(crate) fn tmdl_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["script", "force"])?;
+    allow(p, &["script", "force", "upgrade"])?;
     let text = str_param(p, "script")?;
     if text.len() > MAX_SCRIPT_BYTES {
         return Err(format!("the script is larger than {MAX_SCRIPT_BYTES} bytes"));
     }
     let force = force(p)?;
+    let upgrade = opt_bool(p, "upgrade")?.unwrap_or(true);
     let lines: Vec<&str> = text.lines().collect();
     let script = parse(text, &lines).map_err(|(l, c, m)| {
         format!("the script does not parse, nothing was applied: line {l}, column {c}: {m}")
@@ -1111,7 +1173,7 @@ pub(crate) fn tmdl_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
         (!renames(m, &script, true).is_empty() || !renames(m, &script, false).is_empty())
             .then(|| Saved::of(s))
     };
-    let result = apply_script(s, &script, &lines, force);
+    let result = apply_script(s, text, &script, &lines, force, upgrade);
     if result.is_err()
         && let Some(saved) = saved
     {
@@ -1122,14 +1184,46 @@ pub(crate) fn tmdl_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
 
 fn apply_script(
     s: &mut Session,
+    text: &str,
     script: &bicraft_tmdl::Script,
     lines: &[&str],
     force: bool,
+    upgrade: bool,
 ) -> Result<Value, String> {
     let renamed = run_renames(s, script)?;
-    let mut next = model(s)?.clone();
+    let before = model(s)?;
+    let mut next = before.clone();
     let mut merged = merge(&mut next, script, lines)?;
     mark_renamed(&mut merged.applied, &renamed);
+    if let Some(u) = Upgrade::of(text, &next) {
+        if !upgrade {
+            let line = u.needs.first().map_or(1, |n| n.line);
+            return Err(format!(
+                "nothing was applied: line {line}, column {}: the script needs compatibility level {}, the \
+                 model has {}: {}",
+                first_column(lines, line),
+                u.to,
+                u.from,
+                u.objects()
+            ));
+        }
+        next.compatibility_level = Some(u.to);
+        merged.notes.push(format!(
+            "the compatibility level was raised from {} to {} for {}",
+            u.from,
+            u.to,
+            u.objects()
+        ));
+    }
+    let broken: Vec<String> = broken(before, &next, script, lines)
+        .iter()
+        .take(MAX_LISTED)
+        .map(|(l, c, m)| format!("line {l}, column {c}: {m}"))
+        .collect();
+    if !broken.is_empty() {
+        return Err(format!("nothing was applied: {}", broken.join("; ")));
+    }
+    let removed = crate::tmdl_effects::removed(before, &next);
     // the DAX the script brings, against the model with every change made
     let checked = validate(&next, &merged.checks, lines);
     let problems = checked.errors;
@@ -1152,6 +1246,9 @@ fn apply_script(
     }
     let mut result = Map::new();
     result.insert("applied".into(), Value::Array(merged.applied));
+    if !removed.is_empty() {
+        result.insert("removed".into(), Value::Array(removed));
+    }
     let notes = merged.notes;
     let forced: Vec<String> = problems
         .iter()
@@ -1267,7 +1364,20 @@ pub(crate) fn tmdl_check(s: &Session, p: &Value) -> Result<Value, String> {
         Err(e) => return Ok(failed(problem_of(&e))),
     };
     mark_renamed(&mut merged.applied, &renamed);
+    let after_renames = model(&scratch)?;
+    let removed = crate::tmdl_effects::removed(after_renames, &next);
+    merged.applied.extend(removed);
+    let upgrade = Upgrade::of(text, &next).map(|u| u.json(&lines));
+    let broken = broken(after_renames, &next, &script, &lines);
     let checked = validate(&next, &merged.checks, &lines);
+    let mut problems: Vec<Value> = broken
+        .iter()
+        .take(MAX_PREVIEWED)
+        .map(|(line, column, message)| {
+            json!({"severity": "error", "line": line, "column": column, "message": message})
+        })
+        .collect();
+    problems.extend(checked.problems);
     let changes: Vec<Value> = merged
         .applied
         .into_iter()
@@ -1277,6 +1387,7 @@ pub(crate) fn tmdl_check(s: &Session, p: &Value) -> Result<Value, String> {
                 let renamed = a.get("action").and_then(Value::as_str) == Some("renamed");
                 let old = scripted_of(&a, renamed).and_then(|o| object_text(before, &o));
                 let new = scripted_of(&a, false).and_then(|o| object_text(&next, &o));
+                let same = !renamed && old.is_some() && old == new;
                 if let Some(o) = a.as_object_mut() {
                     if let Some(t) = old {
                         o.insert("before".into(), json!(t));
@@ -1284,17 +1395,24 @@ pub(crate) fn tmdl_check(s: &Session, p: &Value) -> Result<Value, String> {
                     if let Some(t) = new {
                         o.insert("after".into(), json!(t));
                     }
+                    if same {
+                        o.insert("unchanged".into(), json!(true));
+                    }
                 }
             }
             a
         })
         .collect();
-    Ok(json!({
-        "problems": checked.problems,
-        "applies": checked.errors.is_empty(),
+    let mut out = json!({
+        "problems": problems,
+        "applies": checked.errors.is_empty() && broken.is_empty(),
         "changes": changes,
         "notes": merged.notes,
-    }))
+    });
+    if let Some(u) = upgrade {
+        out["compatibility"] = u;
+    }
+    Ok(out)
 }
 
 /// `tmdl.format {script}`: the TMDL view's Format, the script laid out anew by the TMDL writer

@@ -15,6 +15,7 @@ use crate::App;
 use crate::i18n::Lang;
 use crate::pages::Key;
 use crate::theme::Tokens;
+use crate::widgets::Why;
 
 /// Side of a header icon, in screen points.
 const ICON: f32 = 20.0;
@@ -137,6 +138,14 @@ impl Icon {
             Icon::Expand => "drill_expand",
         }
     }
+}
+
+/// Why a drill action is greyed.
+fn no_level(l: Lang) -> &'static str {
+    l.t(
+        "The visual has no level to go to.",
+        "Le visuel n'a pas de niveau où aller.",
+    )
 }
 
 /// A visual of the page shown: name, box in report pixels, its `drill` and `interaction`.
@@ -364,6 +373,7 @@ pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             _ => ic.label(l, mode_on),
         };
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+        let resp = resp.why(enabled, no_level(l));
         let bg = if mode_on {
             t.accent_soft
         } else if resp.hovered() && enabled {
@@ -378,7 +388,7 @@ pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             Stroke::new(1.0, t.border),
             egui::StrokeKind::Inside,
         );
-        paint(ui, ic, r, if enabled { t.text } else { t.text_faint });
+        paint(ui, ic, r, if enabled { t.text } else { t.disabled });
         if resp.hovered() {
             on_icon = true;
         }
@@ -567,6 +577,86 @@ pub fn expand_buttons(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> boo
     on
 }
 
+/// What a reader can do with visual `visual`'s levels from the report in words (`crate::outline`), as
+/// its header and its menu offer it: each action's name, its words and the action. Drill down and
+/// drill through act on the one point selected.
+pub fn worded(app: &App, visual: &str) -> Vec<(String, String, Value)> {
+    let l = app.lang;
+    let mut out = Vec::new();
+    let Some(page) = page_name(app) else { return out };
+    let Some((_, _, all, interaction)) = visuals(app).into_iter().find(|(n, ..)| n == visual) else {
+        return out;
+    };
+    let point = one_selected(&interaction);
+    if all.is_object() {
+        let (role, drill) = drill_on(app, visual, &all);
+        let flag = |k: &str| drill.get(k).and_then(Value::as_bool) == Some(true);
+        let mut add = |name: &str, label: &str, on: bool| {
+            if on {
+                let mut a = json!({"action": name, "page": page, "visual": visual});
+                if let Some(r) = &role {
+                    a["role"] = json!(r);
+                }
+                out.push((name.to_string(), label.to_string(), a));
+            }
+        };
+        add("drill_up", Icon::Up.label(l, false), flag("can_up"));
+        add(
+            "drill_down",
+            Icon::label_selection(l),
+            point.is_some() && flag("can_down"),
+        );
+        add("drill_next", Icon::Next.label(l, false), flag("can_next"));
+        add("drill_expand", Icon::Expand.label(l, false), flag("can_expand"));
+    }
+    if let Some(p) = &point {
+        for t in drillthrough_targets(&interaction, p).into_iter().take(50) {
+            let other = t.get("report").filter(|r| r.is_string());
+            if t.get("cross_report").and_then(Value::as_bool) == Some(true) && other.is_none() {
+                continue;
+            }
+            let target = t.get("page").cloned().unwrap_or(Value::Null);
+            let label = t.get("label").and_then(Value::as_str).unwrap_or("");
+            let mut a = json!({"action": "drillthrough", "page": page, "visual": visual,
+                               "point": p, "target": target});
+            if let Some(r) = other {
+                a["report"] = r.clone();
+            }
+            let words = crate::tr!(
+                l,
+                "Drill through to {page}",
+                "Extraire vers {page}",
+                page = crate::app::clip(label, 60)
+            );
+            out.push((format!("drillthrough/{target}/{}", a["report"]), words, a));
+        }
+    }
+    out
+}
+
+/// The pages a visual's `interaction` drills through to from point `p`: those one of whose fields
+/// the point holds.
+fn drillthrough_targets(interaction: &Value, p: &Value) -> Vec<Value> {
+    let cs: Vec<u64> = p
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("c").and_then(Value::as_u64))
+        .collect();
+    interaction
+        .get("drillthrough")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|t| {
+            t.get("columns")
+                .and_then(Value::as_array)
+                .is_some_and(|c| c.iter().filter_map(Value::as_u64).any(|c| cs.contains(&c)))
+        })
+        .cloned()
+        .collect()
+}
+
 /// The point of a hit (`select` hits), `None` for other regions.
 fn point_of(hit: &bicraft_render::hits::Hit) -> Option<Value> {
     match &hit.action {
@@ -626,7 +716,22 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
     let mut any = false;
     if drill.is_object() {
         any = true;
-        let item = |ui: &mut Ui, text: &str, on: bool| ui.add_enabled(on, egui::Button::new(text)).clicked();
+        let why = if flag("can_down") && point.is_none() {
+            l.t(
+                "Right-click a point of the visual.",
+                "Faites un clic droit sur un point du visuel.",
+            )
+        } else {
+            no_level(l)
+        };
+        let item = |ui: &mut Ui, text: &str, on: bool| {
+            let why = if text == l.t("Drill down", "Descendre") {
+                why
+            } else {
+                no_level(l)
+            };
+            ui.add_enabled(on, egui::Button::new(text)).why(on, why).clicked()
+        };
         if item(
             ui,
             l.t("Drill down", "Descendre"),
@@ -689,28 +794,8 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
         });
     }
     // drillthrough: the pages one of whose fields the point holds
-    let targets: Vec<Value> = interaction
-        .get("drillthrough")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(p) = &point
-        && !targets.is_empty()
-    {
-        let cs: Vec<u64> = p
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.get("c").and_then(Value::as_u64))
-            .collect();
-        let usable: Vec<&Value> = targets
-            .iter()
-            .filter(|t| {
-                t.get("columns")
-                    .and_then(Value::as_array)
-                    .is_some_and(|c| c.iter().filter_map(Value::as_u64).any(|c| cs.contains(&c)))
-            })
-            .collect();
+    if let Some(p) = &point {
+        let usable = drillthrough_targets(&interaction, p);
         if !usable.is_empty() {
             any = true;
             ui.separator();
@@ -727,7 +812,7 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
                     };
                     let r = ui.add_enabled(!cross || other.is_some(), egui::Button::new(text));
                     if cross && other.is_none() {
-                        r.on_disabled_hover_text(l.t(
+                        r.why_disabled(l.t(
                             "This page is a cross-report drillthrough target: other reports drill through to it.",
                             "Cette page est une cible d'extraction entre rapports : d'autres rapports y mènent.",
                         ));
@@ -906,9 +991,10 @@ pub fn tooltip(app: &mut App, ui: &Ui, resp: &Response, hit: Option<&bicraft_ren
     }
     if let Some((_, tex, size)) = &app.drill.tip_tex {
         let (id, size) = (tex.id(), *size);
+        let name = app.lang.t("Report page tooltip", "Info-bulle de page de rapport");
         let _ = resp.clone().on_hover_ui_at_pointer(|ui| {
             let r = ui.add(egui::Image::new((id, size)));
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Report page tooltip"));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name));
         });
     }
     true

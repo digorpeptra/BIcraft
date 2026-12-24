@@ -306,4 +306,7 @@ pub fn now() -> u64 {
 }
 
 #[cfg(test)]
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+#[cfg(test)]
 mod tests;

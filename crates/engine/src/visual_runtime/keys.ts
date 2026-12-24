@@ -5,8 +5,15 @@
 
 export type KeyAction = "select" | "multiSelect" | "clear" | "next" | "previous" | "first" | "last" | "menu" | null;
 
-/** The action of `key` (a `KeyboardEvent.key`), with Ctrl (or ⌘) and Shift held or not. */
-export function keyAction(key: string, ctrl: boolean, shift: boolean): KeyAction {
+/**
+ * The action of `key` (a `KeyboardEvent.key`), with Ctrl (or ⌘) and Shift held or not. In a
+ * visual drawn from right to left (`rtl`) the next point is at the left, so Left and Right change
+ * places.
+ */
+export function keyAction(key: string, ctrl: boolean, shift: boolean, rtl?: boolean): KeyAction {
+    if (rtl && /^(Arrow)?(Left|Right)$/.test(key)) {
+        return key.endsWith("Left") ? "next" : "previous";
+    }
     switch (key) {
         case "Enter":
         case " ":

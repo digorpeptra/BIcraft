@@ -30,6 +30,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bicraft_scan::pool;
+
 use super::step_keys::{Outside, may_observe, step_keys};
 use super::{Frame, Interp, Slot};
 use crate::m::ast::{Bindings, Expr};
@@ -43,8 +45,11 @@ pub const CANCELLED: &str = "the M evaluation was cancelled";
 
 /// Most steps of a query whose tables are kept.
 const MAX_STEPS: usize = 10_000;
-/// The share of the store's budget one table may take at most (1 / this).
+/// The share of the store's budget one table may take at most (1 / this), but for the large tables
+/// kept above a small one ([`Interp::keep_steps`]).
 const MAX_SHARE: usize = 4;
+/// The share of the budget (in quarters) those and the small tables of their query take at most.
+const LARGE_QUARTERS: usize = 3;
 
 /// The flags that stop an evaluation: raised by another thread, read where the evaluation checks
 /// its time budget. Clones share the flags.
@@ -102,6 +107,7 @@ struct KeptError {
     parameters: Cell,
     code: Cell,
     view: bool,
+    described: bool,
 }
 
 #[derive(Debug)]
@@ -127,11 +133,55 @@ pub(crate) struct Kept {
     cells: Vec<KeptCells>,
     keys: Vec<(Vec<Box<str>>, bool)>,
     partition: Option<Vec<Box<str>>>,
-    bytes: usize,
+    /// The bytes it takes beside its columns' cells, which other kept tables may share.
+    own: usize,
     /// The local sources the evaluation that kept it read, with their stamps.
     sources: Vec<(SourceKind, PathBuf, u64)>,
     /// The protected sources whose data the privacy firewall followed into it.
     carried: Vec<Target>,
+}
+
+/// The memory of some columns, each buffer counted once however many columns hold it.
+#[derive(Default)]
+struct Shared(HashMap<usize, (usize, usize)>);
+
+/// The buffers of a column's cells (where each is, its bytes): its rows', and its texts'.
+fn buffers(c: &KeptCells) -> [(usize, usize); 2] {
+    let text = c.flat.buffer();
+    [
+        (Arc::as_ptr(&c.flat).addr(), c.flat.bytes()),
+        (Arc::as_ptr(text).addr(), text.capacity()),
+    ]
+}
+
+impl Shared {
+    /// Counts the columns `cells` in; the bytes this adds.
+    fn add(&mut self, cells: &[KeptCells]) -> usize {
+        let mut more = 0usize;
+        for (at, bytes) in cells.iter().flat_map(buffers) {
+            let (held, _) = self.0.entry(at).or_insert((0, bytes));
+            if *held == 0 {
+                more = more.saturating_add(bytes);
+            }
+            *held += 1;
+        }
+        more
+    }
+
+    /// Counts them out; the bytes this frees.
+    fn remove(&mut self, cells: &[KeptCells]) -> usize {
+        let mut less = 0usize;
+        for (at, _) in cells.iter().flat_map(buffers) {
+            if let Some((held, bytes)) = self.0.get_mut(&at) {
+                *held = held.saturating_sub(1);
+                if *held == 0 {
+                    less = less.saturating_add(*bytes);
+                    self.0.remove(&at);
+                }
+            }
+        }
+        less
+    }
 }
 
 struct Entry {
@@ -143,8 +193,20 @@ struct Entry {
 #[derive(Default)]
 struct Inner {
     entries: Vec<Entry>,
+    shared: Shared,
     bytes: usize,
     clock: u64,
+}
+
+impl Inner {
+    fn remove(&mut self, at: usize) {
+        if at >= self.entries.len() {
+            return;
+        }
+        let e = self.entries.swap_remove(at);
+        let freed = self.shared.remove(&e.kept.cells).saturating_add(e.kept.own);
+        self.bytes = self.bytes.saturating_sub(freed);
+    }
 }
 
 /// The step tables kept for later evaluations, within a byte budget (the least recently used
@@ -184,6 +246,7 @@ impl StepStore {
     pub fn clear(&self) {
         self.with(|i| {
             i.entries.clear();
+            i.shared = Shared::default();
             i.bytes = 0;
         });
     }
@@ -198,7 +261,17 @@ impl StepStore {
         self.len() == 0
     }
 
-    /// The bytes the tables kept take (estimated).
+    /// [`StepStore::bytes`] counted again from the tables.
+    #[cfg(test)]
+    pub(crate) fn recount(&self) -> usize {
+        self.with(|i| {
+            let mut shared = Shared::default();
+            let entries = i.entries.iter();
+            entries.map(|e| shared.add(&e.kept.cells) + e.kept.own).sum()
+        })
+    }
+
+    /// The bytes the tables kept take, a column several of them share counted once.
     pub fn bytes(&self) -> usize {
         self.with(|i| i.bytes)
     }
@@ -220,34 +293,30 @@ impl StepStore {
     fn remove(&self, key: Key) {
         self.with(|i| {
             if let Some(at) = i.entries.iter().position(|e| e.key == key) {
-                let e = i.entries.swap_remove(at);
-                i.bytes = i.bytes.saturating_sub(e.kept.bytes);
+                i.remove(at);
             }
         });
     }
 
+    /// Keeps a table; the tables read or kept the longest ago are dropped while all take more than
+    /// the budget.
     fn put(&self, key: Key, kept: Kept) {
-        let bytes = kept.bytes;
-        if bytes > self.budget / MAX_SHARE {
-            return;
-        }
         let kept = Arc::new(kept);
         self.with(|i| {
             i.clock = i.clock.saturating_add(1);
             let used = i.clock;
             if let Some(at) = i.entries.iter().position(|e| e.key == key) {
-                let e = i.entries.swap_remove(at);
-                i.bytes = i.bytes.saturating_sub(e.kept.bytes);
+                i.remove(at);
             }
-            while i.bytes.saturating_add(bytes) > self.budget {
+            let more = i.shared.add(&kept.cells).saturating_add(kept.own);
+            i.bytes = i.bytes.saturating_add(more);
+            i.entries.push(Entry { key, kept, used });
+            while i.bytes > self.budget {
                 let Some((at, _)) = i.entries.iter().enumerate().min_by_key(|(_, e)| e.used) else {
                     break;
                 };
-                let e = i.entries.swap_remove(at);
-                i.bytes = i.bytes.saturating_sub(e.kept.bytes);
+                i.remove(at);
             }
-            i.bytes = i.bytes.saturating_add(bytes);
-            i.entries.push(Entry { key, kept, used });
         });
     }
 }
@@ -413,6 +482,7 @@ fn cell(v: &Value, errors: bool) -> Option<Cell> {
             parameters: cell(&e.parameters, false)?,
             code: cell(&e.code, false)?,
             view: e.view,
+            described: e.described,
         })),
         _ => return None,
     })
@@ -436,6 +506,7 @@ fn value(c: &Cell) -> Value {
             parameters: value(&e.parameters),
             code: value(&e.code),
             view: e.view,
+            described: e.described,
         })),
     }
 }
@@ -453,25 +524,32 @@ fn heap(c: &Cell) -> usize {
     }
 }
 
-/// `t` as a kept table, when it is a plain table of at most `max` bytes.
-fn keep_table(t: &Table, max: usize) -> Option<(Vec<KeptColumn>, Vec<KeptCells>, usize)> {
+/// A table's columns as they are kept: their names and types, their cells, and the bytes they take
+/// beside those cells' buffers.
+type KeptParts = (Vec<KeptColumn>, Vec<KeptCells>, usize);
+
+/// The columns made to be kept, by the ones they were made from: steps share columns.
+type Compacted = HashMap<*const Flat, Arc<Flat>>;
+
+/// `t` as a kept table, when it is a plain table whose rows take at most `max` bytes, without their
+/// texts.
+fn keep_table(t: &Table, max: usize, compacted: &mut Compacted) -> Option<KeptParts> {
     if t.cube.is_some() {
         return None;
     }
-    let width = t.columns.len().max(1);
-    let row_bytes = width
-        .checked_mul(std::mem::size_of::<Cell>())?
-        .checked_add(std::mem::size_of::<Vec<Cell>>())?;
-    let mut bytes = t.rows.len().checked_mul(row_bytes)?;
-    if bytes > max {
+    let row = t.columns.len().max(1).checked_mul(size_of::<u64>())?;
+    if t.rows.len().checked_mul(row)? > max {
         return None;
     }
+    let mut own = 0usize;
     let mut columns = Vec::with_capacity(t.columns.len());
     for c in &t.columns {
         if c.ty.fields.is_some() || c.ty.ext.is_some() {
             return None;
         }
-        bytes = bytes.saturating_add(c.name.len());
+        own = own
+            .saturating_add(c.name.len())
+            .saturating_add(size_of::<KeptColumn>());
         columns.push(KeptColumn {
             name: Box::from(&*c.name),
             kind: c.ty.kind,
@@ -479,33 +557,45 @@ fn keep_table(t: &Table, max: usize) -> Option<(Vec<KeptColumn>, Vec<KeptCells>,
             facet: c.ty.facet,
         });
     }
-    let mut kept = Vec::with_capacity(t.columns.len());
+    let mut odds = Vec::with_capacity(t.columns.len());
+    let mut flats = Vec::with_capacity(t.columns.len());
     for c in t.rows.cols(t.columns.len())?.iter() {
         let c = c.cells()?;
-        let texts = c.flat().text_bytes();
-        bytes = bytes.saturating_add(texts);
         let mut odd = Vec::with_capacity(c.odd().len());
         for (v, rows) in c.odd().iter().zip(c.odd_rows()) {
             // the value of a row a step dropped is not looked at
             let v = if rows == 0 { Cell::Null } else { cell(v, true)? };
-            bytes = bytes.saturating_add(heap(&v).saturating_mul(rows));
+            own = own.saturating_add(size_of::<Cell>()).saturating_add(heap(&v));
             odd.push(v);
         }
-        if bytes > max {
+        if own > max {
             return None;
         }
-        kept.push(KeptCells {
-            // its texts alone, when they are a small part of the buffer (a file's whole text) they
-            // would keep in memory
-            flat: if c.flat().buffer_bytes() / 2 > texts {
-                Arc::new(c.flat().compact())
-            } else {
-                Arc::clone(c.flat())
-            },
-            odd,
-        });
+        odds.push(odd);
+        flats.push(Arc::clone(c.flat()));
     }
-    Some((columns, kept, bytes))
+    // a column's texts alone, when they are a small part of the buffer (a file's whole text) they
+    // would keep in memory
+    let mut seen = HashSet::new();
+    let wide: Vec<&Arc<Flat>> = flats
+        .iter()
+        .filter(|f| !compacted.contains_key(&Arc::as_ptr(f)) && seen.insert(Arc::as_ptr(f)))
+        .filter(|f| f.buffer().capacity() / 2 > f.text_bytes())
+        .collect();
+    let one = |i: usize| wide.get(i).map(|f| Arc::new(f.compact()));
+    let made = if t.rows.len() < super::blocks::BLOCK {
+        (0..wide.len()).map(one).collect()
+    } else {
+        pool::map(wide.len(), one)?
+    };
+    for (from, to) in wide.iter().zip(made) {
+        compacted.insert(Arc::as_ptr(from), to?);
+    }
+    let cells = flats.into_iter().zip(odds).map(|(flat, odd)| KeptCells {
+        flat: compacted.get(&Arc::as_ptr(&flat)).map_or(flat, Arc::clone),
+        odd,
+    });
+    Some((columns, cells.collect(), own))
 }
 
 fn names(v: &[Rc<str>]) -> Vec<Box<str>> {
@@ -643,7 +733,9 @@ impl Interp {
     }
 
     /// After a successful evaluation: keeps the table of each step of the query held whole,
-    /// unless the evaluation read something without a stamp.
+    /// unless the evaluation read something without a stamp. A table over the share of the budget
+    /// one may take is kept only above a small one (the rows a group by read, for the group by's
+    /// few): the last such, and those before it while all fit.
     pub(crate) fn keep_steps(&mut self) {
         let Some(r) = self.reusing.as_ref() else { return };
         let Some(frame) = r.frame.as_ref() else { return };
@@ -657,25 +749,60 @@ impl Interp {
             sources.push((kind, path, stamp));
         }
         let store = &r.reuse.store;
-        let max = store.budget / MAX_SHARE;
-        for (i, key) in r.keys.iter().enumerate() {
-            let Some(key) = *key else { continue };
+        let mut compacted = Compacted::new();
+        let mut shared = Shared::default();
+        let mut bytes = 0usize;
+        // the tables to keep, by step; the large ones' steps
+        let mut keep: Vec<(usize, Rc<Table>, u64, KeptParts)> = Vec::new();
+        let mut large: Vec<(usize, Rc<Table>, u64)> = Vec::new();
+        let mut above = 0usize;
+        for (i, _) in r.keys.iter().enumerate().filter(|(_, k)| k.is_some()) {
             let Some(Ok(slot)) = frame.slots.get(i).map(|s| s.try_borrow()) else {
                 continue;
             };
             let Slot::Done(Value::Table(t), carried) = &*slot else {
                 continue;
             };
+            let small = keep_table(t, store.budget / MAX_SHARE, &mut compacted).filter(|(_, cells, own)| {
+                let alone = Shared::default().add(cells).saturating_add(*own);
+                alone <= store.budget / MAX_SHARE
+            });
+            match small {
+                Some(parts) => {
+                    bytes = bytes.saturating_add(shared.add(&parts.1)).saturating_add(parts.2);
+                    keep.push((i, Rc::clone(t), *carried, parts));
+                    above = large.len();
+                }
+                // (rows held as values are not made into columns only to be kept)
+                None if t.rows.held_cols().is_some() => large.push((i, Rc::clone(t), *carried)),
+                None => {}
+            }
+        }
+        large.truncate(above);
+        let most = store.budget / 4 * LARGE_QUARTERS;
+        for (i, t, carried) in large.into_iter().rev() {
+            let Some(parts) = keep_table(&t, most, &mut compacted) else {
+                continue;
+            };
+            bytes = bytes.saturating_add(shared.add(&parts.1)).saturating_add(parts.2);
+            if bytes > most {
+                break;
+            }
+            keep.push((i, t, carried, parts));
+        }
+        // the last steps last: the first ones are dropped before them
+        keep.sort_by_key(|(i, ..)| *i);
+        for (i, t, carried, (columns, cells, own)) in keep {
+            let Some(key) = r.keys.get(i).copied().flatten() else {
+                continue;
+            };
             if store.contains(key) {
                 continue;
             }
-            let Some((columns, cells, bytes)) = keep_table(t, max) else {
-                continue;
-            };
             let carried = self
                 .firewall
                 .as_ref()
-                .map(|f| f.targets(*carried))
+                .map(|f| f.targets(carried))
                 .unwrap_or_default();
             store.put(
                 key,
@@ -685,7 +812,7 @@ impl Interp {
                     cells,
                     keys: t.keys.iter().map(|(k, p)| (names(k), *p)).collect(),
                     partition: t.partition.as_deref().map(names),
-                    bytes,
+                    own,
                     sources: sources.clone(),
                     carried,
                 },

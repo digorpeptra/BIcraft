@@ -6,7 +6,7 @@ every input, with no panic, no hang and no unbounded allocation. Two layers chec
 | Layer | Where | Toolchain | When |
 |---|---|---|---|
 | Smoke tests | `crates/<crate>/tests/fuzz_smoke.rs` | stable, Windows + Linux | every `cargo test` / `cargo xtask ci`; ten times the inputs nightly (`cargo xtask heavy`, docs/ci.md) |
-| cargo-fuzz targets | `fuzz/` (libFuzzer, coverage-guided) | nightly, Linux (WSL) | on demand (campaigns) |
+| cargo-fuzz targets | `fuzz/` (libFuzzer, coverage-guided) | nightly, Linux | on demand (campaigns) |
 
 Both layers run the **same logic on the same input encodings**, so a reproducer found by one replays in the
 other.
@@ -20,11 +20,12 @@ other.
 | `pbix_package` | pbix | `Package::read_bytes`, `inventory`, `read_model`, `read_report` | ZIP bytes |
 | `pbix_parts` | pbix | the same on a package built from the parts (skips the ZIP CRC check, so mutations reach the parts) | documents |
 | `pbiviz_read` | pbix | `pbiviz::read_pbiviz` (a custom visual package, `visual.import_custom`); a package that reads keeps only `package.json` and `resources/…` | ZIP bytes |
-| `import_readers` | engine | `readers::read_bytes` (`file.open` of `.vpax`, `.pbids`, M text, `.pqt`, CDM `model.json`, a Dataflow's `queryMetadata.json` with its `mashup.pq`, M11.36); what reads round-trips through TMSL | three frames: the reader, the file, the M document |
+| `import_readers` | engine | `readers::read_bytes` (`file.open` of `.vpax`, `.pbids`, M text, `.pqt`, CDM `model.json`, a Dataflow's `queryMetadata.json` with its `mashup.pq`, a CDM manifest with its schema documents, M11.36); what reads round-trips through TMSL | three frames: the reader, the file, the M or schema document |
+| `redact_files` | engine | `file.redact` on a damaged `model.bim`, template (`Settings`, `DataMashup` or page) or TMDL project, as a dry run then written (`testsupport/redact_files.rs`): no planted secret in an answer, the dry run's places are the run's | two frames: which piece, its bytes |
 | `xpress9_decompress` | xpress9 | `decompress` (output capped at 4 MiB) | u32 LE expected length, then the stream |
 | `xpress9_datamodel` | xpress9 | `inspect_datamodel`, `datamodel::detect_layout`, `decompress_datamodel` (cap 16 MiB) | `DataModel` part |
 | `xpress8_decompress` | xpress8 | `decompress_chunked` (cap 1 MiB) and `decompress_block` (first byte × 64 bytes) | chunked file |
-| `parquet_read` | parquet | `read` with small caps (100,000 rows, 64 columns, 1 MiB metadata, 4 MiB pages, 64 KiB values) | Parquet file |
+| `parquet_read` | parquet | `read`, the footer's metadata and `nested::read` with small caps (100,000 rows, 64 columns, 1 MiB metadata, 4 MiB pages, 64 KiB values) | Parquet file |
 | `access_read` | access | `Database::open`, `objects` and `read` of every table with small caps (10,000 rows, 64 KiB long values, 1 MiB of texts a table) | Access database (`.accdb`, `.mdb`) |
 | `rdata_read` | rdata | `read` with small caps (4 MiB decompressed, 10,000 rows a frame, 64 levels of nesting) | R workspace (`.RData`) or `.rds` file, gzip or not |
 | `powerpivot_workbook` | powerpivot | `read_workbook` and `read_backup` with small caps (4 MiB files, 1 MiB XML, 65,536 cells) | `.xlsx` package or `item.data` backup |
@@ -77,6 +78,26 @@ other.
 | `athena_answers` | athena | `read_catalogs`, `read_databases`, `read_tables`, `read_status`, `read_started`, `read_results`, `types::value`, `read_error`: Athena's JSON answers (serde_json's nesting limit, an item cap of 1 000): a page of ListDataCatalogs, ListDatabases or ListTableMetadata (columns and partition keys, `NextToken`), a GetQueryExecution status (`State`, `StateChangeReason`, `AthenaError`), a GetQueryResults page (`ColumnInfo`, rows of optional `VarCharValue`s, each read as every mapped column type), a JSON 1.1 error body (`__type`, `message`) | an HTTP answer body |
 | `deltasharing_answers` | deltasharing | `read_answer`, `read_list`, `read_error`, `read_profile`, `read_schema`: the newline-delimited JSON of a table query (a `protocol` line, a `metaData` line with its Delta schema and partition columns, `file` lines with pre-signed URLs and partition values; Delta-format, change-data-feed and asynchronous lines refused), a listing page (`items`, `nextPageToken`), an error body (`errorCode`, `message`), a profile file, a Delta schema |
 | `ocsp_answer` | http | `check_answer`: the OCSP answer a responder sent about a client certificate, checked as the server checks it (response status, basic response, responder id, nonce, the delegated responder's certificate, every single response with its CertID, status and dates, the signature with aws-lc-rs) against the client certificate and its issuer's certificate, both parsed from the input too | three frames: the DER answer, the client certificate, the issuer's certificate |
+| `report_image` | render | `image_size`, `image_rgba` at 32 × 32: PNG, JPEG, GIF, WebP and SVG report images | image bytes |
+| `font_faces` | render | `face_server::parse` and `decode`, then a `FaceServer` over a folder holding the input as `fuzz.ttf`: indexed, read, cut to the glyphs asked | font file, or a server's answer |
+| `arrow_read` | data | `arrow::read` with small caps (10,000 rows, 64 columns, 1 MiB of texts); what reads is written again | Arrow IPC file or stream |
+| `data_snapshot` | data | `store::read_snapshot` (`.pbi/bicraft-data.bin`) on the input, and on a file made around the input as its body, so mutations get past the DEFLATE | snapshot, or its body |
+| `local_files` | data | `m::load_m_with` of the queries Get data writes over a local CSV, JSON, Excel, Parquet, XML or text file, through the direct loaders and the evaluator; a workbook is zipped from its parts | two frames: the query, the file (documents for a workbook) |
+| `pdf_read` | data | `pdf::pages` and `pdf::tables` with small caps | PDF file |
+| `oledb_connection_string` | data | `m::oledb_providers::parse`, `reach` and `source_of` | an OLE DB connection string (lossy UTF-8) |
+| `bpa_rules` | bpa | `parse_rules` and `analyze` over a small model | three frames: a rule file or one expression, its scope, a measure's DAX |
+| `script_exchange` | scripts | `exchange::read_records`, `read_table`, `write_table` (what a Python or R process answers) | exchange text |
+| `format_strings` | locale | `vb::format`, `format_ungrouped`, `format_date`, `format_number`, `datefmt::format`, `parse::value` | a number (8 bytes), a culture (1 byte), the format or the text |
+| `visual_sources` | tsbuild | `bundle` and `bundle_with` minified and mapped, the documents as modules and as plain scripts; `minify_css` twice gives the same (`visual.build`) | documents, the first the entry |
+| `auth_tokens` | auth | embed tokens (the input as a token, and as a payload signed again), JWTs, key sets, access lists, token files, proxy ranges, redirect queries | text |
+| `mashup_read` | pbix | `DataMashup::read`, `MashupMetadata::read`; what reads writes back the same bytes | `DataMashup` part |
+| `package_ranges` | pbix | `Package::open_deferring_if` on a file with every part left on disk, `large::read_data_model_streamed`, `storage::read_part` | ZIP bytes |
+| `model_files` | engine | a sample PBIX with one file of its backup replaced: `file.open`, `table.rows`, `dax.evaluate`, `model.storage_stats`, `model.validate` | two frames: the file's place, its bytes |
+| `session_texts` | engine | the command that reads each text a person brings: `visual.paste`, `shape_map.set_map`, `theme.import`, `translations.import`, `project.test`, `tmdl.apply`, `dax.apply_define`, `file.open` of a `model.bim`, `report.apply` | two frames: the command, the text |
+| `fhir_answers`, `opensearch_answers`, `oracle_answers`, `hive_replies` | fhir, opensearch, oracle, hive | the logic of these crates' smoke tests (`hive_replies`: up to four replies, the rows read against the input's own schema) | an answer |
+| `rdl_outline` | rdl | `outline` | `.rdl` file |
+| `viewer_answers` | web, ui | what the browser app, the desktop's remote mode and the control channel read: snapshots, answers of actions, commands, files and sessions, relayed control requests, a new embed token; the event stream, whose events must not depend on how the network cuts it | the size of the stream's chunks (1 byte), then the text |
+| `kube_objects` | controller | `Config::from_json`, then two reconciliations over an in-memory API server; the second must change nothing | three frames: a configuration, a `BicraftWorkspace` (or a list), a Deployment |
 
 Encodings (implemented in `fuzz/src/lib.rs` and in each smoke test's `smoke` module):
 
@@ -95,6 +116,9 @@ any path argument, so fuzzing never reads or writes files. The smoke test `fs_me
 the filter.
 
 ## Smoke tests (stable Rust)
+
+The crates that got their first smoke test on 2026-12-23 include the engine below from
+`testsupport/smoke.rs` by a `#[path]` attribute instead of holding a copy.
 
 Each `fuzz_smoke.rs` runs every seed, then N mutated inputs, through the target's logic. The mutation engine
 is ~150 lines copied in each file (crates cannot share test code without a new crate; keep the copies
@@ -124,8 +148,8 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | dax | dax_expression, dax_query | 40 000 + 30 000 | 1.7 s |
 | mcp | mcp_handle (+ filter check), http_request | 2 000 + 20 000 | 4–9 s (http_request: not timed on Windows) |
 | lsp | lsp_session | 2 000 | 12 s (debug build, other builds loading the machine, 2026-12-21) |
-| pbix | pbix_package, pbix_parts, pbiviz_read | 3 000 + 3 000 + 3 000 | 3 s (pbiviz_read: 0.05 s) |
-| engine | import_readers, zip_extract | 3 000 + 3 000 | 0.3 s (zip_extract: not timed on Windows) |
+| pbix | pbix_package, pbix_parts, pbiviz_read, data_mashup (smoke only) | 3 000 + 3 000 + 3 000 + 3 000 | 3 s (pbiviz_read: 0.05 s; data_mashup: not timed) |
+| engine | import_readers, zip_extract, redact_files (smoke only: `file.redact` on a damaged model.bim, settings part and `DataMashup`) | 3 000 + 3 000 + 1 500 + 2 400 | 0.3 s (zip_extract, redact_files: not timed on Windows; redact_files 7 s on Linux) |
 | sqlserver | tds_tokens, fabric_answers (smoke only: the Fabric REST API's listing pages, workspaces, items and error bodies, 2026-12-15), synapse_answers (smoke only: Azure Resource Manager's listing pages, subscriptions, Synapse workspaces, SQL pools and error bodies, 2026-12-17) | 20 000 + 20 000 + 20 000 | 0.1 s + not timed |
 | postgres | pg_messages | 20 000 | 1.8 s |
 | mysql | mysql_packets | 20 000 | 0.2 s |
@@ -133,7 +157,7 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | hana | hana_replies | 20 000 | 0.05 s |
 | exasol | exasol_replies | 20 000 | 0.1 s (estimated) |
 | webdata | odata_payloads | 20 000 | 1 s (estimated) |
-| data | m_evaluate, odbc_connection_string, local_sql | 3 000 (each evaluated twice) + 3 000 + 3 000 | 2 s (odbc_connection_string: not timed; local_sql 0.12 s, 2026-12-17) |
+| data | m_evaluate, odbc_connection_string, local_sql, m_scans (smoke only) | 3 000 (each evaluated twice) + 3 000 + 3 000 + 3 000 | 2 s (odbc_connection_string, m_scans: not timed; local_sql 0.12 s, 2026-12-17) |
 | snowflake | snowflake_answers | 50 000 | 0.3 s |
 | databricks | databricks_answers | 50 000 | 0.3 s |
 | clickhouse | clickhouse_answers | 50 000 | not timed |
@@ -151,6 +175,15 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | deltasharing | deltasharing_answers | 50 000 | not timed |
 | fhir | fhir_answers (smoke only: search Bundles turned into rows, nested tables read, CapabilityStatements and OperationOutcome bodies, 2026-12-16) | 50 000 | not timed |
 | http | ocsp_answer | 20 000 | 0.15 s |
+| render | report_image, font_faces, org_pictures, long_images | 3 000 + 1 500 | 0.5 s (Linux, 4 cores) |
+| data | arrow_read, data_snapshot, local_files, and long_documents (long inputs, once each) | 20 000 + 15 000 + 1 500 | 3 s (Linux; estimated from the longer runs) |
+| bpa | bpa_rules, long_rules_and_expressions | 6 000 | not timed |
+| dax | long_expressions (long inputs, once each) | — | not timed |
+| scripts, locale, tsbuild, auth | script_exchange, format_strings, visual_sources, auth_tokens | 30 000, 40 000, 1 500, 30 000 | not timed |
+| pbix | mashup_read, package_ranges | 20 000 + 1 500 | not timed |
+| engine | model_files, session_texts | 600 + 1 500 | 21 s with import_readers and zip_extract (Linux, one test at a time) |
+| web | viewer_answers, long_event_streams (two long streams, once each) | 20 000 | 0.5 s (Linux) |
+| controller | kube_objects | 10 000 | 1 s (Linux) |
 
 Environment variables:
 
@@ -216,12 +249,12 @@ plus files built in the smoke tests (synthetic ABF backups, VertiPaq column file
 `docs/formats/vertipaq.md`, `bicraft_pbix::synthetic::pbix`, ZIP packages, MCP sessions). **Never put files
 from `$BICRAFT_TESTDATA` (client material) in `fuzz/corpus`.**
 
-`fuzz/corpus/<target>/` holds the seeds (5.4 MB, measured 2026-12-17). The corpus libFuzzer grows during a campaign goes to a
+`fuzz/corpus/<target>/` holds the seeds (8.1 MB, measured 2026-12-23). The corpus libFuzzer grows during a campaign goes to a
 separate directory outside the repo (see below), never into `fuzz/corpus`.
 
-## cargo-fuzz campaigns (WSL)
+## cargo-fuzz campaigns (Linux)
 
-One-time setup inside WSL Ubuntu:
+One-time setup on a Linux machine:
 
 ```bash
 rustup toolchain install nightly --profile minimal
@@ -301,6 +334,39 @@ and deserve longer campaigns.
 | http_request | 17 766 879 | 14 793 | 1 509 | 5 076 | 525 MB | 0 / 0 / 0 |
 | zip_extract | 918 031 | 764 | 2 694 | 10 426 | 524 MB | 0 / 0 / 0 |
 
+2026-12-23, Linux, 4 cores, nightly + cargo-fuzz 0.13.2 (libFuzzer, ASan), the targets added that day, 150 s each, three side
+by side, `-rss_limit_mb=2560 -timeout=10`, from the seeds of `fuzz/corpus`. A short run: G287 asks for a longer one.
+
+| Target | Executions | cov | Peak RSS | Crashes / timeouts / OOMs |
+|---|---:|---:|---:|---|
+| data_snapshot | 594 054 | 1 445 | 400 MB | 0 / 0 / 0 |
+| arrow_read | 7 735 313 | 1 292 | 562 MB | 0 / 0 / 0 |
+| font_faces | 208 873 | 3 811 | 293 MB | 0 / 0 / 0 |
+| local_files | 29 123 | 13 328 | 484 MB | 0 / 0 / 0 |
+| pdf_read | 573 458 | 4 302 | 511 MB | 0 / 0 / 0 |
+| odbc_connection_string | 1 911 585 | 1 407 | 542 MB | 0 / 0 / 0 |
+| oledb_connection_string | 1 139 794 | 1 471 | 521 MB | 0 / 0 / 0 |
+| bpa_rules | 23 233 | 5 489 | 453 MB | 0 / 0 / 0 |
+| script_exchange | 1 440 651 | 889 | 526 MB | 0 / 0 / 0 |
+| visual_sources | 16 288 | 21 112 | 424 MB | 0 / 0 / 0; stopped early by a panic of swc that `bundle` answers with an error (the target no longer stops on those) |
+| format_strings | 190 768 | 2 703 | 637 MB | 0 / 0 / 0 |
+| auth_tokens | 904 981 | 2 774 | 492 MB | 0 / 0 / 0 |
+| mashup_read | 14 341 907 | 184 | 445 MB | 0 / 0 / 0 |
+| package_ranges | 30 614 | 6 740 | 328 MB | 0 / 0 / 0 |
+| model_files | 472 | 21 066 | 654 MB | 0 / 0 / 0 |
+| session_texts | 3 849 | 34 321 | 761 MB | 0 / 0 / 0 |
+| fhir_answers | 614 694 | 2 690 | 512 MB | 0 / 0 / 0 |
+| opensearch_answers | 733 792 | 1 992 | 510 MB | 0 / 0 / 0 |
+| oracle_answers | 1 544 792 | 1 430 | 519 MB | 0 / 0 / 0 |
+| hive_replies | 565 500 | 528 | 95 MB | 0 / 0 / 0 |
+| rdl_outline | 2 971 975 | 1 981 | 476 MB | 0 / 0 / 0 |
+| lsp_session | 9 351 | 4 640 | 665 MB | 0 / 0 / 0 |
+
+The same day, the stable smoke tests with more inputs under a 6 GB limit of address space, each input within 3 s:
+report_image 12 000 000 (after F9; 211 s), arrow_read 8 000 000, format_strings 5 000 000, auth_tokens, script_exchange and
+mashup_read 3 000 000 each, data_snapshot 1 500 000, bpa_rules 600 000, pdf_read 150 000, visual_sources 100 000, font_faces
+80 000, package_ranges 60 000, local_files 40 000, session_texts 30 000, model_files 12 000: no finding but F9.
+
 ## Findings
 
 | Id | Target | Kind | Reproducer | Location | Status |
@@ -313,6 +379,15 @@ and deserve longer campaigns.
 | F6 | snowflake_answers (smoke, seeds) | wrong refusal (not a crash) | the seed partition with `-62135596800.000000000` (0001-01-01) | `crates/snowflake/src/types.rs`, `millis` | fixed (2026-12-02) |
 | F7 | (code reading) http | control bytes accepted in a header value | `control_bytes_in_a_header_value_are_refused` (`crates/http/src/tests.rs`) | `crates/http/src/lib.rs`, `parse_head` | fixed (2026-12-11) |
 | F8 | (black-box probe) opc | memory amplification before the entry cap | the `zip64_declaring` seed of `zip_extract`; `a_declared_count_past_the_cap_is_refused_before_the_archive_is_opened`, `a_huge_directory_is_refused_before_it_is_read_whole` (`crates/opc/src/extract.rs`) | `crates/opc/src/extract.rs`, `for_each_entry` | fixed (2026-12-11) |
+| F9 | report_image (600,000 inputs, long inputs) | work and memory past any bound | `svgs_that_ask_for_too_much_are_not_drawn` (`crates/render/src/imgs.rs`) | `crates/render/src/imgs.rs`, `arcs_fit`, `references_fit`, `drawable` | fixed (2026-12-23) |
+| F10 | (probe) tsbuild | recursion past the bracket count | `nesting_without_brackets_is_refused` (`crates/tsbuild/src/tests.rs`) | `crates/tsbuild/src/nesting.rs` | fixed (2026-12-23) |
+| F11 | (probe) engine | recursion in the YAML parser of test files | `yaml_limits_depth_nodes_and_size` (`crates/engine/src/citest_tests.rs`) | `crates/engine/src/citest_yaml.rs`, `parse` | fixed (2026-12-23) |
+| F12 | bpa_rules (long inputs) | a text multiplied by each call; quadratic time | `long_rules_and_expressions` (`crates/bpa/tests/fuzz_smoke.rs`) | `crates/bpa/src/eval.rs`, `made_text`; `tokens.rs` | fixed (2026-12-23) |
+| F13 | (probe) data | quadratic time: fields of a JSON object or a record, `Xml.Tables` columns; cubic: repeated headers | `long_documents` (`crates/data/tests/fuzz_smoke.rs`) | `crates/data/src/m/json.rs`, `eval.rs`, `lib/table.rs`, `lib/xmldoc.rs` | fixed (2026-12-23) |
+| F14 | (probe) dax | quadratic time: `SWITCH`, variables, new columns, diagnostics | `long_expressions` (`crates/dax/tests/fuzz_smoke.rs`) | `crates/dax/src/typecheck.rs`, `binder.rs`, `lib.rs` | fixed (2026-12-23) |
+| F15 | (probe) every XML reader | quadratic time in the XML parser: attributes, namespaces | `xml_of_too_many_attributes_or_namespaces_does_not_fit` (`crates/opc/src/text.rs`) | `crates/opc/src/text.rs`, `xml_fits` | fixed (2026-12-23) |
+| F16 | (long inputs) web | quadratic time: the event stream of an embedded report searched again from its start at each chunk | `long_event_streams` (`apps/bicraft-web/tests/fuzz_smoke.rs`) | `apps/bicraft-web/src/protocol.rs`, `EventReader::push` | fixed (2026-12-23) |
+| F17 | (measured) bpa | quadratic time: rules that compare each object with every other, stopped by their step budget and so incomplete past 1,000 measures or so | `the_default_rules_finish_on_a_model_of_thousands_of_objects` (`crates/bpa/tests/fuzz_smoke.rs`) | `crates/bpa/src/pairs.rs`, `names.rs` | fixed (2026-12-23) |
 
 **F1: TMDL writer emits a fence the reader cannot close.** The reader accepts an indented multi-line
 expression containing a line that is just ```` ``` ````. When the writer fences that expression (because it

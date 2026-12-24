@@ -10,6 +10,8 @@ import { Out, PAD, Prim, axisInk, cellLabel, cellNum, cellText, circle, compact,
 import { rowColorIn } from "./runtime/fills";
 import { Domain, domain, inside, tickDecimals } from "./spec";
 import { Look, bar, boxed, color, dim, mix, pushCard, textW, valueWeight } from "./runtime/style";
+import { inked } from "./runtime/contrast";
+import { word } from "./runtime/strings";
 
 /** Most points drawn (every one of them; the rows after it are left out and the visual says so). */
 export const MAX_POINTS = 10000;
@@ -40,7 +42,7 @@ function nameOf(input: any, k: number): string {
 }
 
 function tickText(t: number, d: Domain, lang: string): string {
-    return localNum(compact(t, tickDecimals(d.step)), lang);
+    return compact(t, tickDecimals(d.step), lang);
 }
 
 /** The linear interpolation quantile `q` of sorted values. */
@@ -86,7 +88,6 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     const k = lookOfInput(input);
     const lang = langOf(input);
-    const fr = lang === "fr";
     const out: Out = { prims: [], hits: [] };
     const p = out.prims;
     const rows = rowsOf(input, MAX_POINTS);
@@ -172,7 +173,7 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     // the legend's row: at the top, or at the bottom under the x title
     const legendRow = withLegend ? 20 + legendExtra(k, tg) : 0;
     if (withLegend && legendTop) {
-        legend(p, k, groups, colors, PAD, PAD + 4, w - PAD, tg);
+        legend(out, input, k, groups, colors, PAD, PAD + 4, w - PAD, tg, "shape");
         top = PAD + legendRow;
     }
     const bottom = legendTop ? 0 : legendRow;
@@ -232,19 +233,19 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     p.push(line(x0, y1, x1, y1, axis, 1));
     p.push(line(x0, y0, x0, y1, axis, 1));
     if (withLegend && !legendTop) {
-        legend(p, k, groups, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg);
+        legend(out, input, k, groups, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg, "shape");
     }
     // the notes: the points left out past the cap, the density view
     const notes: string[] = [];
     if (total > MAX_POINTS) {
         const a = localNum(fmtFixed(MAX_POINTS, 0), lang);
         const b = localNum(fmtFixed(total, 0), lang);
-        notes.push(fr ? `${a} premiers points sur ${b}` : `First ${a} of ${b} points`);
+        notes.push(word(lang, "First {0} of {1} points", a, b));
     }
     const useDensity = density === "on" || (density === "auto" && pts.length > threshold);
     if (useDensity) {
         const n = localNum(fmtFixed(pts.length, 0), lang);
-        notes.push(fr ? `${n} points, vue de densité` : `${n} points, density view`);
+        notes.push(word(lang, "{0} points, density view", n));
     }
     if (notes.length > 0) {
         const s = fit(notes.join(" · "), k.tick, xTitle !== "" ? (x1 - x0) / 2 : x1 - x0);
@@ -302,7 +303,7 @@ export function layoutScatter(input: any, w: number, h: number): Out {
                 hit.fade = true;
             }
             out.hits.push(hit);
-            p.push(q.lit ? m : dim(m));
+            p.push(inked(q.lit ? m : dim(m), "shape", q.g));
         }
     }
     if (strips) {
@@ -407,7 +408,7 @@ function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: nu
     ];
     for (let i = 0; i < 4; i++) {
         const label = optText(o, keys[i], 60);
-        const share = pctLabel((n[i] / pts.length) * 100, 0, lang === "fr");
+        const share = pctLabel((n[i] / pts.length) * 100, 0, lang);
         const s = fit(label !== "" ? `${label} · ${share}` : share, k.tick, (x1 - x0) / 2 - 8);
         if (s !== "") {
             p.push(textW(at[i][0], at[i][1], s, k.tick, k.text, at[i][2], 0, 600));
@@ -477,7 +478,7 @@ function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: n
             [cx - rr * s, cy + rr / 2],
             [cx - rr * s, cy - rr / 2],
         ];
-        const m = poly(shape, mix(light, dark, Math.sqrt(c.n / most)), 1);
+        const m = inked(poly(shape, mix(light, dark, Math.sqrt(c.n / most)), 1), "size", Math.sqrt(c.n / most));
         const hit: any = { row: c.rows[0], prim: p.length, cell: b, n: c.n, rows: c.rows };
         if (!c.lit) {
             hit.fade = true;

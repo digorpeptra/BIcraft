@@ -21,6 +21,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bicraft_metadata as md;
 use bicraft_metadata::{MetaRow, MetaValue, MetadataTables};
@@ -31,9 +32,9 @@ use bicraft_vertipaq::system::{
     build_attribute_hierarchy_with, build_user_hierarchy,
 };
 use bicraft_vertipaq::{
-    CellValue, CodedColumn, ColumnEncoding, Dictionary, EncodingKind, LogicalType, StorageType,
-    build_relationship_index, decode_data_ids, encode_coded, encode_row_number, ids_to_values,
-    parse_dictionary, parse_idfmeta,
+    CellValue, CodedColumn, ColumnEncoding, Dictionary, EncodingKind, LogicalType, NULL_DATA_ID, StorageType,
+    build_relationship_index, decode_data_ids, encode_coded, encode_coded_on, encode_row_number,
+    ids_to_values, parse_dictionary, parse_idfmeta,
 };
 use serde::Serialize;
 
@@ -582,8 +583,12 @@ impl DataModelEditor {
                         removes.push(r);
                     }
                 }
+                let last = i.saturating_add(1) == stages.len();
                 for a in w.plan.add {
-                    overlay.insert(a.path.replace('\\', "/").to_lowercase(), a.bytes.clone());
+                    // (a later stage reads them)
+                    if !last {
+                        overlay.insert(a.path.replace('\\', "/").to_lowercase(), a.bytes.clone());
+                    }
                     adds.push(a);
                 }
                 current = w.sqlitedb;
@@ -1004,12 +1009,13 @@ impl<'s> Store<'s> {
 // ---------------------------------------------------------------------------------------------
 
 /// A column encoded for a structural write, with what relationships and sort-by columns need.
-#[derive(Clone)]
 struct Encoded {
-    storage: md::ColumnStorageData,
+    /// `None` once a stage took it ([`Encoder::take_storage`]).
+    storage: Option<md::ColumnStorageData>,
     /// Every distinct data id with its value (blank: id 2, `Null`).
     entries: Vec<(u32, CellValue)>,
-    /// The data id of each row.
+    /// The data id of each distinct value, by its code in the values as stored
+    /// ([`Encoder::stored_text`]).
     ids: Vec<u32>,
     /// Attribute-hierarchy members in sort order (`None` without a hierarchy).
     members: Option<Vec<u32>>,
@@ -1021,6 +1027,14 @@ struct End<'e> {
     entries: Vec<(u32, CellValue)>,
     /// Value of each row.
     rows: Cow<'e, CodedColumn>,
+}
+
+impl End<'_> {
+    /// Whether the column stores doubles: a whole number given to it is stored as the nearest one.
+    fn doubles(&self) -> bool {
+        let first = self.entries.iter().find(|(_, v)| !matches!(v, CellValue::Null));
+        matches!(first, Some((_, CellValue::Real(_))))
+    }
 }
 
 struct Encoder<'e> {
@@ -1042,6 +1056,10 @@ const ENCODE_AHEAD_ROWS: usize = 1 << 12;
 
 /// Most bytes the columns encoded at once hold beside the result, about.
 const ENCODE_AHEAD_BYTES: usize = 512 << 20;
+
+/// What a row takes while its column is encoded, about: its packed form, and its id in the segments
+/// being written or checked.
+const ENCODE_ROW_BYTES: usize = 16;
 
 /// The key of a column in [`Encoder::cache`].
 fn cache_key(table: &str, c: &Column) -> (String, String) {
@@ -1215,7 +1233,8 @@ impl<'e> Encoder<'e> {
         c: &Column,
         values: &CodedColumn,
         counts: &[u64],
-        e: &Encoded,
+        storage: md::ColumnStorageData,
+        entries: &[(u32, CellValue)],
     ) -> Result<(md::ColumnStorageData, Vec<md::PartitionSegments>), Error> {
         let object = format!("column '{table}'[{}]", c.name);
         let fail = |e: &dyn std::fmt::Display| structural(format!("{object}: {e}"));
@@ -1229,7 +1248,7 @@ impl<'e> Encoder<'e> {
         }
         let canonical = self.stored_text(table, c, values).map_err(|e| fail(&e))?;
         let values = canonical.as_ref().unwrap_or(values);
-        let d = &e.storage.dictionary;
+        let d = &storage.dictionary;
         let encoding = if d.kind == 1 {
             EncodingRequest::Hash
         } else {
@@ -1241,7 +1260,7 @@ impl<'e> Encoder<'e> {
             }
         };
         let seed: Vec<CellValue> = if d.kind == 1 {
-            let mut entries: Vec<&(u32, CellValue)> = e.entries.iter().filter(|(id, _)| *id != 2).collect();
+            let mut entries: Vec<&(u32, CellValue)> = entries.iter().filter(|(id, _)| *id != 2).collect();
             entries.sort_by_key(|(id, _)| *id);
             entries.into_iter().map(|(_, v)| v.clone()).collect()
         } else {
@@ -1281,7 +1300,7 @@ impl<'e> Encoder<'e> {
                 rows: to_i64(n as u64),
             });
         }
-        let mut data = e.storage.clone();
+        let mut data = storage;
         data.statistics.rle_runs = to_i64(rle);
         data.statistics.others_rle_runs = to_i64(others);
         if let Some(first) = parts.first() {
@@ -1292,26 +1311,51 @@ impl<'e> Encoder<'e> {
         Ok((data, parts))
     }
 
+    /// The column encoded, in the cache.
     fn encode(
         &mut self,
         table: &str,
         c: &Column,
         values: &CodedColumn,
         store: &Store<'_>,
-    ) -> Result<Encoded, Error> {
+    ) -> Result<&mut Encoded, Error> {
         let key = cache_key(table, c);
-        if let Some(e) = self.cache.get(&key) {
-            return Ok(e.clone());
+        if !self.cache.contains_key(&key) {
+            let out = self.encoded(table, c, values, store)?;
+            self.cache.insert(key.clone(), out);
         }
-        let out = self.encoded(table, c, values, store)?;
-        self.cache.insert(key, out.clone());
-        Ok(out)
+        self.cache
+            .get_mut(&key)
+            .ok_or_else(|| structural(format!("column '{table}'[{}]: not encoded", c.name)))
     }
 
-    /// Encodes the columns of `t` not encoded yet, several at once on the scan pool, as many as
-    /// [`ENCODE_AHEAD_BYTES`] lets: [`Self::encode`] then finds them. One that fails is left to it.
+    /// The files of a new column and its distinct values, the files taken from the cache: a stage
+    /// that asks for them again, which none does today, has them encoded again.
+    fn take_storage(
+        &mut self,
+        table: &str,
+        c: &Column,
+        values: &CodedColumn,
+        store: &Store<'_>,
+    ) -> Result<(md::ColumnStorageData, Vec<(u32, CellValue)>), Error> {
+        if let Some(e) = self.cache.get(&cache_key(table, c))
+            && e.storage.is_none()
+        {
+            self.cache.remove(&cache_key(table, c));
+        }
+        let e = self.encode(table, c, values, store)?;
+        let storage = e
+            .storage
+            .take()
+            .ok_or_else(|| structural(format!("column '{table}'[{}]: not encoded", c.name)))?;
+        Ok((storage, e.entries.clone()))
+    }
+
+    /// Encodes the columns of `t` not encoded yet, as many at once on the scan pool as
+    /// [`ENCODE_AHEAD_BYTES`] lets, the next one started as soon as one ends, those of the most
+    /// distinct values first: [`Self::encode`] then finds them. One that fails is left to it.
     fn encode_ahead(&mut self, t: &Table, v: &TableValues, store: &Store<'_>) {
-        let todo: Vec<(&Column, &CodedColumn)> = t
+        let mut todo: Vec<(&Column, &CodedColumn)> = t
             .columns
             .iter()
             .filter(|c| !is_row_number(c) && !self.cache.contains_key(&cache_key(&t.name, c)))
@@ -1321,18 +1365,21 @@ impl<'e> Encoder<'e> {
         if rows < ENCODE_AHEAD_ROWS {
             return;
         }
-        // encoding holds each row's data id, its copy read back and the packed segments
-        let at_once = (ENCODE_AHEAD_BYTES / rows.saturating_mul(16).max(1)).max(1);
-        for some in todo.chunks(at_once) {
-            let this = &*self;
-            let one = |i: usize| {
-                let (c, values) = some.get(i)?;
-                let e = this.encoded(&t.name, c, values, store).ok()?;
-                Some((cache_key(&t.name, c), e))
-            };
-            let done = bicraft_scan::pool::map(some.len(), one).unwrap_or_default();
-            self.cache.extend(done.into_iter().flatten());
-        }
+        todo.sort_by_key(|(_, v)| std::cmp::Reverse(v.distinct().len()));
+        let at_once = (ENCODE_AHEAD_BYTES / rows.saturating_mul(ENCODE_ROW_BYTES).max(1)).max(1);
+        let this = &*self;
+        let next = AtomicUsize::new(0);
+        let lane = |_: usize| {
+            let mut done = Vec::new();
+            while let Some((c, values)) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if let Ok(e) = this.encoded(&t.name, c, values, store) {
+                    done.push((cache_key(&t.name, c), e));
+                }
+            }
+            done
+        };
+        let done = bicraft_scan::pool::map(at_once.min(todo.len()), lane).unwrap_or_default();
+        self.cache.extend(done.into_iter().flatten());
     }
 
     /// The column encoded: [`Self::encode`] without the cache.
@@ -1361,15 +1408,17 @@ impl<'e> Encoder<'e> {
         // seen), so "a" after "A" reads back as "A"; imported values lose trailing blanks.
         let canonical = self.stored_text(table, c, values).map_err(|e| fail(&e))?;
         let values = canonical.as_ref().unwrap_or(values);
-        let enc = encode_coded(values, logical, &options).map_err(|e| fail(&e))?;
+        let mut enc = encode_coded_on(values, logical, &options, &on_pool).map_err(|e| fail(&e))?;
+        let ids = std::mem::take(&mut enc.ids);
         let s = &enc.stats;
-        // Read the written column back: the data ids every row got.
+        // Read the written column back: every row must have the data id of its value.
         let meta = parse_idfmeta(&enc.idfmeta).map_err(|e| fail(&e))?;
         let limits = bicraft_vertipaq::Limits {
             max_rows: MAX_ROWS as u64,
             ..bicraft_vertipaq::Limits::default()
         };
-        let ids = decode_data_ids(&enc.idf, &meta, &limits).map_err(|e| fail(&e))?;
+        let same_ids =
+            rows_read_back(&enc.idf, &meta, &limits, values.codes(), &ids).map_err(|e| fail(&e))?;
         let dictionary = match &enc.dictionary {
             Some(d) => Some(parse_dictionary(d).map_err(|e| fail(&e))?),
             None => None,
@@ -1380,8 +1429,11 @@ impl<'e> Encoder<'e> {
         }
         .with_logical_type(Some(logical));
         // Round trip: the stored values must be the given ones.
-        let entries = read_back(&ids, dictionary.as_ref(), encoding, values)
+        let entries = same_ids
+            .then(|| read_back(&ids, dictionary.as_ref(), encoding, values))
+            .transpose()
             .map_err(|e| fail(&e))?
+            .flatten()
             .ok_or_else(|| {
                 fail(&"internal check failed: the encoded column does not decode to its values")
             })?;
@@ -1403,7 +1455,7 @@ impl<'e> Encoder<'e> {
             })
         } else if in_mdx {
             let sort_keys = match c.sort_by_column.as_deref() {
-                Some(by) => Some(self.sort_keys(table, by, &ids, store)?),
+                Some(by) => Some(self.sort_keys(table, by, &row_ids(values, &ids), store)?),
                 None => None,
             };
             let h = build_attribute_hierarchy_with(
@@ -1437,15 +1489,15 @@ impl<'e> Encoder<'e> {
             dictionary.file = None;
         }
         let storage = md::ColumnStorageData {
-            idf: enc.idf.clone(),
-            idfmeta: enc.idfmeta.clone(),
             segment_count: to_i64(s.segment_count()),
             dictionary,
             statistics: statistics(s),
             hierarchy,
+            idf: enc.idf,
+            idfmeta: enc.idfmeta,
         };
         Ok(Encoded {
-            storage,
+            storage: Some(storage),
             entries,
             ids,
             members,
@@ -1496,15 +1548,12 @@ impl<'e> Encoder<'e> {
                 .model_table(table)
                 .and_then(|t| find(&t.columns, column, |x| &x.name))
                 .ok_or_else(|| structural(format!("column '{table}'[{column}] not found")))?;
-            let e = self.encode(table, c, values, store)?;
+            let entries = self.encode(table, c, values, store)?.entries.clone();
             let rows = self
                 .stored_text(table, c, values)
                 .map_err(|e| structural(format!("'{table}'[{column}]: {e}")))?
                 .map_or(Cow::Borrowed(values), Cow::Owned);
-            return Ok(End {
-                entries: e.entries,
-                rows,
-            });
+            return Ok(End { entries, rows });
         }
         let s = store.column(table, column).map_err(structural)?;
         let fail = |e: bicraft_vertipaq::Error| structural(format!("'{table}'[{column}]: {e}"));
@@ -1603,12 +1652,12 @@ impl<'e> Encoder<'e> {
                     .ok_or_else(|| {
                         structural(format!("column '{name}'[{}]: no data was supplied", c.name))
                     })?;
-                let e = self.encode(&t.name, c, values, store)?;
+                let (storage, entries) = self.take_storage(&t.name, c, values, store)?;
                 if parts.is_empty() {
-                    columns.push((c.name.clone(), e.storage));
+                    columns.push((c.name.clone(), storage));
                     continue;
                 }
-                let (data, segs) = self.split_partitions(&t.name, c, values, &counts, &e)?;
+                let (data, segs) = self.split_partitions(&t.name, c, values, &counts, storage, &entries)?;
                 for (p, seg) in parts.iter_mut().zip(segs) {
                     p.columns.push((c.name.clone(), seg));
                 }
@@ -1639,12 +1688,12 @@ impl<'e> Encoder<'e> {
                     values.len()
                 )));
             }
-            let e = self.encode(table, c, values, store)?;
+            let (storage, entries) = self.take_storage(table, c, values, store)?;
             let counts = store.partition_rows(table).unwrap_or_default();
             let (data, partitions) = if counts.len() > 1 {
-                self.split_partitions(table, c, values, &counts, &e)?
+                self.split_partitions(table, c, values, &counts, storage, &entries)?
             } else {
-                (e.storage, Vec::new())
+                (storage, Vec::new())
             };
             out.columns.push(md::EncodedNewColumn {
                 table: table.clone(),
@@ -1689,13 +1738,15 @@ impl<'e> Encoder<'e> {
                 .ok_or_else(|| fail(&format!("level `{level}`: no column `{column}`")))?;
             let (ids, members) = match self.values_of(&t.name, &c.name) {
                 Some(values) => {
+                    let canonical = self.stored_text(&t.name, c, values).map_err(|e| fail(&e))?;
                     let e = self.encode(&t.name, c, values, store)?;
-                    let members = e.members.ok_or_else(|| {
+                    let ids = row_ids(canonical.as_ref().unwrap_or(values), &e.ids);
+                    let members = e.members.clone().ok_or_else(|| {
                         fail(&format!(
                             "level `{level}`: column `{column}` has no attribute hierarchy"
                         ))
                     })?;
-                    (e.ids, members)
+                    (ids, members)
                 }
                 None => {
                     let s = store.column(&t.name, &c.name).map_err(structural)?;
@@ -1767,11 +1818,11 @@ impl<'e> Encoder<'e> {
         };
         let from = self.end(&r.from_table, &r.from_column, store)?;
         let to = self.end(&r.to_table, &r.to_column, store)?;
-        let unique = |rows, t: &str, c: &str, side: &str| {
-            unique_rows(rows, &self.keys)
+        let unique = |(rows, doubles), t: &str, c: &str, side: &str| {
+            unique_rows(rows, &self.keys, doubles)
                 .map_err(|e| structural(format!("{object}: the {side} side '{t}'[{c}] {e}")))
         };
-        let to_rows = unique(&to.rows, &r.to_table, &r.to_column, "\"one\"")?;
+        let to_rows = unique((&to.rows, to.doubles()), &r.to_table, &r.to_column, "\"one\"")?;
         let index = |a: &End<'_>, b: &[CellValue], keys: &TextStorage| {
             let index = build_relationship_index(&a.entries, b, keys)
                 .map_err(|e| structural(format!("{object}: {e}")))?;
@@ -1783,7 +1834,7 @@ impl<'e> Encoder<'e> {
         };
         let from_rows = if one_to_one {
             Some(unique(
-                &from.rows,
+                (&from.rows, from.doubles()),
                 &r.from_table,
                 &r.from_column,
                 "from (one-to-one)",
@@ -1840,35 +1891,78 @@ fn coded_rows(
     Ok(rows)
 }
 
-/// The [`distinct_entries`] of the data ids `ids` (one per row) a column was given, or `None` when
-/// they do not decode to its `values`: one id per distinct value, and that id's value the same as
-/// stored ([`same_cell`]) as the distinct value.
+/// Runs tasks on the scan pool ([`bicraft_vertipaq::encode::Runner`]).
+fn on_pool(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+    bicraft_scan::pool::run(n, task)
+}
+
+/// The data id of each row of `values`, from the id of each distinct value.
+fn row_ids(values: &CodedColumn, ids: &[u32]) -> Vec<u32> {
+    let id = |&c: &u32| ids.get(c as usize).copied().unwrap_or(NULL_DATA_ID);
+    values.codes().iter().map(id).collect()
+}
+
+/// Whether an encoded column gives each row the data id (`ids`) of its code (`codes`): the
+/// segments are decoded on the scan pool, each one's rows compared and dropped.
+fn rows_read_back(
+    idf: &[u8],
+    meta: &bicraft_vertipaq::ColumnMeta,
+    limits: &bicraft_vertipaq::Limits,
+    codes: &[u32],
+    ids: &[u32],
+) -> Result<bool, bicraft_vertipaq::Error> {
+    if meta.row_count() != Some(codes.len() as u64) {
+        return Ok(false);
+    }
+    let blocks = bicraft_vertipaq::split_idf(idf, meta)?;
+    let mut parts = Vec::with_capacity(blocks.len());
+    let mut rest = codes;
+    for (seg, block) in meta.segments.iter().zip(&blocks) {
+        let n = usize::try_from(seg.records).unwrap_or(usize::MAX);
+        let Some((rows, after)) = rest.split_at_checked(n) else {
+            return Ok(false);
+        };
+        parts.push((seg, block, rows));
+        rest = after;
+    }
+    let same = bicraft_scan::pool::map(parts.len(), |i| {
+        let Some((seg, block, rows)) = parts.get(i) else {
+            return Ok(false);
+        };
+        let mut back = Vec::new();
+        bicraft_vertipaq::idf::decode_segment(seg, block, limits, &mut back)?;
+        let right = |(id, code): (&u32, &u32)| ids.get(*code as usize) == Some(id);
+        Ok(back.len() == rows.len() && back.iter().zip(*rows).all(right))
+    });
+    let Some(same) = same else {
+        return Ok(false);
+    };
+    same.into_iter()
+        .try_fold(rest.is_empty(), |all, one| Ok(all && one?))
+}
+
+/// The [`distinct_entries`] of a column whose rows have the data ids `ids`, one per distinct value of
+/// `values`, or `None` when those ids do not decode to the values as stored ([`same_cell`]). The
+/// entries are in the order the rows first have them.
 fn read_back(
     ids: &[u32],
     dictionary: Option<&Dictionary>,
     encoding: ColumnEncoding,
     values: &CodedColumn,
 ) -> Result<Option<Vec<(u32, CellValue)>>, bicraft_vertipaq::Error> {
-    if ids.len() != values.len() {
+    if ids.len() != values.distinct().len() {
         return Ok(None);
     }
-    const UNSEEN: u32 = u32::MAX;
-    let mut id_of: Vec<u32> = vec![UNSEEN; values.distinct().len()];
-    let (mut codes, mut met) = (Vec::new(), Vec::new());
-    for (&id, &code) in ids.iter().zip(values.codes()) {
-        let Some(slot) = id_of.get_mut(code as usize) else {
-            return Ok(None);
-        };
-        if *slot == UNSEEN {
-            *slot = id;
-            codes.push(code as usize);
-            met.push(id);
-        } else if *slot != id {
-            return Ok(None);
-        }
+    // the codes are numbered in the order the rows first have them, but for the blank's, 0
+    let mut order: Vec<usize> = (1..ids.len()).collect();
+    if let Some(row) = values.first_row(0) {
+        let before = values.codes().get(..row).unwrap_or_default();
+        let met = before.iter().max().map_or(0, |&c| c as usize);
+        order.insert(met.min(order.len()), 0);
     }
+    let met: Vec<u32> = order.iter().filter_map(|&c| ids.get(c).copied()).collect();
     let back = ids_to_values(&met, dictionary, encoding)?;
-    let same = codes
+    let same = order
         .iter()
         .zip(&back)
         .all(|(&c, b)| values.distinct().get(c).is_some_and(|v| same_cell(b, v)));
@@ -1876,9 +1970,14 @@ fn read_back(
         return Ok(None);
     }
     // values stored alike (0 and -0) have one id
-    let mut seen = HashSet::with_capacity(met.len());
-    let entries = met.into_iter().zip(back).filter(|(id, _)| seen.insert(*id));
-    Ok(Some(entries.collect()))
+    let mut sorted = met.clone();
+    sorted.sort_unstable();
+    let entries = met.into_iter().zip(back);
+    if sorted.windows(2).all(|w| w.first() != w.last()) {
+        return Ok(Some(entries.collect()));
+    }
+    let mut seen = HashSet::with_capacity(sorted.len());
+    Ok(Some(entries.filter(|(id, _)| seen.insert(*id)).collect()))
 }
 
 /// Equal as stored: numbers by value (an integer stored in a double column reads back as a
@@ -1888,6 +1987,7 @@ fn same_cell(a: &CellValue, b: &CellValue) -> bool {
         (CellValue::Null, CellValue::Null) => true,
         (CellValue::Text(x), CellValue::Text(y)) => x == y,
         (CellValue::Real(x), CellValue::Real(y)) if x.is_nan() && y.is_nan() => true,
+        (CellValue::Real(x), CellValue::Int(n)) | (CellValue::Int(n), CellValue::Real(x)) => *x == *n as f64,
         _ => match (key_of(a, &TextStorage::exact()), key_of(b, &TextStorage::exact())) {
             (Some(x), Some(y)) => x == y,
             _ => false,
@@ -1899,6 +1999,9 @@ fn same_cell(a: &CellValue, b: &CellValue) -> bool {
 #[derive(Hash, PartialEq, Eq)]
 enum KeyOf {
     Num(u64),
+    /// A whole number no double holds (some past ±2^53): identifiers of 17 to 19 digits, two of
+    /// which can have the same nearest double.
+    Whole(i64),
     Text(bicraft_vertipaq::system::EquivalenceKey),
     Bool(bool),
 }
@@ -1907,6 +2010,7 @@ fn key_of(v: &CellValue, keys: &TextStorage) -> Option<KeyOf> {
     let num = |x: f64| KeyOf::Num(if x == 0.0 { 0 } else { x.to_bits() });
     Some(match v {
         CellValue::Null => return None,
+        CellValue::Int(i) if (*i as f64) as i128 != i128::from(*i) => KeyOf::Whole(*i),
         CellValue::Int(i) => num(*i as f64),
         CellValue::Real(x) | CellValue::DateTime(x) => num(*x),
         CellValue::Decimal(d) => num(*d as f64 / 10_000.0),
@@ -1919,30 +2023,38 @@ fn key_of(v: &CellValue, keys: &TextStorage) -> Option<KeyOf> {
 /// ([`check_unique`]). Its distinct values answer: as many as the rows, they are the rows, and
 /// texts canonical for `keys` are not compared again. Else some row is blank or repeats a value,
 /// and the rows say which.
-fn unique_rows<'c>(rows: &'c CodedColumn, keys: &TextStorage) -> Result<&'c [CellValue], String> {
+fn unique_rows<'c>(
+    rows: &'c CodedColumn,
+    keys: &TextStorage,
+    doubles: bool,
+) -> Result<&'c [CellValue], String> {
     let distinct = rows.distinct().get(1..).unwrap_or_default();
     if distinct.len() != rows.len() {
-        check_unique(rows.iter(), keys, false)?;
+        check_unique(rows.iter(), keys, false, doubles)?;
         return Err("has duplicate values; the \"one\" side must be unique".into());
     }
-    check_unique(distinct.iter(), keys, rows.is_canonical(keys))?;
+    check_unique(distinct.iter(), keys, rows.is_canonical(keys), doubles)?;
     Ok(distinct)
 }
 
 /// The "one" side of a relationship (stored values, one per row): no blank, no duplicate under
-/// `keys`. `texts_differ`: the texts are known to be apart under `keys`.
+/// `keys`. `texts_differ`: the texts are known to be apart under `keys`. `doubles`: see
+/// [`End::doubles`].
 fn check_unique<'v>(
     rows: impl Iterator<Item = &'v CellValue>,
     keys: &TextStorage,
     texts_differ: bool,
+    doubles: bool,
 ) -> Result<(), String> {
     let mut seen = HashSet::with_capacity(if texts_differ { 0 } else { rows.size_hint().0 });
     for (i, v) in rows.enumerate() {
         if texts_differ && matches!(v, CellValue::Text(_)) {
             continue;
         }
-        let Some(k) = key_of(v, keys) else {
-            return Err(format!("has a blank value (row {})", i.saturating_add(1)));
+        let k = match key_of(v, keys) {
+            Some(KeyOf::Whole(n)) if doubles => KeyOf::Num((n as f64).to_bits()),
+            Some(k) => k,
+            None => return Err(format!("has a blank value (row {})", i.saturating_add(1))),
         };
         if !seen.insert(k) {
             return Err(format!(
@@ -2150,12 +2262,19 @@ mod tests {
         let c = TextStorage::for_culture("en-US", false);
         let t = |s: &str| CellValue::Text(s.into());
         let unique = |rows: &[CellValue], keys| {
-            unique_rows(&CodedColumn::from_slice(rows).unwrap(), keys).map(<[CellValue]>::len)
+            unique_rows(&CodedColumn::from_slice(rows).unwrap(), keys, false).map(<[CellValue]>::len)
         };
         assert!(unique(&[t("a"), t("b")], &c).is_ok());
         assert!(unique(&[t("a"), t("A")], &c).is_err());
         assert!(unique(&[CellValue::Int(1), CellValue::Null], &c).is_err());
         assert!(unique(&[CellValue::Int(1), CellValue::Real(1.0)], &c).is_err());
+        // two identifiers of one double are two keys, the same one twice is not
+        let id = 1_152_921_504_606_846_977;
+        assert!(unique(&[CellValue::Int(id), CellValue::Int(id + 1)], &c).is_ok());
+        assert!(unique(&[CellValue::Int(id), CellValue::Int(id)], &c).is_err());
+        // (a column of doubles stores both as one)
+        let ids = CodedColumn::from_slice(&[CellValue::Int(id), CellValue::Int(id + 1)]).unwrap();
+        assert!(unique_rows(&ids, &c, true).is_err());
         // en-US keeps non-ASCII case variants apart; fr-FR merges them.
         assert!(unique(&[t("À"), t("à"), t("Ω"), t("ω")], &c).is_ok());
         let fr = TextStorage::for_culture("fr-FR", false);
@@ -2201,9 +2320,23 @@ mod tests {
             let cell = |i: usize| pool.get(i).cloned().unwrap_or(CellValue::Null);
             let rows: Vec<CellValue> = (0..next(40)).map(|_| cell(next(pool.len() + 1))).collect();
             let values = CodedColumn::from_values(rows).unwrap();
-            let enc = encode_coded(&values, *logical, &EncodeOptions::default()).unwrap();
+            // segments of a few rows, encoded on the pool: the same as in turn
+            let options = EncodeOptions {
+                segment_rows: 1 + next(12) as u64,
+                ..EncodeOptions::default()
+            };
+            let enc = encode_coded_on(&values, *logical, &options, &on_pool).unwrap();
+            assert_eq!(
+                format!("{enc:?}"),
+                format!("{:?}", encode_coded(&values, *logical, &options).unwrap())
+            );
             let meta = parse_idfmeta(&enc.idfmeta).unwrap();
-            let ids = decode_data_ids(&enc.idf, &meta, &bicraft_vertipaq::Limits::default()).unwrap();
+            let limits = bicraft_vertipaq::Limits::default();
+            let ids = decode_data_ids(&enc.idf, &meta, &limits).unwrap();
+            assert_eq!(row_ids(&values, &enc.ids), ids);
+            let rows_same =
+                |codes: &[u32], ids: &[u32]| rows_read_back(&enc.idf, &meta, &limits, codes, ids).unwrap();
+            assert!(rows_same(values.codes(), &enc.ids));
             let dictionary = enc.dictionary.as_ref().map(|d| parse_dictionary(d).unwrap());
             let encoding = match enc.stats.kind {
                 EncodingKind::Hash => ColumnEncoding::hash(enc.stats.storage_type),
@@ -2213,18 +2346,31 @@ mod tests {
             let back = |ids: &[u32]| read_back(ids, dictionary.as_ref(), encoding, &values).unwrap();
             let want = distinct_entries(&ids, dictionary.as_ref(), encoding).unwrap();
             assert_eq!(
-                format!("{:?}", back(&ids)),
+                format!("{:?}", back(&enc.ids)),
                 format!("{:?}", Some(want)),
                 "{values:?}"
             );
-            assert!(ids.is_empty() || back(&ids[1..]).is_none());
-            // a row given the id of another value
-            let mut other = ids.clone();
-            if !ids.is_empty() {
-                other[next(ids.len())] = ids[next(ids.len())];
+            assert!(back(&enc.ids[1..]).is_none());
+            if ids.is_empty() {
+                continue;
             }
-            if other != ids {
-                assert!(back(&other).is_none(), "{ids:?} {other:?} {values:?}");
+            assert!(!rows_same(&values.codes()[1..], &enc.ids));
+            // a row given the id of another value
+            let mut codes = values.codes().to_vec();
+            let row = next(ids.len());
+            codes[row] = codes[next(ids.len())];
+            let other = enc.ids[codes[row] as usize];
+            assert_eq!(
+                rows_same(&codes, &enc.ids),
+                other == ids[row],
+                "{ids:?} {values:?}"
+            );
+            // a value given the id of another one
+            let mut swapped = enc.ids.clone();
+            swapped[values.codes()[row] as usize] = other;
+            if swapped != enc.ids {
+                assert!(back(&swapped).is_none(), "{ids:?} {swapped:?} {values:?}");
+                assert!(!rows_same(values.codes(), &swapped));
                 refused += 1;
             }
         }
@@ -2271,8 +2417,8 @@ mod tests {
             let rows: Vec<CellValue> = (0..next(7)).map(|_| pool[next(pool.len())].clone()).collect();
             let coded = CodedColumn::from_values(rows).unwrap();
             for coded in [coded.clone(), coded.canonicalize(&keys).unwrap()] {
-                let want = check_unique(coded.iter(), &keys, false);
-                let got = unique_rows(&coded, &keys);
+                let want = check_unique(coded.iter(), &keys, false, false);
+                let got = unique_rows(&coded, &keys, false);
                 assert_eq!(got.clone().map(|_| ()), want, "{coded:?}");
                 match got {
                     Ok(r) => {

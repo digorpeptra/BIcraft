@@ -96,6 +96,7 @@ fn new_date_table_runs_the_command_and_says_what_it_made() {
     type_into(&mut h, "First day", "2024-01-01");
     type_into(&mut h, "Last day", "2024-12-31");
     click(&mut h, "Fiscal year, quarter and month");
+    click(&mut h, "Name the columns in that culture's language");
     click(&mut h, "Sales[Order Date]");
     click(&mut h, "Create");
     steps(&mut h, 8);
@@ -106,6 +107,7 @@ fn new_date_table_runs_the_command_and_says_what_it_made() {
         (json!("2024-01-01"), json!("2024-12-31"))
     );
     assert!(p["columns"].as_array().unwrap().contains(&json!("fiscal")), "{p}");
+    assert_eq!(p["localized_names"], true);
     assert_eq!(p["relate_to"], json!(["'Sales'[Order Date]"]));
     assert!(tables(&h).contains(&"Calendar".to_string()), "{:?}", tables(&h));
     // the status bar, a live region, says it; the dialog is closed

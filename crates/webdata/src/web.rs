@@ -5,14 +5,14 @@
 //! path), `Query` (a record of texts or lists of texts, added to the query string), `Headers` (a
 //! record of texts), `Timeout` (a duration), `Content` (a binary: the request becomes a POST),
 //! `ManualStatusHandling` (a list of status codes returned as content instead of an error),
-//! `IsRetry` (true: the cache is not read) and `ExcludedFromCacheKey` (accepted; every request is
-//! its own cache key), `ApiKeyName` (the query parameter a stored Web API key is sent in).
+//! `IsRetry` (true: the cache is not read), `ExcludedFromCacheKey` (a list of header names the
+//! cache does not tell requests apart by) and `ApiKeyName` (the query parameter a stored Web API key is sent in).
 
 use std::time::Duration;
 
-use bicraft_data::connect::{Arg, ConnectError};
+use bicraft_data::connect::{Arg, ConnectError, ConnectErrorKind, Contents, RemoteValue};
 
-use crate::http::{self, Client, Request, source, unsupported};
+use crate::http::{self, Client, Handling, Request, source, unsupported};
 
 /// A `Web.Contents` call, checked.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +20,8 @@ pub struct Call {
     pub request: Request,
     pub manual_status: Vec<u16>,
     pub fresh: bool,
+    /// Header names out of the cache's key.
+    pub uncached: Vec<String>,
 }
 
 fn text<'a>(a: &'a Arg, what: &str) -> Result<&'a str, ConnectError> {
@@ -57,7 +59,7 @@ fn pairs(a: &Arg, what: &str, lists: bool) -> Result<Vec<(String, String)>, Conn
 /// Checks a call's arguments.
 pub fn call(args: &[Arg]) -> Result<Call, ConnectError> {
     let url = match args.first() {
-        Some(Arg::Text(u)) => u.trim().to_string(),
+        Some(Arg::Text(u)) => http::escape(u),
         _ => return Err(unsupported("Web.Contents: the URL must be text")),
     };
     if args.len() > 2 {
@@ -73,6 +75,7 @@ pub fn call(args: &[Arg]) -> Result<Call, ConnectError> {
         },
         manual_status: Vec::new(),
         fresh: false,
+        uncached: Vec::new(),
     };
     let mut relative = None;
     let mut query = Vec::new();
@@ -122,7 +125,18 @@ pub fn call(args: &[Arg]) -> Result<Call, ConnectError> {
                         Arg::Logical(b) => out.fresh = *b,
                         _ => return Err(unsupported("Web.Contents: `IsRetry` must be true or false")),
                     },
-                    "ExcludedFromCacheKey" => {}
+                    "ExcludedFromCacheKey" => match v {
+                        Arg::List(names) => {
+                            for n in names {
+                                out.uncached.push(text(n, "ExcludedFromCacheKey")?.to_string());
+                            }
+                        }
+                        _ => {
+                            return Err(unsupported(
+                                "Web.Contents: `ExcludedFromCacheKey` must be a list of header names",
+                            ));
+                        }
+                    },
                     "ApiKeyName" => {
                         let name = text(v, "ApiKeyName")?;
                         if name.is_empty() || name.len() > 256 {
@@ -151,17 +165,42 @@ pub fn call(args: &[Arg]) -> Result<Call, ConnectError> {
 }
 
 /// Runs a checked call: the body of a successful response (or of a status the call handles
-/// itself); any other status is a catchable `DataSource.Error`, as in Power Query.
-pub fn run(client: &Client, c: &Call, max_bytes: usize) -> Result<Vec<u8>, ConnectError> {
-    let r = client.send(&c.request, max_bytes, c.fresh)?;
+/// itself) with its metadata; 401 and 403 are a credentials error, whatever the call handles
+/// (Microsoft Learn, *Handle status codes by using Web.Contents*), any other status a catchable
+/// `DataSource.Error`, as in Power Query.
+pub fn run(client: &Client, c: &Call, max_bytes: usize) -> Result<Contents, ConnectError> {
+    let how = Handling {
+        fresh: c.fresh,
+        manual: &c.manual_status,
+        uncached: &c.uncached,
+    };
+    let r = client.send_with(&c.request, max_bytes, how)?;
+    let url = http::clip(&c.request.url);
+    if matches!(r.status, 401 | 403) {
+        return Err(ConnectError::new(
+            ConnectErrorKind::Credentials,
+            format!(
+                "Web.Contents: '{url}' refused the request ({} {}). Set its credentials in Data source \
+                 settings (source.credentials)",
+                r.status, r.reason
+            ),
+        ));
+    }
     if (200..300).contains(&r.status) || c.manual_status.contains(&r.status) {
-        return Ok(r.body.to_vec());
+        let text = |t: &str| RemoteValue::Text(t.to_string());
+        let headers = r.headers.iter().map(|(n, v)| (n.clone(), text(v))).collect();
+        return Ok(Contents {
+            bytes: r.body.to_vec(),
+            metadata: vec![
+                ("Content.Type".into(), text(&r.content_type)),
+                ("Headers".into(), RemoteValue::Record(headers)),
+                ("Response.Status".into(), RemoteValue::Int(i64::from(r.status))),
+            ],
+        });
     }
     Err(source(format!(
-        "Web.Contents failed to get contents from '{}' ({}): {}",
-        http::clip(&c.request.url),
-        r.status,
-        r.reason
+        "Web.Contents failed to get contents from '{url}' ({}): {}",
+        r.status, r.reason
     )))
 }
 

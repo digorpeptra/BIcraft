@@ -166,7 +166,8 @@ pub(crate) fn hierarchy(model: Option<&SemanticModel>, v: &Visual, role: Option<
     {
         return None;
     }
-    let vt = bicraft_visuals::visual(ty)?;
+    let matrix = crate::preview::is_matrix(v);
+    let vt = bicraft_visuals::visual(if matrix { "pivotTable" } else { ty })?;
     let normal = model.and_then(|m| crate::preview::normalized(m, v));
     let fv = normal.as_ref().unwrap_or(v);
     for r in vt.data_roles.iter().filter(|r| r.drill) {
@@ -211,7 +212,7 @@ pub(crate) fn hierarchy(model: Option<&SemanticModel>, v: &Visual, role: Option<
         return Some(Hier {
             role: role_name,
             levels,
-            matrix: ty == "pivotTable",
+            matrix,
         });
     }
     None
@@ -1113,7 +1114,7 @@ fn is_open(e: &MExp, path: &[Value], keys: &TextStorage) -> bool {
     base ^ e.toggled.iter().any(|p| same_path(p, path, keys))
 }
 
-fn same_path(a: &[Value], b: &[Value], keys: &TextStorage) -> bool {
+pub(super) fn same_path(a: &[Value], b: &[Value], keys: &TextStorage) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| super::same_value(x, y, keys))
 }
 
@@ -1172,6 +1173,19 @@ pub(crate) fn matrix(
         }
         if expand && path.len() == shown_n(d) && !grow(d, &mut e) {
             return Err("the member is at the lowest level of the hierarchy".into());
+        }
+        // the members above it as the saved paths spell them: one node each in `expansionStates`
+        for k in (1..path.len()).rev() {
+            let known = e
+                .toggled
+                .iter()
+                .filter_map(|q| q.get(..k))
+                .find(|q| path.get(..k).is_some_and(|h| same_path(q, h, keys)))
+                .map(<[Value]>::to_vec);
+            if let Some(known) = known {
+                path.splice(..k, known);
+                break;
+            }
         }
         if is_open(&e, &path, keys) != expand {
             match e.toggled.iter().position(|q| same_path(q, &path, keys)) {

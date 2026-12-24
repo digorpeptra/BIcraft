@@ -1,0 +1,26 @@
+{
+  "id": "cash-flow",
+  "category": "finance",
+  "as_of": "2026-11-29",
+  "dates": "weeks",
+  "name": {
+    "en": "Cash and receivables",
+    "fr": "Trésorerie et créances"
+  },
+  "description": {
+    "en": "Bank balance and its thirteen-week forecast, late invoices and who to call first.",
+    "fr": "Solde en banque et prévision à treize semaines, factures en retard et clients à relancer."
+  },
+  "pages": {
+    "en": [
+      "Cash",
+      "Receivables"
+    ],
+    "fr": [
+      "Trésorerie",
+      "Créances"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

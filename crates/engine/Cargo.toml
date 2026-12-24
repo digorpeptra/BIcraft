@@ -24,6 +24,8 @@ bicraft-abf.workspace = true
 bicraft-bpa.workspace = true
 bicraft-data.workspace = true
 bicraft-mlang.workspace = true
+# The doc comments and signatures of DAX user-defined functions (udf_refs.rs, dax_define.rs).
+bicraft-daxlang.workspace = true
 bicraft-databricks.workspace = true
 bicraft-snowflake.workspace = true
 bicraft-postgres.workspace = true
@@ -84,9 +86,13 @@ bicraft-tsbuild.workspace = true
 serde.workspace = true
 # report-derived aggregations kept between sessions: the file's check and the data's identity
 crc32fast.workspace = true
+# SHA-256 of the sources of the tables kept between sessions (preview_kept.rs) and of the corpus
+# files (tests/corpus.rs); already in the tree through rustls
+aws-lc-rs.workspace = true
 # visual.scaffold draws the project's icon (the PNG encoder bicraft-render already uses)
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
-serde_json.workspace = true
+# `raw_value`: the line of a value of pbiviz.json, for its errors (visual_project.rs)
+serde_json = { workspace = true, features = ["raw_value"] }
 # model.replace_dax: find and replace in DAX with regular expressions (replace_dax.rs)
 regex = "1.13"
 # `project.test` test files (bicraft.tests.yaml); event-level use only (citest_yaml.rs)
@@ -149,8 +155,6 @@ bicraft-hive = { workspace = true, features = ["fake-server"] }
 bicraft-webdata = { workspace = true, features = ["fake-server"] }
 # the local OAuth 2.0 provider of the sign-in tests
 bicraft-auth = { workspace = true, features = ["fake-provider"] }
-# SHA-256 of the corpus files (tests/corpus.rs; already in the tree through rustls)
-aws-lc-rs.workspace = true
 # gzip partitions of the fake Snowflake account (testsupport/fake_snowflake.rs; already in the tree)
 flate2.workspace = true
 

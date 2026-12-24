@@ -52,7 +52,7 @@ pub use compression::{Compression, InnerCompression};
 pub use dictionary::{Dictionary, DictionaryValues, parse_dictionary};
 pub use encode::{
     ColumnStats, EncodeOptions, EncodedColumn, EncodingRequest, SegmentStatsOut, StringCompression,
-    ValueParams, encode_coded, encode_column, encode_row_number, encode_row_number_from,
+    ValueParams, encode_coded, encode_coded_on, encode_column, encode_row_number, encode_row_number_from,
 };
 pub use hidx::{HashIndex, parse_hash_index};
 pub use idf::{FIRST_DATA_ID, NULL_DATA_ID, decode_data_ids, split_idf};

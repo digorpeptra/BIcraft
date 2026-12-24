@@ -4,11 +4,11 @@
 //! `crates/engine/src/bvis/bullet.ts`.
 
 use super::{
-    Data, Opts, PAD, Units, fit, gutter_extra, label_width, lang_in, row_extra, scale, text_at, x_axis,
-    y_labels,
+    Axis, Data, Lines, Opts, PAD, Title, Units, axis_domain, fit, gutter_extra, label_width, lang_in,
+    names_of, plot_back, row_extra, scale, text_at, x_axis, x_grid, y_grid, y_labels,
 };
 use crate::look::Look;
-use crate::spec::{Prim, TextOpts, domain, dressed, fmt_auto, inside, line, local_num, r2, text, unit_text};
+use crate::spec::{Prim, TextOpts, dressed, fmt_auto, inside, line, local_num, r2, text, unit_text};
 
 /// The text settings: the value labels, the category names (`x`), the value scale (`y`), and
 /// what the labels' numbers need (the language, the scale's largest magnitude).
@@ -23,13 +23,18 @@ struct Texts {
 }
 
 impl Texts {
-    fn value(&self, v: f64) -> String {
+    /// Row `i`'s value `v` (on the drawn scale), with its own format string off a percent scale.
+    fn value(&self, d: &Data, i: usize, v: f64) -> String {
+        let own = d
+            .col("value", 0)
+            .filter(|_| self.sfx.is_empty())
+            .and_then(|c| c.own_text(i, v, &self.lang));
         let s = unit_text(
             &self.l,
             v,
             self.most,
             &self.lang,
-            local_num(&fmt_auto(v), &self.lang),
+            own.unwrap_or_else(|| local_num(&fmt_auto(v), &self.lang)),
         );
         format!("{s}{}", self.sfx)
     }
@@ -48,6 +53,11 @@ struct Style {
     twidth: f64,
     m: f64,
     show_y: bool,
+    axis: Axis,
+    lines: Lines,
+    /// The axis titles: the categories' name along the bullets' names, the value's along the scale.
+    ct: Title,
+    vt: Title,
 }
 
 impl Style {
@@ -146,6 +156,7 @@ fn value_bar(
 #[allow(clippy::too_many_arguments)]
 fn columns(
     d: &Data,
+    o: Opts<'_>,
     pct: &[f64; 3],
     dom: &crate::spec::Domain,
     names: &[String],
@@ -162,6 +173,7 @@ fn columns(
     let n = names.len();
     let xsz = tt.x.set.size;
     let left = PAD
+        + st.vt.h
         + if st.show_y {
             36.0 + gutter_extra(lk, &tt.y, dom, &tt.lang, tt.sfx)
         } else {
@@ -175,7 +187,8 @@ fn columns(
             18.0 + (xsz - lk.tick).max(0.0)
         } else {
             0.0
-        };
+        }
+        - st.ct.h;
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
     }
@@ -185,6 +198,10 @@ fn columns(
     }
     let bw = (cw * 0.7).min(32.0);
     lk.push_card(out, w, h);
+    plot_back(out, &st.lines, left, right, top, bottom);
+    if st.axis.gridlines {
+        y_grid(out, &st.lines, dom, left, right, top, bottom);
+    }
     let ys = |v: f64| scale(dom, bottom, top, v);
     let zero = ys(0.0_f64.clamp(dom.lo, dom.hi));
     for (i, name) in names.iter().enumerate() {
@@ -220,20 +237,21 @@ fn columns(
             let vc = st.value_color(d, i);
             let bar = |v: f64| {
                 let y = ys(v);
-                lk.bar(
+                let b = lk.bar(
                     x0 + bw * (1.0 - st.thick) / 2.0,
                     y.min(zero),
                     bw * st.thick,
                     (y - zero).abs(),
                     vc,
                     sq,
-                )
+                );
+                o.outlined(b, lk)
             };
             value_bar(d, i, v, &bar, out, &mut marks);
             if labels {
                 let side = if v >= 0.0 { 'n' } else { 's' };
                 let first = out.len();
-                let vi = lk.value_label(out, mid, y, tt.value(v), side, 7.0, tt.l.set.size);
+                let vi = lk.value_label(out, mid, y, tt.value(d, i, v), side, 7.0, tt.l.set.size);
                 if let Some(q) = out.get_mut(vi) {
                     *q = dressed(q.clone(), &tt.l);
                 }
@@ -276,7 +294,9 @@ fn columns(
         );
     }
     y_labels(out, lk, dom, left - 4.0, top, bottom, &tt.y, &tt.lang, tt.sfx);
-    out.push(line(left, bottom, right, bottom, lk.axis, 1.0));
+    out.push(line(left, bottom, right, bottom, &st.lines.axis, 1.0));
+    st.vt.beside(out, lk, top, bottom);
+    st.ct.below(out, lk, left, right, h - PAD);
 }
 
 /// Lays the bullets out; `u` gets one unit per row (stats: value, target, as the data has them).
@@ -316,6 +336,11 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         m,
         // a hidden value axis takes no room
         show_y: ty.shown(true),
+        // no gridlines unless the axis card turns them on: the bands carry the scale
+        axis: o.axis(false),
+        lines: o.lines(&lk),
+        ct: o.title("xTitle", "x", &lk, names_of(d, &["category"]), false),
+        vt: o.title("yTitle", "y", &lk, names_of(d, &["value"]), false),
     };
     let val = |i: usize| st.num(d, "value", i);
     let tgt = |i: usize| st.num(d, "target", i);
@@ -327,18 +352,17 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         vals.extend(max(i));
         vals.extend(thresholds(d, i, &pct, m));
     }
-    let dom = domain(&vals, true, None, None, 5.0);
+    let dom = axis_domain(&st.axis, &vals, true);
     let tt = Texts {
         l: tl,
         x: tx,
         y: ty,
         lang: lang_in(d).to_string(),
         most: dom.lo.abs().max(dom.hi.abs()),
-        // French writes a no-break space before the sign
-        sfx: match (m == 100.0, lang_in(d) == "fr") {
-            (true, true) => "\u{a0}%",
-            (true, false) => "%",
-            (false, _) => "",
+        sfx: if m == 100.0 {
+            crate::visual_words::culture_of(lang_in(d)).display.percent.suffix
+        } else {
+            ""
         },
     };
     let cat = d.col("category", 0);
@@ -346,12 +370,14 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let xsz = tt.x.set.size;
     let names: Vec<String> = (0..n)
         .map(|i| {
-            cat.map(|c| crate::spec::clip(&c.label(i), 24))
+            cat.map(|c| crate::look::clip_to(&c.label(i), 24))
                 .unwrap_or_default()
         })
         .collect();
     if vertical {
-        columns(d, &pct, &dom, &names, show_x, &st, labels, &tt, &lk, w, h, out, u);
+        columns(
+            d, o, &pct, &dom, &names, show_x, &st, labels, &tt, &lk, w, h, out, u,
+        );
         return;
     }
     let lw = if show_x {
@@ -359,7 +385,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     } else {
         0.0
     };
-    let left = PAD + lw;
+    let left = PAD + st.ct.h + lw;
     let right = w - PAD;
     let top = PAD;
     let bottom = h
@@ -368,7 +394,8 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             18.0 + row_extra(&lk, &tt.y)
         } else {
             0.0
-        };
+        }
+        - st.vt.h;
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
     }
@@ -378,6 +405,10 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     }
     let bh = (rh * 0.7).min(32.0);
     lk.push_card(out, w, h);
+    plot_back(out, &st.lines, left, right, top, bottom);
+    if st.axis.gridlines {
+        x_grid(out, &st.lines, &dom, left, right, top, bottom);
+    }
     let xs = |v: f64| scale(&dom, left, right, v);
     let zero = xs(0.0_f64.clamp(dom.lo, dom.hi));
     for i in 0..n {
@@ -411,20 +442,21 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             let vc = st.value_color(d, i);
             let bar = |v: f64| {
                 let x = xs(v);
-                lk.bar(
+                let b = lk.bar(
                     x.min(zero),
                     y0 + bh * (1.0 - st.thick) / 2.0,
                     (x - zero).abs(),
                     bh * st.thick,
                     vc,
                     sq,
-                )
+                );
+                o.outlined(b, &lk)
             };
             value_bar(d, i, v, &bar, out, &mut marks);
             if labels {
                 let side = if v >= 0.0 { 'e' } else { 'w' };
                 let first = out.len();
-                let vi = lk.value_label(out, x, mid, tt.value(v), side, 4.0, tt.l.set.size);
+                let vi = lk.value_label(out, x, mid, tt.value(d, i, v), side, 4.0, tt.l.set.size);
                 if let Some(q) = out.get_mut(vi) {
                     *q = dressed(q.clone(), &tt.l);
                 }
@@ -468,6 +500,11 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         );
     }
     if st.show_y {
-        x_axis(out, &lk, &dom, left, right, bottom, w, &tt.y, &tt.lang, tt.sfx);
+        let ink = &st.lines.axis;
+        x_axis(
+            out, &lk, ink, &dom, left, right, bottom, w, &tt.y, &tt.lang, tt.sfx,
+        );
     }
+    st.vt.below(out, &lk, left, right, h - PAD);
+    st.ct.beside(out, &lk, top, bottom);
 }

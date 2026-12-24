@@ -34,12 +34,14 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::actions::Call;
 use crate::app::{Tab as View, Then};
+use crate::bidi_code::Code;
 use crate::dax_text::{self, Class, Func, Names, Suggestion, Want};
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::model_view::Sel;
 use crate::ribbon;
 use crate::theme::Tokens;
+use crate::widgets::Why;
 
 /// What the bar edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -611,6 +613,8 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
             let v = r.unwrap_or_default();
             let funcs = arr(v.get("functions"))
                 .iter()
+                // the model's own come from the snapshot, which follows its changes
+                .filter(|f| text(f, "category") != Some("User-defined"))
                 .filter_map(|f| {
                     Some(Func {
                         name: text(f, "name")?.to_string(),
@@ -1163,31 +1167,16 @@ fn paint_wave(
 ) {
     let a = dax_text::char_of_byte(text, range.start);
     let b = dax_text::char_of_byte(text, range.end).min(a.saturating_add(MAX_WAVY_CHARS));
-    let mut stretch: Option<(f32, f32, f32)> = None;
-    let draw = |s: Option<(f32, f32, f32)>| {
-        if let Some((x0, x1, y)) = s {
-            let pts = wave(pos.x + x0, pos.x + x1, pos.y + y - 1.5);
-            if pts.len() > 1 {
-                painter.add(egui::Shape::line(pts, Stroke::new(1.0, colour)));
-            }
-        }
-    };
-    for i in a..b {
-        let p = galley.pos_from_cursor(CCursor::new(i));
-        let q = galley.pos_from_cursor(CCursor::new(i + 1));
-        // a line break: the next character starts another row
-        if (p.min.y - q.min.y).abs() > 0.5 {
+    for (row, x) in crate::caret::spans(galley, a..b, false) {
+        let Some(row) = galley.rows.get(row) else {
             continue;
-        }
-        match &mut stretch {
-            Some((_, x1, y)) if (*y - p.max.y).abs() < 0.5 && (*x1 - p.min.x).abs() < 0.5 => *x1 = q.min.x,
-            _ => {
-                draw(stretch.take());
-                stretch = Some((p.min.x, q.min.x, p.max.y));
-            }
+        };
+        let left = pos.x + row.pos.x;
+        let pts = wave(left + x.start, left + x.end, pos.y + row.max_y() - 1.5);
+        if pts.len() > 1 {
+            painter.add(egui::Shape::line(pts, Stroke::new(1.0, colour)));
         }
     }
-    draw(stretch.take());
 }
 
 /// The span to underline: the first error's, widened to one character when empty.
@@ -1385,14 +1374,24 @@ fn find_ui(app: &mut App, ui: &mut Ui, read_only: bool, t: &Tokens) {
     if f.current >= n {
         f.current = 0;
     }
+    let nothing = l.t("Nothing matches.", "Aucune correspondance.");
+    let why = if read_only {
+        l.t(
+            "This expression is read-only.",
+            "Cette expression est en lecture seule.",
+        )
+    } else {
+        nothing
+    };
     ui.horizontal(|ui| {
         ui.add_space(56.0);
         let label = ui.label(RichText::new(l.t("Find", "Rechercher")).size(12.0).color(t.text));
         let r = ui.add(
-            egui::TextEdit::singleline(&mut f.needle)
+            crate::text_box::TextEdit::singleline(&mut f.needle)
                 .id(find_id())
                 .desired_width(180.0)
-                .font(mono()),
+                .font(mono())
+                .code(Code::Dax),
         );
         let r = r.labelled_by(label.id);
         keep_escape(&ctx, &r);
@@ -1426,6 +1425,7 @@ fn find_ui(app: &mut App, ui: &mut Ui, read_only: bool, t: &Tokens) {
             ),
             n > 0,
         )
+        .why(n > 0, nothing)
         .clicked();
         next |= icon_button(
             ui,
@@ -1433,6 +1433,7 @@ fn find_ui(app: &mut App, ui: &mut Ui, read_only: bool, t: &Tokens) {
             l.t("Next match (Enter)", "Correspondance suivante (Entrée)"),
             n > 0,
         )
+        .why(n > 0, nothing)
         .clicked();
         ui.checkbox(&mut f.case, l.t("Match case", "Respecter la casse"));
         ui.add_space(8.0);
@@ -1444,24 +1445,28 @@ fn find_ui(app: &mut App, ui: &mut Ui, read_only: bool, t: &Tokens) {
         let r = ui
             .add_enabled(
                 !read_only,
-                egui::TextEdit::singleline(&mut f.replacement)
+                crate::text_box::TextEdit::singleline(&mut f.replacement)
                     .id(replace_id())
                     .desired_width(160.0)
-                    .font(mono()),
+                    .font(mono())
+                    .code(Code::Dax),
             )
-            .labelled_by(label.id);
+            .labelled_by(label.id)
+            .why(!read_only, why);
         keep_escape(&ctx, &r);
         one = ui
             .add_enabled(
                 !read_only && n > 0,
                 egui::Button::new(l.t("Replace", "Remplacer")),
             )
+            .why(!read_only && n > 0, why)
             .clicked();
         all = ui
             .add_enabled(
                 !read_only && n > 0,
                 egui::Button::new(l.t("Replace all", "Tout remplacer")),
             )
+            .why(!read_only && n > 0, why)
             .clicked();
         close |= icon_button(
             ui,
@@ -1539,11 +1544,24 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
             act_cancel = true;
         }
         let commit_tip = l.t("Commit (Enter)", "Valider (Entrée)");
-        if icon_button(ui, Icon::Check, commit_tip, !read_only && dirty).clicked() {
+        // what a greyed button of the bar waits for
+        let locked = match &editable {
+            Err(why) => crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why),
+            Ok(()) => l.t("Loading…", "Chargement…").to_string(),
+        };
+        let can = !read_only && dirty;
+        let r = icon_button(ui, Icon::Check, commit_tip, can);
+        let why = if read_only {
+            locked.clone()
+        } else {
+            l.t("The formula has not changed.", "La formule n'a pas changé.")
+                .to_string()
+        };
+        if r.why(can, why).clicked() {
             act_commit = true;
         }
         // the right side: home table and format, the properties, the chevron
-        let side = 256.0;
+        let side = 296.0;
         let w = (ui.available_width() - side).max(120.0);
         let (c, p) = editor(app, ui, w, editor_h, read_only, t, bar_rect);
         act_commit |= c;
@@ -1568,17 +1586,24 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
                     Kind::Table => l.t("Calculated table", "Table calculée").to_string(),
                 };
                 let home = format!("{} · {what}", crate::app::clip(&target.table, 28));
-                ui.label(RichText::new(home).size(12.0).color(t.text_dim))
-                    .on_hover_text(l.t(
-                        "Home table and format (the Measure tab changes them)",
-                        "Table d'accueil et format (l'onglet Mesure les modifie)",
-                    ));
+                // cut to leave the bar's buttons in the window
+                let label = egui::Label::new(RichText::new(home).size(12.0).color(t.text_dim)).truncate();
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - 4.0 * 28.0).max(40.0));
+                    ui.add(label)
+                })
+                .inner
+                .on_hover_text(l.t(
+                    "Home table and format (the Measure tab changes them)",
+                    "Table d'accueil et format (l'onglet Mesure les modifie)",
+                ));
                 if icon_button(
                     ui,
                     Icon::Format,
                     l.t("Format DAX", "Mettre en forme le DAX"),
                     !read_only,
                 )
+                .why(!read_only, locked)
                 .clicked()
                 {
                     act_format = true;
@@ -1601,6 +1626,7 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
                         l.t("Measure properties", "Propriétés de la mesure"),
                         editable.is_ok(),
                     )
+                    .why_state(l, &editable)
                     .clicked()
                 {
                     open_props = true;
@@ -1846,6 +1872,7 @@ fn editor(
                     } else {
                         text_edit(&mut bar.text, &mut layouter, id, hint).show(ui)
                     };
+                    ui.ctx().accesskit_node_builder(id, |n| n.set_label(hint));
                     if let Some(u) = &underline {
                         paint_wave(ui.painter(), &out.galley, out.galley_pos, &bar.text, u, t.err);
                     }
@@ -1915,10 +1942,12 @@ fn editor(
             let target = bar.target.as_ref()?;
             let empty = Arc::new((Vec::new(), Vec::new()));
             let f = bar.functions.clone().unwrap_or(empty);
+            let mut funcs = crate::dax_help::user_functions(Some(&snap));
+            funcs.extend(f.0.iter().cloned());
             let items = dax_text::suggestions(
                 &cx.want,
                 &names(&snap),
-                &f.0,
+                &funcs,
                 &f.1,
                 Some(&target.table),
                 target.kind == Kind::Column,
@@ -1935,6 +1964,12 @@ fn editor(
     } else if !focused && !out.response.response.has_focus() {
         bar.completion = None;
     }
+    let hover = crate::dax_help::Lookup {
+        text: &bar.text,
+        snap: app.loaded.as_ref().map(|x| &*x.snap),
+        known: bar.functions.as_ref().map_or(&[][..], |f| f.0.as_slice()),
+    };
+    crate::dax_help::hover_ui(&out.response.response, &hover, &out.galley, out.galley_pos, l);
     // the list under the cursor
     let anchor = cursor_char.map(|c| {
         out.galley_pos
@@ -1946,12 +1981,19 @@ fn editor(
     });
     if let (Some(c), Some(pos)) = (bar.completion.clone(), anchor) {
         let known = bar.functions.clone();
-        let funcs = known.as_ref().map_or(&[][..], |f| f.0.as_slice());
-        if let Some(i) = list_ui(&ctx, Id::unique("bicraft-formula-list"), &c, pos, t, l, funcs) {
+        let mut funcs = crate::dax_help::user_functions(app.loaded.as_ref().map(|x| &*x.snap));
+        funcs.extend(known.iter().flat_map(|f| f.0.iter().cloned()));
+        if let Some(i) = list_ui(&ctx, Id::unique("bicraft-formula-list"), &c, pos, t, l, &funcs) {
             accept = Some(i);
         }
     } else if let (Some(pos), Some(cb), true) = (anchor, cursor_byte, out.response.response.has_focus()) {
-        signature_ui(&ctx, bar, cb, pos, t);
+        let look = crate::dax_help::Lookup {
+            text: &bar.text,
+            snap: app.loaded.as_ref().map(|x| &*x.snap),
+            known: bar.functions.as_ref().map_or(&[][..], |f| f.0.as_slice()),
+        };
+        let id = Id::unique("bicraft-formula-signature");
+        crate::dax_help::signature_ui(&ctx, id, &look, cb, pos, t, l);
     }
     if let Some(i) = accept
         && let Some(c) = bar.completion.take()
@@ -2083,74 +2125,14 @@ pub(crate) fn rows_ui(
     picked
 }
 
-/// The signature of the call at the cursor, the argument being typed underlined.
-fn signature_ui(ctx: &egui::Context, bar: &FormulaBar, cursor: usize, pos: egui::Pos2, t: &Tokens) {
-    let Some((name, arg)) = dax_text::call_at(&bar.text, cursor) else {
-        return;
-    };
-    let Some(funcs) = bar.functions.as_ref() else {
-        return;
-    };
-    let Some(f) = funcs.0.iter().find(|f| f.name == name) else {
-        return;
-    };
-    let active = dax_text::param_index(f, arg);
-    let mut job = LayoutJob::default();
-    let font = mono();
-    let plain = TextFormat {
-        font_id: font.clone(),
-        color: t.text,
-        ..Default::default()
-    };
-    let on = TextFormat {
-        font_id: font,
-        color: t.contextual,
-        underline: Stroke::new(1.0, t.contextual),
-        ..Default::default()
-    };
-    job.append(&f.name, 0.0, plain.clone());
-    job.append("(", 0.0, plain.clone());
-    for (i, (p, optional, repeating)) in f.params.iter().enumerate() {
-        let sep = if i == 0 { "" } else { ", " };
-        let fmt = if Some(i) == active {
-            on.clone()
-        } else {
-            plain.clone()
-        };
-        if *optional {
-            job.append("[", 0.0, plain.clone());
-            job.append(sep, 0.0, plain.clone());
-            job.append(p, 0.0, fmt);
-            job.append("]", 0.0, plain.clone());
-        } else {
-            job.append(sep, 0.0, plain.clone());
-            job.append(p, 0.0, fmt);
-        }
-        if *repeating && !f.params.get(i + 1).is_some_and(|q| q.2) {
-            job.append(", …", 0.0, plain.clone());
-        }
-    }
-    job.append(")", 0.0, plain);
-    egui::Area::new(Id::unique("bicraft-formula-signature"))
-        .order(egui::Order::Tooltip)
-        .fixed_pos(pos + vec2(0.0, 4.0))
-        .interactable(false)
-        .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                let r = ui.label(job);
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &f.signature));
-            });
-        });
-}
-
 /// The bar's text editor: monospace, Shift+Enter for a new line (Enter commits), Tab typed.
 fn text_edit<'t>(
     text: &'t mut dyn egui::TextBuffer,
     layouter: &'t mut dyn FnMut(&Ui, &dyn egui::TextBuffer, f32) -> Arc<Galley>,
     id: Id,
     hint: &str,
-) -> egui::TextEdit<'t> {
-    egui::TextEdit::multiline(text)
+) -> crate::text_box::TextEdit<'t> {
+    crate::text_box::TextEdit::multiline(text)
         .id(id)
         .font(mono())
         .code_editor()

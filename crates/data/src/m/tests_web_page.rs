@@ -112,6 +112,84 @@ fn html_table_picks_columns_by_selector() {
     fails(&format!("Html.Table({p}, {{}}, [RowSelector = 1])"));
 }
 
+/// `:not(…)`, `:is(…)`, `:empty` and the `i` flag of an attribute test.
+#[test]
+fn html_table_reads_negations_and_attribute_flags() {
+    let p = lit(
+        "<ul><li class=a>1</li><li class='a off'>2</li><li>3</li><li data-k=New>4</li><li></li></ul>\
+         <p><b>x</b></p>",
+    );
+    for (selector, rows) in [
+        ("li:not(.off)", "{{\"1\"}, {\"3\"}, {\"4\"}, {\"\"}}"),
+        (
+            "li:not(.off):not([data-k]):not(:last-child)",
+            "{{\"1\"}, {\"3\"}}",
+        ),
+        ("li:not(.a, :empty)", "{{\"3\"}, {\"4\"}}"),
+        ("li:is(.off, [data-k])", "{{\"2\"}, {\"4\"}}"),
+        ("li[data-k=new i]", "{{\"4\"}}"),
+        ("li[data-k=new]", "{}"),
+        ("p > :only-of-type", "{{\"x\"}}"),
+    ] {
+        eq(
+            &format!(
+                "Table.RowCount(Html.Table({p}, {{{{\"X\", {}}}}}))",
+                lit(selector)
+            ),
+            &format!("List.Count({rows})"),
+        );
+        eq(
+            &format!(
+                "Table.TransformColumns(Html.Table({p}, {{{{\"X\", {}}}}}), {{\"X\", each _ ?? \"\"}})",
+                lit(selector)
+            ),
+            &format!("#table({{\"X\"}}, {rows})"),
+        );
+    }
+    for bad in [
+        "li:not()",
+        "li:not(ul > li)",
+        "li:not(:not(.a))",
+        "li:not(.a",
+        ":not",
+    ] {
+        fails(&format!("Html.Table({p}, {{{{\"X\", {}}}}})", lit(bad)));
+    }
+}
+
+/// The bytes of a page are read in the code page it names, else as Windows-1252 when they are
+/// not UTF-8.
+#[test]
+fn a_page_is_read_in_its_charset() {
+    let first = |bytes: &[u8]| {
+        let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+        format!("Html.Table(Binary.FromText(\"{hex}\", BinaryEncoding.Hex), {{{{\"X\", \"p\"}}}}){{0}}[X]")
+    };
+    for (head, word, text) in [
+        (
+            "<meta charset=\"windows-1251\">",
+            &b"\xCF\xF0\xE8\xE2\xE5\xF2"[..],
+            "Привет",
+        ),
+        (
+            "<META http-equiv=Content-Type content='text/html; charset=iso-8859-2'>",
+            b"\xB3\xF3d\xBC",
+            "łódź",
+        ),
+        ("", b"caf\xE9 \x80", "café €"),
+        ("<meta charset=utf-8>", "é".as_bytes(), "é"),
+        ("<meta charset=utf-16>", "é".as_bytes(), "é"),
+    ] {
+        let page = [head.as_bytes(), b"<p>", word, b"</p>"].concat();
+        eq(&first(&page), &lit(text));
+    }
+    // a file or a web answer in one of these code pages
+    eq(
+        "Text.FromBinary(Binary.FromText(\"CFF0E8\", BinaryEncoding.Hex), 1251)",
+        "\"При\"",
+    );
+}
+
 #[test]
 fn hostile_pages_are_capped_and_never_panic() {
     // deep nesting is kept flat beyond the depth cap, and the tree is built without overflow

@@ -3,12 +3,15 @@
 //! map records them), Enter or Space selects the focused one, Ctrl+Space adds it to the
 //! selection, Escape clears the visual's selection and leaves. The focused point has a ring in the
 //! theme's `focus` token and shows its tooltip. A selection is the hit's own `view.interact`
-//! action, the one a click sends; the focus is view state (egui memory).
+//! action, the one a click sends; the focus is view state (egui memory). The status bar, a polite
+//! live region, says the point reached (its tooltip's rows and its place) and, once the page
+//! shows it, how many points are selected: once each, when a key changed them.
 
 use egui::{Context, Id, Key, Modifiers, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::Value;
 
 use crate::App;
+use crate::i18n::Lang;
 use crate::theme::Tokens;
 
 /// Most data points the keyboard walks through in one visual.
@@ -45,6 +48,8 @@ pub struct Target {
     /// The tooltip's head and each row's series colour (a line chart's, `Hit::tip_head`).
     pub tip_head: Option<String>,
     pub tip_marks: Vec<Option<[u8; 3]>>,
+    /// A line chart's point: its category's stop (`Hit::stop`), whose tooltip it shows.
+    pub stop: Option<(u32, u32)>,
 }
 
 /// The distinct `select` actions of `visual` on the page shown (a point, not the background).
@@ -73,6 +78,7 @@ pub fn targets(app: &App, visual: &str) -> Vec<Target> {
             tip: h.tip.clone(),
             tip_head: h.tip_head.clone(),
             tip_marks: h.tip_marks.clone(),
+            stop: h.stop,
         });
         if out.len() >= MAX_TARGETS {
             break;
@@ -92,10 +98,85 @@ fn action_of(t: &Target, ctrl: bool) -> Value {
     a
 }
 
+/// `t` as the report in words offers it (`crate::outline`): what it is (empty: its tooltip says
+/// nothing) and the action that adds it to the visual's selection, or takes it off.
+pub fn worded(t: &Target) -> (String, Value) {
+    (what(t).join(", "), action_of(t, true))
+}
+
+/// The rows of the tooltip of `t`.
+fn what(t: &Target) -> Vec<String> {
+    let rows = t.tip.iter().map(|(k, v)| {
+        if k.trim().is_empty() {
+            v.clone()
+        } else {
+            format!("{k}: {v}")
+        }
+    });
+    t.tip_head.iter().cloned().chain(rows).collect()
+}
+
+/// What a screen reader is told of `t`, point `i` of `n`: the rows of its tooltip and its place.
+fn spoken(l: Lang, t: &Target, i: usize, n: usize) -> String {
+    let what = what(t);
+    let place = crate::tr!(l, "{at} of {n}", "{at} sur {n}", at = i + 1, n);
+    if what.is_empty() {
+        crate::tr!(l, "Data point, {place}", "Point de données, {place}", place)
+    } else {
+        format!("{}, {place}", what.join(", "))
+    }
+}
+
+/// A selection made from the keyboard, said once the page shows it: the visual, and the snapshot
+/// of the page shown when the key was pressed.
+#[derive(Debug, Clone)]
+struct Said(String, u64);
+
+fn said_id() -> Id {
+    Id::unique("bicraft-point-said")
+}
+
+fn shown_seq(app: &App) -> u64 {
+    app.shown.as_ref().map_or(0, |(k, _)| k.seq)
+}
+
+/// Has the points selected in `visual` said once a newer snapshot shows them ([`announce`]).
+pub(crate) fn say_selected(app: &App, ctx: &Context, visual: &str) {
+    let said = Said(visual.to_string(), shown_seq(app));
+    ctx.data_mut(|d| d.insert_temp(said_id(), said));
+}
+
+/// Says how many points of the visual are selected, once a newer snapshot shows it.
+pub(crate) fn announce(app: &mut App, ctx: &Context) {
+    let Some(Said(visual, seq)) = ctx.data(|d| d.get_temp::<Said>(said_id())) else {
+        return;
+    };
+    if shown_seq(app) == seq {
+        return;
+    }
+    ctx.data_mut(|d| d.remove::<Said>(said_id()));
+    let n = app
+        .loaded
+        .as_ref()
+        .and_then(|d| {
+            d.snap
+                .pointer(&format!("/report/pages/{}/visuals", app.active_page()))?
+                .as_array()?
+                .iter()
+                .find(|v| v.get("name").and_then(Value::as_str) == Some(visual.as_str()))?
+                .pointer("/interaction/selected/points")?
+                .as_array()
+                .map(Vec::len)
+        })
+        .unwrap_or(0);
+    app.status = crate::tr!(app.lang, "Selected points: {n}", "Points sélectionnés : {n}", n);
+}
+
 /// The canvas keys of the data points; true when a key was taken (the arrows then do not move
 /// the visual).
 pub fn keys(app: &mut App, ui: &Ui) -> bool {
     let ctx = ui.ctx().clone();
+    announce(app, &ctx);
     let selected = app.cmd.visual.as_ref().map(|v| v.visual.clone());
     let Some(visual) = selected else {
         set_focus(&ctx, None);
@@ -109,7 +190,12 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
             if crate::slicer_items::enter(app, &ctx, &visual) {
                 return true;
             }
-            if targets(app, &visual).is_empty() {
+            let list = targets(app, &visual);
+            if let Some(t) = list.first() {
+                app.status = spoken(app.lang, t, 0, list.len());
+                set_focus(&ctx, Some((visual, 0)));
+                ctx.request_repaint();
+            } else {
                 app.status = app
                     .lang
                     .t(
@@ -117,9 +203,6 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
                         "Ce visuel n'a aucun point de données à sélectionner",
                     )
                     .to_string();
-            } else {
-                set_focus(&ctx, Some((visual, 0)));
-                ctx.request_repaint();
             }
             return true;
         }
@@ -134,10 +217,11 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
     let at = at.min(n - 1);
     let mut taken = false;
     let mut to = at;
+    let right = if app.reads_rtl(&visual) { -1i64 } else { 1 };
     for (key, step) in [
-        (Key::ArrowLeft, -1i64),
+        (Key::ArrowLeft, -right),
         (Key::ArrowUp, -1),
-        (Key::ArrowRight, 1),
+        (Key::ArrowRight, right),
         (Key::ArrowDown, 1),
     ] {
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
@@ -155,6 +239,8 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
     if let Some(t) = list.get(to)
         && (add || pick)
     {
+        let said = Said(visual.clone(), shown_seq(app));
+        ctx.data_mut(|d| d.insert_temp(said_id(), said));
         app.interact(action_of(t, add));
         taken = true;
     }
@@ -166,11 +252,18 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
                 o.remove("points");
                 o.remove("ctrl");
             }
+            let said = Said(visual, shown_seq(app));
+            ctx.data_mut(|d| d.insert_temp(said_id(), said));
             app.interact(a);
         }
         set_focus(&ctx, None);
         ctx.request_repaint();
         return true;
+    }
+    if to != at
+        && let Some(t) = list.get(to)
+    {
+        app.status = spoken(app.lang, t, to, n);
     }
     if to != at || taken {
         set_focus(&ctx, Some((visual, to)));
@@ -195,6 +288,16 @@ pub fn paint(app: &App, ui: &Ui, rect: Rect, zoom: f32) {
         vec2((w * zoom).max(2.0), (h * zoom).max(2.0)),
     )
     .expand(2.0);
+    let stop = app
+        .shown
+        .as_ref()
+        .and_then(|(_, img)| img.as_ref().ok())
+        .zip(t.stop)
+        .and_then(|(img, (p, s))| {
+            let plot = img.plots.get(usize::try_from(p).ok()?)?;
+            Some((plot, plot.stops.get(usize::try_from(s).ok()?)?))
+        });
+    crate::data_tip::guide(ui, rect, zoom, stop);
     let tok = Tokens::get(ui.ctx());
     ui.painter()
         .rect_stroke(r, 2.0, Stroke::new(2.0, tok.focus), StrokeKind::Outside);
@@ -206,10 +309,20 @@ pub fn paint(app: &App, ui: &Ui, rect: Rect, zoom: f32) {
         .as_ref()
         .map(|l| crate::data_tip::look(&l.snap))
         .unwrap_or_default();
-    let tip = crate::data_tip::Tip {
-        head: t.tip_head.as_deref(),
-        rows: &t.tip,
-        marks: &t.tip_marks,
+    let rtl = app.reads_rtl(&visual);
+    let tip = match stop {
+        Some((_, s)) => crate::data_tip::Tip {
+            head: s.head.as_deref(),
+            rows: &s.rows,
+            marks: &s.marks,
+            rtl,
+        },
+        None => crate::data_tip::Tip {
+            head: t.tip_head.as_deref(),
+            rows: &t.tip,
+            marks: &t.tip_marks,
+            rtl,
+        },
     };
     crate::data_tip::show_at(
         ui.ctx(),

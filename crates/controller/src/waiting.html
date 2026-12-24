@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>BIcraft</title>
+<style>
+html, body { margin: 0; height: 100%; background: #f8f8f8; color: #555; }
+@media (prefers-color-scheme: dark) { html, body { background: #1b1b1b; color: #bbb; } }
+#status { box-sizing: border-box; min-height: 100%; padding: 16px; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; text-align: center; font: 14px system-ui, sans-serif; }
+p { margin: 4px 0; }
+</style>
+</head>
+<body>
+<main id="status" role="status" aria-live="polite"><noscript>BIcraft needs JavaScript and WebAssembly.</noscript></main>
+<script>
+const french = (navigator.language || "").toLowerCase().startsWith("fr");
+const status = document.getElementById("status");
+function say(...lines) {
+  status.replaceChildren(...lines.map((text) => {
+    const p = document.createElement("p");
+    p.textContent = text;
+    return p;
+  }));
+}
+function ended() {
+  if (french) say("Votre accès à ce rapport a pris fin", "Rechargez la page, ou demandez l'accès au propriétaire du rapport.");
+  else say("Your access to this report has ended", "Reload the page, or ask the owner of the report for access.");
+}
+async function wake(token) {
+  let answer = 0;
+  try {
+    const r = await fetch("../api/state?v=waiting", { headers: { Authorization: "Bearer " + token }, cache: "no-store" });
+    answer = r.status;
+  } catch { /* unreachable: asked again below */ }
+  if (answer === 401 || answer === 403) return ended();
+  // no answer, too many requests or a server error: again later; any other answer is the workspace's
+  if (answer === 0 || answer === 429 || answer >= 500) return setTimeout(() => wake(token), 10000);
+  setTimeout(() => location.reload(), 1000);
+}
+if (french) document.documentElement.lang = "fr";
+const token = new URLSearchParams(location.hash.slice(1)).get("token");
+if (token) {
+  say(french ? "Ouverture du rapport…" : "Opening the report…");
+  wake(token);
+} else {
+  ended();
+}
+</script>
+</body>
+</html>

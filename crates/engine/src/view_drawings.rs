@@ -29,6 +29,11 @@ thread_local! {
     static FONTS: FontBook = FontBook::with(Vec::new(), true);
 }
 
+/// Runs `f` with this thread's fonts.
+pub(crate) fn with_fonts<T>(f: impl FnOnce(&FontBook) -> T) -> T {
+    FONTS.with(f)
+}
+
 /// Whether a snapshot visual is one of BIcraft's.
 fn is_own(v: &Value) -> bool {
     v.get("type")
@@ -105,7 +110,9 @@ pub fn add_drawings(snap: &mut Value, assets: &HashMap<String, Arc<[u8]>>) -> Ve
         scale: SCALE,
         system_fonts: true,
         hits: true,
+        whole_trees: true,
         badges: false,
+        still: true,
         ..RenderOptions::default()
     };
     let mut out: Vec<SnapshotAsset> = Vec::new();
@@ -123,12 +130,15 @@ pub fn add_drawings(snap: &mut Value, assets: &HashMap<String, Arc<[u8]>>) -> Ve
             .filter_map(Hit::to_json)
             .take(MAX_VISUAL_HITS)
             .collect();
-        let drawing = json!({
+        let mut drawing = json!({
             "asset": id,
             "width": f64::from(img.width) / f64::from(img.scale.max(0.01)),
             "height": f64::from(img.height) / f64::from(img.scale.max(0.01)),
             "hits": hits,
         });
+        if !img.plots.is_empty() {
+            drawing["plots"] = Value::Array(bicraft_render::hover::plots_json(&img.plots));
+        }
         let Some(v) = snap
             .pointer_mut(&format!("/report/pages/{pi}/visuals/{vi}"))
             .and_then(Value::as_object_mut)

@@ -233,6 +233,9 @@ pub fn outline(bytes: &[u8]) -> Result<Outline, Error> {
         return Err(Error::TooLarge(bytes.len()));
     }
     let text = decode(bytes)?;
+    if !bicraft_opc::xml_fits(&text) {
+        return Err(Error::Xml("too many attributes or namespaces".into()));
+    }
     let options = ParsingOptions {
         allow_dtd: false,
         nodes_limit: MAX_NODES,

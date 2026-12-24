@@ -1245,6 +1245,10 @@ pub(crate) fn objects_import(s: &mut Session, p: &Value) -> Result<Value, String
     out.insert("broken".into(), listed(broken_dax));
     out.insert("broken_fields".into(), listed(broken_fields));
     out.insert("warnings".into(), json!(ctx.warnings));
+    // a source another tool wrote: what its reader left out or remarked, as `file.open` says
+    if let Some(read) = &private.import_notes {
+        out.insert("source_read".into(), read.clone());
+    }
     if dry_run {
         out.insert("applied".into(), json!(false));
         out.insert("would_apply".into(), json!(ctx.errors.is_empty()));

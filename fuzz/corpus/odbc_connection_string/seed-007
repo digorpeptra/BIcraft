@@ -1,0 +1,1 @@
+Driver={ClickHouse ODBC Driver (Unicode)};Host=ch;Port=8443;Database=shop;SSLMode=require

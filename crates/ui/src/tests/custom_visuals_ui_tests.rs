@@ -30,6 +30,14 @@ pub(crate) fn icon_png() -> Vec<u8> {
 
 /// Our own tiny `.pbiviz` (the public layout: package.json and resources/<guid>.pbiviz.json).
 pub(crate) fn pbiviz(display: &str) -> Vec<u8> {
+    pbiviz_with(
+        display,
+        &json!({"dataRoles": [{"name": "value", "kind": "Measure"}]}),
+    )
+}
+
+/// [`pbiviz`] with these `capabilities`.
+fn pbiviz_with(display: &str, capabilities: &Value) -> Vec<u8> {
     let block = json!({"name": "bicraftTiny", "displayName": display, "guid": GUID, "version": "1.0.0.0"});
     let manifest = json!({
         "visual": block, "author": {"name": "BIcraft tests"},
@@ -37,7 +45,7 @@ pub(crate) fn pbiviz(display: &str) -> Vec<u8> {
     });
     let visual = json!({
         "visual": block, "apiVersion": "5.3.0",
-        "capabilities": {"dataRoles": [{"name": "value", "kind": "Measure"}]},
+        "capabilities": capabilities,
         "content": {"js": "var tiny = 1;", "css": "",
                     "iconBase64": format!("data:image/png;base64,{}", crate::rich::base64(&icon_png()))}
     });
@@ -78,7 +86,7 @@ fn open_with(caps: Caps, setup: impl FnOnce(&mut App)) -> Harness<'static, App> 
     app.open_path(Path::new("shop.pbip"));
     // tall enough for the gallery to show its "…" cell after BIcraft's visuals and an import
     let mut h = Harness::builder()
-        .with_size(egui::vec2(1400.0, 1000.0))
+        .with_size(egui::vec2(1400.0, 1100.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
             |ui, app: &mut App| {
@@ -185,6 +193,59 @@ fn import_a_visual_from_a_file_adds_its_gallery_cell() {
             .is_some_and(|c| c["display_name"] == "Tiny visual 2")
     });
     assert_eq!(customs(h.state()).len(), 1);
+}
+
+/// The wells of a custom visual are the data roles its package declares: under their names, each
+/// saying what it takes and how many; a field dropped on one is bound to it, in the text its kind
+/// takes, and what the package does not take is refused with the reason.
+#[test]
+fn a_custom_visuals_wells_are_its_packages_roles() {
+    use super::panes_ui_tests::{center, drag, expand_sales, fields};
+    let package = pbiviz_with(
+        "Tiny visual",
+        &json!({
+            "dataRoles": [
+                {"name": "by", "displayName": "Split by", "description": "One bar each", "kind": "Grouping"},
+                {"name": "of", "displayName": "Amounts drawn", "kind": "Measure"},
+            ],
+            "dataViewMappings": [{"conditions": [{"by": {"max": 1}, "of": {"max": 2}}], "categorical": {}}],
+        }),
+    );
+    let mut h = open_with(Caps::DESKTOP, |app| giving(app, package));
+    more(&mut h, "Import a visual from a file");
+    until(&mut h, "the custom visual", |a| !customs(a).is_empty());
+    steps(&mut h, 3);
+    h.get_by_label("Tiny visual").click();
+    until(&mut h, "its visual", |a| a.cmd.visual.is_some());
+    steps(&mut h, 3);
+    let sel = h.state().cmd.visual.clone().unwrap();
+    assert!(h.query_by_label("This visual takes no fields.").is_none());
+    let (by, of) = (center(&h, "Split by"), center(&h, "Amounts drawn"));
+    assert!(by.y < of.y, "in the package's order");
+    // what a well takes, on its caption
+    for (at, said) in [
+        (by, "One bar each\nTakes columns\n1 field at most\nby"),
+        (of, "Takes measures and summarized columns\n2 fields at most\nof"),
+    ] {
+        h.hover_at(at);
+        steps(&mut h, 60);
+        assert!(h.query_all_by_label_contains(said).next().is_some(), "{said}");
+    }
+    expand_sales(&mut h);
+    let pair = |role: &str, field: &str| (role.to_string(), field.to_string());
+    let (from, to) = (center(&h, "Region"), center(&h, "Split by"));
+    drag(&mut h, from, to);
+    let (from, to) = (center(&h, "Amount"), center(&h, "Amounts drawn"));
+    drag(&mut h, from, to);
+    let bound = [pair("by", "Sales[Region]"), pair("of", "Sum(Sales[Amount])")];
+    assert_eq!(fields(&h, &sel), bound);
+    // the well is full: the engine's reason, and nothing changed
+    let (from, to) = (center(&h, "Amount"), center(&h, "Split by"));
+    drag(&mut h, from, to);
+    until(&mut h, "the refusal", |a| {
+        a.error.as_deref().is_some_and(|e| e.contains("at most 1 field"))
+    });
+    assert_eq!(fields(&h, &sel), bound);
 }
 
 #[test]
@@ -311,8 +372,7 @@ fn run_form(h: &mut Harness<'_, App>, fields: &[(&str, &str)]) -> Value {
 /// visual from a file and gets its gallery cell.
 #[test]
 fn insert_new_build_and_package_a_visual_project() {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-visual-project-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::tempdir::TempDir::new("ui-visual-project");
     let proj = dir.join("bars");
     let folder = proj.display().to_string();
     let mut h = open_with(Caps::DESKTOP, |_| {});
@@ -353,15 +413,13 @@ fn insert_new_build_and_package_a_visual_project() {
     until(&mut h, "the packaged visual", |a| !customs(a).is_empty());
     steps(&mut h, 3);
     assert!(h.query_by_label("UI bars").is_some(), "its gallery cell");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Insert › Export a BIcraft visual (ROADMAP M12.5): its form writes the chosen visual's `.pbiviz`
 /// through the engine, which then imports through "…" › Import a visual from a file.
 #[test]
 fn insert_export_a_bicraft_visual() {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-visual-export-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::tempdir::TempDir::new("ui-visual-export");
     let file = dir.join("venn.pbiviz");
     let mut h = open_with(Caps::DESKTOP, |_| {});
     insert_form(&mut h, "Export a BIcraft visual", "visual.export_bicraft_visual");
@@ -383,7 +441,6 @@ fn insert_export_a_bicraft_visual() {
             .iter()
             .any(|b| b["name"] == "bicraftVenn" && b["embedded"] == true)
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn bicraft_visuals(app: &App) -> Vec<Value> {

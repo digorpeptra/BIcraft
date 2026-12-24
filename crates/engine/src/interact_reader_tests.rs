@@ -205,6 +205,38 @@ fn reader_sort_sorts_the_view_not_the_report() {
     assert_eq!(categories(&s, &chart), ["Wheels", "Bikes", "Toys"]);
 }
 
+/// A sort by several fields: `then` orders the ties of `field`, in the report (`visual.set_sort`)
+/// and in a reader's view (`sort`) alike.
+#[test]
+fn a_sort_by_several_fields_orders_the_ties() {
+    let (mut s, page, _, chart, _) = session();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Same", "expression": "IF(NOT ISBLANK([Total]), 1)"}),
+    );
+    run(
+        &mut s,
+        "visual.bind",
+        json!({"page": page, "visual": chart, "role": "Tooltips", "field": "[Same]"}),
+    );
+    let by = |dir: &str| {
+        json!({"page": page, "visual": chart, "field": "[Same]",
+               "then": [{"field": "Sales[Category]", "direction": dir}]})
+    };
+    run(&mut s, "visual.set_sort", by("desc"));
+    assert_eq!(categories(&s, &chart), ["Wheels", "Toys", "Bikes"]);
+    let mut p = by("asc");
+    p["action"] = json!("sort");
+    run(&mut s, "view.interact", p);
+    assert_eq!(categories(&s, &chart), ["Bikes", "Toys", "Wheels"]);
+    assert_eq!(
+        visual(&s, &chart)["sort"],
+        json!([{"field": "[Same]", "descending": true},
+               {"field": "Sales[Category]", "descending": false}])
+    );
+}
+
 #[test]
 fn hostile_spotlight_and_sort_params_are_errors() {
     let (mut s, page, _, chart, _) = session();
@@ -220,6 +252,10 @@ fn hostile_spotlight_and_sort_params_are_errors() {
         json!({"action": "sort", "page": page, "visual": chart, "field": "[Total]", "direction": "up"}),
         json!({"action": "sort", "page": page, "visual": chart, "field": null, "direction": "asc"}),
         json!({"action": "sort", "page": page, "visual": "nope", "field": "[Total]"}),
+        json!({"action": "sort", "page": page, "visual": chart, "field": null, "then": [{"field": "[Total]"}]}),
+        json!({"action": "sort", "page": page, "visual": chart, "field": "[Total]", "then": "[Total]"}),
+        json!({"action": "sort", "page": page, "visual": chart, "field": "[Total]", "then": [{"field": "[Total]"}]}),
+        json!({"action": "sort", "page": page, "visual": chart, "field": "[Total]", "then": [3]}),
     ] {
         assert!(s.execute("view.interact", &p).is_err(), "{p}");
     }

@@ -1,7 +1,7 @@
 //! The model behind an opened file: the `*.SemanticModel` folder around it (or the one
 //! `--model` names), read from its `definition/` TMDL files or its `model.bim`, the editor's
 //! open buffers in place of the saved files, held in an engine session for the checks, with the
-//! line of every table, column and measure for go to definition. Only that folder is read; a
+//! line of every table, column, measure and function for go to definition. Only that folder is read; a
 //! file the client opens is never read from disk.
 //! Role: load model pbip (cli)
 
@@ -34,6 +34,8 @@ pub enum Kind {
     Table,
     Column,
     Measure,
+    /// A user-defined function (its `table` is empty).
+    Function,
 }
 
 /// Where the model's text lives.
@@ -58,7 +60,7 @@ pub struct Project {
     /// The TMDL texts the model was read from (relative path, text): the saved files with the
     /// open buffers in place. None for a `model.bim`.
     pub docs: Vec<(String, String)>,
-    /// The tables, columns and measures with their lines, from the texts the model was read from.
+    /// The tables, columns, measures and functions with their lines, from the texts the model was read from.
     pub places: Vec<Place>,
 }
 
@@ -257,8 +259,8 @@ impl Project {
         self.docs = docs;
     }
 
-    /// Where the table, column or measure of that kind and name (in `table`, when given) is
-    /// declared; names compared ignoring case.
+    /// Where the table, column, measure or function of that kind and name (in `table`, when
+    /// given) is declared; names compared ignoring case.
     pub fn find(&self, kind: Kind, table: Option<&str>, name: &str) -> Option<&Place> {
         self.places.iter().find(|p| {
             p.kind == kind
@@ -277,7 +279,7 @@ impl Project {
     }
 }
 
-/// The tables, columns and measures the documents declare, with their lines. A document that does
+/// The tables, columns, measures and functions the documents declare, with their lines. A document that does
 /// not parse adds nothing.
 fn places(docs: &[(String, String)]) -> Vec<Place> {
     let mut out = Vec::new();
@@ -296,15 +298,25 @@ fn places(docs: &[(String, String)]) -> Vec<Place> {
         };
         for &root in &doc.roots {
             let Some(t) = doc.node(root) else { continue };
-            if t.is_ref || t.kind != "table" {
+            let kind = match t.kind.as_str() {
+                "table" => Kind::Table,
+                "function" => Kind::Function,
+                _ => continue,
+            };
+            if t.is_ref {
                 continue;
             }
-            let Some(table) = t.name.clone() else { continue };
+            let Some(name) = t.name.clone() else { continue };
+            let table = if kind == Kind::Table {
+                name.clone()
+            } else {
+                String::new()
+            };
             let (start, end) = columns(t.line);
             out.push(Place {
-                kind: Kind::Table,
+                kind,
                 table: table.clone(),
-                name: table.clone(),
+                name,
                 file: file.clone(),
                 line: t.line,
                 start,

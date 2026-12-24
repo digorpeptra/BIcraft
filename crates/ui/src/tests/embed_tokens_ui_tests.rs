@@ -247,7 +247,59 @@ fn a_frame_offers_only_the_exports_its_token_allows() {
             (Some(action), Some("current")),
             "{last}"
         );
+        // a `page` would name one, and none is called "current"
+        assert!(last["page"].is_null(), "{last}");
     }
     let shown = h.state().error.clone().unwrap_or_default();
     assert!(shown.contains("does not allow this export"), "{shown}");
+}
+
+/// A frame's reader picks the pages of Export to PDF and Print: the page shown, all of those the
+/// tabs show, or a range of them; a range that is not one exports nothing.
+#[test]
+fn a_frames_reader_picks_the_pages_to_export() {
+    let (mut h, asked) = frame(true, false);
+    let names: Vec<String> = crate::page_tabs::tab_pages(&h.state().loaded.as_ref().unwrap().snap)
+        .into_iter()
+        .filter(|p| !p.hidden)
+        .map(|p| p.name)
+        .collect();
+    assert!(names.len() > 1, "{names:?}");
+    let choose = |h: &mut Harness<'static, App>, which: &str| {
+        h.get_by_label_contains("Pages: ").click();
+        steps(h, 4);
+        h.get_by_label(which).click();
+        steps(h, 2);
+        h.key_press(egui::Key::Escape);
+        steps(h, 4);
+    };
+    choose(&mut h, "All pages");
+    for (button, action) in [("Export to PDF", "export_pdf"), ("Print", "print")] {
+        h.get_by_label(button).click();
+        steps(&mut h, 4);
+        let last = asked.borrow().last().cloned().unwrap();
+        assert_eq!((&last["action"], &last["pages"]), (&json!(action), &json!(names)));
+    }
+    // the range typed, in the menu
+    for (typed, pages) in [("2", Some(json!([names[1]]))), ("9-", None)] {
+        h.get_by_label_contains("Pages: ").click();
+        steps(&mut h, 4);
+        h.state_mut().cmd.frame_pages = Default::default();
+        steps(&mut h, 2);
+        let field = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Pages to export");
+        field.focus();
+        steps(&mut h, 2);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Pages to export")
+            .type_text(typed);
+        steps(&mut h, 3);
+        h.key_press(egui::Key::Escape);
+        steps(&mut h, 4);
+        let before = asked.borrow().len();
+        h.get_by_label("Export to PDF").click();
+        steps(&mut h, 4);
+        match pages {
+            Some(p) => assert_eq!(asked.borrow().last().unwrap()["pages"], p),
+            None => assert_eq!(asked.borrow().len(), before),
+        }
+    }
 }

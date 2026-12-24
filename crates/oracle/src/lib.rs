@@ -428,6 +428,10 @@ impl Source for OracleSource {
         }
     }
 
+    fn may_hold_binary(&self) -> bool {
+        true
+    }
+
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         let name = self.table(path)?;
         self.table_columns(&name)

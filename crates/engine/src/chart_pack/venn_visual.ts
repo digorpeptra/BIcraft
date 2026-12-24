@@ -14,11 +14,10 @@ import { MAX_ROWS, layoutVenn } from "./venn";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { card, color, dropdown, group, number, toggle } from "./runtime/formatting";
-import { pick } from "./runtime/strings";
+import { word } from "./runtime/strings";
 
-const ITEMS = { en: "Items", fr: "Éléments" };
-const REGION = { en: "Region", fr: "Zone" };
-const NOT = { en: "not ", fr: "sans " };
+const ITEMS = "Items";
+const REGION = "Region";
 
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
@@ -37,8 +36,8 @@ export class Visual extends PackVisual implements IVisual {
 
     protected required() {
         return [
-            { role: "item", en: "Item", fr: "Élément" },
-            { role: "set", en: "Set", fr: "Ensemble" },
+            { role: "item", label: "Item" },
+            { role: "set", label: "Set" },
         ];
     }
 
@@ -86,7 +85,7 @@ export class Visual extends PackVisual implements IVisual {
     }
 
     protected point(hit: Hit): Point | null {
-        const items = { displayName: pick(this.locale, ITEMS), value: formatValue(hit.n, "#,0", this.locale) };
+        const items = { displayName: word(this.locale, ITEMS), value: formatValue(hit.n, "#,0", this.locale) };
         if (typeof hit.set === "number") {
             // the host gives one identity per row (item and set), so a set is all its rows
             // (seen in Power BI Desktop 2.159.1231.0: the first row's id selected one item)
@@ -101,8 +100,8 @@ export class Visual extends PackVisual implements IVisual {
         for (let j = 0; j < this.sets.length; j++) {
             (hit.region & (1 << j) ? inside : outside).push(this.sets[j]);
         }
-        const name = inside.join(" ∩ ") + (outside.length > 0 ? ` (${pick(this.locale, NOT)}${outside.join(", ")})` : "");
-        return { id: undefined, tip: [{ displayName: pick(this.locale, REGION), value: name }, items] };
+        const name = inside.join(" ∩ ") + (outside.length > 0 ? ` (${word(this.locale, "not {0}", outside.join(", "))})` : "");
+        return { id: undefined, tip: [{ displayName: word(this.locale, REGION), value: name }, items] };
     }
 
     protected textShown(text: any, k: Look): { [part: string]: TextShown } {
@@ -116,30 +115,30 @@ export class Visual extends PackVisual implements IVisual {
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
-        const fr = this.locale.toLowerCase().startsWith("fr");
+        const L = (text: string) => word(this.locale, text);
         const k = this.look();
-        const sets = card("sets", fr ? "Ensembles" : "Sets", [
-            group("sets_group", fr ? "Couleurs" : "Colors", [
-                color("sets", "color1", fr ? "Premier ensemble" : "First set", objectValue(dv, "sets", "color1", colorOf(k, 0))),
-                color("sets", "color2", fr ? "Deuxième ensemble" : "Second set", objectValue(dv, "sets", "color2", colorOf(k, 1))),
-                color("sets", "color3", fr ? "Troisième ensemble" : "Third set", objectValue(dv, "sets", "color3", colorOf(k, 2))),
-                color("sets", "color4", fr ? "Quatrième ensemble" : "Fourth set", objectValue(dv, "sets", "color4", colorOf(k, 3))),
-                toggle("sets", "proportional", fr ? "Surfaces selon les nombres (deux ensembles)" : "Areas as the counts (two sets)", objectValue(dv, "sets", "proportional", false)),
-                dropdown("sets", "many", fr ? "Cinq ensembles ou plus" : "Five sets or more", objectValue(dv, "sets", "many", "matrix") === "largest" ? "largest" : "matrix", [
-                    { value: "matrix", displayName: fr ? "Matrice des combinaisons" : "Combination matrix" },
-                    { value: "largest", displayName: fr ? "Les quatre plus grands ensembles" : "Four largest sets" },
+        const sets = card("sets", L("Sets"), [
+            group("sets_group", L("Colors"), [
+                color("sets", "color1", L("First set"), objectValue(dv, "sets", "color1", colorOf(k, 0))),
+                color("sets", "color2", L("Second set"), objectValue(dv, "sets", "color2", colorOf(k, 1))),
+                color("sets", "color3", L("Third set"), objectValue(dv, "sets", "color3", colorOf(k, 2))),
+                color("sets", "color4", L("Fourth set"), objectValue(dv, "sets", "color4", colorOf(k, 3))),
+                toggle("sets", "proportional", L("Areas as the counts (two sets)"), objectValue(dv, "sets", "proportional", false)),
+                dropdown("sets", "many", L("Five sets or more"), objectValue(dv, "sets", "many", "matrix") === "largest" ? "largest" : "matrix", [
+                    { value: "matrix", displayName: L("Combination matrix") },
+                    { value: "largest", displayName: L("Four largest sets") },
                 ]),
-                color("sets", "comboColor", fr ? "Barres des combinaisons" : "Combination bars", objectValue(dv, "sets", "comboColor", k.text)),
-                color("sets", "emptyDotColor", fr ? "Points des ensembles absents" : "Dots of the sets left out", objectValue(dv, "sets", "emptyDotColor", k.grid)),
+                color("sets", "comboColor", L("Combination bars"), objectValue(dv, "sets", "comboColor", k.text)),
+                color("sets", "emptyDotColor", L("Dots of the sets left out"), objectValue(dv, "sets", "emptyDotColor", k.grid)),
             ]),
         ]);
-        const labels = card("labels", fr ? "Nombres" : "Counts", [
-            group("labels_group", fr ? "Nombres" : "Counts", [
-                toggle("labels", "show", fr ? "Afficher" : "Show", objectValue(dv, "labels", "show", true)),
-                number("labels", "fontSize", fr ? "Taille du texte" : "Text size", objectValue(dv, "labels", "fontSize", 12 + k.value - 10), 8, 24),
+        const labels = card("labels", L("Counts"), [
+            group("labels_group", L("Counts"), [
+                toggle("labels", "show", L("Show"), objectValue(dv, "labels", "show", true)),
+                number("labels", "fontSize", L("Text size"), objectValue(dv, "labels", "fontSize", 12 + k.value - 10), 8, 24),
             ]),
         ]);
-        const legend = card("legend", fr ? "Légende" : "Legend", [group("legend_group", fr ? "Légende" : "Legend", [this.legendPositionRow()])]);
+        const legend = card("legend", L("Legend"), [group("legend_group", L("Legend"), [this.legendPositionRow()])]);
         return this.pane([sets, labels, legend]) as any;
     }
 }

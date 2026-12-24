@@ -50,7 +50,7 @@ use crate::icons::{self, Icon};
 use crate::ribbon;
 use crate::source::Loaded;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The phone canvas's width (points): Power BI Desktop 2.159.1231.0's, 324 ([`bicraft_render::phone`]).
 pub const PHONE_W: f32 = bicraft_render::phone::WIDTH as f32;
@@ -379,6 +379,10 @@ fn menu(app: &mut App, ui: &mut Ui) {
             has,
             egui::Button::new(l.t("Remove from mobile layout", "Retirer de la disposition mobile")),
         )
+        .why(
+            has,
+            l.t("Select a visual first.", "Sélectionnez d'abord un visuel."),
+        )
         .clicked()
     {
         remove_selection(app);
@@ -394,6 +398,13 @@ fn menu(app: &mut App, ui: &mut Ui) {
         .add_enabled(
             formatted,
             egui::Button::new(l.t("Clear mobile formatting", "Effacer la mise en forme mobile")),
+        )
+        .why(
+            formatted,
+            l.t(
+                "No mobile formatting to clear.",
+                "Aucune mise en forme mobile à effacer.",
+            ),
         )
         .clicked()
     {

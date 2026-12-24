@@ -2,6 +2,9 @@
 //! over 4 GiB"): archives are held sparsely (runs of zeros are not stored), so a 5 GiB part
 //! costs only the time to stream it.
 
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 
@@ -290,8 +293,7 @@ fn a_changed_source_fails_the_write() {
 /// After a save to a new archive, the deferred parts point into it.
 #[test]
 fn deferred_parts_rebind_to_the_written_archive() {
-    let dir = std::env::temp_dir().join(format!("bicraft-opc-large-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempdir::TempDir::new("opc-large");
     let path = dir.join("a.pbix");
     let mut pkg = Package::default();
     pkg.put("Version", b"1".to_vec(), true);
@@ -315,5 +317,4 @@ fn deferred_parts_rebind_to_the_written_archive() {
         .unwrap();
     let again = Package::read_bytes(&open.to_bytes().unwrap()).unwrap();
     assert_eq!(again.get("big").unwrap().data, vec![5; 2 << 20]);
-    std::fs::remove_dir_all(&dir).unwrap();
 }

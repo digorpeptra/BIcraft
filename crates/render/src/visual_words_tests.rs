@@ -1,0 +1,85 @@
+use std::collections::BTreeSet;
+
+use super::*;
+
+/// The `{0}`, `{1}`… of a phrase.
+fn placeholders(s: &str) -> BTreeSet<&str> {
+    s.split('{')
+        .skip(1)
+        .filter_map(|p| p.split_once('}').map(|(n, _)| n))
+        .collect()
+}
+
+/// Every phrase is in every language, none empty, and keeps its placeholders and the spaces at
+/// its ends.
+#[test]
+fn every_language_has_every_phrase() {
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    for (l, _, text) in LANGS {
+        let p: Phrases = serde_json::from_str(text).unwrap_or_else(|e| panic!("{l}: {e}"));
+        assert_eq!(p.is_empty(), l == "en", "{l}");
+        keys.extend(phrases(l).into_iter().flatten().map(|(k, _)| k.as_str()));
+    }
+    let mut errors = Vec::new();
+    for (l, _) in languages().filter(|(l, _)| *l != "en") {
+        for k in &keys {
+            match phrases(l).and_then(|p| p.get(*k)) {
+                None => errors.push(format!("{l}: no `{k}`")),
+                Some(t) if t.trim().is_empty() => errors.push(format!("{l}: `{k}` is empty")),
+                Some(t) if placeholders(t) != placeholders(k) => {
+                    errors.push(format!("{l}: `{k}` and `{t}` do not hold the same places"));
+                }
+                Some(t) if t.trim() != t => errors.push(format!("{l}: `{t}` has a space at an end")),
+                Some(_) => {}
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn a_tag_gives_its_language() {
+    for (tag, lang) in [
+        ("fr-CA", "fr"),
+        ("DE_at", "de"),
+        ("pt-PT", "pt"),
+        ("zh-Hans", "zh"),
+        ("zh-CN", "zh"),
+        ("zh-TW", "en"),
+        ("zh-Hant-HK", "en"),
+        ("frr", "en"),
+        ("it-IT", "en"),
+        ("", "en"),
+    ] {
+        assert_eq!(lang_of(tag), lang, "{tag}");
+    }
+}
+
+#[test]
+fn a_phrase_is_filled_and_falls_back_to_english() {
+    assert_eq!(word("it", "Range|axis"), "Range");
+    assert_eq!(word("de", "not a phrase"), "not a phrase");
+    assert_eq!(filled("{0} {1} {0} {2} {", &["{1}", "b"]), "{1} b {1} {2} {");
+    assert_eq!(display_name("fr", "Series 12").as_deref(), Some("Série 12"));
+    assert_eq!(display_name("fr", "Unknown 12"), None);
+}
+
+/// The marks of each culture: the digits stay, Spanish groups from five of them.
+#[test]
+fn numbers_take_the_culture_marks() {
+    for (lang, small, large) in [
+        ("en", "1,234.5", "-12,345,678.9"),
+        ("fr", "1\u{a0}234,5", "-12\u{a0}345\u{a0}678,9"),
+        ("de", "1.234,5", "-12.345.678,9"),
+        ("es", "1234,5", "-12.345.678,9"),
+        ("pt", "1.234,5", "-12.345.678,9"),
+        ("ja", "1,234.5", "-12,345,678.9"),
+        ("zh", "1,234.5", "-12,345,678.9"),
+    ] {
+        assert_eq!(local_marks("1,234.5", lang), small, "{lang}");
+        assert_eq!(local_marks("-12,345,678.9", lang), large, "{lang}");
+    }
+    assert_eq!(local_marks("1,234,567", "es"), "1.234.567");
+    assert_eq!(month_with("ja", 3, 2024, true), "2024年3月");
+    assert_eq!(month_with("de", 3, 5, false), "5. Mrz");
+}

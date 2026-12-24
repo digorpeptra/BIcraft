@@ -17,7 +17,7 @@ use crate::i18n::Lang;
 use crate::prefs::{AUTOSAVE_EVERY_SECS, AUTOSAVE_IDLE_SECS, AUTOSAVE_MAX_SECS, AUTOSAVE_MIN_SECS, Autosave};
 use crate::source::Origin;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// Seconds between two reads of the recovery folder for the File view.
 const LIST_EVERY_SECS: f64 = 5.0;
@@ -182,7 +182,7 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
         .unwrap_or("—")
         .to_string();
     let (mut recover, mut discard) = (false, false);
-    let mut later = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut later = crate::keyboard::escape(ctx);
     egui::Window::new(l.t("Recover unsaved changes", "Récupérer les modifications non enregistrées"))
         .id(egui::Id::unique("bicraft-recovery-prompt"))
         .collapsible(false)
@@ -216,7 +216,7 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
             let footer = widgets::dialog_footer(ui, Some(primary), l.t("Later", "Plus tard"), |ui| {
                 discard = ui
                     .add_enabled(!reader, egui::Button::new(l.t("Discard", "Abandonner")))
-                    .on_disabled_hover_text(l.t("read-only access", "accès en lecture seule"))
+                    .why_disabled(l.t("read-only access", "accès en lecture seule"))
                     .clicked();
             });
             recover = footer.ok();
@@ -431,7 +431,7 @@ pub fn home_section(app: &mut App, ui: &mut Ui) {
                     };
                     if ui
                         .add_enabled(ok, egui::Button::new(l.t("Recover", "Récupérer")))
-                        .on_disabled_hover_text(why)
+                        .why_disabled(why)
                         .clicked()
                     {
                         recover = o
@@ -443,6 +443,10 @@ pub fn home_section(app: &mut App, ui: &mut Ui) {
                     .add_enabled(
                         !gone && !path.is_empty(),
                         egui::Button::new(l.t("Open", "Ouvrir")),
+                    )
+                    .why(
+                        !gone && !path.is_empty(),
+                        l.t("The file is no longer there.", "Le fichier n'est plus là."),
                     )
                     .clicked()
                 {

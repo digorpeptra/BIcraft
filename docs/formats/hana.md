@@ -167,7 +167,9 @@ name is a length byte and CESU-8 bytes. The column is named by its display name 
 LOBs (CLOB 25, NCLOB 26, BLOB 27, TEXT 51, BINTEXT 53, the locators 31 and 32) and spatial
 values (ST_GEOMETRY 74, ST_POINT 75) are refused with a message naming the column: "SAP HANA:
 column `X` is a large object (NCLOB), which BIcraft does not read yet". Other codes (FIXED8,
-FIXED12, FIXED16, ABAP types) are refused the same way. Integers, `DOUBLE`, `DECIMAL`, `DATE`,
+FIXED12, FIXED16, ABAP types) are refused the same way. Since 2026-12-23 a table is
+described with them: a load leaves `BLOB` and the spatial columns out
+([data-sources.md](data-sources.md#binary-columns)), and a query that removes the others runs. Integers, `DOUBLE`, `DECIMAL`, `DATE`,
 `DAYDATE` and `BOOLEAN` columns compare as M does (folded filters, sorts and groups); text,
 `REAL`, times and timestamps do not.
 

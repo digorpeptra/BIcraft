@@ -7,7 +7,8 @@
 //! pages v1 and v2, dictionary pages, the `PLAIN`, dictionary, `RLE`, `DELTA_*` and
 //! `BYTE_STREAM_SPLIT` encodings, uncompressed, Snappy, GZIP, ZSTD, LZ4 and LZ4_RAW pages, and
 //! flat schemas of required and optional columns. A nested group or a repeated field is refused
-//! with an error naming the column.
+//! with an error naming the column; [`nested`] reads such columns as trees, for a Delta table's
+//! checkpoints.
 //!
 //! Input files are hostile: every size read from the file is checked against the buffer and the
 //! caps of [`Caps`] before anything is allocated.
@@ -38,12 +39,19 @@ mod column;
 mod encoding;
 mod meta;
 pub mod metadata;
+pub mod nested;
 mod thrift;
 mod typed;
 pub mod write;
+pub mod write_nested;
 
 #[cfg(test)]
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_nested;
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -767,4 +775,5 @@ pub fn fuzz(data: &[u8]) {
     };
     let _ = read(data, &caps);
     let _ = metadata::read(&mut &data[..], &caps);
+    let _ = nested::read(data, &caps, &|_| true);
 }

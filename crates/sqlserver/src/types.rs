@@ -11,6 +11,7 @@ use std::io::Read;
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteType, RemoteValue};
 
+use crate::codepage;
 use crate::wire::{Rd, protocol, utf16};
 
 /// The [`TypeInfo::binary_twin`] of code-page text no binary collation of its own code page
@@ -29,7 +30,7 @@ pub struct TypeInfo {
     pub scale: u8,
     pub collation: Option<[u8; 5]>,
     /// Values are partially length-prefixed (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`,
-    /// `xml`, large UDTs).
+    /// `xml`, CLR types).
     pub plp: bool,
 }
 
@@ -164,7 +165,8 @@ impl TypeInfo {
             }
             UDT => {
                 t.len = u32::from(r.u16()?);
-                t.plp = t.len == 0xFFFF;
+                // whatever its longest length ([MS-TDS] 2.2.5.4.3): `hierarchyid`'s is 892
+                t.plp = true;
                 r.b_varchar()?;
                 r.b_varchar()?;
                 r.b_varchar()?;
@@ -205,7 +207,7 @@ impl TypeInfo {
     /// values) and for `char` and `varchar` in Windows-1252, the code page of that collation, so
     /// `COLLATE` converts no character; `Latin1_General_100_BIN2_UTF8` for `char` and `varchar`
     /// under a UTF-8 collation; for `char` and `varchar` in another single-byte Windows code page
-    /// ([`code_page`]), a `_100_BIN2` Windows collation of that same code page, so `COLLATE` again
+    /// ([`codepage::of`]), a `_100_BIN2` Windows collation of that same code page, so `COLLATE` again
     /// converts no character (Microsoft Learn, "Windows collation name"): `Czech_100_BIN2` (1250),
     /// `Cyrillic_General_100_BIN2` (1251), `Greek_100_BIN2` (1253), `Hebrew_100_BIN2` (1255),
     /// `Arabic_100_BIN2` (1256), `Lithuanian_100_BIN2` (1257), `Vietnamese_100_BIN2` (1258),
@@ -222,7 +224,7 @@ impl TypeInfo {
         self.collation?;
         match self.code {
             NVARCHAR | NCHAR => Some("Latin1_General_100_BIN2"),
-            BIGVARCHR | BIGCHAR => Some(match code_page(self.collation) {
+            BIGVARCHR | BIGCHAR => Some(match self.collation.and_then(codepage::of) {
                 Some(65001) => "Latin1_General_100_BIN2_UTF8",
                 Some(1252) => "Latin1_General_100_BIN2",
                 Some(1250) => "Czech_100_BIN2",
@@ -267,11 +269,8 @@ impl TypeInfo {
                 (RemoteType::Text, false)
             }
             (BIGVARBIN | BIGBINARY | IMAGE | UDT, _) => (RemoteType::Binary, false),
-            (SSVARIANT, _) => {
-                return Err(unsupported(
-                    "sql_variant columns are not read: CAST them in the query",
-                ));
-            }
+            // each value has a type of its own
+            (SSVARIANT, _) => (RemoteType::Any, false),
             (code, len) => return Err(protocol(format!("type 0x{code:02X} of length {len} is invalid"))),
         })
     }
@@ -299,7 +298,7 @@ impl TypeInfo {
                 None => Ok(RemoteValue::Null),
                 Some(b) => self.decode(&b),
             },
-            BIGVARBIN | BIGBINARY | BIGVARCHR | BIGCHAR | NVARCHAR | NCHAR | UDT => {
+            BIGVARBIN | BIGBINARY | BIGVARCHR | BIGCHAR | NVARCHAR | NCHAR => {
                 let n = r.u16()?;
                 if n == 0xFFFF {
                     return Ok(RemoteValue::Null);
@@ -316,6 +315,13 @@ impl TypeInfo {
                 let n = r.u32()?;
                 let b = r.bytes(u64::from(n), cap)?;
                 self.decode(&b)
+            }
+            SSVARIANT => {
+                let n = r.u32()?;
+                if n == 0 {
+                    return Ok(RemoteValue::Null);
+                }
+                variant(&r.bytes(u64::from(n), cap)?)
             }
             other => Err(protocol(format!("values of type 0x{other:02X} are not read"))),
         }
@@ -465,6 +471,34 @@ impl TypeInfo {
     }
 }
 
+/// A `sql_variant` value ([MS-TDS] 2.2.5.5.4) after its length: the base type, the count of its
+/// property bytes, those properties (a scale, a precision and a scale, a collation and a longest
+/// length, a longest length), then the value without a length of its own.
+fn variant(b: &[u8]) -> Result<RemoteValue, ConnectError> {
+    let bad = || protocol("a sql_variant value is not valid");
+    let (code, count, rest) = match b {
+        [code, count, rest @ ..] => (*code, usize::from(*count), rest),
+        _ => return Err(bad()),
+    };
+    let (props, data) = rest.split_at_checked(count).ok_or_else(bad)?;
+    let mut t = TypeInfo::of(code);
+    match (code, props) {
+        (INT1 | BIT | INT2 | INT4 | INT8 | DATETIM4 | DATETIME | FLT4 | FLT8 | MONEY | MONEY4, [])
+        | (GUID | DATEN, []) => {}
+        (TIMEN | DATETIME2N | DATETIMEOFFSETN, [scale]) if *scale <= 7 => t.scale = *scale,
+        (DECIMAL | NUMERIC | DECIMALN | NUMERICN, [_, scale]) if *scale <= 38 => t.scale = *scale,
+        (BIGVARBIN | BIGBINARY, [_, _]) => {}
+        (BIGVARCHR | BIGCHAR | NVARCHAR | NCHAR, [c0, c1, c2, c3, c4, _, _]) => {
+            t.collation = Some([*c0, *c1, *c2, *c3, *c4]);
+        }
+        _ => return Err(bad()),
+    }
+    if fixed_len(code).is_some_and(|n| usize::try_from(n) != Ok(data.len())) {
+        return Err(bad());
+    }
+    t.decode(data)
+}
+
 /// A `PLP_BODY` ([MS-TDS] 2.2.5.2.3): `None` for null.
 fn plp<R: Read>(r: &mut Rd<R>, cap: usize) -> Result<Option<Vec<u8>>, ConnectError> {
     const PLP_NULL: u64 = u64::MAX;
@@ -561,48 +595,6 @@ fn scaled(v: i128, scale: u32) -> String {
     if neg { format!("-{text}") } else { text }
 }
 
-/// The code page of a collation ([MS-TDS] 2.2.5.1.2): 65001 for UTF-8 collations, 1252 for the
-/// Western European Windows collations and `SQL_Latin1_General_CP1_*`, and for the other Windows
-/// collations whose language has one single-byte Windows code page, that code page (the ANSI code
-/// page of the LCID's primary language: 1250 Central European, 1251 Cyrillic, 1253 Greek, 1254
-/// Turkish, 1255 Hebrew, 1256 Arabic, 1257 Baltic, 1258 Vietnamese, 874 Thai), else `None`. Only
-/// 1252 and UTF-8 text is decoded beyond ASCII ([`ansi`]).
-fn code_page(collation: Option<[u8; 5]>) -> Option<u32> {
-    let [a, b, c, d, sort_id] = collation?;
-    let info = u32::from_le_bytes([a, b, c, d]);
-    if info & (1 << 26) != 0 {
-        return Some(65001);
-    }
-    if sort_id != 0 {
-        return matches!(sort_id, 51..=54).then_some(1252);
-    }
-    // the primary language of the LCID (languages with several scripts, such as Serbian, are
-    // left out)
-    let western = [
-        0x03, 0x06, 0x07, 0x09, 0x0A, 0x0B, 0x0C, 0x0F, 0x10, 0x13, 0x14, 0x16, 0x1D, 0x21, 0x2D, 0x36, 0x38,
-        0x3E, 0x41, 0x56,
-    ];
-    let others: [(&[u32], u32); 9] = [
-        (&[0x05, 0x0E, 0x15, 0x18, 0x1B, 0x1C, 0x24], 1250),
-        (&[0x02, 0x19, 0x22, 0x23, 0x2F], 1251),
-        (&[0x08], 1253),
-        (&[0x1F], 1254),
-        (&[0x0D], 1255),
-        (&[0x01, 0x20, 0x29], 1256),
-        (&[0x25, 0x26, 0x27], 1257),
-        (&[0x2A], 1258),
-        (&[0x1E], 874),
-    ];
-    let language = info & 0x3FF;
-    if western.contains(&language) {
-        return Some(1252);
-    }
-    others
-        .iter()
-        .find(|(languages, _)| languages.contains(&language))
-        .map(|(_, page)| *page)
-}
-
 /// Windows-1252's characters 0x80–0x9F (the Unicode mapping of the code page).
 const CP1252_HIGH: [u16; 32] = [
     0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152,
@@ -615,23 +607,28 @@ fn ansi(b: &[u8], collation: Option<[u8; 5]>) -> Result<String, ConnectError> {
     if b.is_ascii() {
         return Ok(b.iter().map(|&x| char::from(x)).collect());
     }
-    match code_page(collation) {
-        Some(65001) => Ok(String::from_utf8_lossy(b).into_owned()),
-        Some(1252) => Ok(b
-            .iter()
-            .map(|&x| match x {
-                0x80..=0x9F => CP1252_HIGH
-                    .get(usize::from(x - 0x80))
-                    .and_then(|&u| char::from_u32(u32::from(u)))
-                    .unwrap_or('\u{FFFD}'),
-                _ => char::from(x),
-            })
-            .collect()),
-        _ => Err(unsupported(
-            "a char/varchar value in a code page bicraft does not read (its collation is not Western \
-             European or UTF-8): CAST the column to nvarchar in the query",
-        )),
-    }
+    let text = match collation.and_then(codepage::of) {
+        Some(65001) => Some(String::from_utf8_lossy(b).into_owned()),
+        Some(1252) => Some(
+            b.iter()
+                .map(|&x| match x {
+                    0x80..=0x9F => CP1252_HIGH
+                        .get(usize::from(x - 0x80))
+                        .and_then(|&u| char::from_u32(u32::from(u)))
+                        .unwrap_or('\u{FFFD}'),
+                    _ => char::from(x),
+                })
+                .collect(),
+        ),
+        Some(page) => bicraft_data::codepage::decode(b, i64::from(page)),
+        None => None,
+    };
+    text.ok_or_else(|| {
+        unsupported(
+            "a char/varchar value in a code page bicraft does not read (a double-byte one, or a \
+             collation without one): CAST the column to nvarchar in the query",
+        )
+    })
 }
 
 #[cfg(test)]
@@ -830,6 +827,69 @@ mod tests {
         ] {
             assert!(TypeInfo::read(&mut Rd::new(bad)).is_err());
         }
-        assert!(ty(&[SSVARIANT, 0, 1, 0, 0]).remote().is_err());
+        // sql_variant values: no base type, an unknown one, properties cut short, a wrong length
+        let v = ty(&[SSVARIANT, 0x49, 0x1F, 0, 0]);
+        for bad in [
+            &[INT4][..],
+            &[SSVARIANT, 0, 1],
+            &[NVARCHAR, 7, 9, 4],
+            &[INT4, 0, 1, 2],
+            &[TIMEN, 1, 9, 0, 0, 0],
+        ] {
+            let mut b = u32::try_from(bad.len()).unwrap().to_le_bytes().to_vec();
+            b.extend_from_slice(bad);
+            assert!(v.value(&mut Rd::new(b.as_slice()), 100).is_err(), "{bad:?}");
+        }
+    }
+
+    /// `hierarchyid` (longest value 892 bytes, below `max`) sends its values in chunks.
+    #[test]
+    fn a_clr_type_value_is_partially_length_prefixed() {
+        let mut t = vec![UDT, 0x7C, 0x03, 0];
+        for name in ["sys", "hierarchyid"] {
+            t.push(u8::try_from(name.len()).unwrap());
+            t.extend_from_slice(&crate::wire::to_utf16(name));
+        }
+        t.extend_from_slice(&[0, 0]);
+        let t = ty(&t);
+        assert_eq!(
+            val(&t, &[2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0x5B, 0x40, 0, 0, 0, 0]),
+            RemoteValue::Binary(vec![0x5B, 0x40])
+        );
+        assert_eq!(val(&t, &[0xFF; 8]), RemoteValue::Null);
+    }
+
+    #[test]
+    fn a_sql_variant_value_reads_as_its_own_type() {
+        let v = ty(&[SSVARIANT, 0x49, 0x1F, 0, 0]);
+        assert_eq!(v.remote().unwrap(), (RemoteType::Any, false));
+        let read = |body: &[u8]| {
+            let mut b = u32::try_from(body.len()).unwrap().to_le_bytes().to_vec();
+            b.extend_from_slice(body);
+            val(&v, &b)
+        };
+        assert_eq!(read(&[]), RemoteValue::Null);
+        assert_eq!(read(&[INT4, 0, 5, 0, 0, 0]), RemoteValue::Int(5));
+        // decimal(5,2) 1.50, nvarchar "é", varchar "é" (Windows-1252), date 0001-01-02
+        assert_eq!(
+            read(&[NUMERICN, 2, 5, 2, 1, 150, 0, 0, 0]),
+            RemoteValue::Decimal("1.50".into())
+        );
+        assert_eq!(
+            read(&[NVARCHAR, 7, 9, 4, 0xD0, 0, 52, 100, 0, 0xE9, 0]),
+            RemoteValue::Text("é".into())
+        );
+        assert_eq!(
+            read(&[BIGVARCHR, 7, 9, 4, 0xD0, 0, 52, 100, 0, 0xE9]),
+            RemoteValue::Text("é".into())
+        );
+        assert_eq!(
+            read(&[DATEN, 0, 1, 0, 0]),
+            RemoteValue::Date {
+                year: 1,
+                month: 1,
+                day: 2
+            }
+        );
     }
 }

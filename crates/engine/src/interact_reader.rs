@@ -16,6 +16,7 @@
 
 use bicraft_model::SemanticModel;
 use bicraft_report::{FieldRef, Report};
+use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Value, json};
 
 use super::bookmark::Scope;
@@ -31,28 +32,23 @@ pub(super) fn spotlight(next: &mut Interactions, r: &Report, p: &Value) -> Resul
     Ok(())
 }
 
-/// `sort {page, visual, field | null, direction?}`: the reader's sort of a visual (`field` and
-/// `direction` as `visual.set_sort` takes them; null goes back to the report's sort).
+/// `sort {page, visual, field | null, direction?, then?}`: the reader's sort of a visual (`field`,
+/// `direction` and `then` as `visual.set_sort` takes them; null goes back to the report's sort).
 pub(super) fn sort(
     next: &mut Interactions,
     r: &Report,
     model: Option<&SemanticModel>,
     p: &Value,
 ) -> Result<(), String> {
-    crate::params::allow(p, &["action", "page", "visual", "field", "direction"])?;
-    let field = p
-        .get("field")
-        .ok_or("`field` is required (a field string, or null for the report's sort)")?;
-    if field.is_null() && p.get("direction").is_some_and(|d| !d.is_null()) {
-        return Err("`direction` needs a `field`".into());
-    }
+    crate::params::allow(p, &["action", "page", "visual", "field", "direction", "then"])?;
+    let sort = crate::visual_props::sort_param(p, "null for the report's sort")?;
     let (page, v) = focusable(r, p)?;
     let (_, visual) = find_visual(r, p)?;
     if visual.fields.is_empty() {
         return Err(format!("visual `{v}` has no fields to sort by"));
     }
     let key = (page, v);
-    match crate::visual_props::reader_sort(visual, model, field, p.get("direction"))? {
+    match crate::visual_props::reader_sort(visual, model, &sort)? {
         None => {
             next.sorts.remove(&key);
         }
@@ -209,7 +205,12 @@ pub(super) fn filter(
 /// button (BIcraft Org Chart). The reader's list of toggled ids replaces the stored
 /// `tree.toggled` in the data report, the report unchanged, as the visual keeps its own state
 /// where the host does not persist it; back to the stored list, the override is dropped.
-pub(super) fn tree_toggle(next: &mut Interactions, r: &Report, p: &Value) -> Result<(), String> {
+pub(super) fn tree_toggle(
+    next: &mut Interactions,
+    r: &Report,
+    p: &Value,
+    keys: &TextStorage,
+) -> Result<(), String> {
     crate::params::allow(p, &["action", "page", "visual", "id"])?;
     let id = p
         .get("id")
@@ -217,7 +218,7 @@ pub(super) fn tree_toggle(next: &mut Interactions, r: &Report, p: &Value) -> Res
         .ok_or("`id` (the node's id, a text) is required")?;
     let (page, visual) = find_visual(r, p)?;
     let key = (page.name.clone(), visual.name.clone());
-    let list = crate::chart_pack::toggled_after(visual, next.nodes.get(&key).map(Vec::as_slice), id)?;
+    let list = crate::chart_pack::toggled_after(visual, next.nodes.get(&key).map(Vec::as_slice), id, keys)?;
     if list == crate::chart_pack::stored_toggled(visual) {
         next.nodes.remove(&key);
     } else {
@@ -252,7 +253,12 @@ const GANTT_LEVELS: usize = 3;
 /// `gantt_toggle {page, visual, path, collapsed}`: the reader expands or collapses one category
 /// of a Gantt (its expand/collapse icon): `path` names the category's members, top level first
 /// (one per `Category` field down to it), `collapsed` its new state. In this view only.
-pub(super) fn gantt_toggle(next: &mut Interactions, r: &Report, p: &Value) -> Result<(), String> {
+pub(super) fn gantt_toggle(
+    next: &mut Interactions,
+    r: &Report,
+    p: &Value,
+    keys: &TextStorage,
+) -> Result<(), String> {
     crate::params::allow(p, &["action", "page", "visual", "path", "collapsed"])?;
     let (page, visual) = find_visual(r, p)?;
     if !visual
@@ -289,7 +295,10 @@ pub(super) fn gantt_toggle(next: &mut Interactions, r: &Report, p: &Value) -> Re
         .gantt
         .entry((page.name.clone(), visual.name.clone()))
         .or_default();
-    match list.iter().position(|(q, _)| q == path) {
+    match list
+        .iter()
+        .position(|(q, _)| super::drill::same_path(q, path, keys))
+    {
         Some(i) => {
             if let Some(e) = list.get_mut(i) {
                 e.1 = collapsed;

@@ -166,10 +166,9 @@ fn a_row_unrolls_to_its_parts_and_copies_its_query() {
 
 #[test]
 fn stop_clear_and_export_run_their_commands() {
-    let out = std::env::temp_dir().join(format!("bicraft-ui-perf-{}.json", std::process::id()));
-    let _ = std::fs::remove_file(&out);
+    let out = crate::tempdir::TempPath::new("ui-perf", "perf.json");
     let mut shell = engine_shell(Caps::DESKTOP, session);
-    let o2 = out.clone();
+    let o2 = out.to_path_buf();
     shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(o2.clone()))
     }));
@@ -201,7 +200,6 @@ fn stop_clear_and_export_run_their_commands() {
     // the ribbon button closes it again
     open_pane(&mut h, "Performance analyzer");
     assert!(!h.state().cmd.perf.open);
-    let _ = std::fs::remove_file(&out);
 }
 
 #[test]

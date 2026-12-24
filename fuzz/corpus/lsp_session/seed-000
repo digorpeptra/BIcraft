@@ -1,0 +1,23 @@
+Content-Length: 58
+
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}Content-Length: 177
+
+{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:q.dax","languageId":"","version":1,"text":"EVALUATE ROW(\"x\", SUM(Sales[Amount]))"}}}Content-Length: 226
+
+{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:q.dax","version":2},"contentChanges":[{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":9}},"text":"é😀["}]}}Content-Length: 147
+
+{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"untitled:q.dax"},"position":{"line":0,"character":12}}}Content-Length: 141
+
+{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:q.dax"},"position":{"line":0,"character":2}}}Content-Length: 150
+
+{"jsonrpc":"2.0","id":4,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"untitled:q.dax"},"position":{"line":0,"character":20}}}Content-Length: 147
+
+{"jsonrpc":"2.0","id":5,"method":"textDocument/definition","params":{"textDocument":{"uri":"untitled:q.dax"},"position":{"line":2,"character":30}}}Content-Length: 110
+
+{"jsonrpc":"2.0","id":6,"method":"textDocument/formatting","params":{"textDocument":{"uri":"untitled:q.dax"}}}Content-Length: 101
+
+{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:q.dax"}}}Content-Length: 44
+
+{"jsonrpc":"2.0","id":7,"method":"shutdown"}Content-Length: 33
+
+{"jsonrpc":"2.0","method":"exit"}

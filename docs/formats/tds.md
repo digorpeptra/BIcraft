@@ -13,7 +13,8 @@ routing and transactions), `[MC-SQLR]` *SQL Server Resolution Protocol* (instanc
 reference on Microsoft Learn (`sys.objects`, `sys.schemas`, `sys.databases`, `HAS_DBACCESS`,
 `TOP`, `DATEFROMPARTS`, quoted identifiers) and the Power Query M reference (`Sql.Database`,
 `Sql.Databases` and their options). The tests run against a scripted server of our own
-(`crates/sqlserver/src/fake.rs`); no real SQL Server was used while writing it.
+(`crates/sqlserver/src/fake.rs`); since 2026-12-23 it is also checked against a real SQL Server
+(*Checked against a real server*).
 
 ## Connection
 
@@ -21,7 +22,7 @@ reference on Microsoft Learn (`sys.objects`, `sys.schemas`, `sys.databases`, `HA
 |---|---|
 | Server text | `host`, `host,port`, `host\instance`, `tcp:` prefix, `(local)`, `.`; an instance without a port asks the SQL Server Browser (`CLNT_UCAST_INST`, UDP 1434, 3 s) |
 | PRELOGIN | version, `ENCRYPTION = ENCRYPT_ON`, `INSTOPT`, `THREADID`, `MARS` off; an answer of `ENCRYPT_OFF` or `ENCRYPT_NOT_SUP` is refused: nothing is sent unencrypted |
-| TLS | rustls (TLS 1.2 and 1.3), handshake records wrapped in PRELOGIN packets as `[MS-TDS]` 2.2.6.5 says, then raw TLS for the rest of the connection; the server certificate is checked against the Mozilla roots (webpki-roots), the PEM file of `BICRAFT_SQLSERVER_CA_FILE`, and the name typed; `BICRAFT_SQLSERVER_TRUST_SERVER_CERTIFICATE=1` skips the check (Desktop's *Trust server certificate*) |
+| TLS | rustls (TLS 1.2 and 1.3), handshake records wrapped in PRELOGIN packets as `[MS-TDS]` 2.2.6.5 says, then raw TLS for the rest of the connection; the server certificate is checked against the Mozilla roots (webpki-roots), the PEM file of `BICRAFT_SQLSERVER_CA_FILE`, and the name typed; `BICRAFT_SQLSERVER_TRUST_SERVER_CERTIFICATE=1` skips the check (Desktop's *Trust server certificate*). The certificate a SQL Server given none makes for itself is an X.509 version 1 one, which the certificate reader refuses: when any certificate is trusted, the handshake's signature under a certificate that cannot be read is not checked (a signature under a certificate nobody vouches for says nothing about the server); without that trust the connection is refused |
 | LOGIN7 | TDS 7.4, packet size 4096 (the server's `PACKETSIZE` change is followed), the user, the password (nibble-swapped and XOR `0xA5`, as the spec says), the database, application name `BIcraft`, client library `bicraft` |
 | Routing | an `ENVCHANGE` type 20 (Azure SQL gateway) is followed once, to the host and port it names |
 | Batch | one `SQLBatch` per statement, with the transaction descriptor header; the answer is read token by token, every value bounded (256 MiB per value, 4096 columns) |
@@ -199,9 +200,17 @@ one character; a code page BIcraft does not know) are compared as the Unicode te
 them as: `CAST([c] AS nvarchar(max)) COLLATE Latin1_General_100_BIN2` wherever another column
 gets its `COLLATE`. Tried against the fake server only.
 
+### Code pages
+
 `varchar`, `char` and `text` columns are read through `CAST(… AS nvarchar(n))` so that their
-text arrives as UTF-16 whatever the code page; a value of a code page other than 1252 or UTF-8
-in a native query's result is an error that asks for the cast.
+text arrives as UTF-16 whatever the code page. A native query's result is sent as it is: its
+values are decoded from the code page of their collation (`crates/sqlserver/src/codepage.rs`,
+2026-12-23): UTF-8, 1250 to 1258, 874, 437 and 850. The code page of a collation is the one its
+sort order id (`SQL_*` collations) or its LCID's language has, read from SQL Server 2022's own
+answers to the documented `fn_helpcollations()` and `COLLATIONPROPERTY(name, 'CodePage')`; the
+characters are Unicode's public mappings of the code pages. A value of a double-byte code page
+(932, 936, 949, 950), of Bosnian or Azeri (two scripts under one language id) or of a collation
+without a code page is an error that asks for the cast, unless it is ASCII.
 
 ## Types
 
@@ -217,7 +226,23 @@ in a native query's result is an error that asks for the cast.
 | `time` | `time` |
 | `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml`, `uniqueidentifier` | `text` (a GUID in lower case) |
 | `binary`, `varbinary`, `image`, CLR types | `binary` |
-| `sql_variant` | refused: cast it in the query |
+| `sql_variant` | `any`: each value has its own type (2026-12-23; refused before, with every other column of its table) |
+
+A load into the model leaves the `binary` columns out and says so: the `SELECT` does not name them
+(2026-12-23, [data-sources.md](data-sources.md#binary-columns)). A query that converts one
+(`Binary.ToText`, `Binary.Length`) loads it.
+
+A parameter of `Value.NativeQuery` is declared by its M type: `bit`, `bigint` or `float`,
+`nvarchar(max)`, `varbinary(max)`, and since 2026-12-23 `date`, `time(3)`, `datetime2(3)` and
+`datetimeoffset(3)`, written in the ISO 8601 form that Microsoft Learn (*datetime2*,
+*datetimeoffset*, *time*) says does not depend on the session's language.
+
+A CLR type's value (`hierarchyid`, `geography`, `geometry`) is always sent in chunks, whatever
+longest length its column declares (`[MS-TDS]` 2.2.5.4.3).
+
+A column of a native query without a name is `Column1`, `Column2`, … by its place, and a repeated
+name gets `_1`, `_2`, … (BIcraft's choice, 2026-12-23: a table needs distinct names; what
+Desktop shows was not observed).
 
 ## Errors
 
@@ -225,6 +250,32 @@ A server `ERROR` token of class 11 or more is a catchable `DataSource.Error` "Mi
 (the prefix of Power Query's SQL Server errors; not compared with Desktop). Network, TLS and protocol failures
 are connector errors. Readers of the token stream are fuzzed (`tds_tokens`,
 [docs/fuzzing.md](../fuzzing.md)).
+
+Only the first result set of a batch is read; counts and messages (`PRINT`, `RAISERROR` below
+class 11) before it are skipped. An error after rows were sent fails the whole read: no partial
+result is given.
+
+## Checked against a real server
+
+2026-12-23, SQL Server 2022 (16.0.4335.5, Developer edition, Linux container
+`mcr.microsoft.com/mssql/server:2022-latest`). Its licence terms (*Microsoft SQL Server 2022
+Developer, Express, Evaluation*, section 1.a.i) allow any device, third party shared ones
+included, to design, develop, test and demonstrate one's programs, not production; they forbid
+publishing benchmark results, so no timing is recorded.
+
+`crates/sqlserver/tests/real_server.rs` runs when `BICRAFT_SQLSERVER_TEST_SERVER`,
+`BICRAFT_SQLSERVER_USER` and `BICRAFT_SQLSERVER_PASSWORD` are set (with
+`BICRAFT_SQLSERVER_TRUST_SERVER_CERTIFICATE=1` for the container's own certificate); it makes one
+table in `tempdb` and drops it.
+
+| Checked | Result |
+|---|---|
+| `PRELOGIN`, TLS 1.2 inside it, `LOGIN7` with a SQL login, a refused login | as written; the server's own certificate was refused even when trusted (fixed, *Connection*) |
+| Every type of the table above at its limits, `varchar(max)` and `nvarchar(max)` of 100,000 characters, NULLs | `hierarchyid` shifted every column after it (fixed), `sql_variant` refused the table (fixed) |
+| Navigation of `Sql.Database` and `Sql.Databases`, `Table.RowCount`, folded filters on numbers, dates, `datetime`, `datetime2` and text, `Table.Group`, `Table.Sort` with `Table.FirstN`, a join, a union, `Value.NativeQuery` with parameters and with folding | the rows M gives |
+| A table with `rowversion`, `hierarchyid` and `geography` columns loaded as it is; date, time and date-and-time parameters of a native query | the other columns' rows; the values given |
+| Native queries: several result sets, messages, an error after rows, a second batch separator, unnamed and repeated columns, Cyrillic, Polish and Greek `varchar` | unnamed or repeated columns failed the load and only Windows-1252 was read (fixed) |
+| A statement past `CommandTimeout`, a database that does not exist | given up; the server's message |
 
 ## Not done
 
@@ -234,7 +285,11 @@ are connector errors. Readers of the token stream are fuzzed (`tds_tokens`,
 - `Sql.Databases` is not offered by the Get data gallery (M only).
 - Dataverse: no environment list without a server, no Dataverse (legacy) `Cds.Entities`, never
   run against a real environment (*Dataverse*).
-- Never run against a real SQL Server or Azure SQL: the TLS-in-PRELOGIN handshake, routing and
-  the Browser lookup are tested against our scripted server only.
-  `BICRAFT_SQLSERVER_TEST_SERVER` (with the user and password variables) runs one opt-in test
-  against a real server.
+- Never run against Azure SQL, a domain (Windows authentication), a named instance or another
+  release than SQL Server 2022: routing, the Browser lookup, NTLM and `FEDAUTH` are tested
+  against our scripted server only.
+- A statement given up (its time, the row cap) ends by closing its connection, without the
+  `ATTENTION` signal; TDS 8.0 (*strict* encryption, TLS before `PRELOGIN`) is not offered.
+- `Value.NativeQuery` takes no duration parameter (T-SQL has no such type).
+- `HierarchicalNavigation`: a schema is found by `Name`, not by `Schema`; what Desktop writes was
+  not observed.

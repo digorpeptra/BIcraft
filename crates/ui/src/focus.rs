@@ -1,21 +1,23 @@
 //! The visual header's reader tools, as Power BI Desktop offers them (docs/desktop.md, "Focus
 //! mode, Show as a table, Sort and Spotlight"): **focus mode** shows one visual alone, filling the canvas,
 //! with a Back to report button; **Show as a table** shows it in focus with its data as a table
-//! under it; **Spotlight** dims the page's other visuals (`view.interact` `spotlight`; Escape
+//! under it or beside it, as the reader chooses; **Spotlight** dims the page's other visuals (`view.interact` `spotlight`; Escape
 //! or a click outside the visual ends it); the **Sort axis** menu sorts it by one of its fields
 //! (`visual.set_sort` when the report can be edited, the reader's `view.interact` `sort`, which
-//! leaves the report alone, for a reader).
+//! leaves the report alone, for a reader), or by several, each added with Shift, and removes the
+//! sort.
 //!
 //! Focus mode and Show as a table are the reader's view state: `view.interact` `focus` and
 //! `show_table` set it in the engine (so MCP and the CLI reach it too), the snapshot's
 //! `interaction.focus` / `show_table` say what to draw, and the report and the files never
 //! change. The page drawn is a derived snapshot ([`snapshot`]): the
 //! same report, the focused page holding only the visual, moved to fill the page, and for Show
-//! as a table a table visual under it reading the same `data` (the visual's summarized data,
-//! already evaluated under its filters, slicers and cross-filters). The renderer draws it as any
-//! page, so the visual stays interactive: its clicks and tooltips are the page's
-//! (`view.interact`), its header and menus the canvas's. The data table's own regions are not
-//! clickable ([`TABLE_VISUAL`]).
+//! as a table a table visual ([`TABLE_VISUAL`]) reading the same `data` (the visual's summarized
+//! data, already evaluated under its filters, slicers and cross-filters; its rows past those the
+//! snapshot gives are read in windows, `crate::visual_rows`). The renderer draws it as any page,
+//! so the visual stays interactive: its clicks and tooltips are the page's (`view.interact`), its
+//! header and menus the canvas's. The table's headers and rows are `crate::focus_table`'s: its
+//! rows are the visual's data points, its headers sort the visual.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -28,27 +30,36 @@ use crate::i18n::Lang;
 use crate::icons::Icon;
 use crate::ribbon::{self, VisualSel};
 use crate::source::Loaded;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
-/// The name of the data table drawn under a visual shown as a table (its hits are ignored).
+/// The name of the data table drawn with a visual shown as a table (its headers and rows are
+/// `crate::focus_table`'s; the canvas ignores its hits).
 pub const TABLE_VISUAL: &str = "bicraft-focus-table";
 /// Space around the focused visual, in report pixels.
 const PAD: f64 = 8.0;
 /// Space between the visual and its data table, in report pixels.
 const GAP: f64 = 12.0;
-/// Share of the page height the visual takes above its data table.
+/// Share of the page the visual takes above or before its data table.
 const VISUAL_SHARE: f64 = 0.5;
+/// Padding of the data table's rows, in report pixels.
+const TABLE_ROW_PAD: f64 = 3.0;
+/// Most columns of the data table.
+pub(crate) const MAX_COLUMNS: usize = 200;
+/// Most fields a visual is sorted by (the engine's cap).
+const MAX_SORTS: usize = 10;
 /// Text size of the data table under a visual shown as a table, in points.
 const TABLE_PT: f64 = 14.0;
 /// Most fields the Sort axis menu lists.
 const MAX_SORT_FIELDS: usize = 40;
 
-/// The visual shown in focus mode, and whether its data table is shown under it.
+/// The visual shown in focus mode, whether its data table is shown with it, and whether that
+/// table is beside the visual rather than under it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Focus {
     pub page: String,
     pub visual: String,
     pub table: bool,
+    pub beside: bool,
 }
 
 impl Focus {
@@ -72,12 +83,34 @@ pub struct FocusCache {
 pub fn enter(app: &mut App, page: &str, visual: &str, table: bool) {
     let action = if table { "show_table" } else { "focus" };
     app.interact(json!({"action": action, "page": page, "visual": visual}));
+    to_top(app);
     app.cmd.visual = Some(VisualSel {
         page: page.to_string(),
         visual: visual.to_string(),
     });
     app.cmd.more.clear();
     app.popup = None;
+}
+
+/// The data table shows its first rows again.
+fn to_top(app: &mut App) {
+    app.scroll.remove(TABLE_VISUAL);
+}
+
+/// Puts the data table beside the visual, or under it (`view.interact` `show_table` `layout`).
+fn lay_out(app: &mut App, f: &Focus, beside: bool) {
+    let layout = if beside { "beside" } else { "under" };
+    app.interact(json!({"action": "show_table", "page": f.page, "visual": f.visual, "layout": layout}));
+    let l = app.lang;
+    app.status = if beside {
+        l.t(
+            "The table is beside the visual",
+            "Le tableau est à côté du visuel",
+        )
+    } else {
+        l.t("The table is under the visual", "Le tableau est sous le visuel")
+    }
+    .to_string();
 }
 
 /// Back to the report (`view.interact {action: "focus", visual: null}`), the visual still
@@ -96,6 +129,7 @@ pub fn current(app: &App) -> Option<Focus> {
         page: f.get("page")?.as_str()?.to_string(),
         visual: f.get("visual")?.as_str()?.to_string(),
         table: i.get("show_table").and_then(Value::as_bool) == Some(true),
+        beside: i.get("table_layout").and_then(Value::as_str) == Some("beside"),
     })
 }
 
@@ -130,6 +164,10 @@ pub fn loaded(app: &mut App) -> Option<Loaded> {
     {
         return Some(built.clone());
     }
+    // another visual's table starts at its first row
+    if (app.focus_view.built.as_ref()).is_some_and(|((_, was), _)| was.visual != f.visual) {
+        app.scroll.remove(TABLE_VISUAL);
+    }
     match snapshot(&l.snap, app.active_page(), &f) {
         Some(s) => {
             let built = Loaded {
@@ -155,7 +193,7 @@ fn num(v: &Value, k: &str, d: f64) -> f64 {
 }
 
 /// `snap` with page `page` showing focus `f`: only the visual, filling the page (less a small
-/// margin), and for Show as a table a table of its data under it. `None` when page `page` is
+/// margin), and for Show as a table a table of its data under it or beside it. `None` when page `page` is
 /// not `f.page` or has no such visual (a group or a hidden visual is not focused).
 pub fn snapshot(snap: &Value, page: usize, f: &Focus) -> Option<Value> {
     let p = snap.pointer(&format!("/report/pages/{page}"))?;
@@ -175,19 +213,26 @@ pub fn snapshot(snap: &Value, page: usize, f: &Focus) -> Option<Value> {
         return None;
     }
     let (w, h) = ((pw - 2.0 * PAD).max(1.0), (ph - 2.0 * PAD).max(1.0));
-    let vh = if f.table {
-        ((h - GAP) * VISUAL_SHARE).floor().max(1.0)
-    } else {
-        h
+    let share = |all: f64| ((all - GAP) * VISUAL_SHARE).floor().max(1.0);
+    let (vw, vh) = match (f.table, f.beside) {
+        (false, _) => (w, h),
+        (true, true) => (share(w), h),
+        (true, false) => (w, share(h)),
     };
     let mut focused = v.clone();
-    place(&mut focused, PAD, PAD, w, vh, 0.0);
+    place(&mut focused, PAD, PAD, vw, vh, 0.0);
     if let Some(o) = focused.as_object_mut() {
         o.insert("parent_group".into(), Value::Null);
     }
     let mut list = vec![focused];
     if f.table {
-        list.push(data_table(v, PAD, PAD + vh + GAP, w, (h - vh - GAP).max(1.0)));
+        let mut t = data_table(v);
+        if f.beside {
+            place(&mut t, PAD + vw + GAP, PAD, (w - vw - GAP).max(1.0), h, 1.0);
+        } else {
+            place(&mut t, PAD, PAD + vh + GAP, w, (h - vh - GAP).max(1.0), 1.0);
+        }
+        list.push(t);
     }
     let mut out = snap.clone();
     let slot = out.pointer_mut(&format!("/report/pages/{page}/visuals"))?;
@@ -203,34 +248,100 @@ fn place(v: &mut Value, x: f64, y: f64, w: f64, h: f64, z: f64) {
     }
 }
 
-/// A table visual showing the data of `v` (its columns in the visual's order, its rows as the
-/// visual sorts them), with no title.
-fn data_table(v: &Value, x: f64, y: f64, w: f64, h: f64) -> Value {
-    let as_values = |list: Option<&Value>| -> Value {
-        Value::Array(
-            list.and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .take(200)
-                .map(|c| {
-                    let mut c = c.clone();
-                    if let Some(o) = c.as_object_mut() {
-                        o.insert("role".into(), json!("Values"));
-                    }
-                    c
-                })
-                .collect(),
-        )
-    };
-    let mut data = v.get("data").cloned().unwrap_or(Value::Null);
+/// `list` (a visual's fields or data columns) as a table's: all in its one role.
+fn as_values(list: Option<&Value>) -> Value {
+    Value::Array(
+        list.and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(MAX_COLUMNS)
+            .map(|c| {
+                let mut c = c.clone();
+                if let Some(o) = c.as_object_mut() {
+                    o.insert("role".into(), json!("Values"));
+                }
+                c
+            })
+            .collect(),
+    )
+}
+
+/// A visual's `data` (the snapshot's, or a window of its rows) as its data table's.
+pub(crate) fn table_data(mut data: Value) -> Value {
     if let Some(d) = data.as_object_mut() {
         let cols = as_values(d.get("columns"));
         d.insert("columns".into(), cols);
-        // the visual's own decorations do not apply to the table
-        for k in ["cell_styles", "totals", "subtotals", "highlights"] {
+        // the visual's own levels, marks and decorations do not apply to the table
+        for k in [
+            "cell_styles",
+            "totals",
+            "subtotals",
+            "highlights",
+            "categories",
+            "multiples",
+            "body",
+            "error_bars",
+            "anomalies",
+            "row_colors",
+        ] {
             d.remove(k);
         }
     }
+    data
+}
+
+/// The field each data column of `v` shows, as `visual.set_sort` takes it, and whether it is a
+/// measure or an aggregation (`None`: a column of no field that sorts the visual).
+pub(crate) fn column_fields(v: &Value) -> Vec<Option<(String, bool)>> {
+    let text = |x: &Value, k: &str| x.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let fields: Vec<&Value> = v
+        .get("fields")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_COLUMNS)
+        .collect();
+    v.pointer("/data/columns")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_COLUMNS)
+        .map(|c| {
+            let (name, role) = (text(c, "name"), text(c, "role"));
+            // the field of the same name in the same role, else the first of that name
+            let named = |f: &&&Value| {
+                ["name", "label", "display_name", "text"]
+                    .iter()
+                    .any(|k| text(f, k) == name)
+            };
+            let f = fields
+                .iter()
+                .filter(named)
+                .find(|f| text(f, "role") == role)
+                .or_else(|| fields.iter().find(named))?;
+            let kind = text(f, "kind");
+            let field = text(f, "text");
+            (matches!(kind.as_str(), "column" | "measure" | "aggregation") && !field.is_empty())
+                .then_some((field, kind != "column"))
+        })
+        .collect()
+}
+
+/// A table visual showing the data of `v` (its columns in the visual's order, its rows as the
+/// visual sorts them, its selected points), with no title.
+fn data_table(v: &Value) -> Value {
+    let data = table_data(v.get("data").cloned().unwrap_or(Value::Null));
+    // the headers' arrows: the visual's sort, by data column
+    let columns = column_fields(v);
+    let sort: Vec<Value> = current_sorts(v)
+        .iter()
+        .filter_map(|(field, desc)| {
+            let c = columns
+                .iter()
+                .position(|c| c.as_ref().is_some_and(|(f, _)| f == field))?;
+            Some(json!({"column": c, "descending": desc}))
+        })
+        .collect();
     let mut t = Map::new();
     t.insert("name".into(), json!(TABLE_VISUAL));
     t.insert("type".into(), json!("tableEx"));
@@ -239,18 +350,24 @@ fn data_table(v: &Value, x: f64, y: f64, w: f64, h: f64) -> Value {
     t.insert("hidden".into(), json!(false));
     t.insert("fields".into(), as_values(v.get("fields")));
     t.insert("data".into(), data);
+    // its rows are the visual's points: they select in it, and fade as its marks do
+    t.insert("points_of".into(), v.get("name").cloned().unwrap_or(Value::Null));
+    if let Some(i) = v.get("interaction") {
+        t.insert("interaction".into(), i.clone());
+    }
     // text a little larger than a table's default: the grid is read, not glanced at
     t.insert(
         "format".into(),
         json!({"title": {"show": false},
-               "table": {"font_size": TABLE_PT, "header_font_size": TABLE_PT}}),
+               "table": {"font_size": TABLE_PT, "header_font_size": TABLE_PT,
+                         "row_padding": TABLE_ROW_PAD, "head_hits": true, "totals": false,
+                         "sort": sort}}),
     );
-    let mut t = Value::Object(t);
-    place(&mut t, x, y, w, h, 1.0);
-    t
+    Value::Object(t)
 }
 
-/// The bar above a focused visual: Back to report (Escape too).
+/// The bar above a focused visual: Back to report (Escape too), and for Show as a table where
+/// the table goes and Remove sort.
 pub fn bar(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     ui.horizontal(|ui| {
@@ -265,7 +382,46 @@ pub fn bar(app: &mut App, ui: &mut Ui) {
         if r.clicked() {
             exit(app);
         }
+        let Some(f) = current(app).filter(|f| f.table) else {
+            return;
+        };
+        ui.separator();
+        for (beside, icon, label) in [
+            (
+                false,
+                Icon::Table,
+                l.t("Table under the visual", "Tableau sous le visuel"),
+            ),
+            (
+                true,
+                Icon::Column,
+                l.t("Table beside the visual", "Tableau à côté du visuel"),
+            ),
+        ] {
+            let r = widgets::small_button(ui, icon, label, true, f.beside == beside);
+            if r.clicked() && f.beside != beside {
+                lay_out(app, &f, beside);
+            }
+        }
+        let sorted = visual_of(app, &f.visual).is_some_and(|v| !current_sorts(v).is_empty());
+        if sorted && may_sort(app).is_ok() {
+            ui.separator();
+            if widgets::small_button(ui, Icon::Sort, unsort_label(app), true, false).clicked() {
+                let ctx = ui.ctx().clone();
+                send_sort(app, &ctx, &f.page, &f.visual, &[]);
+            }
+        }
     });
+}
+
+/// What removing the sort is called: a reader's own sort goes, the report's stays.
+fn unsort_label(app: &App) -> &'static str {
+    let l = app.lang;
+    if app.reads_only() {
+        l.t("Back to the report's sort", "Revenir au tri du rapport")
+    } else {
+        l.t("Remove sort", "Supprimer le tri")
+    }
 }
 
 /// The focus icon of a visual's header: focus mode on, or back to the report when it is on.
@@ -287,7 +443,7 @@ pub fn header_button(app: &mut App, ui: &mut Ui, sel: &VisualSel) {
 }
 
 /// The snapshot entry of visual `visual` on the page shown.
-fn visual_of<'a>(app: &'a App, visual: &str) -> Option<&'a Value> {
+pub(crate) fn visual_of<'a>(app: &'a App, visual: &str) -> Option<&'a Value> {
     let l = app.loaded.as_ref()?;
     l.snap
         .pointer(&format!("/report/pages/{}/visuals", app.active_page()))?
@@ -356,13 +512,104 @@ fn sort_fields(v: &Value) -> Vec<(String, String, bool)> {
     out
 }
 
-/// The current sort of `v`: (field text, descending), from the snapshot's `sort`.
-fn current_sort(v: &Value) -> Option<(String, bool)> {
-    let s = v.get("sort")?.as_array()?.first()?;
-    Some((
-        s.get("field")?.as_str()?.to_string(),
-        s.get("descending").and_then(Value::as_bool).unwrap_or(false),
-    ))
+/// The current sort of `v`, its first field first: (field text, descending), from the snapshot's
+/// `sort`.
+pub(crate) fn current_sorts(v: &Value) -> Vec<(String, bool)> {
+    v.get("sort")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_SORTS)
+        .filter_map(|s| {
+            Some((
+                s.get("field")?.as_str()?.to_string(),
+                s.get("descending").and_then(Value::as_bool).unwrap_or(false),
+            ))
+        })
+        .collect()
+}
+
+/// The current sort of `v` in words: each field's label and whether it is descending.
+pub(crate) fn sort_words(v: &Value) -> Vec<(String, bool)> {
+    let labels = sort_fields(v);
+    current_sorts(v)
+        .into_iter()
+        .map(|(f, desc)| {
+            let label = labels.iter().find(|(t, _, _)| *t == f).map(|(_, l, _)| l.clone());
+            (label.unwrap_or(f), desc)
+        })
+        .collect()
+}
+
+/// The sort after `field` (a measure or an aggregation: `measure`) is added to `cur` with Shift:
+/// last in its default direction (a measure descending, a column ascending), or its direction
+/// turned when it is in the sort already.
+fn added(cur: &[(String, bool)], field: &str, measure: bool) -> Vec<(String, bool)> {
+    let mut out = cur.to_vec();
+    if let Some(s) = out.iter_mut().find(|(f, _)| f == field) {
+        s.1 = !s.1;
+    } else if out.len() < MAX_SORTS {
+        out.push((field.to_string(), measure));
+    }
+    out
+}
+
+/// The sort after a click on the header of `field`: by it alone, its direction turned when the
+/// visual is sorted by it alone already; with Shift (`add`) see [`added`].
+pub(crate) fn header_sort(
+    cur: &[(String, bool)],
+    field: &str,
+    measure: bool,
+    add: bool,
+) -> Vec<(String, bool)> {
+    match cur {
+        [(f, _)] if f == field => added(cur, field, measure),
+        _ if add => added(cur, field, measure),
+        _ => vec![(field.to_string(), measure)],
+    }
+}
+
+/// Whether a visual can be sorted here: by a reader in the view, else by the command.
+pub(crate) fn may_sort(app: &App) -> Result<(), String> {
+    // (reader actions go through App::interact, as focus mode and Spotlight do)
+    if app.reads_only() {
+        Ok(())
+    } else {
+        ribbon::state(app, "visual.set_sort")
+    }
+}
+
+/// Sorts visual `visual` of page `page` by `sorts`, in turn; none removes its sort (a reader's
+/// view goes back to the report's). The report is sorted (`visual.set_sort`), or a reader's view
+/// only (`view.interact` `sort`).
+pub(crate) fn send_sort(
+    app: &mut App,
+    ctx: &egui::Context,
+    page: &str,
+    visual: &str,
+    sorts: &[(String, bool)],
+) {
+    let dir = |desc: bool| if desc { "desc" } else { "asc" };
+    let mut p = json!({"page": page, "visual": visual, "field": null});
+    if let Some(((field, desc), rest)) = sorts.split_first() {
+        p["field"] = json!(field);
+        p["direction"] = json!(dir(*desc));
+        if !rest.is_empty() {
+            p["then"] = rest
+                .iter()
+                .map(|(f, d)| json!({"field": f, "direction": dir(*d)}))
+                .collect();
+        }
+    }
+    to_top(app);
+    crate::focus_table::say_sort(app, ctx);
+    if app.reads_only() {
+        p["action"] = json!("sort");
+        app.interact(p);
+    } else if let Some(c) = crate::registry::find("visual.set_sort") {
+        // (as given: `invoke` opens the parameters form while one is left out)
+        ribbon::send(app, c, p);
+    }
 }
 
 /// The Visual tab's Show as a table: the selected visual with its data under it, or back to the
@@ -375,8 +622,8 @@ pub fn table_button(app: &mut App, ui: &mut Ui) {
     let label = l.t("Show as a table", "Afficher sous forme de tableau");
     let r = crate::widgets::toggle_button(ui, crate::icons::Icon::Table, label, data || on, on, true)
         .on_hover_text(l.t(
-            "The visual with its data as a table under it",
-            "Le visuel avec ses données en table au-dessous",
+            "The visual with its data as a table",
+            "Le visuel avec ses données en tableau",
         ));
     if r.clicked() {
         if on {
@@ -467,32 +714,35 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
     let fields = sort_fields(&v);
     if sortable_type(&ty) && !fields.is_empty() {
         // a reader sorts the view only (view.interact sort); an editor sorts the report
-        let reader = app.reads_only();
-        // (reader actions go through App::interact, as focus mode and Spotlight do)
-        let st = if reader {
-            Ok(())
-        } else {
-            ribbon::state(app, "visual.set_sort")
-        };
-        let cur = current_sort(&v);
-        let mut send: Option<Value> = None;
+        let st = may_sort(app);
+        let cur = current_sorts(&v);
+        let mut send: Option<Vec<(String, bool)>> = None;
+        let shift = ui.input(|i| i.modifiers.shift);
         let r = ui.add_enabled_ui(st.is_ok(), |ui| {
             ui.menu_button(l.t("Sort axis", "Trier l'axe"), |ui| {
                 ui.set_min_width(180.0);
                 for (text, label, measure) in &fields {
-                    let on = cur.as_ref().is_some_and(|(f, _)| f == text);
-                    if ui.selectable_label(on, crate::app::clip(label, 60)).clicked() {
+                    let on = cur.iter().any(|(f, _)| f == text);
+                    let r = ui
+                        .selectable_label(on, crate::app::clip(label, 60))
+                        .on_hover_text(l.t(
+                            "Shift+click adds the field to the sort, or turns its direction",
+                            "Maj+clic ajoute le champ au tri, ou inverse son sens",
+                        ));
+                    if r.clicked() {
                         // a measure sorts descending, a column ascending (the command's default)
-                        let dir = if *measure { "desc" } else { "asc" };
-                        send = Some(json!({"page": page, "visual": visual, "field": text,
-                                           "direction": dir}));
+                        send = Some(if shift {
+                            added(&cur, text, *measure)
+                        } else {
+                            vec![(text.clone(), *measure)]
+                        });
                         ui.close();
                     }
                 }
                 ui.separator();
-                // the direction applies to the current sort field, else to the first measure
+                // the direction applies to the first sort field, else to the first measure
                 // (the field a chart is sorted by when it has no sort of its own)
-                let base = cur.as_ref().map(|(f, _)| f.clone()).or_else(|| {
+                let base = cur.first().map(|(f, _)| f.clone()).or_else(|| {
                     fields
                         .iter()
                         .find(|(_, _, m)| *m)
@@ -503,29 +753,37 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
                     (true, l.t("Sort descending", "Tri décroissant")),
                     (false, l.t("Sort ascending", "Tri croissant")),
                 ] {
-                    let on = cur.as_ref().is_some_and(|(_, d)| *d == desc);
+                    let on = cur.first().is_some_and(|(_, d)| *d == desc);
                     if ui.selectable_label(on, label).clicked()
                         && let Some(f) = &base
                     {
-                        send = Some(json!({"page": page, "visual": visual, "field": f,
-                                           "direction": if desc { "desc" } else { "asc" }}));
+                        let rest = cur.iter().skip(1).cloned();
+                        send = Some(std::iter::once((f.clone(), desc)).chain(rest).collect());
                         ui.close();
                     }
+                }
+                ui.separator();
+                let unsort = egui::Button::new(unsort_label(app));
+                let r = ui.add_enabled(!cur.is_empty(), unsort);
+                if r.clicked() {
+                    send = Some(Vec::new());
+                    ui.close();
+                } else if cur.is_empty() {
+                    let why = l.t(
+                        "the visual has no sort of its own",
+                        "le visuel n'a pas de tri propre",
+                    );
+                    r.why_disabled(format!("{} {why}", unavailable(l)));
                 }
             });
         });
         if let Err(why) = &st {
-            r.response
-                .on_disabled_hover_text(format!("{} {why}", unavailable(l)));
+            r.response.why_disabled(format!("{} {why}", unavailable(l)));
         }
-        if let Some(mut p) = send {
+        if let Some(sorts) = send {
             ui.close();
-            if reader {
-                p["action"] = json!("sort");
-                app.interact(p);
-            } else {
-                ribbon::invoke(app, "visual.set_sort", p);
-            }
+            let ctx = ui.ctx().clone();
+            send_sort(app, &ctx, &page, visual, &sorts);
         }
     }
     ui.separator();

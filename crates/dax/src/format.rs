@@ -307,6 +307,8 @@ struct W<'a> {
     pending: Vec<usize>,
     /// The next token starts a line (after a comment on a line of its own).
     fresh: bool,
+    /// In a `WITH VISUAL SHAPE` clause: its words are keywords, its brackets columns.
+    shape: bool,
 }
 
 impl<'a> W<'a> {
@@ -349,7 +351,7 @@ impl<'a> W<'a> {
                 if next == Some(&TokenKind::LParen) {
                     crate::functions::lookup(s).is_some()
                 } else {
-                    self.keyword(i) && !matches!(next, Some(TokenKind::Bracket(_)))
+                    self.shape || self.keyword(i) && !matches!(next, Some(TokenKind::Bracket(_)))
                 }
             }
             _ => false,
@@ -375,6 +377,7 @@ impl<'a> W<'a> {
             after_comment: self.after_comment,
             pending: Vec::new(),
             fresh: false,
+            shape: self.shape,
         }
     }
 
@@ -439,7 +442,7 @@ impl<'a> W<'a> {
             TokenKind::LParen => !matches!(lk, TokenKind::Ident(_)) || self.keyword(last),
             TokenKind::Bracket(_) => match lk {
                 TokenKind::QuotedTable(_) => false,
-                TokenKind::Ident(_) => self.keyword(last),
+                TokenKind::Ident(_) => self.keyword(last) || self.shape,
                 _ => true,
             },
             _ => true,
@@ -773,6 +776,7 @@ fn format_once(text: &str, opts: &FormatOptions) -> Result<String, String> {
         after_comment: false,
         pending: Vec::new(),
         fresh: false,
+        shape: false,
     };
     if query {
         layout_query(&mut w, &items)?;
@@ -846,6 +850,14 @@ fn layout_query(w: &mut W<'_>, items: &[(Item, Part)]) -> Result<(), String> {
                     Some(k) if is_close(k) => depth = depth.saturating_sub(1),
                     _ => {}
                 }
+                if depth == 0 {
+                    match word.as_str() {
+                        "WITH" if in_define => w.shape = true,
+                        "EVALUATE" => w.shape = false,
+                        d if DEFINITIONS.contains(&d) => w.shape = false,
+                        _ => {}
+                    }
+                }
                 match word.as_str() {
                     "DEFINE" | "EVALUATE" if depth == 0 => {
                         in_define = word == "DEFINE";
@@ -855,7 +867,9 @@ fn layout_query(w: &mut W<'_>, items: &[(Item, Part)]) -> Result<(), String> {
                             w.newline(0);
                         }
                     }
-                    "ORDER" | "START" if depth == 0 => w.newline(0),
+                    // `WITH VISUAL SHAPE AXIS … ORDER BY … DENSIFY …` of a TABLE
+                    "WITH" | "AXIS" | "DENSIFY" if depth == 0 && in_define => w.newline(2),
+                    "ORDER" | "START" if depth == 0 && !in_define => w.newline(0),
                     d if depth == 0 && in_define && DEFINITIONS.contains(&d) => w.newline(1),
                     _ => {}
                 }
@@ -1031,6 +1045,18 @@ mod tests {
         assert!(format("1 +", &FormatOptions::default()).is_err());
         assert!(format("\"open", &FormatOptions::default()).is_err());
         assert_eq!(fmt("   "), "   ");
+    }
+
+    #[test]
+    fn a_visual_shape_is_laid_out_and_kept() {
+        let q = "DEFINE TABLE V = X WITH VISUAL SHAPE AXIS ROWS GROUP [a] TOTAL [t] ORDER BY [a] ASC DENSIFY \"d\" COLUMN V[c] = RUNNINGSUM([x], ROWS COLUMNS) EVALUATE V ORDER BY [a]";
+        let out = fmt(q);
+        let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(words(&out), q);
+        assert_eq!(fmt(&out), out);
+        // the axis's ORDER BY stays with its axis; the statement's starts a line
+        assert!(out.contains("TOTAL [t] ORDER BY [a] ASC\n"), "{out}");
+        assert!(out.contains("\nORDER BY\n"), "{out}");
     }
 
     #[test]

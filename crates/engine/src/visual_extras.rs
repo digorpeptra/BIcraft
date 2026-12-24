@@ -2233,7 +2233,27 @@ pub(crate) fn visual_analytics(s: &mut Session, p: &Value) -> Result<Value, Stri
         .get("lines")
         .cloned()
         .ok_or("missing parameter `lines` (a list of lines, or null to remove them all)")?;
-    crate::visual_props::edit_visual(s, p, |_, _| Ok(json!({"analytics": lines})))
+    let mut out = crate::visual_props::edit_visual(s, p, |_, _| Ok(json!({"analytics": lines})))?;
+    // what the visual as it is set up will not show
+    let (model, r) = parts(s)?;
+    let page = r
+        .pages
+        .get(page_index(r, str_param(p, "page")?)?)
+        .ok_or("internal: page index out of range")?;
+    let limits: Vec<Value> = page
+        .visuals
+        .get(visual_index(page, str_param(p, "visual")?)?)
+        .map(|v| spec_limits(v, model))
+        .unwrap_or_default()
+        .into_iter()
+        .map(bicraft_render::limits::Limit::json)
+        .collect();
+    if !limits.is_empty()
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("limits".into(), Value::Array(limits));
+    }
+    Ok(out)
 }
 
 pub(crate) fn visual_small_multiples(s: &mut Session, p: &Value) -> Result<Value, String> {
@@ -3215,7 +3235,11 @@ pub(crate) use bars::{ErrorBars, error_bars};
 
 #[path = "visual_extras_anomaly.rs"]
 mod anomaly;
-pub(crate) use anomaly::anomaly_detection;
+pub(crate) use anomaly::{AnomalySpec, anomaly_detection};
+
+#[path = "visual_extras_limits.rs"]
+mod limits;
+pub(crate) use limits::{ForecastSpec, forecast_spec, spec_limits};
 
 #[cfg(test)]
 #[path = "visual_extras_tests.rs"]

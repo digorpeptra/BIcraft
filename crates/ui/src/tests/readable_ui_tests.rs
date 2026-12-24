@@ -99,3 +99,27 @@ fn best_practice_findings_say_what_is_wrong() {
         .expect("a finding of the embedded rules");
     assert!(h.query_all_by_label(&named).next().is_some(), "{named}");
 }
+
+#[test]
+fn contrast_says_which_text_is_too_pale_and_leads_to_it() {
+    let mut h = app();
+    let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+    let at = |k: &str| snap.pointer(k).and_then(Value::as_str).unwrap().to_string();
+    let (page, visual) = (at("/report/pages/0/name"), at("/report/pages/0/visuals/0/name"));
+    send(
+        &mut h,
+        "visual.set_title",
+        json!({"page": page, "visual": visual, "title": "Pale words", "color": "#DDDDDD"}),
+    );
+    send(&mut h, "report.contrast", json!({}));
+    h.get_by_label_contains("Not enough contrast");
+    h.get_by_label_contains("Pale words: #DDDDDD on #FFFFFF");
+    assert!(h.query_by_label_contains("min_text").is_none(), "no keys");
+    let go: Vec<_> = h.query_all_by_label("Go to").collect();
+    go.first().unwrap().click();
+    steps(&mut h, 8);
+    assert_eq!(
+        h.state().cmd.visual.as_ref().map(|v| v.visual.as_str()),
+        Some(visual.as_str())
+    );
+}

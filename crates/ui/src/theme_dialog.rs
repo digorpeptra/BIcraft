@@ -18,7 +18,7 @@ use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The command Apply runs (and whose button opens the dialog).
 pub const COMMAND: &str = "theme.customize";
@@ -473,6 +473,8 @@ pub struct Dialog {
     /// Every setting by id ([`id_of`]): `null` when the theme does not set it.
     pub values: BTreeMap<String, Value>,
     init: BTreeMap<String, Value>,
+    /// Drawn in the Visualizations pane ([`pane`]): each control under its label.
+    narrow: bool,
 }
 
 /// A colour as the picker shows it (`#RGB` expanded); `None` for anything else.
@@ -671,7 +673,7 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
 
 /// Draws the dialog when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.theme.clone() else {
+    let Some(mut d) = app.cmd.theme.take() else {
         return;
     };
     let l = app.lang;
@@ -689,11 +691,97 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             widgets::dialog_body(ui, "bicraft-customize-theme-body", |ui| body(ui, &mut d, l));
             footer(ui, &d, l, &mut call, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     app.cmd.theme = (open && !close).then_some(d);
     if let Some(c) = call {
+        app.run(c, Then::Nothing);
+    }
+}
+
+/// The Visualizations pane's Theme tab: the dialog's settings, a section at a time, on the
+/// report's theme. Apply runs `theme.customize` with what changed; Reset reads the theme again, as
+/// does a change of the theme from elsewhere.
+pub fn pane(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let t = Tokens::get(ui.ctx());
+    let st = crate::ribbon::state(app, COMMAND);
+    if let Err(why) = &st {
+        let why = crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why);
+        ui.label(RichText::new(why).color(t.text_dim));
+        return;
+    }
+    let theme = current(app);
+    let (section, tab) = app
+        .cmd
+        .theme_tab
+        .as_ref()
+        .map_or_else(Default::default, |(_, d)| (d.section, d.tab));
+    let fresh = |theme: &Value| Dialog {
+        section,
+        tab,
+        narrow: true,
+        ..Dialog::from_theme(theme)
+    };
+    let mut d = match app.cmd.theme_tab.take() {
+        Some((read, d)) if read == theme => d,
+        _ => fresh(&theme),
+    };
+    ui.horizontal_wrapped(|ui| {
+        for s in SECTIONS {
+            if widgets::tab(ui, s.label(l), d.section == s, false).clicked() && d.section != s {
+                d.section = s;
+                d.tab = 0;
+            }
+        }
+    });
+    let tabs = d.section.tabs(l);
+    if tabs.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in tabs.iter().enumerate() {
+                if ui.selectable_label(d.tab == i, *name).clicked() {
+                    d.tab = i;
+                }
+            }
+        });
+    }
+    ui.add_space(4.0);
+    let problems = d.problems(l);
+    let call = d.apply_call();
+    let (mut apply, mut reset) = (false, false);
+    ui.horizontal(|ui| {
+        let unchanged = l.t("No change yet.", "Aucune modification.");
+        let why = problems.first().map_or(unchanged, String::as_str);
+        let on = call.is_some() && problems.is_empty();
+        apply = widgets::primary(ui, l.t("Apply", "Appliquer"), on, why).clicked();
+        let r = ui
+            .add_enabled(
+                call.is_some() || !problems.is_empty(),
+                egui::Button::new(l.t("Reset", "Réinitialiser")),
+            )
+            .why_disabled(unchanged);
+        reset = r.clicked();
+    });
+    for p in problems.iter().take(3) {
+        ui.label(RichText::new(format!("⚠ {p}")).color(t.err_text));
+    }
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("bicraft-theme-tab-body", d.section as u8, d.tab))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if d.section == Section::NameColors && d.tab == 0 {
+                name_and_colors(ui, &mut d, l, &t);
+            }
+            let rows = rows(d.section, d.tab.min(tabs.len().saturating_sub(1)));
+            grid(ui, &mut d, rows, l, &t);
+        });
+    if reset {
+        d = fresh(&theme);
+    }
+    app.cmd.theme_tab = Some((theme, d));
+    if apply && let Some(c) = call {
         app.run(c, Then::Nothing);
     }
 }
@@ -773,16 +861,25 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang) {
 
 /// Name and colors: the theme's name, then its theme colours (eight, then More colours).
 fn name_and_colors(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens) {
+    let (columns, per_row, label_w) = if d.narrow { (1, 2, 0.0) } else { (2, 4, LABEL_W) };
+    let name_w = if d.narrow {
+        ui.available_width() - 8.0
+    } else {
+        300.0
+    };
     egui::Grid::new("bicraft-theme-name")
-        .num_columns(2)
+        .num_columns(columns)
         .spacing(vec2(12.0, 8.0))
-        .min_col_width(LABEL_W)
+        .min_col_width(label_w)
         .show(ui, |ui| {
             let label = ui.label(l.t("Name", "Nom"));
+            if d.narrow {
+                ui.end_row();
+            }
             ui.add(
-                egui::TextEdit::singleline(&mut d.name)
+                crate::text_box::TextEdit::singleline(&mut d.name)
                     .char_limit(200)
-                    .desired_width(300.0),
+                    .desired_width(name_w),
             )
             .labelled_by(label.id);
             ui.end_row();
@@ -806,12 +903,12 @@ fn name_and_colors(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens) {
                         color_edit(ui, c, &what, 72.0);
                     });
                 }
-                if i % 4 == 3 {
+                if i % per_row == per_row - 1 {
                     ui.end_row();
                 }
             }
         });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if d.colors.len() > FIRST_COLORS || d.more {
             let text = if d.more {
                 l.t("Fewer colors", "Moins de couleurs")
@@ -856,7 +953,7 @@ fn color_edit(ui: &mut Ui, text: &mut String, what: &str, w: f32) -> bool {
             changed = true;
         }
         let e = ui.add(
-            egui::TextEdit::singleline(text)
+            crate::text_box::TextEdit::singleline(text)
                 .char_limit(9)
                 .desired_width(w)
                 .hint_text("#RRGGBB"),
@@ -873,9 +970,9 @@ fn grid(ui: &mut Ui, d: &mut Dialog, rows: &[Row], l: Lang, t: &Tokens) {
     let tab = (d.section.tabs(l).len() > 1).then(|| tab_name(d, l));
     let mut heading: Option<&str> = None;
     egui::Grid::new(("bicraft-theme-grid", d.section as u8, d.tab))
-        .num_columns(2)
-        .spacing(vec2(12.0, 8.0))
-        .min_col_width(LABEL_W)
+        .num_columns(if d.narrow { 1 } else { 2 })
+        .spacing(vec2(12.0, if d.narrow { 4.0 } else { 8.0 }))
+        .min_col_width(if d.narrow { 0.0 } else { LABEL_W })
         .show(ui, |ui| {
             for row in rows {
                 match row {
@@ -887,6 +984,9 @@ fn grid(ui: &mut Ui, d: &mut Dialog, rows: &[Row], l: Lang, t: &Tokens) {
                     }
                     Row::Field(f) => {
                         ui.label(f.label(l));
+                        if d.narrow {
+                            ui.end_row();
+                        }
                         let what: Vec<&str> = tab.into_iter().chain(heading).chain([f.label(l)]).collect();
                         field(ui, d, f, &what.join(" › "), l, t);
                         ui.end_row();

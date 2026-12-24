@@ -3,7 +3,7 @@
 //! `document.title`), and the data source it drives (no threads in a browser: requests run as
 //! futures on the page's event loop).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,11 +12,12 @@ use bicraft_render::face_server;
 use bicraft_render::fallback::Ask;
 use bicraft_ui::App;
 use bicraft_ui::control::{Job, Ticket};
-use bicraft_ui::outline::{Follower, Outline};
+use bicraft_ui::outline::{self, Entry, FieldKind, Follower, Operable, Outline};
 use bicraft_ui::reading::Chrome;
 use bicraft_ui::remote::{Failure, asset_ids};
 use bicraft_ui::shell::{Caps, OpenSlot, PrefsStore, Shell, SignOutSlot};
 use bicraft_ui::source::{Assets, Driver, EmbedCall, Link, Loaded, Origin, Request, Running, Server, Update};
+use bicraft_ui::window_words::{self, Element, Used, WindowWords};
 use serde_json::Value;
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::JsValue;
@@ -103,6 +104,18 @@ pub fn start() {
         // F5 and Alt+N are the app's: the page stops the browser's reload (Ctrl+F5 and Ctrl+R
         // still reload); Ctrl+N is never handed to a page, so New is Alt+N here
         let on_key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|e: web_sys::KeyboardEvent| {
+            // out of the frame: the key is the browser's, and eframe, which keeps every Tab, is not
+            // told of it
+            let way = if e.shift_key() { 0 } else { 1 };
+            if e.key() == "Tab"
+                && !(e.ctrl_key() || e.alt_key() || e.meta_key())
+                && WAYS_OUT.with(|w| w.get()[way])
+            {
+                WAYS_OUT.with(|w| w.set([false; 2]));
+                LEFT.with(|l| l.set(true));
+                e.stop_immediate_propagation();
+                return;
+            }
             if protocol::stops_browser_key(
                 &e.key(),
                 &e.code(),
@@ -140,7 +153,10 @@ pub fn start() {
                     if let Some(c) = &control {
                         *c.ctx.borrow_mut() = Some(cc.egui_ctx.clone());
                     }
-                    Ok(Box::new(Runner(app, control, Follower::default())))
+                    let words = Words::start(cc.egui_ctx.clone());
+                    cc.egui_ctx.add_plugin(bicraft_ui::spoken::Speaker::default());
+                    cc.egui_ctx.add_plugin(WindowWords::default());
+                    Ok(Box::new(Runner(app, control, Follower::default(), words)))
                 }),
             )
             .await;
@@ -159,26 +175,267 @@ pub fn start() {
     });
 }
 
-struct Runner(App, Option<Rc<Relay>>, Follower);
+thread_local! {
+    /// Whether Shift+Tab, then Tab, leave the page from where the focus is
+    /// ([`bicraft_ui::keyboard::leaves`]), as of the last frame.
+    static WAYS_OUT: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
+    /// The keyboard's focus left the page since the last frame.
+    static LEFT: Cell<bool> = const { Cell::new(false) };
+}
+
+struct Runner(App, Option<Rc<Relay>>, Follower, Rc<Words>);
 
 impl eframe::App for Runner {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        for id in self.3.pressed.take() {
+            let used = window_words::operate(&mut self.0, ctx, &mut input.events, &id);
+            if used == Some(Used::Entered) {
+                focus_canvas();
+            }
+        }
+    }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if LEFT.with(|l| l.replace(false)) {
+            bicraft_ui::keyboard::left(&mut self.0, ctx);
+        }
         self.0.logic(ctx);
+        for action in self.3.used.take() {
+            outline::operate(&mut self.0, action);
+        }
         if let Some(c) = &self.1 {
             c.send_replies();
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.0.ui(ui);
+        let ways = [true, false].map(|back| bicraft_ui::keyboard::leaves(&self.0, back));
+        WAYS_OUT.with(|w| w.set(ways));
         if let Some(o) = self.2.changed(&self.0) {
             write_words(&o);
+            self.3.controls.replace(controls(&o));
+            self.3
+                .entries
+                .replace(o.visuals.into_iter().filter_map(|v| v.entry).collect());
+        }
+        if let Some(copy) = window_words::changed(&self.0, ui.ctx()) {
+            write_window(&copy);
+        }
+        // the frame before's: its accessibility tree is made once it is drawn
+        if let Some(said) = bicraft_ui::spoken::listen(&self.0, ui.ctx()) {
+            say(&said);
         }
     }
 }
 
+/// Says `text` through the page's focus region (`webui/app.html`), read at once in place of what
+/// was being read, as a screen reader does when the focus moves. The same words said again (two
+/// buttons of one name) differ by a no-break space, or nothing would be read.
+fn say(text: &str) -> Option<()> {
+    let e = web_sys::window()?
+        .document()?
+        .get_element_by_id(protocol::WORDS_FOCUS_ID)?;
+    let same = e.text_content().is_some_and(|t| t == text);
+    let again = format!("{text}\u{a0}");
+    e.set_text_content(Some(if same { &again } else { text }));
+    Some(())
+}
+
+/// The controls of the report in words: the reader actions of those written last, by the
+/// element's id, the slicers whose filter is typed, and the actions a screen reader asked for since
+/// the last frame.
+struct Words {
+    controls: RefCell<Vec<(String, Value)>>,
+    entries: RefCell<Vec<Entry>>,
+    used: RefCell<Vec<Value>>,
+    /// The controls of the window in words used since the last frame, by id.
+    pressed: RefCell<Vec<String>>,
+    listener: RefCell<Option<Closure<dyn FnMut(web_sys::Event)>>>,
+}
+
+impl Words {
+    /// One listener for all of them, on their container: the controls are written again each time
+    /// the report changes.
+    fn start(ctx: egui::Context) -> Rc<Words> {
+        let words = Rc::new(Words {
+            controls: RefCell::default(),
+            entries: RefCell::default(),
+            used: RefCell::default(),
+            pressed: RefCell::default(),
+            listener: RefCell::new(None),
+        });
+        let w = Rc::downgrade(&words);
+        let on_click = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+            let Some(words) = w.upgrade() else { return };
+            let Some(id) = e
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                .map(|t| t.id())
+            else {
+                return;
+            };
+            let action = words
+                .controls
+                .borrow()
+                .iter()
+                .find(|(k, _)| *k == id)
+                .map(|(_, a)| a.clone())
+                .or_else(|| {
+                    let entries = words.entries.borrow();
+                    let e = entries
+                        .iter()
+                        .find(|e| protocol::words_control_id(&e.key) == id)?;
+                    let typed: Vec<String> = e
+                        .fields
+                        .iter()
+                        .map(|f| typed(&protocol::words_control_id(&f.key)))
+                        .collect();
+                    Some(e.action(&typed))
+                });
+            if let Some(a) = action {
+                words.used.borrow_mut().push(a);
+            } else if let Some(id) = protocol::window_control(&id) {
+                words.pressed.borrow_mut().push(id.to_string());
+            } else {
+                return;
+            }
+            ctx.request_repaint();
+        });
+        let doc = web_sys::window().and_then(|w| w.document());
+        for id in [protocol::WORDS_REPORT_ID, protocol::WORDS_WINDOW_ID] {
+            if let Some(part) = doc.as_ref().and_then(|d| d.get_element_by_id(id)) {
+                let _ = part.add_event_listener_with_callback("click", on_click.as_ref().unchecked_ref());
+            }
+        }
+        *words.listener.borrow_mut() = Some(on_click);
+        words
+    }
+}
+
+/// What the box `id` of the report in words holds.
+fn typed(id: &str) -> String {
+    let e = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id));
+    match e.map(|e| e.dyn_into::<web_sys::HtmlInputElement>()) {
+        Some(Ok(input)) => input.value(),
+        Some(Err(e)) => e
+            .dyn_into::<web_sys::HtmlSelectElement>()
+            .map(|s| s.value())
+            .unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
+/// Gives the page's keyboard focus to the canvas, whose keys the app reads.
+fn focus_canvas() -> Option<()> {
+    let canvas = web_sys::window()?.document()?.get_element_by_id(CANVAS_ID)?;
+    canvas.dyn_into::<web_sys::HtmlElement>().ok()?.focus().ok()
+}
+
+/// Writes the full app's window in words in the page (`bicraft_ui::window_words`), as text and
+/// never as HTML. What did not change stays the same element, so a screen reader keeps its place;
+/// when the control it used is gone (a dialog opened over it), the keyboard goes to the canvas.
+fn write_window(copy: &[Element]) -> Option<()> {
+    let doc = web_sys::window()?.document()?;
+    let root = doc.get_element_by_id(protocol::WORDS_WINDOW_ID)?;
+    let inside = || doc.active_element().is_some_and(|e| root.contains(Some(&e)));
+    let had = inside();
+    write_children(&doc, &root, copy);
+    if had && !inside() {
+        focus_canvas();
+    }
+    Some(())
+}
+
+/// Makes the children of `parent` those of `wanted`, keeping the elements that are there.
+fn write_children(doc: &web_sys::Document, parent: &web_sys::Element, wanted: &[Element]) {
+    let mut at = parent.first_element_child();
+    for w in wanted {
+        let id = match w.id.as_str() {
+            "" => String::new(),
+            id => protocol::window_control_id(id),
+        };
+        let same = |e: &web_sys::Element| e.id() == id && e.tag_name().eq_ignore_ascii_case(w.tag);
+        // the control further on: what is before it is gone
+        if !id.is_empty()
+            && !at.as_ref().is_some_and(same)
+            && let Some(later) = doc.get_element_by_id(&id).filter(same)
+            && later.parent_element().as_ref() == Some(parent)
+        {
+            while let Some(gone) = at.take().filter(|e| *e != later) {
+                at = gone.next_element_sibling();
+                gone.remove();
+            }
+            at = Some(later);
+        }
+        let e = match at.take() {
+            Some(e) if same(&e) => {
+                at = e.next_element_sibling();
+                e
+            }
+            next => {
+                let Ok(e) = doc.create_element(w.tag) else {
+                    continue;
+                };
+                if !id.is_empty() {
+                    e.set_id(&id);
+                }
+                let _ = parent.insert_before(&e, next.as_deref());
+                at = next;
+                e
+            }
+        };
+        for name in e.get_attribute_names().iter().filter_map(|n| n.as_string()) {
+            if name != "id" && !w.attributes.iter().any(|(n, _)| *n == name) {
+                let _ = e.remove_attribute(&name);
+            }
+        }
+        for (name, value) in &w.attributes {
+            if e.get_attribute(name).as_ref() != Some(value) {
+                let _ = e.set_attribute(name, value);
+            }
+        }
+        if !w.children.is_empty() {
+            if e.first_element_child().is_none() {
+                e.set_text_content(None);
+            }
+            write_children(doc, &e, &w.children);
+        } else if e.first_element_child().is_some() || e.text_content().as_ref() != Some(&w.text) {
+            e.set_text_content(Some(&w.text));
+        }
+    }
+    while let Some(gone) = at {
+        at = gone.next_element_sibling();
+        gone.remove();
+    }
+}
+
+/// Every control of an outline: its element's id and its action.
+fn controls(o: &Outline) -> Vec<(String, Value)> {
+    let items = o.visuals.iter().flat_map(|v| {
+        let read_on = v.more.iter().chain(&v.points_more);
+        let clear = v.entry.iter().map(|e| &e.clear);
+        v.items
+            .iter()
+            .chain(&v.points)
+            .chain(&v.levels)
+            .chain(read_on)
+            .chain(clear)
+    });
+    o.pages
+        .iter()
+        .chain(items)
+        .map(|c| (protocol::words_control_id(&c.key), c.action.clone()))
+        .collect()
+}
+
 /// Writes the report in words in the page's visually hidden copy (`webui/app.html`), which screen
 /// readers read in place of the canvas (docs/webui.md, "Screen readers"). Every word of the report
-/// goes in as text, never as HTML.
+/// goes in as text, never as HTML. Its controls (the page tabs, a slicer's items and boxes, a
+/// visual's data points and levels) are out of the Tab order, which goes through the canvas: a
+/// screen reader finds them where it reads, and the one it used keeps the focus when the words are
+/// written again, or gives it to its visual's heading when it is no longer there. What was typed in
+/// a box and not applied stays in it.
 fn write_words(o: &Outline) -> Option<()> {
     let doc = web_sys::window()?.document()?;
     let add = |to: &web_sys::Element, tag: &str, text: &str| -> Option<web_sys::Element> {
@@ -190,44 +447,203 @@ fn write_words(o: &Outline) -> Option<()> {
     let _ = doc
         .get_element_by_id(protocol::WORDS_ID)?
         .set_attribute("lang", o.lang);
-    // eframe's hidden input, which holds the page's keyboard focus, has no name of its own
+    // the canvas holds the page's keyboard focus and handles its keys, eframe's hidden input while a
+    // text is typed: neither has a name of its own, nor is the input a second stop of Tab
+    if let Some(canvas) = doc.get_element_by_id(CANVAS_ID) {
+        let _ = canvas.set_attribute("role", "application");
+        let _ = canvas.set_attribute("aria-label", &o.title);
+    }
     if let Some(input) = doc
         .query_selector(&format!("#{CANVAS_ID} ~ input"))
         .ok()
         .flatten()
     {
         let _ = input.set_attribute("aria-label", &o.title);
+        let _ = input.set_attribute("tabindex", "-1");
     }
     let status = doc.get_element_by_id(protocol::WORDS_STATUS_ID)?;
-    // the same words are not announced again
-    if status.text_content().unwrap_or_default() != o.message {
-        status.set_text_content(Some(&o.message));
-    }
     let report = doc.get_element_by_id(protocol::WORDS_REPORT_ID)?;
+    let focused = doc
+        .active_element()
+        .filter(|e| report.contains(Some(e)))
+        .map(|e| {
+            let heading = e
+                .closest("section")
+                .ok()
+                .flatten()
+                .and_then(|s| s.first_element_child());
+            (e.id(), heading.map(|h| h.id()).unwrap_or_default())
+        });
+    let kept: Vec<(String, String, String)> = report
+        .query_selector_all("input")
+        .ok()
+        .into_iter()
+        .flat_map(|l| (0..l.length()).filter_map(move |i| l.item(i)))
+        .filter_map(|n| n.dyn_into::<web_sys::HtmlInputElement>().ok())
+        .filter(|i| i.value() != i.default_value())
+        .map(|i| (i.id(), i.default_value(), i.value()))
+        .collect();
+    // the window's message, else the page just shown, whose name stays there: what is taken out at
+    // the next change would not be read. The same words are not announced again
+    let before = report
+        .query_selector("h1")
+        .ok()
+        .flatten()
+        .and_then(|h| h.text_content());
+    let moved = before.is_some_and(|b| b != o.title);
+    let said = status.text_content().unwrap_or_default();
+    let words = match o.message.as_str() {
+        "" if moved || said == o.title => o.title.as_str(),
+        message => message,
+    };
+    if said != words {
+        status.set_text_content(Some(words));
+    }
     report.set_text_content(None);
     if o.title.is_empty() {
         return None;
     }
-    add(&report, "h1", &o.title)?;
-    for v in &o.visuals {
-        add(&report, "h2", &v.label)?;
-        for text in [&v.alt, &v.text].into_iter().flatten() {
-            add(&report, "p", text)?;
+    let control = |to: &web_sys::Element, c: &Operable, role: Option<&str>| -> Option<()> {
+        let b = add(to, "button", &c.label)?;
+        b.set_id(&protocol::words_control_id(&c.key));
+        b.set_attribute("type", "button").ok()?;
+        b.set_attribute("tabindex", "-1").ok()?;
+        match role {
+            Some(role) => {
+                b.set_attribute("role", role).ok()?;
+                b.set_attribute("aria-checked", if c.on { "true" } else { "false" })
+                    .ok()
+            }
+            None if c.on => b.set_attribute("aria-current", "page").ok(),
+            None => Some(()),
         }
-        let Some(t) = &v.values else { continue };
-        let table = add(&report, "table", "")?;
-        add(&table, "caption", v.cut.as_deref().unwrap_or(&v.label))?;
-        let head = add(&add(&table, "thead", "")?, "tr", "")?;
-        for c in &t.columns {
-            add(&head, "th", c)?.set_attribute("scope", "col").ok()?;
-        }
-        let body = add(&table, "tbody", "")?;
-        for r in &t.rows {
-            let row = add(&body, "tr", "")?;
-            for c in r {
-                add(&row, "td", c)?;
+    };
+    // a toggle button: a data point
+    let toggle = |to: &web_sys::Element, c: &Operable| -> Option<()> {
+        control(to, c, None)?;
+        let b = to.last_element_child()?;
+        let _ = b.remove_attribute("aria-current");
+        b.set_attribute("aria-pressed", if c.on { "true" } else { "false" })
+            .ok()
+    };
+    let group = |to: &web_sys::Element, role: &str, label: &str| -> Option<web_sys::Element> {
+        let g = add(to, "div", "")?;
+        g.set_attribute("role", role).ok()?;
+        g.set_attribute("aria-label", label).ok()?;
+        Some(g)
+    };
+    let boxes = |to: &web_sys::Element, name: &str, e: &Entry| -> Option<()> {
+        let g = group(to, "group", name)?;
+        for f in &e.fields {
+            let label = add(&g, "label", f.label)?;
+            let id = protocol::words_control_id(&f.key);
+            label.set_attribute("for", &id).ok()?;
+            let tag = match f.kind {
+                FieldKind::Choice(_) => "select",
+                _ => "input",
+            };
+            let b = add(&g, tag, "")?;
+            b.set_id(&id);
+            b.set_attribute("tabindex", "-1").ok()?;
+            match &f.kind {
+                FieldKind::Choice(choices) => {
+                    for (value, words) in choices {
+                        let o = add(&b, "option", words)?;
+                        o.set_attribute("value", value).ok()?;
+                        if *value == f.value {
+                            o.set_attribute("selected", "").ok()?;
+                        }
+                    }
+                }
+                kind => {
+                    let ty = if *kind == FieldKind::Date { "date" } else { "text" };
+                    b.set_attribute("type", ty).ok()?;
+                    if *kind == FieldKind::Number {
+                        b.set_attribute("inputmode", "decimal").ok()?;
+                    }
+                    b.set_attribute("value", &f.value).ok()?;
+                    if let Some((_, _, typed)) = kept.iter().find(|(i, was, _)| *i == id && *was == f.value)
+                        && let Some(input) = b.dyn_ref::<web_sys::HtmlInputElement>()
+                    {
+                        input.set_value(typed);
+                    }
+                }
             }
         }
+        let apply = add(&g, "button", e.apply)?;
+        apply.set_id(&protocol::words_control_id(&e.key));
+        apply.set_attribute("type", "button").ok()?;
+        apply.set_attribute("tabindex", "-1").ok()?;
+        control(&g, &e.clear, None)
+    };
+    if !o.pages.is_empty() {
+        let nav = add(&report, "nav", "")?;
+        nav.set_attribute("aria-label", o.pages_label).ok()?;
+        for p in &o.pages {
+            control(&nav, p, None)?;
+        }
+    }
+    add(&report, "h1", &o.title)?;
+    for (i, v) in o.visuals.iter().enumerate() {
+        let part = add(&report, "section", "")?;
+        let heading = add(&part, "h2", &v.label)?;
+        heading.set_id(&protocol::words_control_id(&format!("visual/{i}")));
+        heading.set_attribute("tabindex", "-1").ok()?;
+        for text in [&v.alt, &v.text].into_iter().flatten() {
+            add(&part, "p", text)?;
+        }
+        if let Some(e) = &v.entry {
+            boxes(&part, &v.label, e)?;
+        }
+        if !v.items.is_empty() {
+            let role = if v.single { "radiogroup" } else { "group" };
+            let each = if v.single { "radio" } else { "checkbox" };
+            let g = group(&part, role, &v.label)?;
+            for i in &v.items {
+                control(&g, i, Some(each))?;
+            }
+        }
+        match &v.values {
+            Some(t) if !t.rows.is_empty() => {
+                let table = add(&part, "table", "")?;
+                add(&table, "caption", v.cut.as_deref().unwrap_or(&v.label))?;
+                let head = add(&add(&table, "thead", "")?, "tr", "")?;
+                for c in &t.columns {
+                    add(&head, "th", c)?.set_attribute("scope", "col").ok()?;
+                }
+                let body = add(&table, "tbody", "")?;
+                for r in &t.rows {
+                    let row = add(&body, "tr", "")?;
+                    for c in r {
+                        add(&row, "td", c)?;
+                    }
+                }
+            }
+            _ => {
+                if let Some(cut) = &v.cut {
+                    add(&part, "p", cut)?;
+                }
+            }
+        }
+        for m in &v.more {
+            control(&part, m, None)?;
+        }
+        if !v.points.is_empty() {
+            let g = group(&part, "group", v.points_cut.as_deref().unwrap_or(o.points_label))?;
+            for p in &v.points {
+                toggle(&g, p)?;
+            }
+        }
+        for c in v.points_more.iter().chain(&v.levels) {
+            control(&part, c, None)?;
+        }
+    }
+    if let Some(e) = focused.and_then(|(id, heading)| {
+        doc.get_element_by_id(&id)
+            .or_else(|| doc.get_element_by_id(&heading))
+    }) && let Ok(e) = e.dyn_into::<web_sys::HtmlElement>()
+    {
+        let _ = e.focus();
     }
     Some(())
 }
@@ -383,6 +799,9 @@ struct State {
     /// The caller's access ended ([`Browser::end`]): nothing is asked of the server any more,
     /// until an embedding page hands the frame a new token ([`Browser::resume`]).
     ended: bool,
+    /// The view was opened in place of one the server lost ([`Browser::reopen`]), and nothing of it
+    /// has been read yet.
+    reopened: bool,
 }
 
 struct BrowserDriver(Rc<Browser>);
@@ -818,6 +1237,12 @@ impl Browser {
             )
             .await
         };
+        // a frame has no tab to close and no one to open it again: what may pass is asked again
+        let passing = embedded()
+            && match &answer {
+                Ok((status, _)) => protocol::may_pass(*status),
+                Err(_) => true,
+            };
         let r = match answer {
             Ok((status, bytes)) => protocol::read_session(status, &bytes),
             Err(e) => Err(protocol::Refusal::Error(protocol::wording(&e))),
@@ -840,6 +1265,14 @@ impl Browser {
                 self.changed(None);
                 Browser::connect(&self);
             }
+            Err(protocol::Refusal::Limit(why) | protocol::Refusal::Error(why)) if passing => {
+                self.link.send(Update::Error(format!("{}: {why}", self.host)));
+                let wait = self.waits();
+                let b = Rc::clone(&self);
+                after(wait, move || {
+                    spawn_local(async move { b.open_doc(file).await });
+                });
+            }
             Err(protocol::Refusal::Limit(why)) => self.link.send(Update::Refused(why)),
             Err(protocol::Refusal::Unauthorized) if embedded() => {
                 self.end();
@@ -858,12 +1291,28 @@ impl Browser {
         }
     }
 
+    /// The frame has no view yet, or no longer: nothing to ask of one.
+    fn opening(&self) -> bool {
+        embedded() && self.cfg.borrow().view.is_none()
+    }
+
+    /// The delay before the next try, longer after each failure; the window counts it down.
+    fn waits(&self) -> u32 {
+        let mut st = self.st.borrow_mut();
+        let wait = protocol::backoff_ms(st.failures);
+        st.failures = st.failures.saturating_add(1);
+        self.link.send(Update::Offline {
+            wait_ms: u64::from(wait),
+        });
+        wait
+    }
+
     /// Something changed (an event, a reload, an answered click): fetch the snapshot, once for a
     /// burst.
     fn changed(self: &Rc<Self>, inline: Option<Value>) {
         let start = {
             let mut st = self.st.borrow_mut();
-            if st.stopped || st.ended {
+            if st.stopped || st.ended || self.opening() {
                 return;
             }
             if inline.is_some() {
@@ -926,6 +1375,21 @@ impl Browser {
         }
     }
 
+    /// The server lost the frame's view (a restart, a workspace that slept): a new one, with the
+    /// frame's token. Its reader has no page to reload, and the token has left the frame's address.
+    async fn reopen(self: Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.reopened = true;
+            st.refetch = Refetch::default();
+            if let Some(a) = st.abort.take() {
+                a.abort();
+            }
+        }
+        *self.cfg.borrow_mut() = Config::default();
+        self.open_doc(String::new()).await;
+    }
+
     async fn refresh_loop(self: Rc<Self>) {
         loop {
             let token = EMBED.with(|e| e.borrow().clone());
@@ -946,6 +1410,11 @@ impl Browser {
                 Err(Failure::Unauthorized) if EMBED.with(|e| *e.borrow() != token) => continue,
                 Err(e) if protocol::access_ended(&e, embedded() || self.st.borrow().reader) => {
                     self.end();
+                    return;
+                }
+                // (a new view lost before anything of it was read is an error, not asked for again)
+                Err(Failure::ViewGone) if embedded() && !self.st.borrow().reopened => {
+                    spawn_local(self.reopen());
                     return;
                 }
                 Err(e) => {
@@ -994,6 +1463,9 @@ impl Browser {
         }
         if first && let Some(views_per_user) = protocol::views_per_user(&snap) {
             self.link.send(Update::Limits { views_per_user });
+        }
+        if std::mem::take(&mut self.st.borrow_mut().reopened) {
+            self.link.send(Update::Reopened);
         }
         self.link.send(Update::Snapshot(Loaded {
             snap: Arc::new(snap),
@@ -1082,9 +1554,10 @@ impl Browser {
     async fn command(self: Rc<Self>, tag: u64, id: String, params: Value) {
         // a read under this tab's own view (a window of a visual's rows, See records): through
         // the view, under the reader's own slicers and selections, not the session's (#35); it
-        // changes nothing, so nothing is fetched again
+        // changes nothing, so nothing is fetched again. A frame's token opens its view only, never
+        // the MCP endpoint a document's commands go to
         let token = self.cfg.borrow().interact_token.clone();
-        if !self.doc
+        if (!self.doc || embedded())
             && let Some(token) = token
             && let Some((action, key)) = bicraft_ui::remote::view_read(&id, &params)
         {
@@ -1209,7 +1682,7 @@ impl Browser {
     fn connect(b: &Rc<Self>) {
         {
             let mut st = b.st.borrow_mut();
-            if st.stopped || st.ended {
+            if st.stopped || st.ended || b.opening() {
                 return;
             }
             // one stream at a time (a renewed token may connect before a retry's turn)
@@ -1334,7 +1807,7 @@ impl Browser {
     /// Closes the stream and opens it again later (0.5 s doubling to 15 s); the snapshot is
     /// fetched again on reconnection, since events may have been missed.
     fn retry(b: &Rc<Self>) {
-        let wait = {
+        {
             let mut st = b.st.borrow_mut();
             if let Some(es) = st.events.take() {
                 es.close();
@@ -1343,29 +1816,17 @@ impl Browser {
                 a.abort();
             }
             // the listeners stay alive until the next connect replaces them (one may be running)
-            let wait = protocol::backoff_ms(st.failures);
-            st.failures = st.failures.saturating_add(1);
-            wait
-        };
-        if b.st.borrow().stopped {
-            return;
+            if st.stopped {
+                return;
+            }
         }
-        b.link.send(Update::Offline {
-            wait_ms: u64::from(wait),
-        });
         let w = Rc::downgrade(b);
-        let again = Closure::once_into_js(move || {
+        after(b.waits(), move || {
             if let Some(b) = w.upgrade() {
                 Browser::connect(&b);
                 b.changed(None);
             }
         });
-        if let Some(window) = web_sys::window() {
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                again.unchecked_ref(),
-                i32::try_from(wait).unwrap_or(15_000),
-            );
-        }
     }
 
     fn stop(&self) {
@@ -1396,6 +1857,16 @@ thread_local! {
     static EMBED: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The embed page's source, which a renewed token brings back ([`Browser::resume`]).
     static FRAME: RefCell<std::rc::Weak<Browser>> = const { RefCell::new(std::rc::Weak::new()) };
+}
+
+/// Runs `f` in `ms` milliseconds.
+fn after(ms: u32, f: impl FnOnce() + 'static) {
+    if let Some(window) = web_sys::window() {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            Closure::once_into_js(f).unchecked_ref(),
+            i32::try_from(ms).unwrap_or(15_000),
+        );
+    }
 }
 
 /// Whether this page is an embed page with its token.

@@ -11,6 +11,7 @@ use crate::charts::{
 use crate::data::{Ctx, Dataset, Fmt, PT, Rc, chart_data, clampf, fin, get, is_num_col, sk};
 use crate::fmt::{ColFmt, fmt_kpi, fmt_label, fmt_val};
 use crate::hits;
+use crate::inks::{Kind, tell_apart};
 
 /// Desktop's pie, donut and funnel labels: 12 px, in `wf_standard-font` (DIN) in the classic
 /// look (Desktop 2.158 DOM; DIN is not a system font, so Segoe UI stands in). Themed reports
@@ -164,7 +165,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
             .map(|(j, s)| Slice {
                 name: s.name.clone(),
                 v: s.vals.first().copied().flatten().unwrap_or(f64::NAN),
-                col: s.col.cf(),
+                col: s.cf(0),
                 color: s.color,
                 i: None,
                 j: Some(j),
@@ -190,7 +191,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
             .map(|(i, c)| Slice {
                 name: c.clone(),
                 v: s0.vals.get(i).copied().flatten().unwrap_or(f64::NAN),
-                col: s0.col.cf(),
+                col: s0.cf(i),
                 color: s0
                     .pts
                     .get(i)
@@ -210,6 +211,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     }
     let lab = get(&f.raw, "labels");
     let its: Vec<(String, Rgb)> = sl.iter().map(|x| (x.name.clone(), x.color)).collect();
+    tell_apart(its.iter().map(|x| x.1), Kind::Fill);
     // Desktop 2.158: no legend unless the report turns it on; the labels name the slices
     if f.legend_show == Some(true)
         && crate::charts::side_legend(cv, ctx, f, &its, &cd.cat_name, b, true, |cv, b, f| {
@@ -218,7 +220,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     {
         return;
     }
-    let (lt, lb) = if f.legend_show == Some(true) {
+    let (lt, lb) = if f.legend_show == Some(true) && crate::charts::legend_fits(ctx, f, b) {
         place_legend(cv, ctx, f, &its, &cd.cat_name, b)
     } else {
         (0.0, 0.0)
@@ -300,7 +302,8 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         a += da;
     }
     if donut && crate::charts::fluent2_bars(ctx) {
-        donut_total(cv, ctx, f, (cx, cy, ri), total, sl.first().map(|s| &s.col));
+        let cf = cd.series.first().map(|s| s.col.total_cf());
+        donut_total(cv, ctx, f, (cx, cy, ri), total, cf.as_ref());
     }
     if !show_lab {
         return;
@@ -637,7 +640,8 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         let x = get(g, k);
         fin(x).or_else(|| fin(get(x, "column")).and_then(|c| cell(Some(c.clamp(0.0, 4096.0) as usize))))
     };
-    let col = cols.get(vi).map(|c| c.cf());
+    let col = ds.cf(0, vi);
+    let blank = cell(Some(vi)).is_none();
     let value = cell(Some(vi)).unwrap_or(0.0);
     let lo = bound("min").or(cell(at(Rc::Min))).unwrap_or(0.0);
     let mut hi = bound("max").or(cell(at(Rc::Max))).unwrap_or(f64::NAN);
@@ -716,6 +720,8 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         cv.fill_path(&p, ctx.color(0), 1.0);
     }
     let lcolor = Rgb::from_value(get(lab, "color")).unwrap_or(ctx.muted);
+    // the target label's box: an end's label under it is left out
+    let mut target_box = None;
     if let Some(t) = target {
         let a = ang(t);
         let (c, si) = (a.cos(), a.sin());
@@ -745,11 +751,17 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
             };
             let y = oy - if si.abs() > 0.5 { 8.0 } else { 5.0 };
             tx(cv, ctx, x, y, &text, tpx, color, anchor);
+            let w = crate::charts::tw(ctx, &text, tpx);
+            let x0 = if anchor == Anchor::Start { x } else { x - w };
+            target_box = Some((x0, y - tpx / 2.0, x0 + w, y + tpx / 2.0));
         }
     }
     // the callout: light digits in the hole, sized by the hole
     if callout.get("show").and_then(Value::as_bool) != Some(false) {
-        let text = if callout.get("display_units").is_some() || callout.get("precision").is_some() {
+        // no value is not zero: the word the cards write
+        let text = if blank {
+            ctx.blank()
+        } else if callout.get("display_units").is_some() || callout.get("precision").is_some() {
             gauge_num(value, value, col.as_ref(), callout, ctx)
         } else {
             fmt_val(value, col.as_ref(), &ctx.loc, true)
@@ -780,12 +792,25 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         );
     }
     if lab.get("show").and_then(Value::as_bool) != Some(false) {
-        if beside {
-            tx(cv, ctx, cx - r - 4.0, cy - 3.4, &lt, lpx, lcolor, Anchor::End);
-            tx(cv, ctx, cx + r + 4.0, cy - 3.4, &ht, lpx, lcolor, Anchor::Start);
+        let ends = if beside {
+            [
+                (&lt, cx - r - 4.0, cy - 3.4, Anchor::End),
+                (&ht, cx + r + 4.0, cy - 3.4, Anchor::Start),
+            ]
         } else {
-            tx(cv, ctx, cx - r, cy + 13.3, &lt, lpx, lcolor, Anchor::Start);
-            tx(cv, ctx, cx + r, cy + 13.3, &ht, lpx, lcolor, Anchor::End);
+            [
+                (&lt, cx - r, cy + 13.3, Anchor::Start),
+                (&ht, cx + r, cy + 13.3, Anchor::End),
+            ]
+        };
+        for (t, x, y, anchor) in ends {
+            let w = crate::charts::tw(ctx, t, lpx);
+            let x0 = if anchor == Anchor::Start { x } else { x - w };
+            let hidden = target_box
+                .is_some_and(|q| x0 < q.2 && x0 + w > q.0 && y - lpx * 0.4 < q.3 && y + lpx * 0.4 > q.1);
+            if !hidden {
+                tx(cv, ctx, x, y, t, lpx, lcolor, anchor);
+            }
         }
     }
 }
@@ -811,9 +836,11 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     if !ds.cols.iter().any(|c| c.rc == Rc::Cat) && cd.cats.len() <= 1 {
         return;
     }
-    let value = se.vals.iter().rev().find_map(|x| *x);
+    let at = se.vals.iter().rposition(Option::is_some);
+    let value = at.and_then(|i| se.vals.get(i).copied().flatten());
     let gi = ds.cols.iter().position(|c| c.rc == Rc::Goal);
-    let goal = gi.and_then(|gi| ds.rows.iter().rev().find_map(|r| r.get(gi).and_then(fin)));
+    let goal_at = gi.and_then(|gi| ds.rows.iter().rposition(|r| r.get(gi).and_then(fin).is_some()));
+    let goal = gi.and_then(|gi| ds.rows.get(goal_at?)?.get(gi).and_then(fin));
     // the status colours (`status.goodColor` / `badColor`, or their conditional formats)
     let kpi_color =
         |k: &str| Rgb::from_value(f.raw.get("kpi").and_then(|x| x.get(k)).unwrap_or(&Value::Null));
@@ -879,7 +906,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         .filter(|p| p.is_finite() && *p >= 0.0)
         .map(|p| p.min(10.0) as usize);
     let text = match value {
-        Some(v) => fmt_kpi(v, Some(&se.col.cf()), &ctx.loc, units, precision),
+        Some(v) => fmt_kpi(v, Some(&se.cf(at.unwrap_or(0))), &ctx.loc, units, precision),
         None => ctx.blank(),
     };
     let weight = if ctx.classic { 300 } else { 600 };
@@ -951,11 +978,13 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     {
         // the goal in its own format string ("Goal: 74 360" for a `#,0` goal beside a `#,0.00`
         // indicator, Desktop 2.158)
-        let gcol = gi.and_then(|gi| ds.cols.get(gi)).unwrap_or(&se.col);
+        let gcf = gi
+            .and_then(|gi| ds.cf(goal_at?, gi))
+            .unwrap_or_else(|| se.col.cf());
         let head = format!(
             "{}: {}",
             ctx.t("goal", "Goal"),
-            fmt_val(g, Some(&gcol.cf()), &ctx.loc, gcol.fmt.is_empty())
+            fmt_val(g, Some(&gcf), &ctx.loc, gcf.fmt.is_empty())
         );
         let mut dist = String::new();
         if let Some(v) = value
@@ -1010,17 +1039,103 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     }
 }
 
+// --- negative values ---------------------------------------------------------------------------
+
+/// How many negative values pie, donut, funnel or treemap `ds` holds: a share of a whole has no
+/// negative part, so none of them is drawn.
+pub(crate) fn negatives(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>) -> usize {
+    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
+    let below = |s: &crate::data::Series| s.vals.iter().filter(|x| x.is_some_and(|x| x < 0.0)).count();
+    if cd.cats.len() <= 1 {
+        // a pie of measures, a slice each
+        return cd.series.iter().map(below).sum();
+    }
+    cd.series.first().map_or(0, below)
+}
+
+/// Says under a chart that `n` negative values are not drawn, when there is room for the words and
+/// a chart over them, and returns the box left to the chart.
+pub(crate) fn negatives_line(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, n: usize) -> Bx {
+    let px = ctx.chart_px;
+    let line = crate::axes::line_h(px) + 2.0;
+    let t = format!(
+        "{}: {n}",
+        ctx.t("negatives_not_drawn", "Negative values not drawn")
+    );
+    if n == 0 || b.h < line + 2.0 * crate::axes::CRAMPED {
+        return b;
+    }
+    // too narrow for the words: the count alone, cut words would lose it
+    let t = if crate::charts::tw(ctx, &t, px) > b.w {
+        format!("< 0: {n}")
+    } else {
+        t
+    };
+    tx(
+        cv,
+        ctx,
+        0.0,
+        b.h - line / 2.0 + 1.0,
+        &t,
+        px,
+        ctx.muted,
+        Anchor::Start,
+    );
+    Bx {
+        w: b.w,
+        h: b.h - line,
+    }
+}
+
 // --- funnel ----------------------------------------------------------------------------------
+
+/// The part of a funnel stage's height its bar takes.
+const FUNNEL_BAR: f32 = 0.89;
+
+/// A funnel's scroll bar along its stages (`right` edge, `top`, a stage's height `band`), showing
+/// `shown` of its `n` stages from stage `from` on.
+fn funnel_scroll(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    b: Bx,
+    (right, top, band): (f32, f32, f32),
+    (from, shown, n): (usize, usize, usize),
+) {
+    let w = crate::axes::SCROLL;
+    let track = band * shown as f32;
+    let len = (track * shown as f32 / n.max(1) as f32).clamp(20.0_f32.min(track), track);
+    let at = hits::ScrollView::thumb_at(track, len, from, n, shown);
+    cv.rect(right - w, top, w, track, ctx.scroll_track, 1.0);
+    cv.rect(right - w, top + at, w, len, ctx.scroll_thumb, 1.0);
+    let v = hits::ScrollView {
+        unit: "categories",
+        across: false,
+        second: false,
+        first: from,
+        shown,
+        count: n,
+        all: n,
+        step: band,
+        per: 1,
+        bar: (right - w, top, w, track),
+        thumb: (at, len),
+        track: (0.0, track),
+    };
+    hits::scroll_view(cv, ctx, (0.0, 0.0, b.w, b.h), v);
+}
 
 /// Funnel, Desktop style: category labels on the left, centred bars with value labels, and
 /// the conversion rates (first stage = 100 %, last / first) in brackets above and below, each
-/// taking one stage's height (at least 22.7 px).
+/// taking one stage's height (at least 22.7 px). Stages past those that leave each its name and its
+/// value scroll from the reader's first one, over a scroll bar at the right; the rates stay the
+/// first and the last stage's. A negative value has its name and its value, no bar.
 pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), true, 60);
+    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
     let n = cd.cats.len();
     let Some(se) = cd.series.first().filter(|_| n > 0) else {
         return blank_visual(cv, ctx, b, ICON_BAR);
     };
+    crate::charts::tell_series_apart(ds, &cd.series);
     let px = 12.0;
     let (vx, vy, vw, vh) = viewport(f, ctx, b);
     let cpx = LABEL_PX;
@@ -1033,7 +1148,7 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             + 18.0,
     );
     let x0 = vx + cat_w;
-    let w_all = (vw - cat_w - 4.0).max(1.0);
+    let mut w_all = (vw - cat_w - 4.0).max(1.0);
     // the conversion rate bar (`percentBarLabel.show`, on by default)
     let bar_on = get(get(&f.raw, "funnel"), "percent_bar").as_bool() != Some(false);
     let rates = bar_on && vh > px * 6.0 && n > 1;
@@ -1052,8 +1167,18 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         (base != 0.0).then(|| ctx.loc.percent(at(i) / base, pp, pp))
     };
     let reg = if rates { slot.max(22.7) } else { 0.0 };
-    let band = (vh - 2.0 * reg) / n as f32;
-    let gh = band * 0.89;
+    // the digits' height is what must fit in a stage's bar, not the whole line box
+    let digits = cpx * 0.85;
+    let mut band = (vh - 2.0 * reg) / n as f32;
+    let (mut from, mut shown) = (0, n);
+    if band * FUNNEL_BAR < digits && vw > crate::axes::SCROLL * 4.0 {
+        shown = (((vh - 2.0 * reg) * FUNNEL_BAR / digits).floor() as usize).clamp(1, n);
+        band = (vh - 2.0 * reg) / shown as f32;
+        from = hits::ScrollView::first_of(ctx.scrolled_to(), n, shown);
+        w_all = (w_all - crate::axes::SCROLL).max(1.0);
+        funnel_scroll(cv, ctx, b, (vx + vw, vy + reg, band), (from, shown, n));
+    }
+    let gh = band * FUNNEL_BAR;
     let max = se
         .vals
         .iter()
@@ -1063,27 +1188,28 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         |i: usize| ((se.vals.get(i).copied().flatten().unwrap_or(0.0).abs() / max) as f32 * w_all).max(1.0);
     // value labels at the label weight (Desktop 2.158: 400 unless `labels.bold`)
     let bold = label_face(ctx, cpx).weight(label_font(f, cpx, ctx.muted).2);
-    let lh = cpx * 1.2;
-    for (i, c) in cd.cats.iter().enumerate() {
+    for (i, c) in cd.cats.iter().enumerate().skip(from).take(shown) {
         let x = se.vals.get(i).copied().flatten().unwrap_or(0.0);
-        let w = width(i);
-        let y = vy + reg + i as f32 * band + (band - gh) / 2.0;
+        let w = if x < 0.0 { 0.0 } else { width(i) };
+        let y = vy + reg + (i - from) as f32 * band + (band - gh) / 2.0;
         let part = hits::hv(&cd, i, 0).map(|h| {
             h.filter(|h| *h != 0.0).map(|h| {
                 let hw = ((h.abs() / max) as f32 * w_all).max(1.0);
                 (x0 + (w_all - hw) / 2.0, y, hw, gh)
             })
         });
-        hits::bar_mark(
-            cv,
-            ctx,
-            &cd,
-            i,
-            None,
-            (x0 + (w_all - w) / 2.0, y, w, gh),
-            se.ptc(i),
-            part,
-        );
+        if x >= 0.0 {
+            hits::bar_mark(
+                cv,
+                ctx,
+                &cd,
+                i,
+                None,
+                (x0 + (w_all - w) / 2.0, y, w, gh),
+                se.ptc(i),
+                part,
+            );
+        }
         if band > cpx * 0.8 {
             let t = ctx.fonts.fit(&label_face(ctx, cpx), c, (cat_w - 4.0).max(0.0));
             label_tx(cv, ctx, vx, y + gh / 2.0, &t, cpx, ctx.muted, Anchor::Start);
@@ -1093,14 +1219,14 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         }
         // auto display units are the visual's (from the largest stage: "0K" next to "78K")
         let t = if fin(get(get(&f.raw, "labels"), "display_units")).is_some_and(|u| u != 0.0) {
-            lbl(x, Some(&se.col.cf()), f, ctx)
+            lbl(x, Some(&se.cf(i)), f, ctx)
         } else {
             let u = [1e12, 1e9, 1e6, 1e3]
                 .into_iter()
                 .find(|u| max >= *u)
                 .unwrap_or(1.0);
             let prec = fin(get(get(&f.raw, "labels"), "precision")).map(|p| p.clamp(0.0, 10.0) as usize);
-            fmt_label(x, Some(&se.col.cf()), &ctx.loc, Some(u), prec)
+            fmt_label(x, Some(&se.cf(i)), &ctx.loc, Some(u), prec)
         };
         let t = match (style.as_str(), share(i)) {
             ("percent of first" | "percent of previous", Some(p)) => p,
@@ -1108,7 +1234,7 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             _ => t,
         };
         let tw_ = ctx.fonts.measure(&bold, &t);
-        if gh >= lh && tw_ + 6.0 < w {
+        if gh >= digits && tw_ + 6.0 < w {
             if let Some(bg) = lbg {
                 crate::axes::label_box(
                     cv,
@@ -1129,7 +1255,7 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
                 x0 + w_all / 2.0,
                 y + gh / 2.0,
             );
-        } else if band >= cpx && x0 + (w_all + w) / 2.0 + 8.0 + tw_ < vx + vw {
+        } else if gh >= digits && x0 + (w_all + w) / 2.0 + 8.0 + tw_ < x0 + w_all + 4.0 {
             // a bar too thin for its label: the label after it
             if let Some(bg) = lbg {
                 crate::axes::label_box(
@@ -1172,7 +1298,9 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             cv.line(a, y - tick, a, y + tick, ctx.faint, 1.0, None);
             cv.line(z, y - tick, z, y + tick, ctx.faint, 1.0, None);
         };
-        bracket(cv, width(0), vy + reg * 0.62);
+        // no bar, no bracket's width, for a negative end
+        let end_w = |i: usize, x: f64| if x < 0.0 { 1.0 } else { width(i) };
+        bracket(cv, end_w(0, first), vy + reg * 0.62);
         label_tx(
             cv,
             ctx,
@@ -1184,7 +1312,7 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             Anchor::Middle,
         );
         let bottom = vy + vh;
-        bracket(cv, width(n - 1), bottom - reg * 0.62);
+        bracket(cv, end_w(n - 1, last), bottom - reg * 0.62);
         if first != 0.0 {
             label_tx(
                 cv,
@@ -1262,6 +1390,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             .collect(),
         None => items.iter().map(|it| (it.0.clone(), it.2)).collect(),
     };
+    tell_apart(its.iter().map(|x| x.1), Kind::Fill);
     if f.legend_show == Some(true)
         && crate::charts::side_legend(cv, ctx, f, &its, &cd.cat_name, b, false, |cv, b, f| {
             treemap_chart(cv, ds, b, f, ctx)
@@ -1269,7 +1398,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     {
         return;
     }
-    let (lt, lb) = if f.legend_show == Some(true) {
+    let (lt, lb) = if f.legend_show == Some(true) && crate::charts::legend_fits(ctx, f, b) {
         place_legend(cv, ctx, f, &its, &cd.cat_name, b)
     } else {
         (0.0, 0.0)
@@ -1364,7 +1493,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 tx(cv, ctx, rx + px * 0.55, base, &t, dpx, fg, Anchor::Start);
                 if room > dpx * 4.0 && f.labels == Some(true) {
                     let vpx = dpx * 0.85;
-                    let t = fit(ctx, &lbl(it.1, Some(&se.col.cf()), f, ctx), rw - dpx * 1.1, vpx);
+                    let t = fit(ctx, &lbl(it.1, Some(&se.cf(it.4)), f, ctx), rw - dpx * 1.1, vpx);
                     tx(
                         cv,
                         ctx,
@@ -1394,7 +1523,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             );
             if rh > px * 3.0 && f.labels == Some(true) {
                 let vpx = px * 0.85;
-                let t = fit(ctx, &lbl(it.1, Some(&se.col.cf()), f, ctx), rw - px * 1.1, vpx);
+                let t = fit(ctx, &lbl(it.1, Some(&se.cf(it.4)), f, ctx), rw - px * 1.1, vpx);
                 tx(
                     cv,
                     ctx,

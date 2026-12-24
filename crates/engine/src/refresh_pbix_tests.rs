@@ -763,3 +763,42 @@ fn a_pbix_table_over_the_shared_memory_budget_fails_alone() {
     assert!(st.peak <= limit, "{st:?}");
     assert_eq!(st.used, 0, "every reservation is given back: {st:?}");
 }
+
+/// A sheet whose first cell of a second column comes after the rows read at once (65,536): the
+/// refresh failed on the first ones, which lack a column the model has (G285).
+#[test]
+fn a_sheet_whose_last_column_starts_far_down_is_refreshed() {
+    let dir = TempDir::new("pbix-refresh-wider");
+    let book = dir.join("sales.xlsx");
+    std::fs::write(&book, xlsx(&[vec!["Id"], vec!["1", "7"]])).unwrap();
+    let m = format!(
+        "let Source = Excel.Workbook(File.Contents(\"{}\"), null, true), \
+         Sheet = Source{{[Item=\"Sales\",Kind=\"Sheet\"]}}[Data], \
+         Promoted = Table.PromoteHeaders(Sheet, [PromoteAllScalars=true]), \
+         Typed = Table.TransformColumnTypes(Promoted, {{{{\"Id\", Int64.Type}}, {{\"Column2\", Int64.Type}}}}) in Typed",
+        book.to_string_lossy()
+    );
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Wider"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "T", "m": m, "data_root": dir.to_path_buf()}),
+    );
+    run(
+        &mut s,
+        "file.save_as",
+        json!({"path": dir.join("wider.pbix"), "data_root": dir.to_path_buf()}),
+    );
+    let mut rows = vec![vec!["1"]; 66_000];
+    rows[0] = vec!["Id"];
+    rows.push(vec!["2", "9"]);
+    std::fs::write(&book, xlsx(&rows)).unwrap();
+    run(&mut s, "model.refresh", json!({"data_root": dir.to_path_buf()}));
+    let q = run(
+        &mut s,
+        "dax.evaluate",
+        json!({"query": "EVALUATE ROW(\"n\", COUNTROWS(T), \"s\", SUM(T[Column2]))"}),
+    );
+    assert_eq!(q["results"][0]["rows"][0], json!({"[n]": 66_000, "[s]": 9}));
+}

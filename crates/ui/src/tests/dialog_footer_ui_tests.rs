@@ -20,11 +20,11 @@ use crate::source::Loaded;
 
 /// A dialog: how to open it over the shop report, its primary button (`None`: a manager, whose
 /// Close is its only footer button) and its Cancel.
-struct Dlg {
-    name: &'static str,
-    open: fn(&mut App),
+pub(super) struct Dlg {
+    pub(super) name: &'static str,
+    pub(super) open: fn(&mut App),
     primary: Option<fn(Lang) -> String>,
-    cancel: fn(Lang) -> String,
+    pub(super) cancel: fn(Lang) -> String,
 }
 
 fn cancel(l: Lang) -> String {
@@ -60,7 +60,7 @@ fn visual(app: &App, ty: &str) -> (VisualSel, Value) {
     (sel, v.clone())
 }
 
-fn select_chart(app: &mut App) -> VisualSel {
+pub(super) fn select_chart(app: &mut App) -> VisualSel {
     let (sel, _) = visual(app, "clusteredColumnChart");
     app.cmd.visual = Some(sel.clone());
     sel
@@ -85,7 +85,7 @@ fn rich_page(app: &App) -> String {
         .into()
 }
 
-fn dialogs() -> Vec<Dlg> {
+pub(super) fn dialogs() -> Vec<Dlg> {
     let d = |name, open, primary: Option<fn(Lang) -> String>, cancel| Dlg {
         name,
         open,
@@ -97,6 +97,12 @@ fn dialogs() -> Vec<Dlg> {
             "New date table",
             crate::date_table_dialog::open,
             Some(create),
+            cancel,
+        ),
+        d(
+            "Mark as date table",
+            |a| crate::mark_date_dialog::open(a, Some("Sales")),
+            Some(|l| l.t("Mark", "Marquer").into()),
             cancel,
         ),
         d(
@@ -533,7 +539,7 @@ fn footer(h: &Harness<'_, App>, d: &Dlg, l: Lang) -> Result<(), String> {
 }
 
 /// The app showing the shop report, with no source that answers.
-fn shop(lang: &str, loaded: &Loaded, size: (f32, f32)) -> Harness<'static, App> {
+pub(super) fn shop(lang: &str, loaded: &Loaded, size: (f32, f32)) -> Harness<'static, App> {
     let mut app = App::new(lang, fixed(Caps::DESKTOP, Some(loaded.clone()))).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
     // Japanese and Chinese letters have no bundled font: boxes, about as wide
@@ -559,7 +565,7 @@ fn shop(lang: &str, loaded: &Loaded, size: (f32, f32)) -> Harness<'static, App> 
 }
 
 /// Closes whatever dialog is open and restores the snapshot.
-fn reset(h: &mut Harness<'_, App>, loaded: &Loaded) {
+pub(super) fn reset(h: &mut Harness<'_, App>, loaded: &Loaded) {
     let app = h.state_mut();
     app.cmd = Default::default();
     app.form = None;
@@ -661,4 +667,210 @@ fn a_disabled_primary_button_says_why() {
     }
     assert!(disabled > 5, "only {disabled} disabled primary buttons were met");
     assert!(silent.is_empty(), "no reason given by: {silent:?}");
+}
+
+/// The window the box `r` is in.
+fn window_of(h: &Harness<'_, App>, r: Rect) -> Option<Rect> {
+    let layer = h.ctx.layer_id_at(r.center())?;
+    (layer.order != egui::Order::Background).then_some(())?;
+    h.ctx.memory(|m| m.area_rect(layer.id))
+}
+
+/// The controls of the dialogs open, by role and name, with where they are.
+fn controls(h: &Harness<'_, App>) -> Vec<(String, Rect)> {
+    let roles = [
+        Role::Button,
+        Role::TextInput,
+        Role::MultilineTextInput,
+        Role::CheckBox,
+        Role::ComboBox,
+        Role::RadioButton,
+        Role::SpinButton,
+    ];
+    h.root()
+        .children_recursive()
+        .filter(|n| {
+            let a = n.accesskit_node();
+            let mut up = a.parent();
+            let mut inside = false;
+            while let Some(p) = up {
+                up = p.parent();
+                // the root is a window too
+                inside |= p.role() == Role::Window && up.is_some();
+            }
+            inside && roles.contains(&a.role())
+        })
+        .map(|n| {
+            let a = n.accesskit_node();
+            (
+                format!("{:?} {}", a.role(), a.label().unwrap_or_default()),
+                n.rect(),
+            )
+        })
+        .collect()
+}
+
+/// A long text typed in every field of every dialog: the field keeps its width and scrolls, the
+/// window keeps its own, and what stands beside the field stays in it.
+#[test]
+fn a_long_text_stays_in_its_field() {
+    let loaded = shop_snapshot();
+    let mut h = shop("en-US", &loaded, (1100.0, 700.0));
+    let long = "Quarterly revenue by region and channel ".repeat(12);
+    let mut wrong = Vec::new();
+    let mut typed = 0;
+    for d in dialogs() {
+        (d.open)(h.state_mut());
+        for _ in 0..6 {
+            h.step();
+        }
+        let l = h.state().lang;
+        let Some(window) = lowest(&h, &(d.cancel)(l)).and_then(|r| window_of(&h, r)) else {
+            reset(&mut h, &loaded);
+            continue;
+        };
+        let inputs = |h: &Harness<'_, App>| {
+            h.root()
+                .children_recursive()
+                .filter(|n| {
+                    let a = n.accesskit_node();
+                    matches!(a.role(), Role::TextInput | Role::MultilineTextInput)
+                        && !a.is_disabled()
+                        && window.contains(n.rect().center())
+                })
+                .map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect().width()))
+                .collect::<Vec<_>>()
+        };
+        let before = inputs(&h);
+        for n in h.root().children_recursive() {
+            let a = n.accesskit_node();
+            if matches!(a.role(), Role::TextInput | Role::MultilineTextInput) && !a.is_disabled() {
+                n.set_text_value_accesskit(&long);
+            }
+        }
+        typed += before.len();
+        for _ in 0..4 {
+            h.step();
+        }
+        for (name, w) in inputs(&h) {
+            if let Some((_, was)) = before.iter().find(|(n, _)| *n == name)
+                && w > was + 1.0
+            {
+                wrong.push(format!("{}: {name:?} grew from {was} to {w}", d.name));
+            }
+        }
+        let now = lowest(&h, &(d.cancel)(l)).and_then(|r| window_of(&h, r));
+        if now.is_none_or(|w| w.width() > window.width() + 1.0) {
+            wrong.push(format!("{}: the window went from {window:?} to {now:?}", d.name));
+        }
+        reset(&mut h, &loaded);
+    }
+    assert!(typed > 20, "only {typed} fields were typed in");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A model whose names are long: every dialog stays in the window, its controls with it.
+#[test]
+fn long_names_keep_the_dialogs_in_the_window() {
+    fn longer(v: &mut Value) {
+        match v {
+            Value::String(s) => {
+                for n in ["Sales", "Category", "Amount", "Total"] {
+                    if s.contains(n) {
+                        let tail = " of every region and every channel since the beginning".repeat(4);
+                        *s = s.replace(n, &format!("{n}{tail}"));
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(longer),
+            Value::Object(o) => o.values_mut().for_each(longer),
+            _ => {}
+        }
+    }
+    let mut loaded = shop_snapshot();
+    let mut snap = (*loaded.snap).clone();
+    longer(&mut snap["model"]);
+    longer(&mut snap["report"]);
+    loaded.snap = std::sync::Arc::new(snap);
+    let mut h = shop("en-US", &loaded, (1100.0, 700.0));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 700.0));
+    let mut wrong = Vec::new();
+    let mut unopened = 0;
+    for d in dialogs() {
+        (d.open)(h.state_mut());
+        for _ in 0..6 {
+            h.step();
+        }
+        let l = h.state().lang;
+        match lowest(&h, &(d.cancel)(l)).and_then(|r| window_of(&h, r)) {
+            Some(w) if screen.expand(0.5).contains_rect(w) => {
+                for (name, r) in controls(&h) {
+                    if w.contains(r.center()) && (r.right() > w.right() + 0.5 || r.left() < w.left() - 0.5) {
+                        wrong.push(format!("{}: {name} is cut by its window: {r:?} in {w:?}", d.name));
+                    }
+                }
+            }
+            Some(w) => wrong.push(format!("{} is out of the window: {w:?}", d.name)),
+            // a dialog on the table `Sales`, which has another name here
+            None => unopened += 1,
+        }
+        reset(&mut h, &loaded);
+    }
+    assert!(unopened <= 3, "{unopened} dialogs did not open");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Where the state of the open dialog named `name` keeps its data; `None` for the dialogs that
+/// hold little.
+fn state_at(app: &App, name: &str) -> Option<usize> {
+    let c = &app.cmd;
+    let at = |p: *const u8| Some(p as usize);
+    match name {
+        "Get data" => at(c.get_data.as_ref()?.path.as_ptr()),
+        "Get data, Navigator" => at(c.get_data.as_ref()?.nav.as_ref()?.path.as_ptr()),
+        "Enter data" => at(c.enter_data.as_ref()?.rows.first()?.as_ptr().cast()),
+        "Import translations" => at(c.translations_import.as_ref()?.name.as_ptr()),
+        "Groups" => at(c.group.as_ref()?.column.as_ptr()),
+        "Value styles" => at(c.value_styles.as_ref()?.column.as_ptr()),
+        "Customize theme" => at(c.theme.as_ref()?.colors.as_ptr().cast()),
+        "Edit parameters" => at(c.param_edit.as_ref()?.rows.as_ref()?.as_ptr().cast()),
+        "Storage mode" => at(c.storage.as_ref()?.candidates.as_ptr().cast()),
+        "New date table" => at(c.date_table.as_ref()?.name.as_ptr()),
+        "Manage aggregations" => at(c.aggs.as_ref()?.table.as_ptr()),
+        "Incremental refresh" => at(c.refresh_policy.as_ref()?.table.as_ptr()),
+        "Embed tokens" => at(c.embed.as_ref()?.roles.as_ptr().cast()),
+        _ => None,
+    }
+}
+
+/// A frame draws a dialog from its state, not from a copy: what it holds (the rows typed, the
+/// previews read) stays where it is.
+#[test]
+fn a_frame_copies_no_dialogs_state() {
+    let loaded = shop_snapshot();
+    let mut h = shop("en-US", &loaded, (1100.0, 700.0));
+    let mut copied = Vec::new();
+    let mut seen = 0;
+    for d in dialogs() {
+        (d.open)(h.state_mut());
+        if let Some(d) = h.state_mut().cmd.get_data.as_mut() {
+            d.path = "sales.xlsx".into();
+        }
+        if let Some(d) = h.state_mut().cmd.translations_import.as_mut() {
+            d.name = "words.csv".into();
+        }
+        for _ in 0..3 {
+            h.step();
+        }
+        if let Some(at) = state_at(h.state(), d.name) {
+            seen += 1;
+            h.step();
+            if state_at(h.state(), d.name) != Some(at) {
+                copied.push(d.name);
+            }
+        }
+        reset(&mut h, &loaded);
+    }
+    assert_eq!(seen, 13, "the dialogs looked at");
+    assert!(copied.is_empty(), "copied in a frame: {copied:?}");
 }

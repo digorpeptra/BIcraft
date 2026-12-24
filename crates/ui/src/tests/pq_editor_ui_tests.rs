@@ -6,7 +6,7 @@
 //! the Advanced editor, the column headers' type and filter menus, new, duplicated, referenced,
 //! renamed and deleted queries, and the question asked before changes are discarded.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bicraft_engine::Session;
 use egui::accesskit::Role;
@@ -416,9 +416,7 @@ fn close_and_apply_writes_the_query_back_in_one_undo_step() {
 
 #[test]
 fn the_navigators_transform_data_opens_the_items_as_new_queries() {
-    let dir: PathBuf = std::env::temp_dir().join(format!("bicraft-ui-pq-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("ui-pq");
     std::fs::write(dir.join("stock.csv"), "Item,Count\nBike,4\nCar,2\n").unwrap();
     let mut h = app("en-US");
     click(&mut h, "Get data");

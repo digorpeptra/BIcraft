@@ -238,7 +238,7 @@ fn the_row_subtotals_card_sets_each_level() {
 #[test]
 fn the_column_subtotals_card_in_french() {
     let mut h = open("fr-FR", (1500.0, 1000.0));
-    format_card(&mut h, "Cartes du visuel", "Sous-totaux de colonnes");
+    format_card(&mut h, "Visuel, cartes", "Sous-totaux de colonnes");
     assert!(
         h.query_by_label("Sous-totaux de colonnes Par niveau de colonne")
             .is_some()

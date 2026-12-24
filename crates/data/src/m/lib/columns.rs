@@ -16,11 +16,11 @@ use std::rc::Rc;
 use bicraft_scan::pool;
 
 use super::table::Key;
-use crate::m::cols::{Cell, Cells, Col, Cols, Joined, NONE, Nested, Rows, View, gather, tag};
+use crate::m::cols::{Builder, Cell, Cells, Col, Cols, Joined, NONE, Nested, Rows, View, gather, tag};
 use crate::m::convert::{self, CultureInfo};
 use crate::m::eval::Interp;
 use crate::m::eval::blocks::{BLOCK, Input, Stop, Worker, fields_read, row_of};
-use crate::m::eval::{MS_PER_DAY, cmp_text};
+use crate::m::eval::{TICKS_PER_DAY, cmp_text};
 use crate::m::value::{Facet, Func, Kind, MType, Res, Table, Value, expr_err};
 use crate::value as cv;
 
@@ -176,7 +176,7 @@ impl To<'_> {
                 .map(Cell::Double),
             (Cell::Text(s), Kind::Date, _) => cv::fast_iso_day(s).map(Cell::Date),
             (Cell::Text(s), Kind::DateTime, _) => cv::fast_iso_day(s)
-                .and_then(|d| d.checked_mul(MS_PER_DAY))
+                .and_then(|d| d.checked_mul(TICKS_PER_DAY))
                 .map(Cell::DateTime),
             _ => None,
         };
@@ -374,7 +374,7 @@ pub(super) fn compare(v: View<'_>, x: usize, y: usize) -> Ordering {
     match (v.cell(x), v.cell(y)) {
         (Some(Cell::Text(a)), Some(Cell::Text(b))) => cmp_text(&a, &b, false),
         (Some(a), Some(b)) => match (a.double(), b.double()) {
-            (Some(a), Some(b)) => a.total_cmp(&b),
+            (Some(a), Some(b)) => crate::m::eval::cmp_number(a, b),
             // a null first, then the kinds in their order
             _ if v.tag(x) != v.tag(y) => {
                 (!matches!(a, Cell::Null), a.kind() as u8).cmp(&(!matches!(b, Cell::Null), b.kind() as u8))
@@ -470,6 +470,40 @@ impl<'a> Keys<'a> {
     fn views(&self) -> Vec<View<'_>> {
         self.0.iter().map(|c| c.view()).collect()
     }
+
+    /// The texts of the keys in upper case, so that equal ones differ in nothing; `false` when some
+    /// text has no cell once it is.
+    fn fold(&mut self) -> bool {
+        self.0.iter_mut().all(|c| match upper(c) {
+            Some(made) => {
+                *c = Cow::Owned(made);
+                true
+            }
+            None => false,
+        })
+    }
+}
+
+/// `c` with its texts in upper case, on the workers; `None` when one has no cell.
+fn upper(c: &Cells) -> Option<Cells> {
+    let (view, rows) = (c.view(), c.len());
+    let parts = on_pool(rows.div_ceil(BLOCK), |b| {
+        let from = b.saturating_mul(BLOCK);
+        let to = from.saturating_add(BLOCK).min(rows);
+        let mut out = Builder::with_capacity(to.saturating_sub(from));
+        (from..to)
+            .all(|row| match view.cell(row) {
+                Some(Cell::Text(t)) => out.push(&Cell::Text(t.to_uppercase().into())),
+                Some(c) => out.push(&c),
+                None => false,
+            })
+            .then_some(out)
+    });
+    let mut out = Joined::with_capacity(rows);
+    for p in parts {
+        out.append(p?, &mut std::iter::empty());
+    }
+    Some(out.finish())
 }
 
 /// A number as keys compare it: by the bits of its double, the two zeros alike.
@@ -635,15 +669,57 @@ pub(super) fn groups(
     keys: &[usize],
     ignore_case: bool,
 ) -> Res<Option<Groups>> {
-    let Some(cols) = interp.cols(t).filter(|_| !ignore_case) else {
+    let Some(cols) = interp.cols(t) else {
         return Ok(None);
     };
-    let Some(keys) = Keys::of(cols, keys) else {
+    let Some(mut keys) = Keys::of(cols, keys) else {
         return Ok(None);
     };
     interp.tick(t.rows.len() as u64)?;
+    if ignore_case && !keys.fold() {
+        return Ok(None);
+    }
+    interp.check_stop()?;
     let (_, groups) = dictionary(&keys.views(), t.rows.len(), &std::hash::RandomState::new());
     Ok(Some(groups))
+}
+
+/// The runs of rows of `t` whose columns `keys` equal those of the run's first row, as `=` compares
+/// them (`GroupKind.Local`).
+pub(super) fn runs(interp: &Interp, t: &Table, keys: &[usize], ignore_case: bool) -> Option<Groups> {
+    let mut keys = Keys::of(interp.cols(t)?, keys)?;
+    if ignore_case && !keys.fold() {
+        return None;
+    }
+    let (keys, rows) = (keys.views(), t.rows.len());
+    let mut starts = vec![0u32];
+    let mut first = 0;
+    for row in 1..rows {
+        if !keys.iter().all(|k| equal(*k, first, row)) {
+            starts.push(row as u32);
+            first = row;
+        }
+    }
+    if rows > 0 {
+        starts.push(rows as u32);
+    }
+    Some(Groups {
+        starts,
+        rows: (0..rows as u32).collect(),
+    })
+}
+
+/// Whether two cells of a column are equal as `=` compares them: a NaN is not itself.
+fn equal(v: View<'_>, x: usize, y: usize) -> bool {
+    match (v.cell(x), v.cell(y)) {
+        (Some(Cell::Text(a)), Some(Cell::Text(b))) => a == b,
+        (Some(a), Some(b)) => match (a.double(), b.double()) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => v.tag(x) == v.tag(y) && v.bits(x) == v.bits(y),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 impl Groups {

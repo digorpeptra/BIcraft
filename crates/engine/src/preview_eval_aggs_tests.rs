@@ -944,10 +944,8 @@ fn aggregations_count_distinct_values_under_other_filters() {
 }
 
 /// A fresh folder for the aggregations kept on disk by one test.
-fn kept_dir(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("bicraft-aggs-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
+fn kept_dir(name: &str) -> crate::tempdir::TempDir {
+    crate::tempdir::TempDir::new(&format!("aggs-{name}"))
 }
 
 fn files_in(d: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -1012,7 +1010,7 @@ fn aggregations_are_kept_between_sessions() {
             .collect()
     };
     set_test_aggregations(Some(true), Some(0), true);
-    set_test_dir(Some(dir.clone()), Some(7));
+    set_test_dir(Some(dir.to_path_buf()), Some(7));
     // session 1 builds and writes them
     let mut s1 = session(&sp);
     let (built, _) = report(&mut s1);
@@ -1051,12 +1049,12 @@ fn aggregations_are_kept_between_sessions() {
     assert!(built > 0, "a truncated file is not read");
     assert_eq!(answers(&mut s4), want);
     // other data (another identity): built again
-    set_test_dir(Some(dir.clone()), Some(8));
+    set_test_dir(Some(dir.to_path_buf()), Some(8));
     let mut s5 = session(&sp);
     let (built, reused) = report(&mut s5);
     assert!(built > 0 && reused == 0);
     // another structure (a relationship made inactive): built again; a measure added is not one
-    set_test_dir(Some(dir.clone()), Some(7));
+    set_test_dir(Some(dir.to_path_buf()), Some(7));
     let mut s6 = session(&sp);
     s6.execute(
         "measure.add",
@@ -1082,7 +1080,6 @@ fn aggregations_are_kept_between_sessions() {
     assert_ne!(in_language("tr-TR"), in_language("en-US"));
     set_test_dir(None, None);
     set_test_aggregations(None, None, false);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// After a refresh the report's aggregations are built without waiting for a query to want

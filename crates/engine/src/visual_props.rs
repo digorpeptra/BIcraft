@@ -75,11 +75,13 @@
 
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_report::{FieldRef, Visual};
+use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
 use crate::Session;
 use crate::edit::new_guid;
 use crate::params::{allow, str_param};
+use crate::preview::whole::is_small;
 use crate::refs::{ParsedField, field_text, parse_field, resolve_field, same_field};
 use crate::report::{page_at_mut, page_index, parts, visual_index};
 
@@ -490,6 +492,8 @@ pub(crate) enum Lit {
     Bool(bool),
     /// Value and type suffix (`L`, `D`, `M`, or `' '` for none).
     Num(f64, char),
+    /// A whole number a double may not hold (`1234567890123456789L`).
+    Whole(i64),
     Text(String),
     /// `YYYY-MM-DDThh:mm:ss[.f]`
     Date(String),
@@ -522,6 +526,11 @@ pub(crate) fn parse_lit(s: &str) -> Lit {
         && let Ok(n) = body.parse::<f64>()
         && n.is_finite()
     {
+        if matches!(suffix, 'L' | ' ')
+            && let Some(n) = body.parse().ok().filter(|n| !is_small(*n))
+        {
+            return Lit::Whole(n);
+        }
         return Lit::Num(n, suffix);
     }
     Lit::Other(s.to_string())
@@ -534,6 +543,7 @@ impl Lit {
             Self::Bool(b) => b.to_string(),
             Self::Num(n, ' ') => num_text(*n),
             Self::Num(n, s) => format!("{}{s}", num_text(*n)),
+            Self::Whole(n) => format!("{n}L"),
             Self::Text(t) => quote(t),
             Self::Date(d) => format!("datetime'{d}'"),
             Self::Other(s) => s.clone(),
@@ -549,7 +559,17 @@ impl Lit {
             Self::Null => Value::Null,
             Self::Bool(b) => json!(b),
             Self::Num(n, _) => num_json(*n),
+            Self::Whole(n) => json!(n),
             Self::Text(t) | Self::Date(t) | Self::Other(t) => json!(t),
+        }
+    }
+
+    /// Same value of the data: as [`Lit::same`], and two texts the model stores as one (`keys`:
+    /// `NORD` = `Nord`).
+    pub(crate) fn same_value(&self, other: &Lit, keys: &TextStorage) -> bool {
+        match (self, other) {
+            (Self::Text(a), Self::Text(b)) => a == b || keys.equivalent(a, b),
+            _ => self.same(other),
         }
     }
 
@@ -557,6 +577,8 @@ impl Lit {
     pub(crate) fn same(&self, other: &Lit) -> bool {
         match (self, other) {
             (Self::Num(a, _), Self::Num(b, _)) => a == b,
+            (Self::Whole(a), Self::Whole(b)) => a == b,
+            (Self::Whole(a), Self::Num(b, _)) | (Self::Num(b, _), Self::Whole(a)) => *a as f64 == *b,
             (Self::Text(a), Self::Text(b)) | (Self::Other(a), Self::Other(b)) => a == b,
             (Self::Date(a) | Self::Text(a), Self::Date(b) | Self::Text(b)) => {
                 normalize_date(a).is_some_and(|x| Some(x) == normalize_date(b))
@@ -650,6 +672,11 @@ pub(crate) fn to_lit(v: &Value, kind: ValueKind, what: &str) -> Result<Lit, Stri
                 .filter(|x| x.is_finite())
                 .ok_or_else(|| bad("a finite number"))?;
             let integral = x.fract() == 0.0 && x.abs() < 9.0e15;
+            if matches!(kind, ValueKind::Int | ValueKind::Unknown)
+                && let Some(n) = n.as_i64().filter(|n| !is_small(*n))
+            {
+                return Ok(Lit::Whole(n));
+            }
             match kind {
                 ValueKind::Text => Ok(Lit::Text(n.to_string())),
                 ValueKind::Int if integral => Ok(Lit::Num(x, 'L')),
@@ -1857,26 +1884,46 @@ fn parse_sort(
     Ok(Some(out))
 }
 
-/// A reader's sort of `visual` (`view.interact` `sort`): `field` (a field string, or null for
-/// the stored sort) and `direction` as `visual.set_sort` takes them; `None` for null.
+/// The sort `p` asks for, as the prop `sort` takes it: `field` (a field string; null: none, `null_is`
+/// says what that does), its `direction`, and `then`, the fields that order its ties in turn
+/// (`[{field, direction?}]`).
+pub(crate) fn sort_param(p: &Value, null_is: &str) -> Result<Value, String> {
+    let given = |k: &str| p.get(k).filter(|x| !x.is_null());
+    let Some(field) = p.get("field") else {
+        return Err(format!(
+            "missing parameter `field` (a field string, or {null_is})"
+        ));
+    };
+    if field.is_null() {
+        for k in ["direction", "then"] {
+            if given(k).is_some() {
+                return Err(format!("`{k}` needs a `field`"));
+            }
+        }
+        return Ok(Value::Null);
+    }
+    let mut first = Map::new();
+    first.insert("field".into(), field.clone());
+    if let Some(d) = given("direction") {
+        first.insert("direction".into(), d.clone());
+    }
+    let mut list = vec![Value::Object(first)];
+    match given("then") {
+        None => {}
+        Some(Value::Array(a)) => list.extend(a.iter().take(MAX_SORT_FIELDS).cloned()),
+        Some(_) => return Err("`then` must be a list of {field, direction?}".into()),
+    }
+    Ok(Value::Array(list))
+}
+
+/// A reader's sort of `visual` (`view.interact` `sort`), as [`sort_param`] gives it; `None` for
+/// null (the stored sort).
 pub(crate) fn reader_sort(
     visual: &Visual,
     model: Option<&SemanticModel>,
-    field: &Value,
-    direction: Option<&Value>,
+    sort: &Value,
 ) -> Result<Option<Vec<(FieldRef, bool)>>, String> {
-    let item = match field {
-        Value::Null => Value::Null,
-        f => {
-            let mut o = Map::new();
-            o.insert("field".into(), f.clone());
-            if let Some(d) = direction.filter(|d| !d.is_null()) {
-                o.insert("direction".into(), d.clone());
-            }
-            Value::Object(o)
-        }
-    };
-    parse_sort(&item, model, visual, &known_fields(visual))
+    parse_sort(sort, model, visual, &known_fields(visual))
 }
 
 /// Writes `sorts` as `v`'s `query.sortDefinition` (a derived report's visual: the reader's
@@ -3182,11 +3229,13 @@ pub(crate) fn apply_props(
     if let Some(edits) = &format {
         apply_edits(&mut v, edits, &mut changes)?;
     }
-    crate::visual_series::apply_ops(&mut v, &entry_ops, true, &mut changes)?;
+    let keys = crate::datasrc::member_keys(model);
+    crate::visual_series::apply_ops(&mut v, &entry_ops, &keys, true, &mut changes)?;
     crate::visual_series::apply_ops_in(
         &mut v,
         "visualContainerObjects",
         &cf.container,
+        &keys,
         false,
         &mut changes,
     )?;
@@ -3420,24 +3469,8 @@ pub(crate) fn visual_set_title(s: &mut Session, p: &Value) -> Result<Value, Stri
 }
 
 pub(crate) fn visual_set_sort(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "visual", "field", "direction"])?;
-    let sort = match p.get("field") {
-        None => return Err("missing parameter `field` (a field string, or null to remove the sort)".into()),
-        Some(Value::Null) => {
-            if p.get("direction").is_some_and(|d| !d.is_null()) {
-                return Err("`direction` needs a `field`".into());
-            }
-            Value::Null
-        }
-        Some(f) => {
-            let mut o = Map::new();
-            o.insert("field".into(), f.clone());
-            if let Some(d) = p.get("direction") {
-                o.insert("direction".into(), d.clone());
-            }
-            Value::Object(o)
-        }
-    };
+    allow(p, &["page", "visual", "field", "direction", "then"])?;
+    let sort = sort_param(p, "null to remove the sort")?;
     edit_visual(s, p, |_, _| Ok(json!({ "sort": sort })))
 }
 

@@ -7,6 +7,8 @@ use bicraft_dax::deps::{self, DependencyGraph, ObjectRef};
 use bicraft_model::{Column, SemanticModel, Table};
 use serde_json::Value;
 
+use crate::names::NameIndex;
+
 /// A handle to one model object (indexes into the model's collections).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Obj {
@@ -101,6 +103,7 @@ pub(crate) enum ColumnKind {
 
 pub(crate) struct ModelView<'m> {
     pub(crate) m: &'m SemanticModel,
+    pub(crate) names: NameIndex,
     graph: DependencyGraph,
     /// `dependents[i]`: graph nodes that depend on node `i`.
     dependents: Vec<Vec<usize>>,
@@ -211,6 +214,7 @@ impl<'m> ModelView<'m> {
         }
         let mut view = ModelView {
             m,
+            names: NameIndex::new(m),
             graph,
             dependents,
             node_obj: Vec::new(),
@@ -227,7 +231,7 @@ impl<'m> ModelView<'m> {
     }
 
     pub(crate) fn table_index(&self, name: &str) -> Option<usize> {
-        find_index(&self.m.tables, name, |t| &t.name)
+        self.names.table(name)
     }
 
     fn obj_of_ref(&self, r: &ObjectRef) -> Option<Obj> {
@@ -236,7 +240,7 @@ impl<'m> ModelView<'m> {
             ObjectRef::Column { table, name } => self.column_obj(table, name),
             ObjectRef::Measure { table, name } => {
                 let ti = self.table_index(table)?;
-                let mi = find_index(&self.m.tables.get(ti)?.measures, name, |m| &m.name)?;
+                let mi = self.names.measure_in(ti, name)?;
                 Some(Obj::Measure(ti, mi))
             }
             ObjectRef::RowFilter { role, table } => {
@@ -309,23 +313,12 @@ impl<'m> ModelView<'m> {
     /// The column `table[name]` as an object (row-number columns excluded).
     pub(crate) fn column_obj(&self, table: &str, name: &str) -> Option<Obj> {
         let ti = self.table_index(table)?;
-        let ci = self
-            .m
-            .tables
-            .get(ti)?
-            .columns
-            .iter()
-            .position(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(name))?;
-        Some(Obj::Column(ti, ci))
+        Some(Obj::Column(ti, self.names.column(ti, name)?))
     }
 
     /// The measure named `name` anywhere in the model.
     pub(crate) fn measure_obj(&self, name: &str) -> Option<Obj> {
-        self.m
-            .tables
-            .iter()
-            .enumerate()
-            .find_map(|(ti, t)| find_index(&t.measures, name, |m| &m.name).map(|mi| Obj::Measure(ti, mi)))
+        self.names.measure(name).map(|(ti, mi)| Obj::Measure(ti, mi))
     }
 
     pub(crate) fn data_source_obj(&self, name: &str) -> Option<Obj> {

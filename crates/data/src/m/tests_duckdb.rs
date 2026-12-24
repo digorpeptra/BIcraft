@@ -184,8 +184,8 @@ fn duckdb_types_map_to_m_types_and_values() {
         &opts,
         &format!("Record.FieldValues(Record.SelectFields({t}{{1}}, {cols}))"),
         "{false, 127, 9223372036854775807, 18446744073709551615, 3.5, 12.3, 1234.56, \
-         \"héllo, wörld\", #binary({97, 98, 99}), #date(2024, 2, 29), #time(23, 59, 59.999), \
-         #datetime(2024, 2, 29, 12, 34, 56.789), #datetimezone(2024, 2, 29, 12, 34, 56.789, 0, 0), \
+         \"héllo, wörld\", #binary({97, 98, 99}), #date(2024, 2, 29), #time(23, 59, 59.999999), \
+         #datetime(2024, 2, 29, 12, 34, 56.789012), #datetimezone(2024, 2, 29, 12, 34, 56.789012, 0, 0), \
          #datetime(2024, 2, 29, 12, 34, 56), #datetime(2024, 2, 29, 12, 34, 56.789)}",
     );
     eq(&opts, &format!("{t}{{1}}[dec38]"), "1.5");
@@ -219,7 +219,7 @@ fn duckdb_nested_and_other_types_load_as_m_lists_records_durations_and_text() {
         &opts,
         &format!("{t}{{2}}"),
         "[n = 2, e = \"happy\", e2 = \"v14\", iv = #duration(62, 0, 0, -2.498), \
-         u = \"00000000-0000-4000-8000-000000002002\", tns = #datetime(1938, 4, 26, 22, 13, 20), \
+         u = \"00000000-0000-4000-8000-000000002002\", tns = #datetime(1938, 4, 26, 22, 13, 20.0000002), \
          l = {20, 21}, ls = {\"s2-0\", \"s2-1\"}, ll = {{}, {1}}, s = [a = 2, b = \"b2\"], \
          sl = {[k = \"k0\", v = {}], [k = \"k1\", v = {2}]}, \
          m = {[Key = \"m0\", Value = 0], [Key = \"m1\", Value = null]}, a = {2, 3, 4}, un = 2]",
@@ -232,7 +232,7 @@ fn duckdb_nested_and_other_types_load_as_m_lists_records_durations_and_text() {
     eq(
         &opts,
         &format!("{e}{{2}}[tns]"),
-        "#datetime(1969, 12, 31, 23, 59, 59.999)",
+        "#datetime(1969, 12, 31, 23, 59, 59.9999999)",
     );
     eq(&opts, &format!("{e}{{0}}[iv]"), "#duration(-362, 0, 0, 0)");
     eq(
@@ -270,30 +270,30 @@ fn duckdb_time_ns_time_tz_bit_and_bignum_load_as_m_times_text_and_numbers() {
          \"List.Type\", \"Record.Type\"}",
     );
     eq(&opts, &format!("Table.RowCount({t})"), "2104");
-    // row 1 as DuckDB answers it (moretypes.csv): times to the millisecond, a TIME WITH TIME ZONE
+    // row 1 as DuckDB answers it (moretypes.csv): times to the tick, a TIME WITH TIME ZONE
     // as written (its offset, -01:03:07, dropped), BIT as its bits, BIGNUM as a number
     eq(
         &opts,
         &format!("{t}{{1}}"),
-        "[k = 1, tn = #time(1, 7, 13.123), tz = #time(5, 11, 17.004), b = \"110\", n = 21, \
-         lb = {\"1\"}, s = [t = #time(1, 7, 13.123), z = #time(5, 11, 17.004), n = 21]]",
+        "[k = 1, tn = #time(1, 7, 13.1234567), tz = #time(5, 11, 17.004321), b = \"110\", n = 21, \
+         lb = {\"1\"}, s = [t = #time(1, 7, 13.1234567), z = #time(5, 11, 17.004321), n = 21]]",
     );
     // past 128 bits a BIGNUM is the nearest double; past a double's range, an error cell
     eq(&opts, &format!("{t}{{69}}[n]"), "7.1e70");
     eq(&opts, &format!("{t}{{2100}}[n]"), "0");
     eq(&opts, &format!("{t}{{2100}}[s][n]"), "-1");
     eq(&opts, &format!("(try {t}{{2101}}[n])[HasError]"), "true");
-    eq(&opts, &format!("{t}{{2101}}[tn]"), "#time(23, 59, 59.999)");
+    eq(&opts, &format!("{t}{{2101}}[tn]"), "#time(23, 59, 59.9999999)");
     eq(&opts, &format!("{t}{{2101}}[b]"), "\"0101010101010101\"");
     // 24:00:00, which DuckDB allows, is past M's times
     eq(&opts, &format!("(try {t}{{2102}}[tn])[HasError]"), "true");
-    // a GEOMETRY column's cells are errors naming it; a VARIANT column's table is refused
+    // GEOMETRY as its well-known text; a VARIANT column's table is refused
     let g = item("geo");
     eq(&opts, &format!("List.Sum({g}[k])"), "45");
     eq(
         &opts,
-        &format!("Text.Contains((try {g}{{1}}[g])[Error][Message], \"GEOMETRY\")"),
-        "true",
+        &format!("List.FirstN({g}[g], 2)"),
+        "{null, \"POINT (1 1)\"}",
     );
     eq(
         &opts,
@@ -332,9 +332,9 @@ fn alp_tables_load_and_a_write_ahead_log_bicraft_does_not_replay_is_refused_by_n
         "3",
     );
     // a storage version past those BIcraft reads is refused with its number: version 65 with
-    // its number made 69 and the main header's checksum made right
+    // its number made 70 and the main header's checksum made right
     let mut newer = fixture("newer");
-    newer[12..20].copy_from_slice(&69u64.to_le_bytes());
+    newer[12..20].copy_from_slice(&70u64.to_le_bytes());
     let sum = newer[8..4096].as_chunks::<8>().0.iter().fold(5381u64, |h, w| {
         h ^ u64::from_le_bytes(*w).wrapping_mul(0xbf58_476d_1ce4_e5b9)
     });
@@ -343,7 +343,7 @@ fn alp_tables_load_and_a_write_ahead_log_bicraft_does_not_replay_is_refused_by_n
     eq(
         &opts,
         &format!(
-            "Text.Contains((try Odbc.DataSource({}))[Error][Message], \"storage version 69\")",
+            "Text.Contains((try Odbc.DataSource({}))[Error][Message], \"storage version 70\")",
             conn(&dir.join("newer.duckdb"))
         ),
         "true",

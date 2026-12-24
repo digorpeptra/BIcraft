@@ -16,7 +16,7 @@ use crate::App;
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The engine command the dialog and the banner run.
 pub const COMMAND: &str = "view.interact";
@@ -147,7 +147,7 @@ pub fn ribbon(app: &mut App, ui: &mut Ui) {
 
 /// Draws the dialog when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.view_as.clone() else {
+    let Some(mut d) = app.cmd.view_as.take() else {
         return;
     };
     let l = app.lang;
@@ -173,7 +173,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 close = true;
             }
             close |= footer.cancel.clicked();
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if crate::keyboard::escape(ui.ctx()) {
                 close = true;
             }
         });
@@ -207,12 +207,15 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang) {
         let label = ui.label(RichText::new(name).color(t.text_dim));
         let r = ui.add_enabled(
             d.other,
-            egui::TextEdit::singleline(&mut d.user)
+            crate::text_box::TextEdit::singleline(&mut d.user)
                 .char_limit(MAX_USER)
                 .hint_text("user@contoso.com")
                 .desired_width(300.0),
         );
-        r.labelled_by(label.id);
+        r.labelled_by(label.id).why(
+            d.other,
+            l.t("Tick Other user first.", "Cochez d'abord Autre utilisateur."),
+        );
     });
     ui.add_space(4.0);
     if d.roles.is_empty() {

@@ -15,7 +15,7 @@ use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::source::{EmbedCall, Request};
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The lifetimes offered, in seconds.
 const LIFETIMES: [u64; 4] = [900, 3600, 28_800, 86_400];
@@ -347,7 +347,7 @@ enum Act {
 
 /// Draws the dialog when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.embed.clone() else {
+    let Some(mut d) = app.cmd.embed.take() else {
         return;
     };
     if d.waiting.is_some() {
@@ -381,18 +381,21 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             if footer.cancel.clicked() {
                 act = Some(Act::Close);
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if crate::keyboard::escape(ui.ctx()) {
                 act = Some(Act::Close);
             }
         });
     let close = !open || matches!(act, Some(Act::Close));
-    app.cmd.embed = (!close).then_some(d.clone());
+    let issue = matches!(act, Some(Act::Issue)).then(|| request(&d));
+    if issue.is_some() {
+        d.made = None;
+    }
+    app.cmd.embed = (!close).then_some(d);
     match act {
         Some(Act::Issue) => {
-            if let Some(x) = &mut app.cmd.embed {
-                x.made = None;
+            if let Some(r) = issue {
+                ask(app, EmbedCall::Issue(r), Step::Issue);
             }
-            ask(app, EmbedCall::Issue(request(&d)), Step::Issue);
         }
         Some(Act::Refresh) => ask(app, EmbedCall::List, Step::List),
         Some(Act::Revoke(id)) => ask(app, EmbedCall::Revoke(id), Step::Revoke),
@@ -476,11 +479,15 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, act: &mut Option<Act>) {
             let label = ui.label(text);
             ui.add_enabled(
                 through_roles,
-                egui::TextEdit::singleline(value)
+                crate::text_box::TextEdit::singleline(value)
                     .char_limit(limit)
                     .desired_width(300.0),
             )
-            .labelled_by(label.id);
+            .labelled_by(label.id)
+            .why(
+                through_roles,
+                l.t("Tick a role first.", "Cochez d'abord un rôle."),
+            );
         });
     }
     // off unless checked: the server refuses what the token does not allow
@@ -522,7 +529,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, act: &mut Option<Act>) {
             let label = ui.label(text);
             // read-only: the text is selected and copied, never typed over
             ui.add(
-                egui::TextEdit::multiline(&mut value.as_str())
+                crate::text_box::TextEdit::multiline(&mut value.as_str())
                     .desired_rows(rows)
                     .desired_width(f32::INFINITY)
                     .font(egui::TextStyle::Monospace),

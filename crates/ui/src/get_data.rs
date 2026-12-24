@@ -193,7 +193,7 @@ use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const NAVIGATE: &str = "source.navigate";
 pub const LOAD: &str = "source.load";
@@ -2286,12 +2286,39 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         Step::Load(g) if g == d.generation => {
             d.busy = false;
             match r {
-                Ok(_) => app.cmd.get_data = None,
+                Ok(v) => {
+                    app.cmd.get_data = None;
+                    if let Some(said) = left_out(&v, app.lang) {
+                        app.status = said;
+                    }
+                }
                 Err(e) => d.problem = Some(clip(&e, 600)),
             }
         }
         _ => {}
     }
+}
+
+/// What the answer `v` of `source.load` says of the columns no model holds (binary, nested), left
+/// out of the tables loaded; `None` when there is none.
+fn left_out(v: &Value, l: Lang) -> Option<String> {
+    let tables = v.get("tables").and_then(Value::as_array)?;
+    let names: Vec<&str> = tables
+        .iter()
+        .filter_map(|t| t.get("left_out").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let names = clip(&names.join(", "), 300);
+    Some(crate::tr!(
+        l,
+        "Loaded without the columns a model cannot hold: {names}",
+        "Chargé sans les colonnes qu'un modèle ne peut pas contenir : {names}",
+        names
+    ))
 }
 
 /// A sign-in as `source.sign_in` or `source.settings` gives it (never a token).
@@ -3771,7 +3798,7 @@ enum Act {
 
 /// Draws the open dialog.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.get_data.clone() else {
+    let Some(mut d) = app.cmd.get_data.take() else {
         return;
     };
     let l = app.lang;
@@ -3809,7 +3836,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 navigator_footer(ui, &d, l, &t, &mut acts, &mut close);
             }
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     // the sign-in page opens in the system browser; a pending sign-in is followed
@@ -3885,7 +3912,7 @@ fn labelled_text(ui: &mut Ui, label: &str, value: &mut String, width: f32) -> eg
     ui.horizontal(|ui| {
         let r = ui.add_sized([110.0, 20.0], egui::Label::new(label));
         ui.add(
-            egui::TextEdit::singleline(value)
+            crate::text_box::TextEdit::singleline(value)
                 .char_limit(4096)
                 .desired_width(width),
         )
@@ -4198,7 +4225,7 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
                 egui::Label::new(l.t("SQL statement", "Instruction SQL")),
             );
             ui.add(
-                egui::TextEdit::multiline(&mut f.query)
+                crate::text_box::TextEdit::multiline(&mut f.query)
                     .char_limit(256 * 1024)
                     .desired_rows(3)
                     .desired_width(330.0)
@@ -4259,7 +4286,7 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
         .horizontal(|ui| {
             let r = ui.add_sized([110.0, 20.0], egui::Label::new(l.t("Password", "Mot de passe")));
             ui.add(
-                egui::TextEdit::singleline(&mut f.password.0)
+                crate::text_box::TextEdit::singleline(&mut f.password.0)
                     .password(true)
                     // an Azure PostgreSQL or MySQL server takes a Microsoft Entra access token
                     // as the password
@@ -4488,7 +4515,7 @@ fn cloud_fields(ui: &mut Ui, f: &mut CloudForm, source: Source, l: Lang, t: &Tok
                 egui::Label::new(l.t("Access token", "Jeton d'accès")),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut f.token.0)
+                crate::text_box::TextEdit::singleline(&mut f.token.0)
                     .password(true)
                     .char_limit(16 * 1024)
                     .desired_width(330.0),
@@ -4549,7 +4576,7 @@ fn secret_field(ui: &mut Ui, label: &str, secret: &mut Secret, acts: &mut Vec<Ac
         .horizontal(|ui| {
             let r = ui.add_sized([110.0, 20.0], egui::Label::new(label));
             ui.add(
-                egui::TextEdit::singleline(&mut secret.0)
+                crate::text_box::TextEdit::singleline(&mut secret.0)
                     .password(true)
                     .char_limit(16 * 1024)
                     .desired_width(330.0),
@@ -4631,8 +4658,9 @@ fn resource_graph_fields(ui: &mut Ui, f: &mut CloudForm, l: Lang, t: &Tokens, ac
     ui.horizontal_top(|ui| {
         let r = ui.add_sized([110.0, 20.0], egui::Label::new(l.t("Query", "Requête")));
         ui.add(
-            egui::TextEdit::multiline(&mut f.server)
+            crate::text_box::TextEdit::multiline(&mut f.server)
                 .code_editor()
+                .lock_focus(false)
                 .char_limit(256 * 1024)
                 .desired_rows(4)
                 .desired_width(330.0),
@@ -4786,7 +4814,7 @@ fn salesforce_fields(ui: &mut Ui, f: &mut CloudForm, l: Lang, t: &Tokens, acts: 
                 egui::Label::new(l.t("Access token", "Jeton d'accès")),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut f.token.0)
+                crate::text_box::TextEdit::singleline(&mut f.token.0)
                     .password(true)
                     .char_limit(8 * 1024)
                     .desired_width(330.0),
@@ -4837,7 +4865,7 @@ fn bigquery_fields(ui: &mut Ui, f: &mut CloudForm, l: Lang, t: &Tokens, acts: &m
                 egui::Label::new(l.t("Access token", "Jeton d'accès")),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut f.token.0)
+                crate::text_box::TextEdit::singleline(&mut f.token.0)
                     .password(true)
                     .char_limit(8 * 1024)
                     .desired_width(330.0),
@@ -4878,7 +4906,7 @@ fn google_sheets_fields(ui: &mut Ui, f: &mut CloudForm, l: Lang, t: &Tokens, act
                 egui::Label::new(l.t("Access token", "Jeton d'accès")),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut f.token.0)
+                crate::text_box::TextEdit::singleline(&mut f.token.0)
                     .password(true)
                     .char_limit(8 * 1024)
                     .desired_width(330.0),
@@ -4941,7 +4969,7 @@ fn google_analytics_fields(ui: &mut Ui, f: &mut CloudForm, l: Lang, t: &Tokens, 
                 egui::Label::new(l.t("Access token", "Jeton d'accès")),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut f.token.0)
+                crate::text_box::TextEdit::singleline(&mut f.token.0)
                     .password(true)
                     .char_limit(8 * 1024)
                     .desired_width(330.0),
@@ -5042,7 +5070,7 @@ fn storage_fields(
             .horizontal(|ui| {
                 let r = ui.add_sized([110.0, 20.0], egui::Label::new(label));
                 ui.add(
-                    egui::TextEdit::singleline(&mut f.secret.0)
+                    crate::text_box::TextEdit::singleline(&mut f.secret.0)
                         .password(true)
                         .char_limit(16 * 1024)
                         .desired_width(330.0),
@@ -5143,7 +5171,7 @@ fn connection_fields(ui: &mut Ui, f: &mut OtherForm, hint: &str, l: Lang, acts: 
             egui::Label::new(l.t("SQL statement", "Instruction SQL")),
         );
         ui.add(
-            egui::TextEdit::multiline(&mut f.query)
+            crate::text_box::TextEdit::multiline(&mut f.query)
                 .char_limit(256 * 1024)
                 .desired_rows(3)
                 .desired_width(330.0)
@@ -5982,7 +6010,7 @@ fn entra_sign_in_fields(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts:
         ui.horizontal(|ui| {
             let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
             ui.add(
-                egui::TextEdit::singleline(value)
+                crate::text_box::TextEdit::singleline(value)
                     .char_limit(512)
                     .desired_width(330.0),
             )
@@ -6074,6 +6102,17 @@ fn entra_sign_in_fields(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts:
                 "Se connecter avec Microsoft Entra ID",
             )),
         )
+        .why(
+            ready,
+            if s.busy {
+                l.t("Signing in…", "Connexion…")
+            } else {
+                l.t(
+                    "Fill in the source's fields first.",
+                    "Remplissez d'abord les champs de la source.",
+                )
+            },
+        )
         .clicked()
     {
         acts.push(Act::SignIn);
@@ -6153,7 +6192,7 @@ fn basic_fields(ui: &mut Ui, user: &mut String, password: &mut Secret, l: Lang) 
         .horizontal(|ui| {
             let r = ui.add_sized([110.0, 20.0], egui::Label::new(l.t("Password", "Mot de passe")));
             ui.add(
-                egui::TextEdit::singleline(&mut password.0)
+                crate::text_box::TextEdit::singleline(&mut password.0)
                     .password(true)
                     .char_limit(1024)
                     .desired_width(200.0),
@@ -6169,8 +6208,9 @@ fn script_fields(ui: &mut Ui, f: &mut OtherForm, source: Source, l: Lang, t: &To
     ui.horizontal_top(|ui| {
         let r = ui.add_sized([110.0, 20.0], egui::Label::new(l.t("Script", "Script")));
         ui.add(
-            egui::TextEdit::multiline(&mut f.script)
+            crate::text_box::TextEdit::multiline(&mut f.script)
                 .code_editor()
+                .lock_focus(false)
                 .char_limit(256 * 1024)
                 .desired_rows(8)
                 .desired_width(330.0),
@@ -6247,7 +6287,7 @@ pub fn auth_fields(ui: &mut Ui, a: &mut WebAuth, url: &str, salt: &str, l: Lang,
         ui.horizontal(|ui| {
             let r = ui.add_sized([110.0, 20.0], egui::Label::new(label));
             ui.add(
-                egui::TextEdit::singleline(&mut s.0)
+                crate::text_box::TextEdit::singleline(&mut s.0)
                     .password(true)
                     .char_limit(16 * 1024)
                     .desired_width(330.0),
@@ -6366,6 +6406,7 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
         if nested
             && ui
                 .add_enabled(!busy, egui::Button::new(l.t("Up one level", "Niveau supérieur")))
+                .why(!busy, l.t("Loading…", "Chargement…"))
                 .clicked()
         {
             acts.push(Act::Up);
@@ -6404,6 +6445,14 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                         "Open: list what it holds",
                         "Ouvrir : lister ce qu'il contient",
                     );
+                    let count = n.items.len();
+                    // two sources can give two items of one name: their place tells them apart
+                    let place = |ui: &Ui, r: &egui::Response, i: usize| {
+                        ui.ctx().accesskit_node_builder(r.id, |x| {
+                            x.set_position_in_set(i + 1);
+                            x.set_size_of_set(count);
+                        });
+                    };
                     for (i, it) in n.items.iter().enumerate() {
                         if !needle.is_empty() && !it.name.to_lowercase().contains(&needle) {
                             continue;
@@ -6417,6 +6466,14 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                             check.widget_info(|| {
                                 egui::WidgetInfo::selected(egui::Role::CheckBox, ok, on, &label)
                             });
+                            place(ui, &check, i);
+                            let check = check.why(
+                                ok,
+                                it.error.clone().unwrap_or_else(|| {
+                                    l.t("Open it to choose what to load.", "Ouvrez-le pour choisir quoi charger.")
+                                        .to_string()
+                                }),
+                            );
                             if check.changed() {
                                 if on {
                                     n.checked.insert(i);
@@ -6437,6 +6494,7 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                                 text = text.color(t.text_dim);
                             }
                             let r = ui.selectable_label(n.selected == Some(i), text);
+                            place(ui, &r, i);
                             if std::mem::take(&mut focus_first) {
                                 r.request_focus();
                             }
@@ -6535,7 +6593,7 @@ fn navigator_footer(ui: &mut Ui, d: &GetData, l: Lang, t: &Tokens, acts: &mut Ve
                 "Ouvre les éléments dans l'éditeur Power Query ; Fermer et appliquer les charge",
             ))
         } else {
-            r.on_disabled_hover_text(why)
+            r.why_disabled(why)
         };
         if r.clicked() && ok {
             acts.push(Act::Transform);

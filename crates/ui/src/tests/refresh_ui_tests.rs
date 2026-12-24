@@ -3,7 +3,7 @@
 //! pane's and the model diagram's table menu "Refresh data" names the table, and the answer
 //! window shows the spinner, then a summary line and the per-table grid; the same in both shells.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bicraft_engine::Session;
 use egui::Key;
@@ -18,11 +18,8 @@ use crate::shell::Caps;
 
 /// A PBIX built by the engine (one `#table` import table, a measure, a report page) in a folder
 /// of its own.
-fn pbix(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-refresh-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("shop.pbix");
+fn pbix(tag: &str) -> crate::tempdir::TempPath {
+    let path = crate::tempdir::TempPath::new(&format!("ui-refresh-{tag}"), "shop.pbix");
     let sales = "let Source = #table(type table [Category = text, Amount = number], \
                  {{\"Wheels\", 100}, {\"Toys\", 5}, {\"Games\", 20}}) in Source";
     let mut s = Session::new();
@@ -34,7 +31,7 @@ fn pbix(tag: &str) -> PathBuf {
             json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
         ),
         ("report.new", json!({})),
-        ("file.save_as", json!({"path": path})),
+        ("file.save_as", json!({"path": path.path()})),
     ] {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     }

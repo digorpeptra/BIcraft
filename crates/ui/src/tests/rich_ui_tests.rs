@@ -295,8 +295,7 @@ fn insert_an_image_through_the_dialog_and_the_workspace() {
     assert_eq!(h.state().sent.len(), n);
     assert!(h.state().error.as_deref().is_some_and(|e| e.contains("limit")));
     // the browser: the workspace's image files, then image.add {path}
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-rich-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("ui-rich");
     let file = dir.join("brand.png");
     std::fs::write(&file, PNG).unwrap();
     let path = file.display().to_string();
@@ -330,7 +329,6 @@ fn insert_an_image_through_the_dialog_and_the_workspace() {
     let (id, p) = last_sent(&b);
     assert_eq!((id, p["path"].as_str()), ("image.add", Some(path.as_str())));
     assert_eq!(p["name"], "brand.png");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

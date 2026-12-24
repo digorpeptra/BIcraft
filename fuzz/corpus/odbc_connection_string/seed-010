@@ -1,0 +1,1 @@
+Driver={Cloudera ODBC Driver for Impala};Host=i;Port=21050;AuthMech=3;SSL=1

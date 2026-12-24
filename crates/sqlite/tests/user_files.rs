@@ -173,3 +173,153 @@ fn committed_wal_frames_are_applied() {
     }
     drop(con);
 }
+
+#[test]
+fn blocks_of_a_table_hold_its_rows_in_order() {
+    // SQLite writes 12 MB: several blocks (blocks.rs), texts that spill to overflow pages, a
+    // column added later with a default, integers stored in a REAL column
+    let path = scratch("blocks");
+    let con = rusqlite::Connection::open(&path).unwrap();
+    con.execute_batch(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, r REAL, b BLOB);
+         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 59999)
+         INSERT INTO t SELECT i * 2, CASE WHEN i % 9 THEN printf('%0150d', i) END, i, x'0102' FROM n;
+         UPDATE t SET s = printf('%09000d', id) WHERE id % 1000 = 0;
+         ALTER TABLE t ADD COLUMN later TEXT DEFAULT 'new';
+         CREATE TABLE made (v GENERATED ALWAYS AS (r * 2) VIRTUAL, r REAL);
+         INSERT INTO made VALUES (7);
+         ALTER TABLE made ADD COLUMN later TEXT DEFAULT 'new';
+         CREATE TABLE none (a);
+         CREATE TABLE kv (v REAL, k TEXT, n INTEGER, PRIMARY KEY (k, n DESC)) WITHOUT ROWID;
+         INSERT INTO kv SELECT id, s, id FROM t WHERE s IS NOT NULL;
+         ALTER TABLE kv ADD COLUMN later TEXT DEFAULT 'new';
+         CREATE TABLE no_rows (k TEXT PRIMARY KEY) WITHOUT ROWID;",
+    )
+    .unwrap();
+    drop(con);
+    let db = Database::open_path(&path).unwrap();
+    // a WITHOUT ROWID table too, whose interior pages hold rows of their own
+    for (table, rows) in [("t", 60_000), ("kv", 53_347)] {
+        let blocks = db.blocks(table).unwrap().unwrap();
+        assert!(blocks.len() >= 3, "{table}: {}", blocks.len());
+        // the blocks read by several threads at once
+        let read = |i: usize| -> Vec<Vec<Value>> {
+            let mut rows = Vec::new();
+            blocks
+                .read(i, |row| {
+                    rows.push(row.iter().map(bicraft_sqlite::ValueRef::to_value).collect());
+                    true
+                })
+                .unwrap();
+            rows
+        };
+        let read = &read;
+        let parts: Vec<Vec<Vec<Value>>> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..blocks.len()).map(|i| s.spawn(move || read(i))).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let want: Vec<Vec<Value>> = db.rows(table).unwrap().map(|r| r.unwrap().values).collect();
+        assert_eq!(want.len(), rows, "{table}");
+        assert!(parts.concat() == want, "{table}");
+    }
+    // a column the file does not store before others: a whole number of a REAL column, a default
+    let made = db.blocks("made").unwrap().unwrap();
+    let mut row = Vec::new();
+    made.read(0, |r| {
+        row.extend(r.iter().map(bicraft_sqlite::ValueRef::to_value));
+        true
+    })
+    .unwrap();
+    assert_eq!(row[1..], [Value::Real(7.0), Value::Text("new".into())]);
+    // a block stops where its reader says, an empty table has one block without rows
+    let mut seen = 0;
+    let fresh = db.blocks("t").unwrap().unwrap();
+    fresh
+        .read(0, |_| {
+            seen += 1;
+            seen < 5
+        })
+        .unwrap();
+    assert_eq!(seen, 5);
+    for none in ["none", "no_rows"] {
+        let none = db.blocks(none).unwrap().unwrap();
+        none.read(0, |_| panic!("a row")).unwrap();
+    }
+}
+
+#[test]
+fn a_hot_rollback_journal_is_undone() {
+    // a transaction larger than SQLite's page cache writes pages of the database before it commits;
+    // the files as they are then are what a crash leaves
+    let path = scratch("journal");
+    let con = rusqlite::Connection::open(&path).unwrap();
+    con.execute_batch(
+        "PRAGMA page_size = 1024; PRAGMA cache_size = 5;
+         CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 800)
+         INSERT INTO t SELECT i, printf('%0100d', i) FROM n;",
+    )
+    .unwrap();
+    let before = sqlite_rows(&con, "SELECT * FROM t");
+    let journal = path.with_file_name("data.db-journal");
+    con.execute_batch("BEGIN; UPDATE t SET s = 'changed'; INSERT INTO t SELECT id + 5000, 'added' FROM t;")
+        .unwrap();
+    let (image, log) = (std::fs::read(&path).unwrap(), std::fs::read(&journal).unwrap());
+    con.execute_batch("ROLLBACK").unwrap();
+    let rows = |image: Vec<u8>| -> Result<Vec<Vec<Value>>, bicraft_sqlite::Error> {
+        let rows = Database::open(image)?.rows_vec("t")?;
+        Ok(rows.into_iter().map(|r| r.values).collect())
+    };
+    let undo = |log: &[u8]| bicraft_sqlite::apply_journal(&image, log);
+    // as it lies on disk the file holds changes nothing committed
+    assert!(rows(image.clone()).map_or(true, |r| r != before));
+    assert_eq!(rows(undo(&log).unwrap().unwrap()).unwrap(), before);
+    // no journal, one emptied or zeroed when its transaction ended: nothing to undo
+    let mut zeroed = log.clone();
+    zeroed[..28].fill(0);
+    for none in [&[][..], &zeroed, &log[..20]] {
+        assert_eq!(undo(none).unwrap(), None);
+    }
+    // cut at every length, and with bytes changed: an image or an error, never a panic
+    for cut in (0..log.len()).step_by(97) {
+        let _ = undo(&log[..cut]);
+        let mut bad = log.clone();
+        bad[cut] ^= 0x5a;
+        let _ = undo(&bad).map(|o| o.map(rows));
+    }
+    let mut sizes = log.clone();
+    sizes[24..28].copy_from_slice(&7u32.to_be_bytes());
+    assert!(undo(&sizes).is_err());
+}
+
+#[test]
+fn full_text_tables_read_as_the_rows_they_hold() {
+    let path = scratch("full-text");
+    let con = rusqlite::Connection::open(&path).unwrap();
+    con.execute_batch(
+        "CREATE VIRTUAL TABLE five USING fts5(title, body UNINDEXED, tokenize = 'porter ascii');
+         INSERT INTO five VALUES ('hello', 'world'), (NULL, 3), ('é', '');
+         DELETE FROM five WHERE rowid = 2;
+         CREATE VIRTUAL TABLE four USING fts4(subject, \"to\" TEXT, notindexed=subject);
+         INSERT INTO four VALUES ('a', 'b');
+         CREATE VIRTUAL TABLE outside USING fts5(x, content='');
+         CREATE VIRTUAL TABLE elsewhere USING fts5(title, content='five');",
+    )
+    .unwrap();
+    let db = Database::open_path(&path).unwrap();
+    for t in ["five", "four"] {
+        assert_eq!(
+            our_rows(&db, t),
+            sqlite_rows(&con, &format!("SELECT * FROM {t}")),
+            "{t}"
+        );
+    }
+    assert_eq!(db.column_names("four").unwrap(), ["subject", "to"]);
+    // rows kept elsewhere, or nowhere
+    for t in ["outside", "elsewhere"] {
+        assert!(
+            matches!(db.rows(t), Err(bicraft_sqlite::Error::Unsupported(_))),
+            "{t}"
+        );
+    }
+}

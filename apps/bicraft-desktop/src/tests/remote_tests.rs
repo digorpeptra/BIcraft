@@ -153,10 +153,22 @@ fn readers_and_editors_read_and_click_remotely() {
     }
     let server = start(dir.path(), &t, &addr.to_string());
     run(addr, &t.editor, "file.open", json!({"path": "shop.pbip"}));
-    // the first click after the restart meets the old view: the client replaces it
+    // the first click after the restart meets the old view: the client replaces it. The window may
+    // have met the server before it had its file again, and the click an empty page: then the
+    // click is made once the page is back. A click that was sent has its answer
+    let games = |a: &Value| a["value"] == "Games";
     let before = r.state().answers;
-    let pos = super::hit_pos(r.state(), &n.slicer, |a| a["value"] == "Games");
-    super::click(&mut r, pos, false);
+    r.state_mut().last_action = None;
+    while r.state().last_action.is_none() {
+        wait(&mut r, "the slicer", |a| {
+            a.shown
+                .as_ref()
+                .and_then(|(_, img)| img.as_ref().ok())
+                .is_some_and(|img| img.hits.iter().any(|h| h.visual == n.slicer))
+        });
+        let pos = super::hit_pos(r.state(), &n.slicer, games);
+        super::click(&mut r, pos, false);
+    }
     wait(&mut r, "an answer", |a| a.answers > before);
     let sent = r.state().last_action.clone().unwrap();
     assert_eq!(sent["value"], "Games");

@@ -11,7 +11,7 @@
 //! | `POST …/api/session` | bearer or proxy credentials only: a new private view for a native client, `{version, view, token, access}` |
 //! | `POST /w/<id>/view/embed-token` | an owner's: a new embed token, `{token, expires_at, expires_in, id}` (docs/embedding.md) |
 //! | `POST /w/<id>/view/embed-revoke` | an owner's: revokes an embed token by `{token}` or `{id}` and closes its views |
-//! | `GET /w/<id>/view/embed-tokens` | an owner's: the embed tokens this process issued and that are still valid, without the tokens ([`embed_list`]) |
+//! | `GET /w/<id>/view/embed-tokens` | an owner's: the embed tokens this server and the replicas sharing its private folder issued and that are still valid, without the tokens ([`embed_list`]) |
 //! | `GET …/api/state?v=<view>` | the view's snapshot (JSON) |
 //! | `GET …/api/events?v=<view>` | SSE: an `event: snapshot` whenever the view should refetch |
 //! | `GET …/api/asset/<hash>?v=<view>` | an image of the view's snapshot, or its page drawn in high contrast |
@@ -65,8 +65,8 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bicraft_auth::embed::Exports;
@@ -245,6 +245,9 @@ pub(super) struct Viewer {
     ix: Interactions,
     /// Bumped by this view's own interactions.
     seq: u64,
+    /// Held by the interaction that is changing `ix`: one at a time, each from what the one
+    /// before left (a browser sends a slicer's click and a page tab's at once).
+    turn: Arc<Mutex<()>>,
     /// The last state left visuals without data (the stream asks for a refetch).
     pending: bool,
     /// Which session's assets the last state referenced.
@@ -260,9 +263,21 @@ pub(super) struct Viewer {
     /// the control channel addresses it, and the workspace file it opened (its tab's).
     parent: Option<String>,
     file: Option<String>,
+    /// The view takes back, then keeps, what its reader left in the report
+    /// ([`super::keptviews`]); `None`: it does neither ([`keeps_view`]).
+    kept: Option<Return>,
     /// The scope of the embed token that opened it ([`bicraft_auth::embed::EmbedGrant::scope`]):
     /// a token of the same scope may take it over ([`adopt_embed_views`]).
     scope: Option<String>,
+}
+
+/// Where a reader's view is with the state kept from their last visit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Return {
+    /// Not looked up yet: the view has shown no report.
+    Awaited,
+    /// Looked up: `true` while the view shows what it gave back (until the reader resets it).
+    Done(bool),
 }
 
 /// What a document view reads (docs/mcp.md, "Document views").
@@ -386,6 +401,31 @@ pub(super) struct Caller {
     /// What an embed token's reader may export (`None`: not an embed token's caller, whose
     /// exports follow their role and the report).
     pub(super) embed_exports: Option<Exports>,
+    /// The key names one person or credential: neither a server without authentication, whose
+    /// callers are all the same, nor an embed token's frame.
+    pub(super) signed_in: bool,
+}
+
+/// Whether `caller`'s views keep what they leave in a report between visits: a signed-in
+/// reader's (an editor's are their working session).
+fn keeps_view(caller: &Caller) -> bool {
+    caller.signed_in && caller.embed.is_none() && caller.access < Access::Editor
+}
+
+/// The key of what `caller` left in the report `s` has open; `None` when it has none on disk.
+fn kept_key(s: &Session, caller: &Caller, id: &str) -> Option<super::keptviews::Key> {
+    s.report.as_ref()?;
+    let file = source_file(s)?;
+    let roles = caller.roles.as_ref();
+    Some(super::keptviews::key(&caller.key, id, &file, roles))
+}
+
+/// A view's first look at its report: puts back into `ix` what the reader left there on their
+/// last visit. `None` when there is no report to look at yet.
+fn come_back(state: &State, s: &Session, caller: &Caller, id: &str, ix: &mut Interactions) -> Option<bool> {
+    let key = kept_key(s, caller, id)?;
+    let kept = state.kept_views.get(&key);
+    Some(kept.is_some_and(|k| s.restore_kept(ix, &k)))
 }
 
 /// The model roles `identity` reads workspace `id` through (`None`: none, the data as stored).
@@ -480,6 +520,7 @@ pub(super) fn authenticate(
             embed_scope: None,
             embed_expires: None,
             embed_exports: None,
+            signed_in: false,
         });
     };
     let base = public_base(state, auth, host);
@@ -559,6 +600,7 @@ pub(super) fn authenticate(
         embed_scope: None,
         embed_expires: None,
         embed_exports: None,
+        signed_in: true,
     })
 }
 
@@ -618,12 +660,8 @@ fn embed_caller(
             r
         };
         let grant = bicraft_auth::embed::verify(key, token, id).map_err(deny)?;
-        let revoked = state
-            .embed_revoked
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(id, &grant.id, bicraft_auth::embed::now_secs());
-        if revoked {
+        sync_revoked(state);
+        if state.embed_lists.is_revoked(id, &grant.id) {
             return Err(deny(bicraft_auth::embed::EmbedDenial::Revoked));
         }
         if !embed_route(rest) {
@@ -653,6 +691,7 @@ fn embed_caller(
             embed_scope: Some(scope),
             embed_expires: Some(grant.expires),
             embed_exports: Some(grant.exports),
+            signed_in: false,
         })
     })())
 }
@@ -765,32 +804,29 @@ fn embed_revoke(
             ));
         }
     };
-    state
-        .embed_issued
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(id, &token_id);
-    let saved = {
-        let mut list = state.embed_revoked.lock().unwrap_or_else(|e| e.into_inner());
-        list.revoke(id, &token_id, until, now)
-            .map_err(|e| err(Status::Conflict, &e))?;
-        state
-            .config
-            .logins_dir
-            .as_ref()
-            .map(|d| super::logins::save_revoked(d, &list))
-    };
-    if let Some(Err(e)) = saved {
-        state.log(
-            "warn",
-            "viewer",
-            &format!("bicraft serve: the revoked embed tokens could not be kept on disk: {e}"),
-        );
-    }
-    // its views go now (their event streams end with them)
+    let saved = state
+        .embed_lists
+        .revoke(id, &token_id, until)
+        .map_err(|e| err(Status::Conflict, &e))?;
+    lists_kept(state, saved);
+    close_embed_views(state, id, &token_id);
+    let answer = json!({"revoked": true, "id": token_id, "until": until});
+    let _ = bicraft_http::write_response(
+        stream,
+        Status::Ok,
+        "application/json; charset=utf-8",
+        &[("Cache-Control", "no-store")],
+        answer.to_string().as_bytes(),
+    );
+    Ok(Done::Answered)
+}
+
+/// Closes the views the embed token `token_id` of workspace `id` opened: their event streams end
+/// with them.
+fn close_embed_views(state: &State, id: &str, token_id: &str) {
     let gone: Vec<Viewer> = match state.views_if_any(id) {
         Some(views) => {
-            let owner = embed_key_of(&token_id);
+            let owner = embed_key_of(token_id);
             let mut map = views.viewers.lock().unwrap_or_else(|e| e.into_inner());
             let ids: Vec<String> = map
                 .iter()
@@ -819,15 +855,29 @@ fn embed_revoke(
     );
     // their sessions go outside the locks
     drop(gone);
-    let answer = json!({"revoked": true, "id": token_id, "until": until});
-    let _ = bicraft_http::write_response(
-        stream,
-        Status::Ok,
-        "application/json; charset=utf-8",
-        &[("Cache-Control", "no-store")],
-        answer.to_string().as_bytes(),
-    );
-    Ok(Done::Answered)
+}
+
+/// Takes in the embed tokens other replicas of the server revoked, and closes their views here.
+pub(super) fn sync_revoked(state: &State) {
+    lists_kept(state, state.embed_lists.sync_revoked());
+    for (id, token_id) in state.embed_lists.take_learnt() {
+        close_embed_views(state, &id, &token_id);
+    }
+}
+
+/// Logs why a list of embed tokens is not the one in the private folder, once until it is again.
+fn lists_kept(state: &State, kept: Result<(), String>) {
+    let failed = kept.is_err();
+    if state.embed_lists_failed.swap(failed, Ordering::SeqCst) || !failed {
+        return;
+    }
+    if let Err(e) = kept {
+        state.log(
+            "warn",
+            "viewer",
+            &format!("bicraft serve: the embed token lists could not be shared through their folder: {e}"),
+        );
+    }
 }
 
 /// Whether the server embeds reports (docs/embedding.md): embed tokens or framing origins are
@@ -1020,17 +1070,14 @@ fn embed_token(
             request.roles.len()
         ),
     );
-    state.embed_issued.lock().unwrap_or_else(|e| e.into_inner()).add(
-        id,
-        bicraft_auth::embed::IssuedToken {
-            id: issued.id.clone(),
-            file: request.file.clone(),
-            roles: request.roles.clone(),
-            exports: request.exports,
-            expires: issued.expires_at,
-        },
-        bicraft_auth::embed::now_secs(),
-    );
+    let listed = bicraft_auth::embed::IssuedToken {
+        id: issued.id.clone(),
+        file: request.file.clone(),
+        roles: request.roles.clone(),
+        exports: request.exports,
+        expires: issued.expires_at,
+    };
+    lists_kept(state, state.embed_lists.add(id, listed));
     let answer = json!({"token": issued.token, "expires_at": issued.expires_at, "expires_in": ttl_secs,
                         "id": issued.id, "page": embed_page_url(state, host, id)});
     let _ = bicraft_http::write_response(
@@ -1061,7 +1108,8 @@ fn embed_page_url(state: &State, host: &str, id: &str) -> String {
 /// `{"tokens": [{"id", "file", "model_roles", "expires_at"}], "complete", "now",
 /// "framed_by", "page"}`. Never a token, a user name or custom data; at most
 /// [`bicraft_auth::embed::MAX_ISSUED`] (`complete`: false when some are left out). A token
-/// issued with `bicraft-cli serve token embed` or before a restart is not listed. 404 when the
+/// issued with `bicraft-cli serve token embed` is not listed, nor one from before a restart
+/// without `--viewer-logins-dir`. 404 when the
 /// server has no embed secret, 403 for anyone but an owner.
 fn embed_list(
     stream: &mut Conn,
@@ -1084,8 +1132,8 @@ fn embed_list(
     }
     let now = bicraft_auth::embed::now_secs();
     let answer = {
-        let issued = state.embed_issued.lock().unwrap_or_else(|e| e.into_inner());
-        let (tokens, complete) = issued.list(id, now);
+        let (tokens, complete, read) = state.embed_lists.list(id);
+        lists_kept(state, read);
         let tokens: Vec<Value> = tokens
             .into_iter()
             .map(|t| {
@@ -1453,6 +1501,15 @@ fn new_view(state: &State, views: &Views, caller: &Caller) -> Result<(String, St
 
 fn page(stream: &mut Conn, state: &State, views: &Views, caller: &Caller) -> Result<Done, Reject> {
     let (vid, token) = new_view(state, views, caller)?;
+    // this page has no way back to the report's own state
+    if let Some(v) = views
+        .viewers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&vid)
+    {
+        v.kept = None;
+    }
     let html = bicraft_view::server_page(Some(&token), &vid);
     let _ = bicraft_http::write_response(
         stream,
@@ -1493,8 +1550,10 @@ fn view_of(views: &Views, caller: &Caller, head: &Head, now: u64) -> Result<Foun
         vid: vid.to_string(),
         ix: v.ix.clone(),
         seq: v.seq,
+        turn: Arc::clone(&v.turn),
         token: v.token.clone(),
         doc: v.doc.clone(),
+        kept: v.kept,
     })
 }
 
@@ -1504,8 +1563,10 @@ struct Found {
     ix: Interactions,
     /// The view's interaction count ([`Viewer::seq`]) with that state.
     seq: u64,
+    turn: Arc<Mutex<()>>,
     token: String,
     doc: Option<DocView>,
+    kept: Option<Return>,
 }
 
 impl Viewer {
@@ -1515,6 +1576,7 @@ impl Viewer {
             token: token.to_string(),
             ix: Interactions::default(),
             seq: 0,
+            turn: Arc::default(),
             pending: false,
             source: String::new(),
             last_used: now,
@@ -1522,6 +1584,7 @@ impl Viewer {
             streams: 0,
             parent: None,
             file: None,
+            kept: keeps_view(caller).then_some(Return::Awaited),
             scope: caller.embed_scope.clone(),
         }
     }
@@ -1607,6 +1670,126 @@ fn build(
     }
 }
 
+/// Leaves out of a snapshot what is not for a reader: what other callers of the session it is
+/// computed on did (the last command and its error, the recovery journal's offers, what the reader
+/// of an imported file left out) and the
+/// conditions of the filter cards the author hid from readers. A frame (`embed`) shows its report to people the workspace
+/// does not know, so it gets no text of how the model is made either: DAX, M, roles and their
+/// filters, saved queries and scripts.
+fn readers_part(snap: &mut Value, embed: bool) {
+    if let Some(o) = snap.as_object_mut() {
+        for k in ["last_command", "recovery", "import"] {
+            o.insert(k.into(), Value::Null);
+        }
+    }
+    if let Some(report) = snap.get_mut("report") {
+        shown_cards(report);
+        for page in items(report, "pages") {
+            shown_cards(page);
+            items(page, "visuals").for_each(shown_cards);
+        }
+    }
+    if !embed {
+        return;
+    }
+    for k in ["dax_queries", "tmdl_scripts"] {
+        clear(snap.get_mut(k), &["tabs"]);
+    }
+    if let Some(v) = snap.get_mut("validation").and_then(Value::as_object_mut) {
+        v.insert("model".into(), Value::Null);
+    }
+    let Some(model) = snap.get_mut("model") else {
+        return;
+    };
+    clear(
+        Some(&mut *model),
+        &[
+            "roles",
+            "security",
+            "functions",
+            "expressions",
+            "expression_details",
+            "data_sources",
+        ],
+    );
+    for table in items(model, "tables") {
+        for (list, texts) in [
+            ("measures", &["expression"][..]),
+            (
+                "calculation_item_details",
+                &["expression", "format_string_expression"][..],
+            ),
+        ] {
+            for x in items(table, list) {
+                for k in texts {
+                    if let Some(text) = x.get_mut(*k) {
+                        *text = json!("");
+                    }
+                }
+            }
+        }
+        for c in items(table, "columns") {
+            if let Some(c) = c.as_object_mut() {
+                c.remove("group");
+            }
+        }
+    }
+}
+
+/// The objects of list `key` of `v`.
+fn items<'a>(v: &'a mut Value, key: &str) -> impl Iterator<Item = &'a mut Value> {
+    v.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten()
+}
+
+/// Empties lists `keys` of `v`.
+fn clear(v: Option<&mut Value>, keys: &[&str]) {
+    let Some(v) = v else { return };
+    for k in keys {
+        if let Some(x) = v.get_mut(*k) {
+            *x = json!([]);
+        }
+    }
+}
+
+/// Leaves of `v`'s filter cards hidden from readers only their field and their flags (the app
+/// still needs to know that the field has a card, and that it is not to be shown).
+fn shown_cards(v: &mut Value) {
+    for card in items(v, "filters") {
+        if card.get("hidden").and_then(Value::as_bool) == Some(true)
+            && let Some(o) = card.as_object_mut()
+        {
+            o.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "field" | "kind" | "table" | "column" | "type" | "hidden" | "locked"
+                )
+            });
+        }
+    }
+}
+
+/// The same of the filter overrides in the state an interaction answers with.
+fn shown_state(result: &mut Value) {
+    let Some(state) = result.get_mut("state") else {
+        return;
+    };
+    for scope in items(state, "bookmark_filters") {
+        if let Some(list) = scope.get_mut("filters").and_then(Value::as_array_mut) {
+            list.retain(|c| c.get("isHiddenInViewMode").and_then(Value::as_bool) != Some(true));
+        }
+    }
+}
+
+/// The workspace-relative path of the file `s` has open.
+fn source_file(s: &Session) -> Option<String> {
+    let root = s.server_config()?.root();
+    match s.source.as_ref()? {
+        Source::Package { path, .. } | Source::Bim { path } | Source::Project { path, .. } => {
+            super::ops::relative(root, path)
+        }
+    }
+}
+
 /// Server mode shows workspace-relative paths only, and the download of the saved file.
 fn rewrite_source(s: &Session, snap: &mut Value) {
     let root = s.server_config().map(|c| c.root().to_path_buf());
@@ -1689,8 +1872,14 @@ fn state_route(
     dir: &Path,
 ) -> Result<Done, Reject> {
     let Found {
-        vid, ix, seq, doc, ..
+        vid,
+        mut ix,
+        mut seq,
+        doc,
+        kept,
+        ..
     } = view_of(views, caller, head, state.now_ms())?;
+    let mut back = None;
     let editor = match &doc {
         Some(DocView::Edit(_)) => true,
         Some(DocView::Read(_)) => false,
@@ -1707,6 +1896,10 @@ fn state_route(
     // the view's kept snapshot while nothing it shows changed, with the last command now; else
     // a new one
     let (answer, served) = on_view(state, views, caller, id, dir, &doc, |s, served| {
+        if kept == Some(Return::Awaited) {
+            back = come_back(state, s, caller, id, &mut ix);
+            seq = seq.wrapping_add(u64::from(back == Some(true)));
+        }
         let key = s.snapshot_stamp().map(|stamp| SnapKey {
             stamp,
             seq,
@@ -1722,7 +1915,11 @@ fn state_route(
             .and_then(|k| views.kept.lock().unwrap_or_else(|e| e.into_inner()).get(&vid, k));
         match hit {
             Some(hit) => {
-                let mut last = json!(s.last_command_now());
+                let mut last = if editor {
+                    json!(s.last_command_now())
+                } else {
+                    Value::Null
+                };
                 super::paths::scrub(&mut last, &prefixes);
                 Answer::Kept(hit, last)
             }
@@ -1761,6 +1958,18 @@ fn state_route(
                 .fetch_add(1, Ordering::Relaxed);
             if embed_admin && let Some(view) = built.snap.get_mut("view").and_then(Value::as_object_mut) {
                 view.insert("embed_tokens".into(), Value::Bool(true));
+            }
+            if kept.is_some()
+                && let Some(view) = built.snap.get_mut("view").and_then(Value::as_object_mut)
+            {
+                let restored = back == Some(true) || kept == Some(Return::Done(true));
+                view.insert(
+                    "kept".into(),
+                    json!({"changed": !ix.is_empty(), "restored": restored}),
+                );
+            }
+            if !editor {
+                readers_part(&mut built.snap, caller.embed.is_some());
             }
             // a frame's app shows the exports its token allows (the server checks each one again)
             if let Some(x) = caller.embed_exports
@@ -1814,6 +2023,14 @@ fn state_route(
     {
         v.pending = pending;
         v.source = source;
+        // (another request of the view may have looked meanwhile)
+        if let Some(restored) = back.filter(|_| v.kept == Some(Return::Awaited)) {
+            v.kept = Some(Return::Done(restored));
+            if restored {
+                v.ix = ix;
+                v.seq = seq;
+            }
+        }
     }
     let _ = bicraft_http::write_response(
         stream,
@@ -2091,8 +2308,10 @@ fn interact(
     let Found {
         vid,
         mut ix,
+        turn,
         token,
         doc,
+        mut kept,
         ..
     } = view_of(views, caller, head, state.now_ms())?;
     if let Err(why) = same_origin(state, head, host, &token) {
@@ -2181,23 +2400,43 @@ fn interact(
             }
         };
     }
-    let (result, _) = on_view(state, views, caller, id, dir, &doc, |s, _| {
-        let r = s.interact_view(&mut ix, &action);
-        (r, ix)
-    })
-    .map_err(|e| view_error(state, e))?;
-    let (result, ix) = result;
-    state.metrics.viewer_interactions.fetch_add(1, Ordering::Relaxed);
+    let act = action.get("action").and_then(Value::as_str).unwrap_or_default();
     // a read under the view's state (See records, a window of a visual's rows) changes nothing
     // the view shows: its state is not written back (another interaction may have changed it
     // meanwhile) and no stream refetches
-    let read = matches!(
-        action.get("action").and_then(Value::as_str),
-        Some("records" | "rows")
-    );
+    let read = matches!(act, "records" | "rows");
+    // the others take turns, from the state the one before left
+    let _turn = (!read).then(|| turn.lock().unwrap_or_else(|e| e.into_inner()));
+    if !read {
+        Found { ix, kept, .. } = view_of(views, caller, head, state.now_ms())?;
+    }
+    let (result, _) = on_view(state, views, caller, id, dir, &doc, |s, _| {
+        let mut kept = kept;
+        if kept == Some(Return::Awaited)
+            && let Some(restored) = come_back(state, s, caller, id, &mut ix)
+        {
+            kept = Some(Return::Done(restored));
+        }
+        let r = s.interact_view(&mut ix, &action);
+        // what the reader leaves now is what they find on their next visit
+        if r.is_ok()
+            && act != "tooltip"
+            && matches!(kept, Some(Return::Done(_)))
+            && let Some(key) = kept_key(s, caller, id)
+        {
+            state.kept_views.set(key, s.kept_state(&ix).as_ref());
+        }
+        (r, ix, kept)
+    })
+    .map_err(|e| view_error(state, e))?;
+    let (result, ix, kept) = result;
+    state.metrics.viewer_interactions.fetch_add(1, Ordering::Relaxed);
     match result {
         Ok(v) if read => reply(stream, Status::Ok, json!({"ok": true, "result": v})),
-        Ok(v) => {
+        Ok(mut v) => {
+            if caller.access < Access::Editor {
+                shown_state(&mut v);
+            }
             if let Some(view) = views
                 .viewers
                 .lock()
@@ -2206,6 +2445,7 @@ fn interact(
             {
                 view.ix = ix;
                 view.seq = view.seq.wrapping_add(1);
+                view.kept = kept.map(|k| if act == "reset" { Return::Done(false) } else { k });
             }
             // this view's stream refetches; the others compare and stay quiet
             views.wake();

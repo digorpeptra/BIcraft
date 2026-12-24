@@ -28,6 +28,49 @@ function among(ids: any[], id: any): boolean {
     return ids.some((x) => sameId(id, x));
 }
 
+/** The host's text key of `id` (the API's `ISelectionId.getKey`), else null. */
+function keyOf(id: any): string | null {
+    try {
+        const k = id && typeof id.getKey === "function" ? id.getKey() : null;
+        return typeof k === "string" ? k : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+/** Most pairs of ids compared one by one when no key matches. */
+const MAX_PAIRS = 100000;
+
+/** A set of ids asked about many times: found by their keys, so a large selection over many points is not compared pair by pair. */
+class Ids {
+    private readonly byKey = new Map<string, any[]>();
+    private readonly keyless: any[] = [];
+
+    constructor(private readonly all: any[]) {
+        for (const id of all) {
+            const k = keyOf(id);
+            if (k === null) {
+                this.keyless.push(id);
+            } else {
+                const l = this.byKey.get(k);
+                if (l) {
+                    l.push(id);
+                } else {
+                    this.byKey.set(k, [id]);
+                }
+            }
+        }
+    }
+
+    public has(id: any): boolean {
+        const k = keyOf(id);
+        if (k === null) {
+            return among(this.all, id);
+        }
+        return among(this.byKey.get(k) || [], id) || among(this.keyless, id);
+    }
+}
+
 /**
  * The rows (sorted) whose ids are among `ids`. A row may stand for several category values (a
  * histogram's bin: an array of ids); it is selected when all of them are.
@@ -37,11 +80,21 @@ export function rowsOf(ids: any[], rowIds: any[]): number[] {
     if (!Array.isArray(ids) || ids.length === 0) {
         return out;
     }
+    const chosen = new Ids(ids);
     for (let r = 0; r < rowIds.length; r++) {
         const id = rowIds[r];
-        const on = Array.isArray(id) ? id.length > 0 && id.every((x) => among(ids, x)) : !!id && among(ids, id);
+        const on = Array.isArray(id) ? id.length > 0 && id.every((x) => chosen.has(x)) : !!id && chosen.has(id);
         if (on) {
             out.push(r);
+        }
+    }
+    if (out.length === 0 && ids.length * rowIds.length <= MAX_PAIRS) {
+        // ids the host calls equal though their keys differ
+        for (let r = 0; r < rowIds.length; r++) {
+            const id = rowIds[r];
+            if (Array.isArray(id) ? id.length > 0 && id.every((x) => among(ids, x)) : !!id && among(ids, id)) {
+                out.push(r);
+            }
         }
     }
     return out;
@@ -53,10 +106,12 @@ export function rowsOf(ids: any[], rowIds: any[]): number[] {
  * ids it shares with a selected row stay selected; otherwise the row's id(s) as they are.
  */
 export function multiIds(current: any[], id: any): any {
-    if (!Array.isArray(id) || !Array.isArray(current) || id.every((x) => among(current, x))) {
+    if (!Array.isArray(id) || !Array.isArray(current)) {
         return id;
     }
-    return id.filter((x) => !among(current, x));
+    const chosen = new Ids(current);
+    const added = id.filter((x) => !chosen.has(x));
+    return added.length > 0 ? added : id;
 }
 
 /** Whether row `row` is drawn dimmed: something is selected and it is not. */
@@ -113,6 +168,11 @@ export class Selection {
     /** Sets the rows' ids after an update and keeps the host's current selection. */
     public setIds(ids: any[]): void {
         this.ids = ids;
+        this.refresh();
+    }
+
+    /** Shows the host's current selection on the rows as they are (an update that draws nothing new). */
+    public refresh(): void {
         this.sync(this.current());
     }
 

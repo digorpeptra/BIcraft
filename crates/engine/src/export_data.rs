@@ -65,6 +65,24 @@ use crate::params::{allow, opt_str, str_param};
 
 /// Most rows written to a CSV file (Power BI's limit).
 pub(crate) const CSV_ROWS: usize = 30_000;
+#[cfg(test)]
+thread_local! {
+    /// Tests lower a CSV file's rows where the limit itself is not what they check.
+    static CSV_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Most rows of a CSV file ([`CSV_ROWS`], lower in some tests).
+fn csv_rows() -> usize {
+    #[cfg(test)]
+    {
+        CSV_LIMIT.with(std::cell::Cell::get).unwrap_or(CSV_ROWS)
+    }
+    #[cfg(not(test))]
+    {
+        CSV_ROWS
+    }
+}
+
 /// Most rows written to an XLSX file (Power BI's limit).
 pub(crate) const XLSX_ROWS: usize = 150_000;
 /// Most columns written.
@@ -311,7 +329,7 @@ pub(crate) fn export_data_on(
         .and_then(|pg| pg.visual(&v.name).map(|v| (pg, v)))
         .unwrap_or((page, v));
     let limit = match format {
-        Format::Csv => CSV_ROWS,
+        Format::Csv => csv_rows(),
         Format::Xlsx => XLSX_ROWS,
     };
     let d = crate::preview::export_rows(s, data_report, page, v, underlying, limit);
@@ -368,7 +386,7 @@ pub(crate) fn export_data_on(
     let mut truncated = truncated;
     let crossed = layout && v.visual_type.as_deref() == Some("pivotTable") && roles.contains(&"Columns");
     let bytes = match format {
-        Format::Csv => csv(&cols, rows, loc).into_bytes(),
+        Format::Csv => csv(&cols, rows, loc, &|r, c| crate::preview::own_format(&d, r, c)).into_bytes(),
         Format::Xlsx if crossed => {
             let grid = cross_table(&cols, &roles, rows);
             truncated |= grid.truncated;
@@ -611,17 +629,25 @@ pub(crate) fn csv_text(v: &Value, col: &Col) -> String {
 /// (docs/formats/export-data.md): `true` / `false`; a date or date-time
 /// `yyyy-mm-dd hh:mm:ss` whatever its format string; a number with a format string formatted
 /// by it in culture `loc` without digit-group separators, one without as its shortest exact
-/// text with a `.`; text as [`csv_text`].
-pub(crate) fn visual_csv_text(v: &Value, col: &Col, loc: &bicraft_locale::Locale) -> String {
+/// text with a `.`; text as [`csv_text`]. `own`: the value's own format (a dynamic format string),
+/// before the column's.
+pub(crate) fn visual_csv_text(
+    v: &Value,
+    col: &Col,
+    own: Option<&str>,
+    loc: &bicraft_locale::Locale,
+) -> String {
     use bicraft_locale::vb;
     match v {
         Value::Bool(b) => if *b { "true" } else { "false" }.into(),
-        Value::Number(n) => col
-            .format
-            .as_deref()
+        Value::Number(n) => own
+            .or(col.format.as_deref())
             .filter(|f| number_format(f))
-            .zip(n.as_f64())
-            .and_then(|(f, x)| vb::format_ungrouped(vb::Value::Number(x), f, loc))
+            .zip(match n.as_i64() {
+                Some(n) => Some(vb::Value::Whole(n)),
+                None => n.as_f64().map(vb::Value::Number),
+            })
+            .and_then(|(f, x)| vb::format_ungrouped(x, f, loc))
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| n.to_string()),
         Value::String(s) if !col.text && serial(s).is_some() => desktop_date_time(s),
@@ -695,8 +721,14 @@ pub(crate) fn csv_field(out: &mut String, s: &str) {
     }
 }
 
-/// The CSV file: a header row, then the rows (numbers formatted in culture `loc`).
-fn csv(cols: &[Col], rows: &[Value], loc: &bicraft_locale::Locale) -> String {
+/// The CSV file: a header row, then the rows (numbers formatted in culture `loc`, each by the
+/// format `own` gives its row and column, else by its column's).
+fn csv<'f>(
+    cols: &[Col],
+    rows: &[Value],
+    loc: &bicraft_locale::Locale,
+    own: &dyn Fn(usize, usize) -> Option<&'f str>,
+) -> String {
     let mut out = String::from("\u{feff}");
     for (i, c) in cols.iter().enumerate() {
         if i > 0 {
@@ -705,7 +737,7 @@ fn csv(cols: &[Col], rows: &[Value], loc: &bicraft_locale::Locale) -> String {
         csv_field(&mut out, &c.name);
     }
     out.push_str("\r\n");
-    for r in rows {
+    for (k, r) in rows.iter().enumerate() {
         let cells = r.as_array().map_or(&[][..], Vec::as_slice);
         for (i, c) in cols.iter().enumerate() {
             if i > 0 {
@@ -716,7 +748,7 @@ fn csv(cols: &[Col], rows: &[Value], loc: &bicraft_locale::Locale) -> String {
                 // an empty text, unlike a blank, is written quoted (Desktop 2.160.1233.0)
                 out.push_str("\"\"");
             } else {
-                csv_field(&mut out, &visual_csv_text(cell, c, loc));
+                csv_field(&mut out, &visual_csv_text(cell, c, own(k, i), loc));
             }
         }
         out.push_str("\r\n");

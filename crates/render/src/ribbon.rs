@@ -9,8 +9,8 @@
 
 use crate::canvas::{Anchor, Canvas, Rgb};
 use crate::charts::{
-    Bx, ICON_BAR, axis_title, blank_visual, cat_axis, draw_cat_axis, fit, grid_of, items, nice_ticks,
-    place_legend, side_legend, tick_fmt, tw, tx, value_scale, want_legend,
+    Bx, ICON_BAR, axis_title, blank_visual, cat_axis, draw_cat_axis, first_name_over, fit, grid_of, items,
+    nice_ticks, place_legend, side_legend, tick_fmt, tw, tx, value_scale, want_legend,
 };
 use crate::data::{Ctx, Dataset, Fmt, chart_data, fin, get};
 use crate::hits;
@@ -227,6 +227,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     }
     let px = ctx.chart_px;
     let lpx = px * 0.92;
+    crate::charts::tell_series_apart(ds, ser);
     if want_legend(f, &cd)
         && side_legend(cv, ctx, f, &items(ser), &cd.legend_name, b, false, |cv, b, f| {
             ribbon_chart(cv, ds, b, f, ctx)
@@ -235,7 +236,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         return;
     }
     let (lt, lb) = if want_legend(f, &cd) {
-        place_legend(cv, ctx, f, &items(ser), &cd.legend_name, b)
+        crate::charts::legend_room(ctx, f)
     } else {
         (0.0, 0.0)
     };
@@ -308,12 +309,12 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     } else {
         Vec::new()
     };
-    let l = if axis {
-        tl.iter().map(|t| tw(ctx, t, vpx)).fold(0.0f32, f32::max) + 10.0
+    let mut l = if axis {
+        crate::axes::value_room(ctx, tl.iter().map(|t| tw(ctx, t, vpx)).fold(0.0f32, f32::max))
     } else {
         0.0
     };
-    let r = b.w;
+    let r = b.w - if axis { crate::axes::right_room(ctx) } else { 0.0 };
     let tpx = totals.as_ref().and_then(|t| t.px).unwrap_or(lpx);
     let t0 = lt
         + if totals.is_some() {
@@ -324,19 +325,52 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             px
         };
     let (pos, continuous) = positions(&cd.raw, n, cd.cat_date);
-    let (step, cw, first) = columns(r - l, n, continuous, crate::charts::fluent2_bars(ctx));
-    let first = l + first;
-    let centre_span = step * (n.saturating_sub(1)) as f32;
-    let cx = |i: usize| first + pos.get(i).copied().unwrap_or(0.0) * centre_span;
-    let band = if n > 1 { centre_span / (n - 1) as f32 } else { step };
-    let ax = if f.x.show {
-        Some(cat_axis(ctx, &cd.cats, band, px, span * 0.35, continuous))
-    } else {
-        None
+    // the columns in a plot starting at `l`, and the names under them
+    let lay = |l: f32| {
+        let (step, cw, first) = columns(r - l, n, continuous, crate::charts::fluent2_bars(ctx));
+        let centre_span = step * (n.saturating_sub(1)) as f32;
+        let band = if n > 1 { centre_span / (n - 1) as f32 } else { step };
+        let ax =
+            f.x.show
+                .then(|| cat_axis(ctx, &cd.cats, band, px, span * 0.35, continuous));
+        (cw, l + first, centre_span, band, ax)
     };
-    let bb = b.h - lb - ax.as_ref().map_or(px * 0.3, |a| a.h) - x_th;
-    if r - l < 8.0 || bb - t0 < 8.0 || cw <= 0.0 {
+    let (mut cw, mut first, mut centre_span, mut band, mut ax) = lay(l);
+    // in a narrow visual the plot moves right for the first turned name, as a column chart's
+    for _ in 0..4 {
+        let name = cd.cats.first().map_or("", String::as_str);
+        let over = ax
+            .as_ref()
+            .map_or(0.0, |a| first_name_over(ctx, a, name, px, first));
+        if over <= 0.0 {
+            break;
+        }
+        // half a pixel more: the columns' step shrinks with the plot
+        let to = (l + over + 0.5).min(b.w * 0.5);
+        if to <= l {
+            break;
+        }
+        l = to;
+        (cw, first, centre_span, band, ax) = lay(l);
+    }
+    let cx = |i: usize| first + pos.get(i).copied().unwrap_or(0.0) * centre_span;
+    let bb = b.h
+        - lb
+        - ax.as_ref()
+            .map_or(if axis { vpx * 0.5 + 1.0 } else { px * 0.3 }, |a| a.h)
+        - x_th;
+    let (high, wide) = (bb - t0, r - l);
+    let cramped = crate::axes::CRAMPED;
+    if (high < cramped || wide < cramped)
+        && let Some(f2) = crate::axes::lighter(f, high < cramped, wide < cramped, false)
+    {
+        return ribbon_chart(cv, ds, b, &f2, ctx);
+    }
+    if wide < 8.0 || high < 8.0 || cw <= 0.0 {
         return;
+    }
+    if want_legend(f, &cd) {
+        place_legend(cv, ctx, f, &items(ser), &cd.legend_name, b);
     }
     let y = |v: f64| bb - tk.f(v) * (bb - t0);
     if axis {
@@ -440,8 +474,9 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             if show_lab && hgt > lpx * 1.2 {
                 // the segment's own value (negative below the axis)
                 let x = if *e <= 0.0 { a - e } else { e - a };
-                let t = crate::fmt::fmt_val(x, s.map(|s| s.col.cf()).as_ref(), &ctx.loc, true);
-                if tw(ctx, &t, lpx) < cw + px {
+                let t = crate::fmt::fmt_val(x, s.map(|s| s.cf(i)).as_ref(), &ctx.loc, true);
+                // the label is in the segment's contrast colour: it must lie on it whole
+                if tw(ctx, &t, lpx) <= cw {
                     labels.push((cx(i), (ya + ye) / 2.0, t, col.on()));
                 }
             }
@@ -590,7 +625,7 @@ mod tests {
                             {"name": "Total", "role": "Y", "kind": "measure"}],
                 "rows": [["A", "x", 10.0], ["A", "y", 30.0], ["B", "x", 40.0], ["B", "y", 20.0]]}
         });
-        ctx.ix.enter("p", &v);
+        ctx.ix.enter("p", &v, ctx.identity);
         let ds = crate::data::dataset(&v, "ribbon", &ctx);
         let f = crate::data::vis_format(&v, "ribbon", &ctx);
         let (w, h) = (400.0, 300.0);

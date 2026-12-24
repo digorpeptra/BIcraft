@@ -62,10 +62,12 @@ not open is read again the same way.
   file is, the positions mapped back to the file's lines and columns. A partition's table is in
   scope for its columns inside `[ ]`.
 - **Completion**: in DAX (`.dax` files and the DAX of TMDL files), the formula bar's suggestions: tables,
-  `'Table'[Column]`, `[Measure]`, the DAX functions and keywords; after `Sales[`, the table's
+  `'Table'[Column]`, `[Measure]`, the DAX functions, the model's user-defined functions (and those
+  the query defines) and keywords; after `Sales[`, the table's
   columns and measures. In M, the Advanced editor's: library functions and constants, keywords,
   the query's steps, the model's queries and the columns in scope inside `[ ]`.
-- **Hover**: a DAX function's signature and description; a table's size; a column's type (and
+- **Hover**: a DAX function's signature and description, a user-defined function's with its doc
+  comment; a table's size; a column's type (and
   its expression, for a calculated column); a measure's table, format string and expression. In
   M, `m.hover`: a function's signature and description, a constant, keyword, step, query or
   column.
@@ -74,7 +76,7 @@ not open is read again the same way.
   expression the cursor is in (a measure, a calculated column or table, a row filter, a
   calculation item, a format string, detail rows or KPI expression, a function), over all its
   lines, with its table as the home table; elsewhere in the file, the cursor's line.
-- **Go to definition**: a table, column or measure named in a `.dax` file or in a TMDL file's DAX
+- **Go to definition**: a table, column, measure or user-defined function named in a `.dax` file or in a TMDL file's DAX
   jumps to its declaration line in its TMDL file, across the project's files (open buffers
   included); in a `model.bim` model, to the line of its `name` in `model.bim`.
 - **References**: every place a table, column or measure is used in the project's DAX: the
@@ -97,6 +99,11 @@ not open is read again the same way.
   message rather than left half done. The open `.dax` files' queries are rewritten whole, the
   parameters and bodies of their `DEFINE FUNCTION`s included. A `model.bim` model cannot be
   renamed here.
+- **User-defined functions**: references and rename work on the model's functions as on its other
+  objects, from a call or from the TMDL declaration's line (`function.rename` runs first on a copy
+  of the model). In a query, a function its `DEFINE FUNCTION` declares hides the model's of the same
+  name: its definition, references and rename stay in that file. A new name the query already uses
+  for a function is refused. Report-level measures, which live in the report, are not followed.
 - **Document symbols**: a TMDL file's tables with their columns, measures, hierarchies and
   partitions, its shared expressions, functions and roles, each over all its lines; a `.m` file's
   queries (a section document's `shared` members) and `let` steps; a `.dax` query's `DEFINE`
@@ -216,6 +223,8 @@ language-servers = ["bicraft"]
 - Rename and quick fixes need a TMDL model. In a `model.bim` model, references are those of the
   open `.dax` files and, with the declaration, its line in `model.bim`; the `model.bim` file itself
   gets diagnostics only (no completion, hover or formatting of the JSON).
+- The parameters of a user-defined function have no references or rename here
+  (`function.references` and `function.rename_parameter` do it).
 - TMDL formatting does not lay out the DAX of a user-defined function.
 - Without a client that reports changed files (`workspace/didChangeWatchedFiles`), changes to the
   model's files made outside the editor are read at the next save of an open file of that

@@ -72,9 +72,13 @@ spec:
                 readers:
                   type: array
                   maxItems: 256
-                  description: Subjects with reader access (read-only commands and file downloads).
+                  description: >-
+                    Subjects with reader access (read-only commands and file downloads). An entry is a
+                    subject, or an object that holds it to roles of the model: subject, modelRoles (a
+                    list of role names) and customData (what CUSTOMDATA() returns). The controller
+                    checks the entries; a wrong one sets the phase Failed.
                   items:
-                    type: string
+                    x-kubernetes-preserve-unknown-fields: true
                 grants:
                   type: array
                   maxItems: 256

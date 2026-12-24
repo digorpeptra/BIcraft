@@ -8,26 +8,26 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::{
-    MS_PER_DAY, Out, PAD, cell_num, est, highlighted, hl_num, is_fr, lerp_color, look_of, opt_bool,
-    opt_color, opt_num, options_of, rows_of, text,
+    MS_PER_DAY, Out, PAD, cell_num, est, highlighted, hl_num, lang_of, lerp_color, look_of, opt_bool,
+    opt_color, opt_enum, opt_num, options_of, rows_of, text,
 };
+use crate::inks::Ink;
 use crate::look::{Look, mix, text_w};
 use crate::spec::{
-    Prim, civil_from_days, days_from_civil, dressed, fmt_auto, local_num, parse_iso, r2, text_opts,
+    Prim, TextOpts, civil_from_days, days_from_civil, dressed, fmt_auto, local_num, parse_iso, r2, text_opts,
+    unit_text,
 };
+use crate::visual_words;
 
 pub const MAX_ROWS: usize = 4000;
 /// Most years drawn (the latest ones).
 pub const MAX_YEARS: i64 = 4;
 
-const MONTHS_EN: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-const MONTHS_FR: [&str; 12] = [
-    "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.",
-];
-const WEEKDAYS_EN: [&str; 3] = ["Mon", "Wed", "Fri"];
-const WEEKDAYS_FR: [&str; 3] = ["lun.", "mer.", "ven."];
+/// The months' short names, and Monday's, Wednesday's and Friday's.
+fn names_in(lang: &str) -> (&'static [&'static str; 12], [&'static str; 3]) {
+    let d = &visual_words::culture_of(lang).days_abbr;
+    (visual_words::month_names(lang), [d[1], d[3], d[5]])
+}
 
 /// Monday 0 … Sunday 6 of a day number (1970-01-01 was a Thursday).
 pub fn weekday(z: i64) -> i64 {
@@ -75,11 +75,11 @@ fn months_of(y: i64, fm: i64) -> Vec<(i64, i64, usize)> {
 }
 
 /// A year's heading: the year, or `FY2026` (`Ex. 2026`) for a fiscal year.
-fn year_label(y: i64, fm: i64, fr: bool) -> String {
-    match (fm > 1, fr) {
-        (false, _) => y.to_string(),
-        (true, true) => format!("Ex. {y}"),
-        (true, false) => format!("FY{y}"),
+fn year_label(y: i64, fm: i64, lang: &str) -> String {
+    if fm > 1 {
+        visual_words::fill(lang, "FY{0}", &[&y.to_string()])
+    } else {
+        y.to_string()
     }
 }
 
@@ -101,6 +101,8 @@ struct Grid<'a> {
     /// The first month of the year (1: calendar years).
     fiscal: i64,
     show_legend: bool,
+    /// The legend is above the days.
+    legend_top: bool,
     vmin: f64,
     vmax: f64,
     low: &'a str,
@@ -108,15 +110,52 @@ struct Grid<'a> {
     empty: &'a str,
     /// The line between months (Modern and Bold).
     edge: &'a str,
-    fr: bool,
+    lang: &'static str,
     /// The highlighted part of each day (`None`: nothing is highlighted).
     parts: Option<&'a HashMap<i64, f64>>,
+    /// The days' values (`None`: not written).
+    values: Option<&'a Values>,
     /// The text cards' settings (`{part: {key: value}}`): `x` the month and weekday names,
     /// `legend` its values.
     text: &'a Value,
 }
 
-/// Day `z`'s cell (`b`: its box), coloured `c`, for its first row `row` and value `v`. When the
+/// How the days' values are written: their text, the largest magnitude and the language.
+struct Values {
+    t: TextOpts,
+    most: f64,
+    lang: &'static str,
+    /// The days one row gives, written with its value's own dynamic format.
+    own: HashMap<i64, String>,
+}
+
+/// Day `z`'s value `v` in the middle of a day's cell coloured `c`, in an ink read on it, where it fits.
+fn day_value(
+    out: &mut Out,
+    lk: &Look,
+    (x, y, w, h): (f64, f64, f64, f64),
+    c: &str,
+    (z, v): (i64, f64),
+    s: &Values,
+) {
+    let size = s.t.set.size;
+    let plain = s
+        .own
+        .get(&z)
+        .cloned()
+        .unwrap_or_else(|| local_num(&fmt_auto(v), s.lang));
+    let label = unit_text(&s.t, v, s.most, s.lang, plain);
+    if est(&label, size) + 2.0 <= w && size + 1.0 <= h {
+        let ink = lk.on(c, c);
+        out.prims.push(dressed(
+            text(x + w / 2.0, y + h / 2.0, label, size, &ink, "middle"),
+            &s.t,
+        ));
+    }
+}
+
+/// Day `z`'s cell (`b`: its box), coloured `c` (`scale`: its value from 0 to 1 between the
+/// lowest and the highest), for its first row `row` and value `v`. When the
 /// visual is highlighted (`parts`), the full cell is dimmed and the day's highlighted part fills
 /// it from its foot in proportion (docs/formats/bicraft-visuals.md "Highlights").
 #[allow(clippy::too_many_arguments)]
@@ -124,18 +163,22 @@ fn day_cell(
     out: &mut Out,
     lk: &Look,
     (x, y, w, h): (f64, f64, f64, f64),
-    c: &str,
+    (c, scale): (&str, f64),
     corner: f64,
     (z, row, v): (i64, usize, f64),
     parts: Option<&HashMap<i64, f64>>,
+    values: Option<&Values>,
 ) {
     out.hit(row as i64, json!({"day": z, "value": v}));
     let tile = lk.tile(x, y, w, h, c, corner, false);
     let Some(parts) = parts else {
-        out.prims.push(tile);
+        out.prims.push(tile.inked(Ink::Size(scale)));
+        if let Some(s) = values {
+            day_value(out, lk, (x, y, w, h), c, (z, v), s);
+        }
         return;
     };
-    out.prims.push(crate::look::dim(tile));
+    out.prims.push(crate::look::dim(tile).inked(Ink::Empty));
     if let Some(p) = crate::look::part(v, parts.get(&z).copied()) {
         let ph = h * p / v;
         out.hit(row as i64, json!({"day": z, "value": v}));
@@ -149,6 +192,7 @@ fn path_p(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
         points: points.iter().map(|(x, y)| (r2(*x), r2(*y))).collect(),
         stroke: stroke.to_string(),
         width: r2(width),
+        ink: Ink::Plain,
     }
 }
 
@@ -173,12 +217,8 @@ fn modern(
     let tx = text_opts(g.text, "x", tick, lk.text);
     let tg = text_opts(g.text, "legend", tick, lk.text);
     let show_x = tx.shown(true);
-    let (months, wds) = if g.fr {
-        (MONTHS_FR, WEEKDAYS_FR)
-    } else {
-        (MONTHS_EN, WEEKDAYS_EN)
-    };
-    let mut gutter = est(&year_label(g.last_year, g.fiscal, g.fr), lk.name) + 10.0;
+    let (months, wds) = names_in(g.lang);
+    let mut gutter = est(&year_label(g.last_year, g.fiscal, g.lang), lk.name) + 10.0;
     for s in wds.iter().filter(|_| show_x) {
         gutter = gutter.max(est(s, tx.set.size - 1.0) + 10.0);
     }
@@ -207,7 +247,9 @@ fn modern(
     let block_h = hdr + 7.0 * ch;
     let total = years * block_h + (years - 1.0) * year_gap;
     let x0 = PAD + gutter + ((aw - gw) / 2.0).max(0.0);
-    let y0 = PAD + ((h - 2.0 * PAD - legend_h - total) / 2.0).max(0.0);
+    // the legend's row is under the days, or above them
+    let head = PAD + ((h - 2.0 * PAD - legend_h - total) / 2.0).max(0.0);
+    let y0 = head + if g.legend_top { legend_h } else { 0.0 };
     lk.push_card(&mut out.prims, w, h);
     for y in g.first_year..=g.last_year {
         let top = y0 + (y - g.first_year) as f64 * (block_h + year_gap);
@@ -217,7 +259,7 @@ fn modern(
         out.prims.push(text_w(
             x0 - 8.0,
             top + hdr / 2.0,
-            year_label(y, g.fiscal, g.fr),
+            year_label(y, g.fiscal, g.lang),
             lk.name,
             lk.label,
             "end",
@@ -288,10 +330,11 @@ fn modern(
                         out,
                         lk,
                         (x, yy, cw - gap, ch - gap),
-                        &c,
+                        (&c, t),
                         corner,
                         (z, r, v),
                         g.parts,
+                        g.values,
                     );
                 }
                 None => out
@@ -302,11 +345,11 @@ fn modern(
     }
     if g.show_legend {
         // the lowest value, five steps and the highest, right-aligned under the grid
-        let lang = if g.fr { "fr" } else { "en" };
+        let lang = g.lang;
         let min_text = local_num(&fmt_auto(g.vmin), lang);
         let max_text = local_num(&fmt_auto(g.vmax), lang);
         let s = 12.0;
-        let ly = y0 + total + (legend_h - s) / 2.0;
+        let ly = if g.legend_top { head } else { y0 + total } + (legend_h - s) / 2.0;
         let right = (x0 + gw - gap).min(w - PAD);
         let xs = right - est(&max_text, tg.set.size) - 6.0 - 5.0 * (s + 3.0) + 3.0;
         if xs - 6.0 - est(&min_text, tg.set.size) >= PAD {
@@ -317,8 +360,10 @@ fn modern(
             for k in 0..5 {
                 let kf = f64::from(k);
                 let c = lerp_color(g.low, g.high, kf / 4.0);
-                out.prims
-                    .push(lk.tile(xs + kf * (s + 3.0), ly, s, s, &c, 3.0, false));
+                out.prims.push(
+                    lk.tile(xs + kf * (s + 3.0), ly, s, s, &c, 3.0, false)
+                        .inked(Ink::Size(kf / 4.0)),
+                );
             }
             out.prims.push(dressed(
                 text(
@@ -356,6 +401,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let tx9 = text_opts(text9, "x", 9.0, lk.text);
     let tg9 = text_opts(text9, "legend", 9.0, lk.text);
     let show_x9 = tx9.shown(true);
+    let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Bottom") == "Top";
     let months_only = opt_bool(o, "monthsOnly", false);
     let sunday_first = opt_bool(o, "sundayFirst", false);
     let weeks_only = opt_bool(o, "weeksOnly", false);
@@ -369,10 +415,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             weekday(z)
         }
     };
-    let fr = is_fr(input);
+    let lang = lang_of(input);
     let mut out = Out::default();
     // the value (summed) and first row of each day, and its highlighted part
     let mut days: HashMap<i64, (f64, usize)> = HashMap::new();
+    let mut own: HashMap<i64, Option<String>> = HashMap::new();
     let mut part_of: HashMap<i64, f64> = HashMap::new();
     let mut max_day = i64::MIN;
     for (i, r) in rows_of(input, MAX_ROWS).into_iter().enumerate() {
@@ -380,6 +427,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             continue;
         };
         days.entry(z).and_modify(|d| d.0 += v).or_insert((v, i));
+        // a sum of several rows has no format of its own
+        own.entry(z)
+            .and_modify(|t| *t = None)
+            .or_insert_with(|| super::own_text(input, 1, i, v));
         if let Some(hv) = hl_num(input, i) {
             *part_of.entry(z).or_insert(0.0) += hv;
         }
@@ -406,6 +457,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             min_day = min_day.min(*z);
         }
     }
+    let tl = text_opts(text9, "labels", lk.tick, lk.label);
+    let values = tl.shown(false).then(|| Values {
+        t: tl,
+        most: vmin.abs().max(vmax.abs()),
+        lang,
+        own: own.into_iter().filter_map(|(z, t)| Some((z, t?))).collect(),
+    });
+    let values = values.as_ref();
     // the days drawn: whole years, or from the first week (month) with data to the last
     let month_end = |y: i64, m: i64| {
         if m >= 12 {
@@ -435,7 +494,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let legend_h = if show_legend { 18.0 } else { 0.0 };
     // a fiscal year's longer heading widens the gutter when it needs to
     let gutter = if fiscal > 1 {
-        30f64.max(est(&year_label(last_year, fiscal, fr), 11.0) + 4.0)
+        30f64.max(est(&year_label(last_year, fiscal, lang), 11.0) + 4.0)
     } else {
         30.0
     };
@@ -455,14 +514,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             sunday_first,
             fiscal,
             show_legend,
+            legend_top,
             vmin,
             vmax,
             low: &low,
             high: &high,
             empty: &empty,
             edge: &edge,
-            fr,
+            lang,
             parts,
+            values,
             text: text9,
         };
         modern(&mut out, &lk, &g, &days, &row, &span, w, h);
@@ -485,19 +546,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let cs = c - gap;
     let corner = (cs * 0.25).min(3.0);
     let x0 = PAD + gutter;
-    let (months, wds) = if fr {
-        (MONTHS_FR, WEEKDAYS_FR)
-    } else {
-        (MONTHS_EN, WEEKDAYS_EN)
-    };
+    let lead = if legend_top { legend_h } else { 0.0 };
+    let (months, wds) = names_in(lang);
     for y in first_year..=last_year {
-        let top = PAD + (y - first_year) as f64 * (14.0 + 7.0 * c + 8.0);
+        let top = PAD + lead + (y - first_year) as f64 * (14.0 + 7.0 * c + 8.0);
         let (z0, z1) = span(y);
         let start = z0 - row(z0);
         out.prims.push(text(
             PAD,
             top + 6.0,
-            year_label(y, fiscal, fr),
+            year_label(y, fiscal, lang),
             11.0,
             lk.label,
             "start",
@@ -541,15 +599,23 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                         1.0
                     };
                     let c = lerp_color(&low, &high, t);
-                    day_cell(&mut out, &lk, (x, yy, cs, cs), &c, corner, (z, row, v), parts);
+                    day_cell(
+                        &mut out,
+                        &lk,
+                        (x, yy, cs, cs),
+                        (&c, t),
+                        corner,
+                        (z, row, v),
+                        parts,
+                        values,
+                    );
                 }
                 None => out.prims.push(lk.tile(x, yy, cs, cs, &empty, corner, false)),
             }
         }
     }
     if show_legend {
-        let ly = h - PAD - 12.0;
-        let lang = if fr { "fr" } else { "en" };
+        let ly = if legend_top { PAD } else { h - PAD - 12.0 };
         let min_text = local_num(&fmt_auto(vmin), lang);
         let max_text = local_num(&fmt_auto(vmax), lang);
         let xs = w - PAD - est(&max_text, tg9.set.size) - 4.0 - 5.0 * 12.0;
@@ -560,15 +626,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             ));
             for k in 0..5 {
                 let kf = f64::from(k);
-                out.prims.push(lk.tile(
-                    xs + kf * 12.0,
-                    ly,
-                    10.0,
-                    10.0,
-                    &lerp_color(&low, &high, kf / 4.0),
-                    2.0,
-                    false,
-                ));
+                out.prims.push(
+                    lk.tile(
+                        xs + kf * 12.0,
+                        ly,
+                        10.0,
+                        10.0,
+                        &lerp_color(&low, &high, kf / 4.0),
+                        2.0,
+                        false,
+                    )
+                    .inked(Ink::Size(kf / 4.0)),
+                );
             }
             out.prims.push(dressed(
                 text(

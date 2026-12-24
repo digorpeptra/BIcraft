@@ -16,6 +16,7 @@ use std::time::Duration;
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 
 fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
@@ -30,6 +31,9 @@ pub fn server_config(cert_pem: &[u8], key_pem: &[u8], tls12_only: bool) -> io::R
         .map_err(|e| other(format!("{e:?}")))?;
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| other(format!("{e:?}")))?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    // not `with_single_cert`, which refuses a version 1 certificate
+    let key = provider.key_provider.load_private_key(key).map_err(other)?;
+    let chain = SingleCertAndKey::from(CertifiedKey::new(certs, key));
     let builder = ServerConfig::builder_with_provider(provider);
     let builder = if tls12_only {
         builder.with_protocol_versions(&[&rustls::version::TLS12])
@@ -39,8 +43,7 @@ pub fn server_config(cert_pem: &[u8], key_pem: &[u8], tls12_only: bool) -> io::R
     let c = builder
         .map_err(other)?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(other)?;
+        .with_cert_resolver(Arc::new(chain));
     Ok(Arc::new(c))
 }
 
@@ -69,6 +72,9 @@ where
     let s2 = Arc::clone(&seen);
     let thread = std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            // a reply written in several parts would otherwise wait for the client's delayed
+            // acknowledgement (40 ms on Linux) before its last one
+            let _ = stream.set_nodelay(true);
             let (script, tls, seen) = (script.clone(), Arc::clone(&tls), Arc::clone(&s2));
             std::thread::spawn(move || {
                 let _ = serve(stream, &script, tls, &seen);

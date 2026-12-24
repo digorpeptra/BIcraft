@@ -1,21 +1,23 @@
 //! `Table.*` and `#table`.
 
-use std::collections::HashMap;
+use crate::m::described::Meta;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use super::criteria::{Equation, RowEquation};
 use super::{
     Builtin, arg, b, columns, conv_err, count, func, items, list, mtype, names, opt_number, record, reshape,
     tbl, text,
 };
-use crate::m::cols::{Col, Rows};
+use crate::m::cols::{Col, Joined, Rows};
 use crate::m::convert;
-use crate::m::eval::{Interp, compare_values, row_record, values_equal};
-use crate::m::value::{Column, Func, Kind, MType, Native, Record, Res, Table, Value, expr_err, unsupported};
+use crate::m::eval::{Interp, TICKS_PER_MINUTE, compare_values, row_record, values_equal};
+use crate::m::value::{Column, Kind, MType, Places, Record, Res, Table, Value, expr_err, unsupported};
 
 pub(crate) static FUNCS: &[Builtin] = &[
-    b("#table", 2, 2, hash_table),
-    b("Table.FromRows", 1, 2, from_rows),
-    b("Table.FromRecords", 1, 3, from_records),
+    b("#table", 2, 2, hash_table).with(Meta::Rows(1)),
+    b("Table.FromRows", 1, 2, from_rows).with(Meta::Rows(0)),
+    b("Table.FromRecords", 1, 3, from_records).with(Meta::Rows(0)),
     b("Table.FromColumns", 1, 2, from_columns),
     b("Table.FromList", 1, 5, from_list),
     b("Table.FromValue", 1, 2, from_value),
@@ -129,8 +131,16 @@ pub(crate) fn make(interp: &mut Interp, columns: Vec<Column>, rows: Vec<Vec<Valu
 /// [`make`] with rows in either form.
 pub(crate) fn make_rows(interp: &mut Interp, columns: Vec<Column>, rows: Rows) -> Res<Value> {
     interp.check_rows(rows.len())?;
+    // most tables are narrow: a hash is worth it only for a wide one
+    let mut seen: HashSet<&str> = HashSet::new();
+    let wide = columns.len() > 32;
     for (i, c) in columns.iter().enumerate() {
-        if columns.iter().take(i).any(|d| d.name == c.name) {
+        let repeated = if wide {
+            !seen.insert(&c.name)
+        } else {
+            columns.iter().take(i).any(|d| d.name == c.name)
+        };
+        if repeated {
             return expr_err(format!("The column '{}' already exists in the table.", c.name));
         }
     }
@@ -204,20 +214,24 @@ pub(crate) fn hash_key(values: &[&Value], ignore_case: bool) -> Option<String> {
                 s.push_str(&n.to_bits().to_string());
             }
             Value::Text(t) => {
-                s.push('"');
-                if ignore_case {
-                    s.push_str(&t.to_uppercase());
+                let t = if ignore_case {
+                    std::borrow::Cow::Owned(t.to_uppercase())
                 } else {
-                    s.push_str(t);
-                }
+                    std::borrow::Cow::Borrowed(&**t)
+                };
+                // its length first: it may hold what separates two keys
+                s.push_str(&t.len().to_string());
+                s.push('"');
+                s.push_str(&t);
             }
             Value::Date(d) => s.push_str(&format!("D{d}")),
             Value::DateTime(d) => s.push_str(&format!("T{d}")),
             Value::Time(d) => s.push_str(&format!("t{d}")),
             Value::Duration(d) => s.push_str(&format!("d{d}")),
-            Value::DateTimeZone(d, o) => {
-                s.push_str(&format!("z{}", d.saturating_sub(i64::from(*o) * 60_000)))
-            }
+            Value::DateTimeZone(d, o) => s.push_str(&format!(
+                "z{}",
+                d.saturating_sub(i64::from(*o) * TICKS_PER_MINUTE)
+            )),
             _ => return None,
         }
         s.push('\u{1}');
@@ -352,6 +366,9 @@ fn rows_from_lists(
 }
 
 fn hash_table(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    if arg(a, 0).is_null() {
+        return from_rows(interp, &[arg(a, 1).clone(), Value::Null]);
+    }
     let rows = list(arg(a, 1))?.clone();
     let cols = match arg(a, 0) {
         Value::Number(_) => any_cols(default_names(column_count_arg(interp, arg(a, 0))?)),
@@ -384,22 +401,46 @@ fn from_records(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         },
         v => header(interp, v, 0)?,
     };
-    let mut rows = Vec::with_capacity(recs.len());
+    let names: Vec<Rc<str>> = cols.iter().map(|c| c.name.clone()).collect();
+    let mut places = Places::default();
+    // a large table's rows are written into columns
+    let mut made: Vec<Joined> = if recs.len() < MANY_RECORDS || interp.by_rows {
+        Vec::new()
+    } else {
+        names.iter().map(|_| Joined::with_capacity(recs.len())).collect()
+    };
+    let by_column = !made.is_empty();
+    let mut rows = Vec::with_capacity(if by_column { 0 } else { recs.len() });
     for r in &recs {
         interp.tick(1)?;
         let r = record(r)?;
-        let mut row = Vec::with_capacity(cols.len());
-        for c in &cols {
-            match r.get(&c.name) {
-                Some(v) => row.push(v.clone()),
-                None if missing == MISSING_NULL => row.push(Value::Null),
-                None => return expr_err(format!("The field '{}' of the record wasn't found.", c.name)),
+        let mut row = Vec::with_capacity(if by_column { 0 } else { cols.len() });
+        for (i, v) in places.values(r, &names).enumerate() {
+            let v = match v {
+                Some(v) => v,
+                None if missing == MISSING_NULL => &Value::Null,
+                None => {
+                    let name = names.get(i).map_or("", |n| n);
+                    return expr_err(format!("The field '{name}' of the record wasn't found."));
+                }
+            };
+            match made.get_mut(i) {
+                Some(col) => col.push(v),
+                None => row.push(v.clone()),
             }
         }
-        rows.push(row);
+        if !by_column {
+            rows.push(row);
+        }
+    }
+    if by_column {
+        return make_rows(interp, cols, Rows::of_joined(recs.len(), made));
     }
     make(interp, cols, rows)
 }
+
+/// Fewest records `Table.FromRecords` writes into columns.
+pub(crate) const MANY_RECORDS: usize = if cfg!(test) { 20 } else { 256 };
 
 fn from_columns(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let lists = items(arg(a, 0))?;
@@ -469,8 +510,17 @@ fn from_list(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     make(interp, cols, rows)
 }
 
+/// `Table.FromValue(value, [DefaultColumnName])`: a record's fields as rows, a list's items as the
+/// rows of one column, or one cell; a table is itself.
 fn from_value(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let v = arg(a, 0).clone();
+    let name: Rc<str> = match arg(a, 1) {
+        Value::Null => "Value".into(),
+        o => match record(o)?.get("DefaultColumnName") {
+            None | Some(Value::Null) => "Value".into(),
+            Some(n) => text(n)?.into(),
+        },
+    };
     match v {
         Value::Record(r) => {
             let rows = r
@@ -483,10 +533,33 @@ fn from_value(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         }
         Value::List(l) => make(
             interp,
-            any_cols(["Value".into()]),
+            any_cols([name]),
             l.iter().map(|v| vec![v.clone()]).collect(),
         ),
-        other => make(interp, any_cols(["Value".into()]), vec![vec![other]]),
+        other => make(interp, any_cols([name]), vec![vec![other]]),
+    }
+}
+
+/// `v` with the columns `added` it lacks at its end, all null (`MissingField.UseNull`).
+fn with_null_columns(interp: &mut Interp, v: Value, added: &[Column]) -> Res<Value> {
+    if added.is_empty() {
+        return Ok(v);
+    }
+    let t = tbl(&v)?.clone();
+    let names = t.columns.iter().chain(added);
+    let names = Value::list(names.map(|c| Value::Text(c.name.clone())).collect());
+    let out = select_columns(interp, &t, &names, &Value::num(MISSING_NULL))?;
+    let mut out = Table::clone(tbl(&out)?);
+    for (c, a) in out.columns.iter_mut().skip(t.columns.len()).zip(added) {
+        c.ty = a.ty.clone().nullable();
+    }
+    Ok(Value::table(out))
+}
+
+/// Notes the column `name` as one to add as null, once.
+fn add_missing(added: &mut Vec<Column>, name: &str, ty: MType) {
+    if !added.iter().any(|c| &*c.name == name) {
+        added.push(col(name, ty));
     }
 }
 
@@ -603,17 +676,28 @@ fn identity(_: &mut Interp, a: &[Value]) -> Res<Value> {
 // ---------------------------------------------------------------------------
 // Headers and column shape.
 
-pub(crate) fn unique_name(existing: &[Column], base: &str) -> Rc<str> {
-    if !existing.iter().any(|c| &*c.name == base) {
-        return base.into();
-    }
-    let mut i = 1usize;
-    loop {
-        let candidate = format!("{base}_{i}");
-        if !existing.iter().any(|c| *c.name == *candidate) {
-            return candidate.into();
+/// Column names made different from those before them: `Name`, `Name_1`, `Name_2`…
+#[derive(Default)]
+pub(crate) struct UniqueNames {
+    taken: HashSet<Rc<str>>,
+    /// The first number not tried yet of each repeated name: the numbers before it are taken.
+    next: HashMap<Rc<str>, usize>,
+}
+
+impl UniqueNames {
+    pub(crate) fn name(&mut self, base: &str) -> Rc<str> {
+        let base: Rc<str> = base.into();
+        if self.taken.insert(base.clone()) {
+            return base;
         }
-        i += 1;
+        let i = self.next.entry(base.clone()).or_insert(1);
+        loop {
+            let candidate: Rc<str> = format!("{base}_{i}").into();
+            *i += 1;
+            if self.taken.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
     }
 }
 
@@ -644,6 +728,7 @@ fn promote(
         return Ok(Value::Table(t.clone()));
     }
     let mut cols: Vec<Column> = Vec::with_capacity(t.columns.len());
+    let mut names = UniqueNames::default();
     for (i, c) in t.columns.iter().enumerate() {
         let v = t.rows.value(0, i).check()?;
         let name: Option<String> = match &v {
@@ -657,7 +742,7 @@ fn promote(
             Some(n) if !n.is_empty() => n,
             Some(_) | None => c.name.to_string(),
         };
-        let name = unique_name(&cols, &name);
+        let name = names.name(&name);
         cols.push(col(name, MType::any()));
     }
     make_rows(interp, cols, t.rows.range(1..t.rows.len()))
@@ -684,19 +769,32 @@ pub(crate) fn pairs(v: &Value) -> Res<Vec<Vec<Value>>> {
 fn transform_column_types(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let culture = super::culture_arg(interp, arg(a, 2))?;
+    let missing = match arg(a, 2) {
+        Value::Record(r) => missing_mode(r.get("MissingField").unwrap_or(&Value::Null))?,
+        _ => MISSING_ERROR,
+    };
     let mut cols = t.columns.clone();
+    let mut added: Vec<Column> = Vec::new();
     let mut ops: Vec<(usize, MType)> = Vec::new();
     for p in pairs(arg(a, 1))? {
         let name = text(p.first().unwrap_or(&Value::Null))?;
         let ty = mtype(p.get(1).unwrap_or(&Value::Null))?;
-        let i = index_of(&t, name)?;
+        let Some(i) = t.index(name) else {
+            if missing == MISSING_NULL {
+                add_missing(&mut added, name, ty);
+            } else if missing != MISSING_IGNORE {
+                return missing_column(name);
+            }
+            continue;
+        };
         if let Some(c) = cols.get_mut(i) {
             c.ty = ty.clone();
         }
         ops.push((i, ty));
     }
     if let Some(rows) = columns::convert(interp, &t, &ops, &culture)? {
-        return make_rows(interp, cols, rows);
+        let out = make_rows(interp, cols, rows)?;
+        return with_null_columns(interp, out, &added);
     }
     let mut rows = t.rows.to_vec();
     for row in &mut rows {
@@ -711,22 +809,26 @@ fn transform_column_types(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             }
         }
     }
-    make(interp, cols, rows)
+    let out = make(interp, cols, rows)?;
+    with_null_columns(interp, out, &added)
 }
 
 fn transform_columns(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let missing = missing_mode(arg(a, 3))?;
     let mut cols = t.columns.clone();
+    let mut added: Vec<Column> = Vec::new();
     let mut ops: Vec<(usize, Value)> = Vec::new();
     for p in pairs(arg(a, 1))? {
         let name = text(p.first().unwrap_or(&Value::Null))?;
         let f = func(p.get(1).unwrap_or(&Value::Null))?.clone();
         let Some(i) = t.index(name) else {
-            if missing == MISSING_IGNORE || missing == MISSING_NULL {
-                continue;
+            if missing == MISSING_NULL {
+                add_missing(&mut added, name, p.get(2).map_or(Ok(MType::any()), mtype)?);
+            } else if missing != MISSING_IGNORE {
+                return missing_column(name);
             }
-            return missing_column(name);
+            continue;
         };
         if let (Some(c), Some(ty)) = (cols.get_mut(i), p.get(2)) {
             c.ty = mtype(ty)?;
@@ -747,7 +849,8 @@ fn transform_columns(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         }
     }
     if let Some(rows) = columns::transform(interp, &t, &ops, default.as_ref())? {
-        return make_rows(interp, cols, rows);
+        let out = make_rows(interp, cols, rows)?;
+        return with_null_columns(interp, out, &added);
     }
     let mut rows = t.rows.to_vec();
     for row in &mut rows {
@@ -769,23 +872,27 @@ fn transform_columns(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             }
         }
     }
-    make(interp, cols, rows)
+    let out = make(interp, cols, rows)?;
+    with_null_columns(interp, out, &added)
 }
 
 fn rename_columns(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let missing = missing_mode(arg(a, 2))?;
     let mut cols = t.columns.clone();
+    let mut added: Vec<Column> = Vec::new();
     for p in pairs(arg(a, 1))? {
         let old = text(p.first().unwrap_or(&Value::Null))?;
         let new = text(p.get(1).unwrap_or(&Value::Null))?;
         match cols.iter_mut().find(|c| &*c.name == old) {
             Some(c) => c.name = new.into(),
             None if missing == MISSING_ERROR => return missing_column(old),
+            None if missing == MISSING_NULL => add_missing(&mut added, new, MType::any()),
             None => {}
         }
     }
-    make_rows(interp, cols, t.rows.clone())
+    let out = make_rows(interp, cols, t.rows.clone())?;
+    with_null_columns(interp, out, &added)
 }
 
 pub(crate) fn select_columns(
@@ -857,8 +964,16 @@ fn remove_columns(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn reorder_columns(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let t = tbl(arg(a, 0))?.clone();
+    let mut t = tbl(arg(a, 0))?.clone();
     let missing = missing_mode(arg(a, 2))?;
+    if missing == MISSING_NULL {
+        // the columns the table lacks are added at its end, then take their place in the order
+        let mut added: Vec<Column> = Vec::new();
+        for n in names(arg(a, 1))?.iter().filter(|n| t.index(n).is_none()) {
+            add_missing(&mut added, n, MType::any());
+        }
+        t = tbl(&with_null_columns(interp, Value::Table(t), &added)?)?.clone();
+    }
     let order: Vec<Rc<str>> = names(arg(a, 1))?
         .into_iter()
         .filter(|n| t.index(n).is_some() || missing == MISSING_ERROR)
@@ -1278,58 +1393,29 @@ pub(crate) fn sorted_rows(
     Ok((order, cmp))
 }
 
-/// Equation criteria: column names and whether text compares ignoring case.
-pub(crate) fn equation(t: &Table, v: &Value) -> Res<(Vec<usize>, bool)> {
-    let all = || (0..t.columns.len()).collect::<Vec<_>>();
-    let is_ci = |x: &Value| match x {
-        Value::Function(f) => matches!(
-            &**f,
-            Func::Native(Native::Comparer {
-                ignore_case: true,
-                ..
-            })
-        ),
-        _ => false,
-    };
-    Ok(match v {
-        Value::Null => (all(), false),
-        Value::Function(_) => (all(), is_ci(v)),
-        Value::Text(n) => (vec![index_of(t, n)?], false),
-        Value::List(l) => {
-            if l.len() == 2
-                && let (Some(Value::Text(n)), Some(f @ Value::Function(_))) = (l.first(), l.get(1))
-            {
-                return Ok((vec![index_of(t, n)?], is_ci(f)));
-            }
-            let mut cols = Vec::new();
-            let mut ci = false;
-            for x in l.iter() {
-                match x {
-                    Value::Text(n) => cols.push(index_of(t, n)?),
-                    Value::Function(_) => ci = is_ci(x),
-                    Value::List(p) => {
-                        if let Some(Value::Text(n)) = p.first() {
-                            cols.push(index_of(t, n)?);
-                        }
-                        if let Some(f) = p.get(1) {
-                            ci = is_ci(f);
-                        }
-                    }
-                    other => return conv_err(other, "Text"),
-                }
-            }
-            (cols, ci)
-        }
-        other => return conv_err(other, "List"),
+/// The columns an equation criterion compares, and whether their texts match in any case; `None`
+/// when it needs a function called on the rows.
+fn plain_equation(t: &Table, by: &RowEquation) -> Res<Option<(Vec<usize>, bool)>> {
+    Ok(match by.plain() {
+        None => None,
+        Some((None, ci)) => Some(((0..t.columns.len()).collect(), ci)),
+        Some((Some(names), ci)) => Some((names.iter().map(|n| index_of(t, n)).collect::<Res<_>>()?, ci)),
     })
 }
 
-fn distinct(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let t = tbl(arg(a, 0))?.clone();
-    let (cols, ci) = equation(&t, arg(a, 1))?;
-    if let Some(g) = columns::groups(interp, &t, &cols, ci)? {
-        let first: Vec<usize> = g.first_rows().into_iter().map(|r| r as usize).collect();
-        return Ok(Value::table(with_rows(&t, t.rows.gather(&first))));
+/// The first row of each set of rows the equation criterion `v` matches.
+pub(crate) fn distinct_rows(interp: &mut Interp, t: &Table, v: &Value) -> Res<Vec<usize>> {
+    let by = RowEquation::parse(v)?;
+    let Some((cols, ci)) = plain_equation(t, &by)? else {
+        let firsts = by.first_matches(interp, t)?;
+        return Ok((0..)
+            .zip(firsts)
+            .filter(|(r, f)| r == f)
+            .map(|(r, _)| r)
+            .collect());
+    };
+    if let Some(g) = columns::groups(interp, t, &cols, ci)? {
+        return Ok(g.first_rows().into_iter().map(|r| r as usize).collect());
     }
     let keys: Vec<Vec<&Value>> = t
         .rows
@@ -1337,7 +1423,12 @@ fn distinct(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         .map(|r| cols.iter().map(|&c| r.get(c).unwrap_or(&Value::Null)).collect())
         .collect();
     let groups = group_rows(interp, &keys, ci)?;
-    let firsts: Vec<usize> = groups.iter().filter_map(|g| g.first().copied()).collect();
+    Ok(groups.iter().filter_map(|g| g.first().copied()).collect())
+}
+
+fn distinct(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    let t = tbl(arg(a, 0))?.clone();
+    let firsts = distinct_rows(interp, &t, arg(a, 1))?;
     Ok(Value::table(sub_table(&t, &firsts)))
 }
 
@@ -1578,24 +1669,22 @@ fn fill_up(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     fill(interp, a, true)
 }
 
+/// `Table.Max` / `Table.Min(table, comparisonCriteria, default)`: the first of the largest or
+/// smallest rows by a column, or by the criteria of `Table.Sort`.
 fn column_extreme(interp: &mut Interp, a: &[Value], max: bool) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
-    let i = index_of(&t, text(arg(a, 1))?)?;
-    let mut best: Option<usize> = None;
-    for (r, row) in t.rows.iter().enumerate() {
-        interp.tick(1)?;
-        let v = row.get(i).cloned().unwrap_or(Value::Null).check()?;
-        let better = match best.and_then(|b| t.rows.get(b)).and_then(|row| row.get(i)) {
-            None => true,
-            Some(cur) => {
-                let o = compare_values(&v, cur, false);
-                if max { o.is_gt() } else { o.is_lt() }
-            }
-        };
-        if better {
-            best = Some(r);
-        }
-    }
+    let (order, cmp) = sorted_rows(interp, &t, arg(a, 1))?;
+    let best = if max {
+        order.last().map(|&last| {
+            order
+                .iter()
+                .copied()
+                .find(|&r| cmp(r, last).is_eq())
+                .unwrap_or(last)
+        })
+    } else {
+        order.first().copied()
+    };
     Ok(match best.and_then(|b| t.rows.get(b)) {
         Some(r) => row_record(&t, r),
         None => arg(a, 2).clone(),
@@ -1631,31 +1720,36 @@ fn matches_all_rows(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     matches_rows(interp, a, true)
 }
 
-pub(crate) fn row_matches(t: &Table, row: &[Value], r: &Record) -> bool {
-    r.names.iter().zip(r.values.iter()).all(|(n, v)| {
-        t.index(n)
-            .and_then(|i| row.get(i))
-            .is_some_and(|c| values_equal(c, v))
-    })
+/// The rows of `t` that match the record `r` by the equation criterion `by`: every one, or the
+/// first alone.
+fn matching_rows(interp: &mut Interp, t: &Table, r: &Rc<Record>, by: &Value, all: bool) -> Res<Vec<usize>> {
+    let by = RowEquation::parse(by)?;
+    let mut hits = Vec::new();
+    for (i, row) in t.rows.iter().enumerate() {
+        interp.tick(1)?;
+        if by.row_is(interp, t, row, r, false)? {
+            hits.push(i);
+            if !all {
+                break;
+            }
+        }
+    }
+    Ok(hits)
 }
 
 fn contains(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let r = record(arg(a, 1))?.clone();
-    interp.tick(t.rows.len() as u64)?;
-    Ok(Value::Logical(t.rows.iter().any(|row| row_matches(&t, row, &r))))
+    let hits = matching_rows(interp, &t, &r, arg(a, 2), false)?;
+    Ok(Value::Logical(!hits.is_empty()))
 }
 
 fn position_of(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let r = record(arg(a, 1))?.clone();
-    interp.tick(t.rows.len() as u64)?;
-    Ok(Value::num(
-        t.rows
-            .iter()
-            .position(|row| row_matches(&t, row, &r))
-            .map_or(-1.0, |i| i as f64),
-    ))
+    let all = opt_number(arg(a, 2))?.is_some_and(|o| o != 0.0);
+    let hits = matching_rows(interp, &t, &r, arg(a, 3), all)?;
+    super::list_more::occurrence(arg(a, 2), hits)
 }
 
 // ---------------------------------------------------------------------------
@@ -1670,9 +1764,16 @@ fn group(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         v => pairs(v)?,
     };
     let local = opt_number(arg(a, 3))? == Some(0.0);
-    let ignore_case = matches!(arg(a, 4), Value::Function(f) if matches!(&**f, Func::Native(Native::Comparer { ignore_case: true, .. })));
-    if !local
-        && let Some(g) = columns::groups(interp, &t, &key_cols, ignore_case)?
+    let by = Equation::comparer(arg(a, 4))?;
+    let ignore_case = by.ignores_case();
+    let found = if !by.by_equality() {
+        None
+    } else if local {
+        columns::runs(interp, &t, &key_cols, ignore_case)
+    } else {
+        columns::groups(interp, &t, &key_cols, ignore_case)?
+    };
+    if let Some(g) = found
         && let Some(cols) = t.rows.held_cols()
     {
         let (columns, fns) = aggregated(&t, &key_cols, &aggs)?;
@@ -1688,7 +1789,36 @@ fn group(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                 .collect()
         })
         .collect();
-    let groups: Vec<Vec<usize>> = if local {
+    let groups: Vec<Vec<usize>> = if !by.by_equality() {
+        // the comparer gets the two keys: records of the key columns, or the values of a column
+        // named by a text; a row is compared with the first one of a group
+        let single = matches!(arg(a, 1), Value::Text(_));
+        let key_of = |k: &Vec<&Value>| match k.first() {
+            Some(v) if single => (*v).clone(),
+            _ => Value::Record(Rc::new(Record::new(
+                key_names
+                    .iter()
+                    .cloned()
+                    .zip(k.iter().map(|v| (*v).clone()))
+                    .collect(),
+            ))),
+        };
+        let mut firsts: Vec<Value> = Vec::new();
+        let mut gs: Vec<Vec<usize>> = Vec::new();
+        for (i, k) in keys.iter().enumerate() {
+            let k = key_of(k).check()?;
+            let from = if local { gs.len().saturating_sub(1) } else { 0 };
+            let found = by.find(interp, firsts.get(from..).unwrap_or(&[]), &k)?;
+            match found.and_then(|f| gs.get_mut(from.saturating_add(f))) {
+                Some(g) => g.push(i),
+                None => {
+                    gs.push(vec![i]);
+                    firsts.push(k);
+                }
+            }
+        }
+        gs
+    } else if local {
         let mut gs: Vec<Vec<usize>> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
             let same = gs
@@ -1872,11 +2002,12 @@ pub(crate) fn nested_join(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         return make_rows(interp, cols, rows);
     }
     let matches = match_rows(interp, &left, &lk, &right, &rk)?;
-    nested_join_matched(interp, &left, &right, &rk, name, kind, &matches)
+    nested_join_matched(interp, &left, &right, &rk, name, kind, (&matches, None))
 }
 
 /// `Table.NestedJoin`'s result once each left row's matching right rows are known (`kind` a
-/// [`join_kind`]; right rows left over are grouped by their `rk` key).
+/// [`join_kind`]; right rows left over are grouped by their `rk` key). `scores` adds a column to
+/// the nested tables holding each match's score, null for the right rows left over.
 pub(crate) fn nested_join_matched(
     interp: &mut Interp,
     left: &Table,
@@ -1884,12 +2015,28 @@ pub(crate) fn nested_join_matched(
     rk: &[usize],
     name: &str,
     kind: u8,
-    matches: &[Vec<usize>],
+    (matches, scores): (&[Vec<usize>], Option<Scores>),
 ) -> Res<Value> {
     let mut cols = left.columns.clone();
-    cols.push(col(name, right.ty()));
+    // the rows `hits` of the right table, with their scores
+    let nested = |interp: &mut Interp, hits: &[usize], scored: &[f64]| -> Res<Value> {
+        let sub = sub_table(right, hits);
+        let Some((score, _)) = scores else {
+            return Ok(Value::table(sub));
+        };
+        let mut cols = sub.columns.clone();
+        cols.push(col(score, MType::prim(Kind::Number).nullable()));
+        let rows = sub.rows.iter().enumerate().map(|(i, r)| {
+            let mut r = r.clone();
+            r.push(scored.get(i).copied().map_or(Value::Null, Value::num));
+            r
+        });
+        make(interp, cols, rows.collect())
+    };
+    let ty = nested(interp, &[], &[])?;
+    cols.push(col(name, tbl(&ty)?.ty()));
     let mut rows = Vec::new();
-    for (r, hits) in left.rows.iter().zip(matches.iter()) {
+    for (li, (r, hits)) in left.rows.iter().zip(matches.iter()).enumerate() {
         interp.tick(1)?;
         let keep = match kind {
             0 | 2 | 6 => !hits.is_empty(),
@@ -1901,7 +2048,8 @@ pub(crate) fn nested_join_matched(
             continue;
         }
         let mut row = r.clone();
-        row.push(Value::table(sub_table(right, hits)));
+        let scored = scores.and_then(|(_, s)| s.get(li)).map_or(&[][..], Vec::as_slice);
+        row.push(nested(interp, hits, scored)?);
         rows.push(row);
     }
     // The right rows of the right kinds, one row per key: left columns null, the rows nested.
@@ -1914,7 +2062,7 @@ pub(crate) fn nested_join_matched(
         let picked = right_rows(right, matches, matched);
         for g in right_groups(interp, right, rk, &picked)? {
             let mut row = vec![Value::Null; left.columns.len()];
-            row.push(Value::table(sub_table(right, &g)));
+            row.push(nested(interp, &g, &[])?);
             rows.push(row);
             interp.check_rows(rows.len())?;
         }
@@ -1931,7 +2079,43 @@ fn join(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         None => 0,
         Some(_) => join_kind(arg(a, 4))?,
     };
-    if let Some(rows) = reshape::join(interp, &left, &lk, &right, &rk, kind)? {
+    // An inner join's keys of the same name are one column: the right one is set aside under
+    // another name, then dropped.
+    let mut twins: Vec<Value> = Vec::new();
+    let right = if kind == 0 {
+        let mut renamed = Table::clone(&right);
+        let mut names = UniqueNames::default();
+        for c in left.columns.iter().chain(&right.columns) {
+            names.name(&c.name);
+        }
+        for (&l, &r) in lk.iter().zip(&rk) {
+            if let (Some(lc), Some(rc)) = (left.columns.get(l), renamed.columns.get_mut(r))
+                && lc.name == rc.name
+            {
+                rc.name = names.name(&rc.name);
+                twins.push(Value::Text(rc.name.clone()));
+            }
+        }
+        Rc::new(renamed)
+    } else {
+        right
+    };
+    let joined = join_tables(interp, &left, &lk, &right, &rk, kind)?;
+    if twins.is_empty() {
+        return Ok(joined);
+    }
+    remove_columns(interp, &[joined, Value::list(twins), Value::Null])
+}
+
+fn join_tables(
+    interp: &mut Interp,
+    left: &Rc<Table>,
+    lk: &[usize],
+    right: &Rc<Table>,
+    rk: &[usize],
+    kind: u8,
+) -> Res<Value> {
+    if let Some(rows) = reshape::join(interp, left, lk, right, rk, kind)? {
         let cols = match kind {
             4 | 6 => left.columns.clone(),
             5 | 7 => right.columns.clone(),
@@ -1939,8 +2123,8 @@ fn join(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         };
         return make_rows(interp, cols, rows);
     }
-    let matches = match_rows(interp, &left, &lk, &right, &rk)?;
-    join_matched(interp, &left, &right, kind, &matches, None)
+    let matches = match_rows(interp, left, lk, right, rk)?;
+    join_matched(interp, left, right, kind, &matches, None)
 }
 
 /// A similarity column for [`join_matched`]: its name, and one score per match.
@@ -2080,6 +2264,19 @@ fn expand_table_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                     interp.check_rows(rows.len())?;
                 }
             }
+            // a list of records is read as a table; a field a record lacks is null
+            Value::List(l) => {
+                if l.is_empty() {
+                    push(&mut rows, vec![Value::Null; fields.len()]);
+                }
+                for x in l.iter() {
+                    let x = x.clone().check()?;
+                    let rec = record(&x)?;
+                    let cell = |f: &Rc<str>| rec.get(f).cloned().unwrap_or(Value::Null);
+                    push(&mut rows, fields.iter().map(cell).collect());
+                    interp.check_rows(rows.len())?;
+                }
+            }
             other => return conv_err(&other, "Table"),
         }
     }
@@ -2141,6 +2338,14 @@ fn expand_list_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     for r in &t.rows {
         interp.tick(1)?;
         let cell = r.get(c).cloned().unwrap_or(Value::Null).check()?;
+        // a table is the list of its rows
+        let cell = match crate::m::remote::force_value(interp, cell)? {
+            Value::Table(nt) => {
+                interp.check_rows(rows.len().saturating_add(nt.rows.len()))?;
+                Value::list(nt.rows.iter().map(|r| row_record(&nt, r)).collect())
+            }
+            other => other,
+        };
         match cell {
             Value::List(l) => {
                 if l.is_empty() {
@@ -2213,7 +2418,13 @@ fn combine_fn(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         Value::Null => Ok(out),
         cols => {
             let t = tbl(&out)?.clone();
-            select_columns(interp, &t, cols, &Value::num(MISSING_NULL))
+            if !matches!(cols, Value::Type(_)) {
+                return select_columns(interp, &t, cols, &Value::num(MISSING_NULL));
+            }
+            let typed = header(interp, cols, 0)?;
+            let names = Value::list(typed.iter().map(|c| Value::Text(c.name.clone())).collect());
+            let picked = select_columns(interp, &t, &names, &Value::num(MISSING_NULL))?;
+            make_rows(interp, typed, tbl(&picked)?.rows.clone())
         }
     }
 }
@@ -2332,7 +2543,18 @@ fn split_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let c = index_of(&t, name)?;
     let splitter = func(arg(a, 2))?.clone();
     let default = arg(a, 4).clone();
-    let split = reshape::split(interp, &t, c, arg(a, 2))?;
+    // a cell with more parts than columns: a list in the last column (`ExtraValues.List`), an
+    // error, or the first ones (the default)
+    let extra = match opt_number(arg(a, 5))? {
+        None => 2.0,
+        Some(e) if [0.0, 1.0, 2.0].contains(&e) => e,
+        Some(_) => return expr_err("The specified ExtraValues is invalid."),
+    };
+    let split = if extra == 2.0 {
+        reshape::split(interp, &t, c, arg(a, 2))?
+    } else {
+        None
+    };
     let mut parts: Vec<Vec<Value>> = Vec::new();
     if split.is_none() {
         for r in &t.rows {
@@ -2377,6 +2599,16 @@ fn split_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     }
     let mut rows = Vec::with_capacity(t.rows.len());
     for (r, mut p) in t.rows.iter().zip(parts) {
+        if extra == 1.0 && p.len() > w {
+            return expr_err("There were more columns in the result than expected.");
+        }
+        if extra == 0.0
+            && let Some(last) = w.checked_sub(1)
+            && p.len() > last
+        {
+            let rest = p.split_off(last);
+            p.push(Value::list(rest));
+        }
         p.truncate(w);
         p.resize(w, default.clone());
         let mut row = Vec::with_capacity(r.len() + w);

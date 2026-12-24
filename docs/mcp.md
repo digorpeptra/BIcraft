@@ -165,7 +165,7 @@ reach all of them.
 | `save` | `file.save` | Save the open file: a PBIP project (the report too when it was edited, as PBIR), a PBIX/PBIT (the edited model and/or report, written back in place), or `model.bim` |
 | `save_as` | `file.save_as` | Save, or convert, to a new PBIP project (`out/Name.pbip`, with the report), a `.pbit`, a `.pbix` (from an open PBIX, or a PBIP with `.pbi/cache.abf`), or `model.bim` (model only); the target becomes the open file. See "Conversions" |
 | `convert` | `file.convert` | Convert a file without opening it (`{from, to, format?, report_format?, cache?, overwrite?, strict?}`); the open file is not touched |
-| (`run_command`) | `file.redact` | `{path, out, data?, overwrite?}`: a copy of a PBIX, PBIT or PBIP for a bug report, its connection strings, credentials, server and database names, navigated schemas and items, file paths and URLs (with `data`, the stored text values and the queries' literal data) replaced by stable placeholders, a project copy with its cache rebuilt; every written byte checked, a survivor deletes the copy; returns counts and placeholders, never the original values; also `bicraft-cli redact IN OUT [--data]` ([formats/import-sources.md](formats/import-sources.md)) |
+| (`run_command`) | `file.redact` | `{path, out, data?, overwrite?, dry_run?}`: a copy of a PBIX, PBIT, PBIP or model.bim for a bug report, every other byte kept, its connection strings, credentials, accounts, server and database names, navigated schemas and items, file paths and URLs (with `data`, the stored text values and the queries' literal data) replaced by stable placeholders, a project copy with its cache rebuilt; every written byte checked, a survivor deletes the copy; returns counts, placeholders and their places, never the original values; `dry_run` lists them and writes nothing; also `bicraft-cli redact IN OUT [--data]`, `bicraft-cli redact IN --dry-run` ([formats/import-sources.md](formats/import-sources.md)) |
 | `diff_files` | `file.diff` | Semantic diff of two files of any format (`{a, b, scope?, ignore_formatting?, ignore_positions?, ignore_whitespace?, format?: "json", "text" or "markdown"}`): model and report objects added, removed, changed, renamed or moved, DAX compared after normalisation; metadata only; read-only ([diff.md](diff.md)) |
 | `import_objects` | `objects.import` | Copy measures, tables, calculated columns, calculation groups, functions, M expressions, roles, pages, visuals, bookmarks or the theme from another file into the open one, with what they use; `on_conflict`: fail, skip, replace or rename; one undoable edit; `dry_run` previews (see "Importing objects from another file") |
 | (`run_command`) | `file.textconv` | `{file}`: the canonical text form of one file (sorted objects, one property per line), as `bicraft-cli diff --textconv` gives git ([diff.md](diff.md)) |
@@ -177,7 +177,7 @@ reach all of them.
 | `add_page` | `page.add` | Add a page: `{display_name, width?, height?, display_option?, index?}` |
 | `add_visual` | `visual.add` | Add a visual: `{page, visual_type, x, y, width, height, z?, fields?: [{role, field}], force?}` |
 | `bind_field` | `visual.bind` | Bind a field to a data role: `{page, visual, role, field, index?, force?}` |
-| `validate_report` | `report.validate` | PBIR schema checks, structure, and every field of visuals and filters against the model; a field projected under its queryRef and again under that queryRef plus a digit suffix (`Sum(T.C)` and `Sum(T.C)1`, saved by BIcraft before 2026-10-15; Desktop fails the visual's query) is an error that `report.repair` fixes |
+| `validate_report` | `report.validate` | PBIR schema checks, structure, and every field of visuals and filters against the model; data labels inside their bars under 4.5:1 of contrast, one warning per series (`series`, `ratio`; charts not evaluated in time count in `labels_not_checked`); a field projected under its queryRef and again under that queryRef plus a digit suffix (`Sum(T.C)` and `Sum(T.C)1`, saved by BIcraft before 2026-10-15; Desktop fails the visual's query) is an error that `report.repair` fixes |
 | `validate_dax_query` | `dax.validate_query` | Parse a DAX query (`DEFINE` MEASURE/VAR/TABLE/COLUMN/FUNCTION, `EVALUATE`, `ORDER BY`, `START AT`) and bind it against the open model without changing it; also `bicraft-cli validate-dax-query` |
 | `render_page` | `report.render` | Draw a report page in pure Rust (theme, evaluated data, slicer selections, images, formatting) and return it as an MCP **image** content block (`{type: "image", mimeType: "image/png", data}`; `structuredContent.pages[].image` then says which block); `out` writes PNG files instead. Per-visual `status` (what was drawn): `drawn`, `preview` (made-up values: the visual has no data), `placeholder` (a type that is not drawn), `estimate` (a key influencers visual drawn from BIcraft's own estimate, `key_influencers: "estimate"`), `blank` (no field bound), `skipped`; per-visual `data` (what the evaluated dataset holds, language-independent): `ok`, `no_rows`, `blank_values`, `partial_blank`, `not_bound`, `not_evaluated`, with `rows` / `value_cells` / `blank_cells`; `pages[].visuals_without_data`; `fail_on_empty: true` makes visuals without data an error. See [render.md](render.md) "Data states" |
 | `evaluate_dax_query` | `dax.evaluate` | Run a DAX query over the open file's data and return the rows, like DAX Studio: `{query, max_rows?, timeout_ms?, allow_cache_abf?, detail?}` (see *Running DAX queries* and *Query detail*); also `bicraft-cli dax-query` |
@@ -215,7 +215,7 @@ Other editing commands, through `run_command` or `batch`:
 | `dax.apply_define` | `{query, measures?: [name], functions?: [name], force?}`: the DAX query view's Update model. Each `DEFINE MEASURE Table[Name] = …` and `DEFINE FUNCTION Name = …` of the query is added, or replaces the expression of the measure or the definition of the function of that name; without either list every definition is applied, with one only the definitions the lists name (functions first, so measures may call them); one undo step, validated with every change made. Returns `{changes: [{table, measure, action: added\|updated\|unchanged} \| {function, action}], added, updated, unchanged, changed}`; an unknown table, a measure of another table or a query that does not parse is an error |
 | `dax.format` | `{query, max_width? (20 to 1000, default 100), indent? (0 to 16, default 4), style? (`query`, default, or `formula`)}`: the DAX query view's Format query, for a query (`DEFINE`/`EVALUATE`) or an expression; `style: formula` is the formula bar's Format DAX, BIcraft's style following the DAX formatting conventions SQLBI describes publicly (function names and keywords in upper case, a space before each `(` and inside non-empty brackets, `SUM ( T[C] )`, the expression after `RETURN` on its own line one level in). Except that upper case, only white space changes (tokens, comments, names and texts stay as written, checked); `DEFINE`, `EVALUATE`, `ORDER BY` and `START AT` start a line, each definition one level in, a call or `{…}` that does not fit or holds `VAR` or a line comment gets one argument per line, `VAR` and `RETURN` start lines. Idempotent. Returns `{query, changed}`; text that does not parse is an error |
 | `dax.define_query` | `{table?, measure?, references? (default false)}`: the DAX query view's Define all measures and Define with references. `table`: every measure of that table; `measure`: that measure; with `references`, every measure they reference too, transitively (the binder's dependency graph), each before the measures that use it. Returns `{query, measures, evaluated}`: `DEFINE` with one `MEASURE 'Table'[Name] = expression` per measure as the model has it, then `EVALUATE ROW("Name", [Name], …)` of the measures asked for. Read-only |
-| `daxq.quick_query` | `{kind, table?, column?, measure?}`: the query a quick query of the DAX query view's Data pane runs, written from the model (G190). `kind`: `top_rows` (`table`: its first 100 rows, `TOPN(100, 'Table')`), `distinct_values` (`table` and `column`: `DISTINCT` ordered by the column), `evaluate_measure` (`measure`: `ROW("Name", [Name])`), `define_measures` (`table`) and `define_with_references` (`measure`), `dax.define_query`'s queries. Returns `{kind, query}`; run it with `dax.evaluate`. Read-only |
+| `daxq.quick_query` | `{kind, table?, column?, measure?, function?}` (a user-defined function's kinds: [formats/dax-udf.md](formats/dax-udf.md)): the query a quick query of the DAX query view's Data pane runs, written from the model (G190). `kind`: `top_rows` (`table`: its first 100 rows, `TOPN(100, 'Table')`), `distinct_values` (`table` and `column`: `DISTINCT` ordered by the column), `evaluate_measure` (`measure`: `ROW("Name", [Name])`), `define_measures` (`table`) and `define_with_references` (`measure`), `dax.define_query`'s queries. Returns `{kind, query}`; run it with `dax.evaluate`. Read-only |
 | `daxq.column_statistics` | `{table, column}`: the DAX query view's Column statistics (G190): one `EVALUATE ROW` of the column's figures, `Rows`, `Distinct values` and `Blank rows`, `Min` and `Max` for a number or date column, `Average` and `Standard deviation` (population) for a number column (BIcraft's own choice of figures). Returns `{table, column, statistics (the figures' names, in order), query}`; run it with `dax.evaluate`. Read-only |
 | `dax.cancel` | `{}`: stops every `dax.evaluate` of the session that started before it (they fail with `cancelled by the client`); read-only, so a server runs it beside the query. Returns `{running}`. The desktop app also raises the session's cancel flag as it sends it, so a local query stops before the command's turn |
 | `dax.queries` | `{}`: the DAX query view's tabs of the open file, `{tabs: [{name, text}], default_tab, saved_in: project\|session, dirty, generation, error}`; a PBIP project's are read by `file.open` from `<Name>.SemanticModel/DAXQueries/` ([formats/dax-queries.md](formats/dax-queries.md)) |
@@ -228,6 +228,7 @@ Other editing commands, through `run_command` or `batch`:
 | `diagram.rename` | `{name, new_name}`: `selectedDiagram` and `defaultDiagram` follow. One undo step |
 | `diagram.remove` | `{name}`: refused for the layout of all tables (ordinal 0, else the first); a selection naming it goes to that layout. One undo step. `table.rename` renames the tables' nodes in every layout |
 | `diagram.remove_tables` | `{tables, diagram?}`: takes the tables' cards out of a layout tab (default the selected one), refused for the layout of all tables; the tables stay in the model. One undo step |
+| `diagram.set` | `{diagram?, show_database?, related_when_collapsed?, related_on_top?}` (booleans): how the cards of a layout tab (default the selected one) show: the source database in the header, the columns relationships use kept in a collapsed card, those columns first (docs/formats/diagram-layout.md). One undo step |
 | `hierarchy.add` | `{table, name, levels: [column \| {name?, column}], hidden?, description?, display_folder?}`: a user hierarchy, top level first; on a PBIX, `file.save` writes its node table |
 | `hierarchy.remove` | `{table, name}` |
 | `hierarchy.set` | `{table, name, new_name?, levels?: [column \| {name?, column}], rename_levels?: {old: new}, hidden?, description?, display_folder?}`: kept levels keep their properties; a rename follows perspectives, translations and date variations |
@@ -250,25 +251,25 @@ Other editing commands, through `run_command` or `batch`:
 | `model.set_properties` | `{objects: [{table} \| {table, column} \| {table, measure} \| {table, hierarchy}], props: {description?, hidden?, synonyms?, display_folder?, format_string?, data_category?, summarize_by?, sort_by_column?, storage_mode?}, force?}`: the same properties on every object through its own setter (a hierarchy's: `hierarchy.set`, which takes description, hidden and display folder), all or nothing, one undo step; a property that does not apply to one of them is refused (`docs/formats/model-objects.md`). The Data pane's Unhide all is one call (G190) |
 | `model.replace_dax` | `{find, replace, regex?, match_case?, whole_word?, scope?: {kinds?, tables?, display_folders?, name?}, objects?: [{kind, table, name, measure?}], preview?, force?}`: find and replace in the DAX the model stores. `kinds` default `measure`, `calculated_column`, `calculated_table`; also `calculation_item` (with its format string and a group's selection expressions), `kpi`, `function`, `format_string` (dynamic format strings), `detail_rows`, `row_filter`. The text is searched as text, comments and strings included; with `regex` the `regex` crate's syntax and `$1` / `${name}` in `replace`; `whole_word` skips a match with a letter, digit or underscore next to it; an empty match is skipped. `display_folders` takes a folder and the folders inside it (`Money` covers `Money\Costs`); `name` is part of the object's name; `objects` keeps only those entries of a preview. Every new expression is validated with the DAX binder against the model with every change made. `preview` changes nothing (no undo step, no new revision); apply refuses, naming the objects, when a new expression does not validate, unless `force`, and otherwise writes every change as one edit (one undo step). At most 10,000 objects; an expression may not grow past 1 MB. Returns `{preview, objects: [{kind, table, name, measure?, label, matches, before, after, spans_before, spans_after (byte ranges of the matches and of their replacements), valid, diagnostics?}], changed, matches, invalid, warnings?}` |
 | `measure.from_template` | `{measures: [name], template?: "ytd" \| "mtd" \| "previous_year" \| "year_over_year_percent", expression?, name?, table?, display_folder?, format_string?, date_column?, on_conflict?: "refuse" \| "skip", preview?, force?}`: one new measure per base measure (1 to 1,000), from one of BIcraft's ready templates or from `expression`, a DAX template where `{measure}` is the base measure's name with `]` doubled (it goes inside brackets: `[{measure}]`), `{table}` its table's name with `'` doubled and `{date}` the date column (`date_column`, else the key column of the one table marked as a date table; refused when there is none or several). Other braces are DAX and stay. `name` is the name pattern (`{measure}` and `{table}` as they are; needed with `expression`, and with several base measures it must hold `{measure}`); a template's own are `{measure} YTD`, `{measure} MTD`, `{measure} PY` and `{measure} YoY %`. `table` is the new measures' table (default each base measure's), `display_folder` and `format_string` absent keep the base measure's (the year-over-year template writes `0.0%`), empty clears. A name already taken (by a measure, a column of the table or another new measure) is refused, nothing created, or with `on_conflict: "skip"` left out and listed. Every expression is validated with the DAX binder; refused unless `force`. One undo step; `preview` changes nothing. Returns `{preview, created: [{table, measure, base, expression, format_string, display_folder, valid, diagnostics?}], skipped: [{measure, base, reason}], invalid, warnings?}` |
-| `report.new` | `{}`: a blank one-page report for a session without one (after `new_model`) |
+| `report.new` | `{base_theme?: "fluent2"\|"none"}`: a blank one-page report for a session without one (after `new_model`); `none` names no base theme ([templates.md](templates.md#the-look)) |
 | `report.apply` | `{spec, prune?: true \| "visuals" \| "all", dry_run?, force?}`: makes the report match a declarative spec; re-applying is a no-op (see *Declarative reports*); a `type` may name one of BIcraft's visuals, embedded on first use (`installed`) |
 | `report.check` | `{spec, prune?, force?}`: read-only; the changes `report.apply` would make, and every error |
 | `report.repair` | `{page?, visual? (needs page)}`: repairs what `report.validate` reports as fixable. Today: a visual whose query projects one field under two queryRefs (e.g. a scatter chart's Y and Size as `Sum(Sales.Qty)` and `Sum(Sales.Qty)1`) gets the first queryRef (and `nativeQueryRef`) on every projection of the field, and `metadata` selectors naming the duplicate follow; a legacy layout then selects the field once on save. Only a digit suffix of the first queryRef counts: Desktop itself gives one field other distinct queryRefs in some visuals (`T.M` and `T.M (…)`), which stay; projections of different fields are never touched, whatever their names. Re-binding the visual (`visual.bind`, `report.apply` `fields`) repairs it too. Returns `{count, fixed: [{page, visual, kind: "duplicate_query_ref", kept, replaced}]}` |
-| `report.rebind` | `{from: "Table[Name]", to: field}`: `from` is a column or measure the model lacks (refused when it resolves); every reference of `to`'s kind to it (visual roles and sorts, filters, drillthrough and tooltip bindings, formatting, bookmarks, other properties) is pointed at `to`, with the stored queryRefs, selectors, bookmark states and phone layout that name it, as `column.rename` with `update_report` rewrites the report. Refused, changing nothing, when nothing refers to `from`, or when the table changes for a reference written through a query alias (`From`). One undo step. Returns `{from, to, kind, affected_bindings, affected_binding_count, other_references, other_reference_count, query_refs_updated?}` |
-| `report.remove_reference` | `{field, place, page?, visual?, bookmark?}`: removes what names `field` (it may be missing from the model) at one place. `place: "drillthrough"` with `page`: the page's drillthrough (or tooltip) filter cards on the field and the `pageBinding` parameters bound to them or naming it; `"formatting"` with `page` and `visual`, `page`, or neither (the report): each formatted property naming the field in `objects` / `visualContainerObjects` (an entry whose selector names it goes whole; an entry, object or formatting key left empty goes); `"bookmark"` with `bookmark`: each entry of the bookmark's lists (filters, sorts, formatting) naming it. Refused, changing nothing, when nothing there names the field or a reference would remain. Returns `{field, place, at, removed}` |
+| `report.rebind` | `{from: "Table[Name]", to: field}`, or two hierarchy levels as `Table[Hierarchy].[Level]`: `from` is a column, measure or level the model lacks (refused when it resolves); every reference of `to`'s kind to it (visual roles and sorts, filters, drillthrough and tooltip bindings, formatting, bookmarks, other properties) is pointed at `to`, with the stored queryRefs, selectors, bookmark states and phone layout that name it, as `column.rename` with `update_report` rewrites the report. Refused, changing nothing, when nothing refers to `from`, or when the table changes for a reference written through a query alias (`From`). One undo step. Returns `{from, to, kind, affected_bindings, affected_binding_count, other_references, other_reference_count, query_refs_updated?}` |
+| `report.remove_reference` | `{place, field?, page?, visual?, bookmark?, query_ref?}`: removes what names `field` (a column, a measure or `Table[Hierarchy].[Level]`; it may be missing from the model) at one place. `place: "drillthrough"` with `page`: the page's drillthrough (or tooltip) filter cards on the field and the `pageBinding` parameters bound to them or naming it; `"formatting"` with `page` and `visual`, `page`, or neither (the report): each formatted property naming the field in `objects` / `visualContainerObjects` (an entry whose selector names it goes whole; an entry, object or formatting key left empty goes); `"bookmark"` with `bookmark`: each entry of the bookmark's lists (filters, sorts, formatting) naming it; `"sort"` with `page` and `visual`: the visual's sorts on it; `"filter"` with `page` and `visual`, `page`, or neither: the filter cards naming it; `"property"`, same places: the entries of any other saved list naming it (a matrix's `expansionStates`). Two places take no `field`: `"selector"` with `page`, `visual` and `query_ref`: the formatting keyed to a queryRef no field of the visual has; `"interaction"` with `page` and `visual`: the interactions with a visual that is not on the page. Refused, changing nothing, when nothing there matches, what it names still applies, or a reference would remain. Returns `{field \| query_ref \| visual, place, at, removed}` |
 | `visual.fix_query_refs` | `{page, visual}`: each projection whose `queryRef` names another field (`REPORT_STALE_QUERYREF`) takes the field's own (`Sales.Total`, `Sum(Sales.Amount)`), unless another projection of the visual already has it; selectors, expansion states, the visual's state in bookmarks and its phone layout follow. Refused when there is none to rename. Returns `{renamed: [{role, field, from, to}], kept, references_updated}` |
 | `report.extract` | `{page?}`: read-only; the report as a spec that `report.apply` accepts with no change |
 | `report.render` | `{page?, out?, scale?, format?: "png", font_dirs?, system_fonts?, badges?, ui_language?, culture?, format_culture?, as_of?, text_dump?, lcd_text?, high_contrast?, fail_on_empty?, key_influencers?, scroll?}`: read-only; pages to PNG without Power BI Desktop (every page without `page`; `out` a `.png` for one page, a folder or `name.png` → `name-<n>.png` for several; without `out` the PNGs come back as base64, which the MCP tools turn into image blocks). Fonts: the system's (Segoe UI…), `font_dirs`, `BICRAFT_FONT_DIRS`, then the bundled Selawik. `ui_language` (e.g. `fr-FR`) sets the language of the generated text for this call only (see `view.set_language`); `format_culture` the culture of numbers and dates (default the model's); `culture` only the model translation whose captions name fields (a culture without translations, or the model's own, draws the stored names and adds `warnings`; only a malformed name is refused); `as_of` the date `TODAY()`/`NOW()` return. `text_dump: true` also lists every drawn text run (string, font, px size, weight, colour, box in report pixels, `clipped: true` when the edge of the box it is drawn in cuts it; with `out`, a `.json` beside each PNG) for the render oracle's text check. `lcd_text: true` draws upright text with subpixel (ClearType-like) antialiasing, as the app draws its pages on screens under 175 % (default grayscale; [render.md](render.md) "Subpixel text"). `high_contrast: true` draws the pages with the app's high-contrast palette (View › High-contrast colours: black page, white text, bright series colours; [render.md](render.md) "High contrast"); the file does not change. Result: `pages[]` with `visuals[]` = `{name, type, status, note, data, rows?, value_cells?, blank_cells?}` (`status` = what was drawn; `data` = what the evaluated dataset holds: `ok`, `no_rows`, `blank_values`, `partial_blank`, `not_bound`, `not_evaluated`; counts only with a dataset) and `visuals_without_data` (visuals whose `data` is `no_rows`, `blank_values` or `not_evaluated`); `fail_on_empty: true` returns an error naming them instead (see [render.md](render.md) "Data states"). `key_influencers: "estimate"` draws key influencers visuals from BIcraft's own estimate, badged, instead of the placeholder ([key-influencers.md](key-influencers.md)). Each visual is drawn as on screen: from `scroll` (`{visual name: first item shown}`, the app's positions; default the first item), its rows past the snapshot's read as `visual.rows` reads them, so a chart over a continuous axis draws its whole range reduced ([render.md](render.md#exports-drawn-as-on-screen-2026-12-21-35)). Also `bicraft-cli render FILE [--page P] [--out F] [--lang TAG] [--culture NAME] [--format-culture NAME] [--as-of DATE] [--text-json] [--lcd-text] [--high-contrast] [--fail-on-empty] [--key-influencers estimate]` (exit 1 when a visual has no data, after writing). See [render.md](render.md) |
 | `report.export_pdf` | `{out, pages?: "all"\|"current"\|"2-4"\|name\|index\|[…], hidden?, title?, scale?, font_dirs?, system_fonts?, ui_language?, format_culture?, as_of?, pdf_ua?, pdf_a?, high_contrast?, scroll?}`: report pages to one PDF file, as Desktop's Export to PDF: one PDF page per report page at its size (0.75 pt per report pixel), drawn as `report.render` draws it, shapes as vector paths, text as real text with embedded font subsets and a ToUnicode map (selectable, searchable), a bookmark per page and a tagged structure (a section per page and visual in reading order, paragraphs, a figure with the visual's alt text or a chart's title, table visuals as tables of header and data cells); `pdf_ua` (default true) identifies the file as PDF/UA-1 in its XMP metadata, `pdf_a` (default false) as PDF/A-2b with an sRGB output intent; a CFF face (`.otf`) is embedded whole; a face whose licence (`fsType`) forbids embedding is drawn as outlines with invisible searchable text. Every page not hidden by default; `hidden: true` adds hidden ones to `"all"` and ranges; pages named one by one are exported even when hidden. `out` is required and never empty (server mode: a workspace path). Result: `{path, bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals, raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: "2b"\|null}, skipped_hidden, warnings?}`. Writes a file only: no revision, no undo step. Also `bicraft-cli export-pdf FILE [--out F.pdf] [--pages P] [--hidden]`, and the viewer page's Export to PDF ([view-snapshot.md](view-snapshot.md) "Exports"). A matrix is tagged as a table with spanning column headers and row headers per level. See [render.md](render.md) "PDF" `high_contrast: true` draws the pages with the high-contrast palette, as `report.render {high_contrast}` (black page, white text, bright series colours; the file does not change; `bicraft-cli export-pdf --high-contrast`). |
 | `report.print` | `{pages?, hidden?, title?, out?, dry_run?, ui_language?}`: the pages as `report.export_pdf` writes them, to `out` (default `bicraft-print/<title>.pdf` in the temporary folder; required in server mode), then handed to the OS's default application for `.pdf` files to print (`explorer.exe`, `open` or `xdg-open`, no shell); nothing is opened in server mode or with `dry_run: true`. Result: `report.export_pdf`'s and `{opened}`. See [render.md](render.md) "Print" |
 | `visual.export_data` | `{visual, page?, out, format?: "csv"\|"xlsx", kind?: "summarized"\|"underlying"\|"current_layout", format_culture?}`: a visual's data to a file, as its More options › Export data. Summarized (default): the visual's fields in their order, aggregated as the visual aggregates them, every hierarchy level, under its filters, slicers and cross-filters. Underlying: aggregated columns grouped instead, then flattened as Microsoft Learn describes the underlying export (BIcraft's reading): the other visible columns of each table that holds an aggregated column or a measure of the visual, and the visible measures of each table that holds one of its measures, a row per distinct combination, measures on each row; only when the report allows it. Current layout (XLSX only): the summarized data in the visual's shape, a matrix with column fields as a cross table (a header row per column field, each label merged over its values, then the row fields' and values' names, a row per row key), other visuals as the summarized table; at most 150,000 cells of values, no subtotals. At most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; past them the first rows, `truncated: true` and a warning). A visual of columns only (no measure or aggregation, no measure filter, visual calculation or "Show value as") is read for its first rows in its order while the rows stream by, without grouping the others, at any table size; `total_rows` is then null past 2,000,000 distinct rows, which are not counted further. A visual with measures or aggregations that the row-by-row evaluator computes, all over one table (sums, counts, averages and the like of columns, iterators over the table such as `SUMX(Ventes, Ventes[Quantite] * Ventes[Montant])` or `SUMX(FILTER(Ventes, a predicate on its columns), …)`, `COUNTROWS` of that table or of a `FILTER`ed one, `CALCULATE` with filter arguments on the table's own columns — a constant comparison, an `IN` list, `KEEPFILTERS` — `RELATED` of a many-to-one related table's column in an iterator's expression, `IF`, `SWITCH`, `COALESCE`, `ISBLANK` and comparisons of numbers over a group's aggregated values, and arithmetic on those), past the 20,000 combinations the general evaluator takes, is read the same way when its order is that of its columns: its groups in that order, aggregated only until the first rows are made, at any table size, `total_rows` null when rows are left out; such values over several tables (a fact and its dimension, grouped by columns all of them reach) are read that way too, each table's rows streamed in turn. In an order of a measure, every group of values over one table is aggregated keeping only its key and accumulators (up to 8,000,000 groups) and the first rows are kept, `total_rows` counted. A value that is not blank where its aggregations are (`COALESCE(SUM(…), 0)`) is read this way only when its table holds every grouping column and no relationship ends on it; otherwise the general evaluator answers. Other measures (time intelligence, a `CALCULATE` filter on a grouping column, `IF` inside an iterator, text results…), past the 20,000 combinations, when the order is that of the grouping columns: each table's groups are found in that order while its rows stream by, a batch at a time, crossed table by table, and only those are evaluated by the general evaluator until the first rows are made (`total_rows` null when rows are left out); values that sort as equal (a sort-by column with repeated keys) keep the order the visual shows. An order that comes back to a table after another table's column (`Ventes[Date]`, `Produit[Produit]`, then `Ventes[ClientKey]`) walks that table's later columns within the values its earlier ones picked, when no grouping column's values tie. Sorted by a value the row-by-row evaluator computes, then by the grouping columns, that evaluator gives every group's value and only the first groups are evaluated in full, the groups whose value is blank first (ascending) or last (descending); ascending, with up to 2,000,000 groups that have a value, only the groups whose value is blank are evaluated to find them, and `total_rows` is counted. The groups evaluated are known before they are, so the storage engine's grouped scans keep only theirs (30,000 customers of 1,000,000 rather than every one). The export stops evaluating at its time budget (120 s) and writes the rows made, `truncated: true` and a warning. Past the 20,000 combinations, such measures in an order that interleaves several tables' columns whose values tie, or sorted by a value the row-by-row evaluator cannot compute or by a second value, are refused (an order of a value needs every group's value). CSV, as Power BI Desktop 2.160 writes it ([formats/export-data.md](formats/export-data.md)): UTF-8 with a BOM, CRLF, RFC 4180 quoting, a `'` before text starting with `=`, `+`, `-`, `@`, `true`/`false`, dates and date-times as `yyyy-mm-dd hh:mm:ss` whatever their format string, a number with a format string formatted by it without group separators in `format_culture` (default the model's culture; Desktop uses its display culture), one without as its exact text with a `.`. XLSX: one sheet `Data`, numbers as numbers, dates as dates, and a first row `Applied filters: …` naming the filters, slicers and selection that apply to the visual, in BIcraft's words (none when nothing applies; CSV files have no such row). Refused when the report's `exportDataMode` forbids it. Result: `{path, bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, applied_filters, warnings?}`. The viewer page of `bicraft-cli view` runs it from a visual's More options (⋯) ([view-snapshot.md](view-snapshot.md) "Exports") |
-| `report.custom_visuals` | `{}`: read-only; embedded custom visuals (`CustomVisuals/<guid>/` files with their `report.json` package: name, version, API version, data roles, files, issues), AppSource (`publicCustomVisuals`) and organization visuals, each with the visuals that use it; `bicraft`: BIcraft's own visuals (name, guid, version, `embedded`, `embedded_version`, `current`, roles, `used_by`), which `visual.add` and `visual.set_type` take by name and embed on first use, and whose unused packages a save drops (docs/community-visuals.md "Built in by default") |
+| `report.custom_visuals` | `{}`: read-only; embedded custom visuals (`CustomVisuals/<guid>/` files with their `report.json` package: name, version, API version, data roles, files, issues), with `roles` (`{name, kind, max, drill, display_name, description?}`, named in the window's language) and `role_conditions` as the package's capabilities declare them, AppSource (`publicCustomVisuals`) and organization visuals, each with the visuals that use it; `bicraft`: BIcraft's own visuals (name, guid, version, `embedded`, `embedded_version`, `current`, roles, `used_by`), which `visual.add` and `visual.set_type` take by name and embed on first use, and whose unused packages a save drops (docs/community-visuals.md "Built in by default") |
 | `visual.import_custom` | `{path \| data}`: imports a `.pbiviz` (at most 32 MB, read as hostile input: capped sizes and entries, ZIP-bomb guard, plain names only) into `CustomVisuals/<guid>/` with its `CustomVisual` resource package; the same guid replaces it; PBIR reports only. Its JavaScript is never run: the visual is drawn as a placeholder with its icon and name (docs/formats/pbiviz.md) |
 | `visual.remove_custom` | `{name, force?}`: removes a custom visual's package, files and AppSource reference; refused while visuals use it unless `force` (they stay as placeholders) |
 | `visual.scaffold` | `{folder, name, display_name?, guid?, description?, author?, data_roles?, format_options?, overwrite?, template?}`: writes a custom visual project (`template: spec`: the BIcraft Spec visual's own sources, docs/formats/spec-visual.md) (`pbiviz.json`, `capabilities.json` with the roles `name:Grouping\|Measure\|GroupingOrMeasure` and format options `object.property:bool\|color\|numeric\|text` chosen, `src/visual.ts`, `style/visual.css`, an icon); no session change (docs/formats/pbiviz.md "Visual projects") |
-| `visual.build` | `{folder, out?}`: compiles the project's TypeScript and bundles it into one script with swc, no Node (`dist/visual.js`); npm imports, import cycles, LESS and `.tsx` are refused; types are not checked |
-| `visual.pack` | `{folder, out?}`: builds the project and writes `dist/<guid>.<version>.pbiviz`, which `visual.import_custom` reads (`bicraft-cli visual new\|build\|pack` on the command line) |
-| `visual.export_bicraft_visual` | `{name, out}`: writes the `.pbiviz` of one of BIcraft's fourteen visuals (`name`: its name or guid, a list, or `all`; `out`: the `.pbiviz` file for one visual, else a folder of `<guid>.<version>.pbiviz` files), the package BIcraft embeds, for Desktop's Import a visual from a file and for organizational visuals; needs no open file and leaves the session as it is (`bicraft-cli visual export NAME... \| --all [--out F\|DIR]`) |
+| `visual.build` | `{folder, out?, minify?, source_map?}`: compiles the project's TypeScript and bundles it into one script with swc, no Node (`dist/visual.js`), after the project's own scripts `pbiviz.json` `externalJS` names; npm packages, web addresses, import cycles, LESS and `.tsx` are refused with their file and line; types are not checked. `minify`: shorter local names, no comments (licences stay) or spaces; `source_map`: the script ends with its source map, sources included |
+| `visual.pack` | `{folder, out?, minify?, source_map?}`: builds the project and writes `dist/<guid>.<version>.pbiviz`, which `visual.import_custom` reads (`bicraft-cli visual new\|build\|pack` on the command line; `--minify`, `--source-map`); it carries the texts of the `.resjson` files and of those `pbiviz.json` `stringResources` names ([formats/pbiviz.md](formats/pbiviz.md) "Visual projects") |
+| `visual.export_bicraft_visual` | `{name, out}`: writes the `.pbiviz` of one of BIcraft's seventeen visuals (`name`: its name or guid, a list, or `all`; `out`: the `.pbiviz` file for one visual, else a folder of `<guid>.<version>.pbiviz` files), the package BIcraft embeds, for Desktop's Import a visual from a file and for organizational visuals; needs no open file and leaves the session as it is (`bicraft-cli visual export NAME... \| --all [--out F\|DIR]`) |
 | `visual.set_spec` | `{page, visual, spec}`: draws the visual from a declarative chart spec (an object or its JSON text, at most 32 KB): marks `bar`, `line`, `point`, `area`, `text`, `rule`, `rect` whose `x`, `y`, `x2`, `y2`, `color`, `size` and `label` read `category` and `value` / `value.N` (the visual's measures in order), band, linear and time scales, axes, gridlines, palette, legend; every error names its place. Embeds the BIcraft Spec custom visual (built from BIcraft's TypeScript by its own bundler) when missing or older, turns the visual into one (columns to `category`, measures to `values`) and stores the spec in its `spec.json` property: Power BI draws it with the visual's script, `report.render`, PDF export and the app with the same layout (docs/formats/spec-visual.md) |
 | `visual.spec_template` | `{kind?}`: read-only; a starting spec (`bar`, `line`, `area`, `point`, `scatter`, `combo`, `text`, `rule`) with the roles and fields a spec reads |
 | `visual.set_bicraft_visual` | `{page, visual, kind, options?}`: turns the visual into one of BIcraft's own chart visuals, `histogram` (roles `values`, `frequency`), `bullet` (`category`, `value`, `target`, `bands` up to 4, `maximum`), `box_plot` (`category`, `sample`, `value`: quartiles, whiskers at 1.5 IQR, outliers) or `dumbbell` (`category`, `start`, `end`; `style.slope` draws a slope chart); embeds its package (built from BIcraft's TypeScript by its own bundler) when missing or older, moves columns to its grouping roles and measures to its measure roles (`dropped`: the rest) and sets its checked format options (`{bins: {count: 20}}`, null removes one). Power BI draws it with the visual's script, `report.render`, PDF export and the app with the same layout (docs/formats/bicraft-visuals.md) |
@@ -277,6 +278,8 @@ Other editing commands, through `run_command` or `batch`:
 | `page.move` | `{page, index}`: 0-based |
 | `page.set_active` | `{page}`: the page the report opens on |
 | `page.set_landing` | `{page}` or `{clear: true}`: the landing page, which the report always opens on for every reader (`pages.json` `landingPageName`, pagesMetadata 1.1.0), over the active page; refused on a legacy layout; removing the page clears it. The snapshot's `report.landing_page` names it |
+| `page.set_direction` | `{page, direction: none\|auto\|ltr\|rtl, visual? \| visuals?}`: the reading direction of the page, or of the visuals named, whose own wins over the page's. By default none is set: a page is drawn from left to right whatever the model's language, a visual as its page; `none` removes a direction, `auto` follows the model's language. Kept as an annotation BIcraft owns, and as a mark that the copies made in Power BI Desktop keep; refused on a legacy layout. Returns `right_to_left` for the page and each visual named, and in `note` that Power BI Desktop shows such a report from left to right, which `file.save` and `file.save_as` say in `warnings` ([right-to-left.md](right-to-left.md)) |
+| `report.turn_for_desktop` | `{on?}`: an option of the report, off by default; without `on`, what it is. On, a save writes the visuals and pages read from right to left turned with the settings Power BI Desktop has, so that Desktop shows them so too; the session keeps the author's order, and opening the file turns it back with the edits made in Desktop. Refused on a legacy layout. Returns `on`, `changed`, `right_to_left` (how many visuals) and `not_turned`: `[{page, visual, type, title?, whole, stays: [what], instead?}]`, what Desktop leaves from left to right, which `file.save` and `file.save_as` give too, with a line per visual in `warnings` ([right-to-left.md](right-to-left.md#stage-2-the-file-turned-for-desktop)) |
 | `visual.set_position` | `{page, visual, x?, y?, z?, width?, height?}` |
 | `visual.move` | `{page, visuals: [{visual, x?, y?, width?, height?}], within_page?}`: several visuals in one step (a drag on the canvas, the Format pane's Size and position card); a group's members follow it; a rectangle off the page is a warning, refused with `within_page: true` |
 | `visual.place` | `{page, visual, col, row, col_span?, row_span?, grid?: {columns?, rows?, margin?, gutter?}}`: puts a visual on a grid cell (see *Layout*) |
@@ -284,7 +287,7 @@ Other editing commands, through `run_command` or `batch`:
 | `visual.unbind` | `{page, visual, role, field?}`: without `field`, empties the role |
 | `visual.remove` | `{page, visual}`: a group goes with its members |
 | `visual.set_title` | `{page, visual, title, visuals?}`: `"text"`, `{text?, show?, font_size?, color?, alignment?, bold?, italic?}`, or `null` (see "Visual properties"); `visuals: [names]` titles those visuals of the page too, in one step |
-| `visual.set_sort` | `{page, visual, field, direction?: "asc"\|"desc"}`: `field: null` removes the sort |
+| `visual.set_sort` | `{page, visual, field, direction?: "asc"\|"desc", then?: [{field, direction?}]}`: `then` orders the ties, in turn (10 fields at most); `field: null` removes the sort |
 | `visual.filter` | `{page, visual, field, in \| not_in \| op + value \| conditions + logic? \| top + by + direction?, hidden?, locked?}`: adds the filter, or replaces the one on that field |
 | `visual.clear_filters` | `{page, visual, field?}`: every visual-level filter, or those on one field |
 | `visual.format` | `{page, visual, background?, border?, padding?, shadow?, header?, alt_text?, subtitle?, data_labels?, legend?, x_axis?, y_axis?, objects?, visuals?}`: `visuals: [names]` formats those visuals of the page too, in one step, all or none (the Format pane over several selected visuals) |
@@ -336,6 +339,8 @@ Other editing commands, through `run_command` or `batch`:
 | `view.set_language` | `{ui_language}`: the UI language of the text Power BI Desktop generates (auto titles "Total by Region" / "Total par Region", implicit-measure names "Sum of X", "(Blank)", "Total", slicer "All" / "Multiple selections") in the viewer snapshot and `report.render`; a BCP 47 tag, phrase tables for en, fr, de, es, it, nl, pt, ja, zh (simplified characters), other languages use English; default en-US. Desktop uses its own UI language, not the model culture. See [view-snapshot.md](view-snapshot.md) *UI language* |
 | `relationship.list` | `{table?}`: read-only; every relationship with cross filtering, cardinalities, activity and security filtering |
 | `model.storage_stats` | `{table?, columns?, segments?, row_number?}`: read-only; VertiPaq sizes from the stored data (see *Storage statistics and VPAX*) |
+| `query.export_template` | `{path, name?, description?, overwrite?}`: the model's queries, parameters and groups as a Power Query template (`.pqt`) ([formats/import-sources.md](formats/import-sources.md)) |
+| `source.export_pbids` | `{path, query?, mode?, overwrite?}`: a query's data source as a `.pbids` file, without credentials |
 | `model.export_vpax` | `{path, overwrite?, model_bim?}`: writes a VPAX file for VertiPaq Analyzer / DAX Studio; also `bicraft-cli vpax PATH OUT.vpax` |
 
 `table.rename`, `column.set`, `column.rename`, `measure.set`, `measure.rename` and `measure.move` also
@@ -1014,12 +1019,16 @@ one behind the viewer and calculated tables; no Power BI Desktop, also on Linux)
 - **Query**: `[DEFINE …] EVALUATE … [ORDER BY …] [START AT …]`, several `EVALUATE`s allowed. The
   query is validated against the model first (as `dax.validate_query`); an invalid one is refused
   with its diagnostics. `DEFINE MEASURE` adds (or overrides) a measure for this query only,
-  `COLUMN` computes a column row by row, `VAR` and `TABLE` are evaluated once and seen by the
-  `EVALUATE`s (not by measures). `DEFINE FUNCTION` defines (or overrides) a user-defined function
+  `COLUMN` computes a column row by row, `VAR` is evaluated once and seen by the `EVALUATE`s (not by
+  measures). A `TABLE T` is evaluated once too, and is then a table like the model's, without
+  relationships: `T[c]` in the result, and in any function that takes a column; one named like a model
+  table hides it, and is refused where a measure of the model reads that one. A `TABLE … WITH VISUAL SHAPE` is densified and its `COLUMN`s are
+  visual calculations ([visual-calculations.md](formats/visual-calculations.md#queries-with-a-visual-shape-2026-12-23)).
+  `DEFINE FUNCTION` defines (or overrides) a user-defined function
   for this query, and calls of the model's functions are evaluated ("DAX user-defined functions"
   below); `@parameters` are refused. The model is not changed.
 - **Result**: `{results: [{columns: [{name, type}], rows: [{name: value}], row_count, truncated}],
-  data_source, elapsed_ms}`, one entry per `EVALUATE`. Model columns are named `Table[Column]`,
+  data_source, elapsed_ms}`, one entry per `EVALUATE`. Columns of the model and of the query's tables are named `Table[Column]`,
   other columns `[Name]`, as the engine's clients show them. Types are TMSL names (`int64`,
   `double`, `decimal`, `dateTime`, `string`, `boolean`). Blank is `null`, dates are ISO text
   (`2024-02-29T00:00:00`), currency is a number, infinities are `"Infinity"`/`"-Infinity"`.
@@ -1056,7 +1065,9 @@ are never compared with another product's and use no other product's trace forma
   aggregation of a column, `function` `SUM`, `DISTINCTCOUNT`…, grouped by the filters' columns
   that map to its rows), `sums` (several sums of one table in one pass), `terms` (an
   iterator over a sum of products, such as `SUMX(Sales, Sales[Amount] - Sales[Quantity] *
-  RELATED(Product[Price]))`, added from one aggregation per product, listed inside it), `group`
+  RELATED(Product[Price]))`, added from one aggregation per product, listed inside it), `iterate`
+  (any other row iterator's scan: the rows by the values its expression reads, which is then
+  evaluated once per combination returned; that evaluation is not in the request's time), `group`
   (combinations of columns), `values` (distinct values among the visible rows), `rows` (visible
   rows), `all` (`ALL` of columns) or `table` (a `SUMMARIZECOLUMNS` whose items are all
   aggregations, answered whole from the table an earlier query with the same text and filters
@@ -1099,6 +1110,12 @@ the compatibility level is raised to 1702.
   filters, calculation items and other functions follow (`calls_rewritten`), and so do the
   report's report-level measures (`report_calls_rewritten`). `model.validate` lists a function
   whose definition no longer validates (`kind: "function"`).
+- **`function.rename_parameter {name, parameter, new_name}`**: the declaration, the uses in the
+  body and the `@param` tag of the description follow (`uses_rewritten`, `doc_updated`); callers
+  pass arguments by position and do not change.
+- **`function.references {name, parameter?}`** (read-only): `references: [{kind, table, name,
+  line, column, text}]`, the calls of the function, or with `parameter` its uses in the definition
+  (`declared` is where it is declared).
 - **`function.remove {name, force?}`**: refused while DAX calls it (`used_by`), unless `force`.
 - Calls are checked by `dax.validate` and every measure edit: too few or too many arguments
   (`wrong-argument-count`), a table for a scalar parameter or a scalar for a table one
@@ -1112,7 +1129,8 @@ the compatibility level is raised to 1702.
   model objects (`model`, `table`, `column`, `measure`, `hierarchy`, `partition`, `function`,
   `expression`, `relationship`, `role`, `perspective`, `culture`); a table's members go under
   `ref table`. Without objects, the whole model. Returns `{script, count}`.
-- **`tmdl.apply {script, force?}`**: applies a `createOrReplace` script in one undo step. Each
+- **`tmdl.apply {script, force?, upgrade?}`**: applies a `createOrReplace` script in one undo step
+  (`upgrade: false` refuses a script that needs a higher compatibility level, instead of raising it). Each
   declared object is added, or replaces the model's object of that kind and name with all its
   descendants; members under `ref table T` replace or add T's. A script that does not parse, an
   unknown `ref` table, an object it cannot apply or DAX that does not validate (unless `force`)
@@ -1221,7 +1239,7 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   call's `timeout_ms` when lower), the steps read as many rows as the call. `model.refresh`
   appends it as the same lines of text after a failing import table's message, its steps read
   10 000 rows within 15 s (see *Refreshing data with BIcraft*).
-- **`visual.rows {page, visual, offset?, limit?, search?}`** (2026-12-18, #35): a window of a visual's rows
+- **`visual.rows {page, visual, offset?, limit?, search?, as_table?}`** (2026-12-18, #35): a window of a visual's rows
   past those the snapshot gives (`SnapshotLimits::data_rows_per_visual`, 1,000): its `data` as the
   snapshot gives it (`columns`, `rows`, `total_rows`, `truncated`, `totals`, `cell_styles`, …),
   its rows from `offset` (0 to 2,000,000,000, default 0) in the visual's order, at most `limit`
@@ -1230,7 +1248,9 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   is read and sorted, so `total_rows`, `truncated` and a table's `totals` are the whole result's
   in every window (`total_rows` null with `total_rows_over`, the number the visual has more rows
   than, when a table past the evaluators' limits gives its first rows only; its windows then go up
-  to 1,000,000 rows); an offset past the last row gives no rows. Since 2026-12-19 every window is cut
+  to 1,000,000 rows); an offset past the last row gives no rows. With `as_table: true` (2026-12-23,
+  G46) the window is a range of the rows of the visual's result whatever its type, as a table lists
+  them, without its subtotals, totals and highlights: what the app's Show as a table reads. Since 2026-12-19 every window is cut
   from the visual's whole result, evaluated once and kept between window reads (at most 4 results
   and 400,000 rows per evaluation state, the least recently used going first), keyed by what it
   depends on (the data, the model, the visual, the filters under the reader's state, the clock;
@@ -1441,7 +1461,7 @@ shape (`bicraft-cli describe model.get` lists every key):
 - **Date table generator.** Model tab, Calculations, "New date table" (and the command palette).
   `model.add_date_table {name?, source?, start?, end?, auto?, fiscal_year_start_month?,
   first_day_of_week?, iso_weeks?, culture?, columns?, holidays?, mark_as_date_table?, relate_to?,
-  disable_auto_date?}` adds a table of one row per day, `Date` first. By default it is a calculated
+  disable_auto_date?, localized_names?}` adds a table of one row per day, `Date` first. By default it is a calculated
   table `ADDCOLUMNS(CALENDAR(DATE(…), DATE(…)), "Year", YEAR([Date]), …)` whose columns are
   `calculatedTableColumn`s, as `table.import {dax}` writes it; `source: "m"` makes it an import
   table whose M query turns `List.Dates` into a table with `Table.AddColumn` steps, as
@@ -1457,7 +1477,9 @@ shape (`bicraft-cli describe model.get` lists every key):
   built-in country list). By default every group but fiscal and holidays, which come with their
   params. Month and day names are literals in `culture` (default the model's): the names DAX
   `FORMAT` prints in it for DAX, Power Query's for M. Month, Month Year and Day of Week are sorted
-  by their number columns; the number columns are not summarized. `mark_as_date_table` (default
+  by their number columns; the number columns are not summarized. `localized_names: true` names the
+  columns in the culture's language (French: Année, Mois, Numéro du mois…; English for the others,
+  with a warning). `mark_as_date_table` (default
   true) runs `table.set {data_category: Time, key_column: Date}`, checked against the rows;
   `relate_to: ["Sales[Order Date]", …]` adds a many-to-one, single-direction, active relationship
   from each date column to `Date`, refused as `relationship.add {active: true}` refuses a
@@ -1536,12 +1558,13 @@ Linguistic metadata (the Q&A schema) is kept as it is.
   `;` or tab, or the first sheet of an XLSX; at most 32 MB, 200,000 rows, 200 cultures). Rows
   match by kind and full name; each non-empty culture cell sets the translation (an empty cell
   changes nothing; nothing is machine-translated); a new culture column is added when it holds a
-  translation and its language is in BIcraft's locale tables (`de-de` becomes `de-DE`; an unknown
-  language refuses the file; a header that is no culture name is ignored). One undo step;
+  translation (`de-de` becomes `de-DE`; a language that is not in BIcraft's locale tables needs its
+  region, as in `cy-GB`, and gives a warning; without one it refuses the file; a header that is no
+  culture name is ignored). One undo step;
   `preview` changes nothing. Returns `{preview, format, rows, cultures, cultures_added, changed,
   unchanged, changes: [{row, culture, kind, object, property, before, after}], unknown (rows whose
   object is not in the model), stale (rows whose `Default` is no longer the model's text; applied),
-  invalid, duplicates, ignored_columns}` with a `*_count` for each list (lists stop at 5,000).
+  invalid, duplicates, ignored_columns, warnings?}` with a `*_count` for each list (lists stop at 5,000).
 - Renames (`table.rename`, `column.rename`, `measure.rename`, `measure.move`, `hierarchy.set`
   names and levels, `expression.rename`) keep translations attached (`metadata_updated`). An edit
   that removes an object drops its translations and lists them in `translations_dropped`. Every
@@ -1614,6 +1637,10 @@ CompatibilityLevel?}` whose `Expression` is a Dynamic LINQ predicate over the mo
 - Rules reading VertiPaq statistics through annotations (`Vertipaq_Cardinality`,
   `Vertipaq_RowCount`, ...) only fire when the model carries those annotations.
 
+With a report open, the measures it uses, in a visual, a title taken from a field, a filter or a
+report-level measure, are no finding of `UNNECESSARY_MEASURES`, although no DAX of the model names
+them: the same uses as `model.unused`'s.
+
 The CLI exits with 1 when a rule of severity 3 or more fires. The supported expression subset is
 described in `docs/formats/bpa.md`.
 
@@ -1641,30 +1668,48 @@ Each finding adds `location` (`kind` as in `model.usage`, `page` and `page_name`
 `message` (where, what is missing, and "did you mean" when the model has a near name),
 `suggestion` (that name: a close name on the same table, the same name on another table, or a
 name it starts or ends with) and, when one command repairs it without touching anything else,
-`fix: {command, params}` (one undo step each):
+`fix: {command, params}` (one undo step each). A fix that changes what readers see comes with
+`fix_changes`, one sentence saying what (a filter that goes counts rows again, a measure is shown
+in place of another); the relationship, sort and layout fixes below have it too. Without it, only a
+leftover nothing reads goes. Nothing runs a fix by itself.
 
 - a missing field with a suggestion of the same kind (a column for a column, a measure for a
   measure): `report.rebind {from, to}`, which re-points every reference the report makes to it
-  (so one fix clears its other findings too);
+  (so one fix clears its other findings too); a hierarchy level (`'Geo'[Places].[Town]`) likewise,
+  to a near level of its hierarchy, the same level of a hierarchy with a near name, or the only
+  level of that name on the table, unless a visual shows both;
 - else the reference is removed: `visual.unbind` (the field by its position in its role),
   `visual.clear_filters`, `page.clear_filters` or `report.clear_filters` (the card on the
   field), `report.remove_reference` with `place` `drillthrough` (a drillthrough or tooltip
-  page's field), `formatting` (conditional formatting of a visual, a page or the report) or
-  `bookmark` (the bookmark's entries naming it), offered only when it removes every reference
-  there (tried on a copy);
+  page's field), `formatting` (conditional formatting of a visual, a page or the report),
+  `bookmark` (the bookmark's entries naming it), `sort` (a visual's sort), `filter` (a card on a
+  hierarchy level) or `property` (a list saved elsewhere, such as a matrix's expanded rows),
+  offered only when it removes every reference there (tried on a copy);
+- `REPORT_STALE_SELECTOR`: `report.remove_reference {place: "selector", page, visual, query_ref}`
+  removes the formatting that is keyed to it, which was not applied;
+- `REPORT_DANGLING_INTERACTION`: `report.remove_reference {place: "interaction", page, visual}`
+  removes the page's interactions with the visual that is not there;
 - `REPORT_STALE_QUERYREF`: `visual.fix_query_refs {page, visual}`, unless the field's own
   queryRef is already used in the visual;
 - `REPORT_BROKEN_FIELD_PARAMETER`: `parameter.fix_field {name, field, to}` to the suggestion, or
   without `to` (the row goes) when the parameter lists other fields.
 
-Other properties (`REPORT_BROKEN_PROPERTY` without a suggestion), hierarchy levels, selectors and
-interactions are reported only: rename back (`column.rename` / `measure.rename` with
+A property that is no list (`REPORT_BROKEN_PROPERTY`), and a reference through a query alias whose
+table would change, are reported only: rename back (`column.rename` / `measure.rename` with
 `update_report`) or edit them. Each fix leaves a report `report.validate` accepts (checked in
 `crates/engine/tests/report/report_lint_tests.rs`). The rule list was compared with DashCraft's lint rules for ideas
 (`crates/pbi-core/src/lint/RULES.md` at commit 0958fd82, MIT OR Apache-2.0); no text or code was
 taken. In the app, Analyze › Best practices lists the report findings first, each with Go to
 visual (or page), which shows the page and selects the visual, and Fix, which runs the fix and
 the analysis again.
+
+**Contrast** (G343, 2026-12-23). `report.contrast {page?, include_theme?, theme? | builtin?,
+min_text?, min_large_text?, min_shapes?, min_series?, failures_only?}` lists the colours the report's
+pages put on one another with their WCAG 2.1 ratios, or those of a theme alone, which needs no
+report. It is a command of its own because it draws the pages; `project.test`'s `contrast` rule runs
+the same check ([ci-tests.md](ci-tests.md#contrast)). From the CLI:
+`bicraft-cli run --cmd 'report.contrast={"builtin":"slate"}'`; in the app, *Check contrast* in the command
+palette.
 
 **Model, Power Query and layout rules** (G209, 2026-12-21). `model.analyze` also runs BIcraft's
 own checks of what a model or report opened from a file can hold although the editing commands
@@ -1837,7 +1882,7 @@ $ bicraft-cli run --open Sales.pbip --cmd 'model.lineage={"field":"[Total Net]"}
 command palette; G148) writes a data dictionary of the open model, unsaved edits included. It is
 read-only: the model and the report do not change.
 
-**`model.document {format?, out?, split?, include_usage?, include_hidden?, m_source?}`.**
+**`model.document {format?, out?, split?, include_usage?, include_hidden?, m_source?, reports?}`.**
 `format` is `markdown`, `html` or `xlsx` (default: from the extension of `out`, else Markdown).
 Without `out` nothing is written and the answer carries the file (`name`, `media_type`, `data` in
 base64, at most 64 MB), so a reader of a server workspace may run it. `split` (Markdown only,
@@ -1864,7 +1909,9 @@ visual, type, role), filters at every level, drillthrough and tooltip pages, boo
 conditional formatting, sort, other DAX (measures, calculated columns and tables, calculation
 items), row filters and object-level security, relationships, hierarchies, sort-by columns, M
 queries, perspectives and translations; at most 100 per object, then the count. Report usage
-covers the open file's report (the answer's `warnings` say so, as `model.usage`'s do).
+covers the open file's report and those of `reports` (other files or `.Report` folders bound to
+the model, as `model.usage` takes them), whose usages name their file; the answer's `warnings` say
+how many were read.
 
 `include_hidden: false` leaves hidden tables, columns, measures and hierarchies out.
 `m_source` is `full` (default), `redact` (connection strings, credentials, server and database
@@ -2805,8 +2852,11 @@ CLI keep no journal.
   (Category, Series, Rows…) and too many fields (a card's second value, a second legend field, two
   Y measures with a legend) are errors unless `force: true`; a role spelled with another case is
   rewritten to Desktop's; a visual missing what it needs to draw (no Category or Y on a chart) gets
-  a warning. `visual.bind` only judges what the new field adds. Custom visuals, Q&A, scorecards
-  and AI narratives are not checked.
+  a warning. `visual.bind` only judges what the new field adds. A custom visual the report embeds is
+  checked the same way against the roles and conditions its package declares
+  (`report.custom_visuals` lists them; [formats/pbiviz.md](formats/pbiviz.md) "Data roles"), and
+  `report.validate` only warns of them; one without a package, Q&A, scorecards and AI narratives
+  are not checked.
 - **Report-level measures** (`reportExtensions.json`, or a legacy layout's `modelExtensions`):
   `report_measure.list`, `report_measure.add {table, name, expression, format_string?, data_type?,
   description?, display_folder?, hidden?, force?}`, `report_measure.set {name, table?, expression?,
@@ -3437,13 +3487,14 @@ they write: [formats/pbir.md](formats/pbir.md), "Text boxes, images, buttons and
   the default; 2 and up the data colours; 0 the background) written in, `stroke_width` (0.25–6,
   default 2) and the size (`size`, default 64 px square, or `width` / `height`), is stored as a
   `RegisteredResources` image exactly as `image.add` stores an SVG file, scaled to fit, with the
-  icon's name as alt text. The colour is fixed at insertion: a later theme change does not
-  recolour it. An unknown name fails with close matches; former names (`home`) are accepted.
+  icon's name as alt text. An icon in a theme colour follows the `theme.*` commands. An unknown name fails with close matches; former names (`home`) are accepted.
+  `icon.set {page, visual, icon?, color? | theme_color?, stroke_width?}` changes an inserted icon in
+  place (what is not given stays; its size is the visual's).
   `icon.search {query?, limit?}` lists the icons whose name, tag, category or former-name words
   start with every word of `query`, in English or French (BIcraft's own word list, accents
   optional), best first: `{release, total, icons: [{name, categories, tags}]}`
   ([formats/icons.md](formats/icons.md)).
-- `shape_map.set_map {page, visual, path | data | builtin, name?, remove?}`: a shape map's custom map
+- `shape_map.set_map {page, visual, path | data | builtin, country?, level?, key?, name?, remove?}`: a shape map's custom map
   (Format › Map settings › Add a map type): `data` is the TopoJSON or GeoJSON text, base64 or a
   `data:` URL; at most 16 MB, 10,000 shapes, 2 million points; stored as a `ShapeMap` item of
   `RegisteredResources` and named by the visual's `shape.map`; `remove: true` drops it. Returns
@@ -3451,10 +3502,14 @@ they write: [formats/pbir.md](formats/pbir.md), "Text boxes, images, buttons and
   without case). The renderer draws it offline; a legacy-layout PBIX refuses it on save (PBIP and a
   PBIR PBIX keep it). `builtin: "world_countries"` writes Natural Earth's countries (keys: the ISO
   alpha-3 id, `name`, `iso_a2`, `iso_a3`, `name_long`, `admin`, `formal_en`, `name_fr`) as the same
-  ordinary custom TopoJSON map, which Desktop reads like any custom map. Maps, filled maps and Azure
-  Maps draw on an open basemap of bundled Natural Earth data without tiles (drawing only); country
-  names, ISO codes and the names of major cities are placed offline, other place names need the
-  online geocoding service and draw a placeholder (docs/formats/maps.md).
+  ordinary custom TopoJSON map, which Desktop reads like any custom map; `builtin:
+  "country_regions"` with `country` (and `level` 1 or 2) writes the regions of a country, keyed by
+  ISO 3166-2 code. `key` stores the map with that property as its only key; the answer lists the
+  `properties` a key can be and, in `matching`, the visual's locations that match an area or do not.
+  Maps, filled maps and Azure Maps draw on an open basemap of bundled Natural Earth data without
+  tiles (drawing only); countries, regions and major cities are placed offline by the column's data
+  category, and the locations not found are named in the render's note
+  ([formats/maps.md](formats/maps.md#which-place-a-name-means)).
 - `button.add {kind}`: `left_arrow`, `right_arrow`, `reset`, `back`, `information`, `help`, `qna`,
   `bookmark`, `blank`, `apply_all_slicers`, `clear_all_slicers`, `page_navigator`,
   `bookmark_navigator`.
@@ -3523,8 +3578,8 @@ agent can re-run the same spec after every edit without duplicating anything. `r
 | Item | Properties |
 |---|---|
 | spec | `pages: [page]`, `active_page?`: a page key of the spec or a page name |
-| page | `key` or `name`; `display_name?` (a new page defaults to its key), `width?`, `height?` (new: 1280 x 720), `display_option?` (`FitToPage`, `FitToWidth`, `ActualSize`), `hidden?`, `layout?` (see *Layout*), `visuals?` |
-| visual | `key` or `name`; `type` (needed to create), `x?`, `y?`, `width?`, `height?`, `z?`, `place?` (see *Layout*), `hidden?`, `fields?: [{role, field} \| {role, raw}]`, `props?` (see *Visual properties*); existing groups are listed as `{name, group: true, x?, y?, width?, height?}` |
+| page | `key` or `name`; `display_name?` (a new page defaults to its key), `width?`, `height?` (new: 1280 x 720), `display_option?` (`FitToPage`, `FitToWidth`, `ActualSize`), `hidden?`, `direction?` (as `page.set_direction`; `none` removes it), `layout?` (see *Layout*), `visuals?` |
+| visual | `key` or `name`; `type` (needed to create), `x?`, `y?`, `width?`, `height?`, `z?`, `place?` (see *Layout*), `hidden?`, `direction?`, `fields?: [{role, field} \| {role, raw}]`, `props?` (see *Visual properties*); existing groups are listed as `{name, group: true, x?, y?, width?, height?}` |
 
 - **Identity.** A `key` is any string you choose (up to 200 characters). It becomes the PBIR
   name, so the same key always means the same page or visual, in every session and on every

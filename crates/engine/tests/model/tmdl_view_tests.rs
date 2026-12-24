@@ -511,3 +511,232 @@ fn script_tabs_are_saved_in_the_project() {
             .is_err()
     );
 }
+
+/// G98: a script that needs a higher compatibility level says which objects need it, at their
+/// lines; `upgrade: false` refuses it, else the level goes up in the script's undo step.
+#[test]
+fn a_script_that_needs_a_higher_level_says_so() {
+    let mut s = shop();
+    s.model.as_mut().unwrap().compatibility_level = Some(1550);
+    let script = "createOrReplace\n\tref table Sales\n\t\tmeasure Shown = [Total]\n\t\t\tformatStringDefinition = \"0\"\n\tfunction Half = (x) => x / 2\n";
+    let r = run(&mut s, "tmdl.check", json!({"script": script}));
+    let c = &r["compatibility"];
+    assert_eq!(
+        (&c["current"], &c["required"]),
+        (&json!(1550), &json!(1702)),
+        "{r}"
+    );
+    let lines: Vec<&Value> = c["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| &o["line"])
+        .collect();
+    assert_eq!(lines, [&json!(4), &json!(5)], "{r}");
+    let before = s.model.clone();
+    let e = s
+        .execute("tmdl.apply", &json!({"script": script, "upgrade": false}))
+        .unwrap_err();
+    assert!(
+        e.contains("line 4") && e.contains("1702") && e.contains("function `Half`"),
+        "{e}"
+    );
+    assert_eq!(s.model, before);
+    let r = run(&mut s, "tmdl.apply", json!({"script": script}));
+    assert!(r["warnings"].to_string().contains("1702"), "{r}");
+    assert_eq!(s.model.as_ref().unwrap().compatibility_level, Some(1702));
+    // now there: nothing more is needed
+    let r = run(&mut s, "tmdl.check", json!({"script": script}));
+    assert!(r.get("compatibility").is_none(), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model.as_ref().unwrap().compatibility_level, Some(1550));
+}
+
+/// G98: the preview lists what goes when a parent is replaced without it, and marks what stays
+/// the same; Apply names what it removed.
+#[test]
+fn check_lists_what_a_script_removes() {
+    let mut s = shop();
+    let table = run(
+        &mut s,
+        "tmdl.script",
+        json!({"objects": [{"kind": "table", "name": "Sales"}]}),
+    )["script"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = run(&mut s, "tmdl.check", json!({"script": table}));
+    assert_eq!(r["changes"][0]["unchanged"], true, "{r}");
+    assert_eq!(r["changes"].as_array().unwrap().len(), 1);
+    // Count left out
+    let at = table.find("\t\tmeasure Count").unwrap();
+    let end = at + 2 + table[at + 2..].find("\n\t\t").map_or(0, |_| 0);
+    let rest = &table[end..];
+    let next = rest
+        .match_indices("\n\t\t")
+        .find(|(i, _)| !rest[i + 3..].starts_with('\t'))
+        .map_or(rest.len(), |(i, _)| i + 1);
+    let without = format!("{}{}", &table[..at], &rest[next..]);
+    let r = run(&mut s, "tmdl.check", json!({"script": without}));
+    assert!(r["changes"][0].get("unchanged").is_none(), "{r}");
+    let gone = r["changes"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (&gone["action"], &gone["kind"], &gone["table"], &gone["name"]),
+        (
+            &json!("removed"),
+            &json!("measure"),
+            &json!("Sales"),
+            &json!("Count")
+        ),
+        "{r}"
+    );
+    assert!(
+        gone["before"].as_str().unwrap().contains("COUNTROWS(Sales)"),
+        "{gone}"
+    );
+    let r = run(&mut s, "tmdl.apply", json!({"script": without}));
+    assert_eq!(r["removed"][0]["name"], "Count", "{r}");
+}
+
+/// G98: a script that would leave a relationship, a sort-by column or a hierarchy level without
+/// its column, or two objects of one name, is refused whole at the object's line.
+#[test]
+fn a_script_that_breaks_the_model_is_refused_whole() {
+    let mut s = shop();
+    for (id, p) in [
+        (
+            "table.import",
+            json!({"name": "Days", "m": "#table(type table [Day = number, Label = text], {{10, \"a\"}})"}),
+        ),
+        (
+            "relationship.add",
+            json!({"from": "Sales[Amount]", "to": "Days[Day]"}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    let before = s.model.clone();
+    let rev = s.revision;
+    for (script, line, why) in [
+        (
+            "createOrReplace\n\ttable Days\n\t\tcolumn Label\n\t\t\tdataType: string\n",
+            2,
+            "relationship",
+        ),
+        (
+            "createOrReplace\n\tref table Sales\n\t\tmeasure Fine = 1\n\n\t\tcolumn Amount\n\t\t\tdataType: double\n\t\t\tsortByColumn: Nope\n",
+            5,
+            "[Nope]",
+        ),
+        (
+            "createOrReplace\n\tref table Sales\n\t\tmeasure Fine = 1\n\n\t\tmeasure Amount = 1\n",
+            5,
+            "two objects named `Amount`",
+        ),
+        (
+            "createOrReplace\n\trelationship r1\n\t\tfromColumn: Sales.Amount\n\t\ttoColumn: Days.Nope\n",
+            2,
+            "Days[Nope]",
+        ),
+    ] {
+        for force in [false, true] {
+            let e = s
+                .execute("tmdl.apply", &json!({"script": script, "force": force}))
+                .unwrap_err();
+            assert!(
+                e.contains(&format!("line {line},")) && e.contains(why),
+                "{script}: {e}"
+            );
+        }
+        assert_eq!(s.model, before, "{script}");
+        assert_eq!(s.revision, rev);
+        let r = run(&mut s, "tmdl.check", json!({"script": script}));
+        assert_eq!(r["applies"], false, "{r}");
+        assert_eq!(r["problems"][0]["line"], line, "{r}");
+    }
+}
+
+/// G98: hostile scripts are an error or a whole success, never a panic or a model changed in
+/// part; `tmdl.check` and `tmdl.format` answer them too.
+#[test]
+fn hostile_scripts_change_nothing_or_everything() {
+    let mut s = shop();
+    let whole = run(&mut s, "tmdl.script", json!({}))["script"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let deep = |open: &str, close: &str| {
+        format!(
+            "createOrReplace\n\tref table Sales\n\t\tmeasure D = {}1{}\n",
+            open.repeat(50_000),
+            close.repeat(50_000)
+        )
+    };
+    let nested: String = (0..500)
+        .map(|d| format!("{}table T{d}\n", "\t".repeat(d)))
+        .collect();
+    let long = "n".repeat(1_000_000);
+    let twice = |a: &str, b: &str| format!("createOrReplace\n{a}{b}");
+    let scripts = [
+        deep("(", ")"),
+        deep("-", ""),
+        deep("IF(1,", ")"),
+        deep("VAR x = ", ""),
+        format!("createOrReplace\n{nested}"),
+        format!("createOrReplace\n\ttable {long}\n\t\tcolumn {long}\n"),
+        format!("createOrReplace\n\tref table Sales\n\t\tmeasure '{long}' = 1\n"),
+        format!("createOrReplace\n\tfunction {long} = () => 1\n"),
+        twice("\ttable A\n\t\tcolumn X\n", "\ttable a\n\t\tcolumn x\n"),
+        twice("\tref table Sales\n\t\tmeasure A = 1\n", "\t\tmeasure a = 2\n"),
+        twice("\tfunction F = () => 1\n", "\tfunction f = () => 2\n"),
+        twice(
+            "\tref table Sales\n\t\tmeasure Q = 1\n",
+            "\tref table Sales\n\t\tmeasure Q = 2\n",
+        ),
+        twice("\trole R\n", "\trole r\n"),
+        twice("\texpression E = 1\n", "\texpression E = 2\n"),
+        "createOrReplace\n\tref table Sales\n\t\tmeasure M = ```\n".into(),
+        "createOrReplace\n\u{feff}\ttable T\u{0}\n\t\tcolumn \u{202e}\n".into(),
+        "createOrReplace\r\n\tref table Sales\r\n\t\tmeasure 'a''b".into(),
+    ];
+    for script in &scripts {
+        let before = s.model.clone();
+        let p = json!({"script": script});
+        let shown: String = script.chars().take(80).collect();
+        let check = run(&mut s, "tmdl.check", p.clone());
+        let _ = s.execute("tmdl.format", &p);
+        match s.execute("tmdl.apply", &p) {
+            Ok(r) => {
+                assert_eq!(check["applies"], true, "{shown}: {check}");
+                // no name twice
+                let applied = r["applied"].as_array().unwrap();
+                assert!(!applied.is_empty(), "{shown}");
+                run(&mut s, "edit.undo", json!({}));
+            }
+            Err(e) => {
+                assert_eq!(check["applies"], false, "{shown}: {e}");
+                assert!(!e.contains("panic"), "{shown}: {e}");
+                assert!(e.len() < 100_000, "{shown}: an error of {} bytes", e.len());
+            }
+        }
+        assert_eq!(s.model, before, "{shown}");
+    }
+    for twice in &scripts[8..14] {
+        let r = run(&mut s, "tmdl.check", json!({"script": twice}));
+        assert_eq!(r["applies"], false, "{twice}: {r}");
+        assert!(r["problems"][0]["message"].to_string().contains("twice"), "{r}");
+    }
+    // half a script: cut anywhere, it applies whole or changes nothing
+    let step = (whole.len() / 60).max(1);
+    for end in (0..whole.len()).step_by(step) {
+        let Some(half) = whole.get(..end) else { continue };
+        let before = s.model.clone();
+        let rev = s.revision;
+        if s.execute("tmdl.apply", &json!({"script": half})).is_ok() {
+            run(&mut s, "edit.undo", json!({}));
+        } else {
+            assert_eq!(s.revision, rev);
+        }
+        assert_eq!(s.model, before, "cut at {end}");
+    }
+}

@@ -65,6 +65,55 @@ fn org_images() -> Value {
     Value::Array(rows)
 }
 
+/// Two large subtrees with three small ones between them.
+fn org_uneven_between() -> Value {
+    let mut rows = vec![json!(["r", null, "Root"])];
+    for id in ["a", "s1", "s2", "s3", "b"] {
+        rows.push(json!([id, "r", id]));
+        if !id.starts_with('s') {
+            rows.extend((0..6).map(|i| json!([format!("{id}{i}"), id, format!("{id} {i}")])));
+        }
+    }
+    Value::Array(rows)
+}
+
+/// A tree of 85 nodes, four levels of four children: larger than a small visual.
+fn org_large() -> Value {
+    let picture = org_images()[0][4].clone();
+    (0..85)
+        .map(|i| {
+            let parent = (i > 0).then(|| format!("n{}", (i - 1) / 4));
+            json!([
+                format!("n{i}"),
+                parent,
+                format!("Node {i}"),
+                i * 3,
+                if i % 5 == 0 { picture.clone() } else { Value::Null }
+            ])
+        })
+        .collect()
+}
+
+/// Which image cells are pictures the visual draws: the four types in Base64, nothing else.
+fn org_picture_urls() -> Value {
+    [
+        "data:image/png;base64,iVBORw0KGgo=",
+        "data:image/jpeg;base64,/9j/4A==",
+        "data:image/gif;base64,R0lG",
+        "data:image/webp;base64,UklG",
+        "data:image/svg+xml;base64,PHN2Zz4=",
+        "data:image/png,abc",
+        "data:image/png;base64,",
+        "data:image/png;base64,iVBO===",
+        "data:image/png;base64,iVBO Rw0K",
+        "https://example.com/p.png",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, u)| json!([format!("n{i}"), null, "Name", i, u]))
+    .collect()
+}
+
 fn day(z: i64) -> String {
     // 2024-01-01 is day 19723
     let (y, m, d) = civil(z);
@@ -133,7 +182,194 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     all.extend(fr);
     let inks = ink_cases(&all);
     all.extend(inks);
+    let frames = frame_cases(&all);
+    all.extend(frames);
+    all.extend(legend_cases());
     all
+}
+
+/// Legends whose entries overflow their row (G315): from the first entry, from one the reader
+/// scrolled to, past the last one, at the bottom, from right to left, one entry alone, and too
+/// narrow for the mark.
+fn legend_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
+    let names = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| json!(["A", format!("Serie {} é", "x".repeat(1 + i * 5 % 17)), 5 + i]))
+            .collect()
+    };
+    let case = |n: usize, first: usize, options: Value| json!({"rows": names(n), "options": options, "legendFirst": first});
+    let mut unnamed = case(12, 3, json!({}));
+    unnamed["rows"][4][1] = Value::Null;
+    let line = json!({"rows": (0..9).map(|i| json!(["2024-01-01", format!("Series number {i}"), i])).collect::<Vec<_>>(),
+                      "options": {"endLabels": false}, "legendFirst": 4, "text": {"legend": {"size": 15}}});
+    let dots: Vec<Value> = (0..11)
+        .map(|i| {
+            json!([
+                format!("p{i}"),
+                format!("Group of points {i}"),
+                i,
+                i * i % 7,
+                null
+            ])
+        })
+        .collect();
+    vec![
+        (
+            "legend_from_the_first",
+            "mekko",
+            case(12, 0, json!({})),
+            420.0,
+            240.0,
+        ),
+        (
+            "legend_scrolled",
+            "mekko",
+            case(12, 5, json!({"legendPosition": "Bottom"})),
+            420.0,
+            240.0,
+        ),
+        (
+            "legend_past_its_end",
+            "mekko",
+            case(12, 900, json!({"styleDirection": "rtl"})),
+            420.0,
+            240.0,
+        ),
+        ("legend_with_an_unnamed_series", "mekko", unnamed, 420.0, 240.0),
+        (
+            "legend_of_one_cut_name",
+            "mekko",
+            case(1, 3, json!({})),
+            90.0,
+            160.0,
+        ),
+        (
+            "legend_without_room_for_its_mark",
+            "mekko",
+            case(30, 2, json!({})),
+            60.0,
+            160.0,
+        ),
+        ("legend_line_large_text", "linearea", line, 400.0, 260.0),
+        (
+            "legend_scatter",
+            "scatter",
+            json!({"rows": dots, "options": {}, "legendFirst": 2}),
+            440.0,
+            300.0,
+        ),
+    ]
+}
+
+/// Copies of cases with the axis titles, the calendar's legend above and its days' values (G151):
+/// a name, the case it copies, the options and the text settings added.
+fn frame_cases(
+    base: &[(&'static str, &'static str, Value, f64, f64)],
+) -> Vec<(&'static str, &'static str, Value, f64, f64)> {
+    let titles = json!({
+        "xTitle": {"show": true, "size": 15, "bold": true, "color": "#4A4B4C"},
+        "yTitle": {"show": true, "italic": true, "color": "#5A5B5C"}
+    });
+    let plain = json!({"xTitle": {"show": true}, "yTitle": {"show": true}});
+    let days = json!({"labels": {"show": true, "size": 8, "color": "#6A6B6C"}});
+    let top = json!({"legendPosition": "Top"});
+    [
+        ("frame_mekko", "mekko_basic", json!({}), &titles),
+        (
+            "frame_mekko_width_axis_legend_below",
+            "mekko_basic",
+            json!({"widthAxis": true, "legendPosition": "Bottom"}),
+            &plain,
+        ),
+        ("frame_line", "line_dates", json!({}), &titles),
+        (
+            "frame_line_legend_below",
+            "line_dates",
+            json!({"endLabels": false, "legendPosition": "Bottom"}),
+            &plain,
+        ),
+        ("frame_calendar", "calendar_months", top.clone(), &days),
+        (
+            "frame_calendar_minimal",
+            "calendar_months",
+            json!({"legendPosition": "Top", "stylePreset": "minimal"}),
+            &days,
+        ),
+        ("frame_calendar_two_years", "calendar_two_years_fr", top, &days),
+    ]
+    .into_iter()
+    .map(|(name, from, options, text)| {
+        let (_, kind, input, w, h) = base.iter().find(|c| c.0 == from).unwrap();
+        let mut input = input.clone();
+        if !input["options"].is_object() {
+            input["options"] = json!({});
+        }
+        for (k, v) in options.as_object().unwrap() {
+            input["options"][k.as_str()] = v.clone();
+        }
+        input["text"] = text.clone();
+        input["names"] = match *kind {
+            "mekko" => json!(["Region", "Product", "Sales"]),
+            _ => json!(["Month", "Region", "Sales", "Budget"]),
+        };
+        // days large enough for their values
+        let (w, h) = if *kind == "calendar" {
+            (900.0, 420.0)
+        } else {
+            (*w, *h)
+        };
+        (name, *kind, input, w, h)
+    })
+    .collect()
+}
+
+/// The Marimekko and the Line / Area+ title their axes with their fields' names, the calendar
+/// puts its legend above the days and writes their values (G151).
+#[test]
+fn axis_titles_the_legend_above_and_the_days_values_are_drawn() {
+    let mut errors = Vec::new();
+    for (name, x, y) in [
+        ("frame_mekko", "Region", "Sales"),
+        ("frame_mekko_width_axis_legend_below", "Region", "Sales"),
+        ("frame_line", "Month", "Sales, Budget"),
+        ("frame_line_legend_below", "Month", "Sales, Budget"),
+    ] {
+        let l = prims(name);
+        let at = |s: &str| l.iter().find(|p| p["text"] == s).and_then(|p| p["y"].as_f64());
+        match (at(x), at(y)) {
+            (Some(below), Some(above)) if above < below => {}
+            found => errors.push(format!("{name}: titles {x:?} and {y:?} at {found:?}")),
+        }
+    }
+    for (name, plain) in [
+        ("frame_calendar", "calendar_months"),
+        ("frame_calendar_two_years", "calendar_two_years_fr"),
+    ] {
+        // the legend's five steps are the last tiles of both
+        let steps = |name: &str| {
+            let tiles: Vec<f64> = prims(name)
+                .iter()
+                .filter(|p| p["t"] == "rect")
+                .filter_map(|p| p["y"].as_f64())
+                .collect();
+            (
+                tiles.last().copied().unwrap(),
+                tiles.iter().copied().fold(f64::MIN, f64::max),
+            )
+        };
+        let (above, below) = (steps(name), steps(plain));
+        if above.0 >= above.1 || below.0 < below.1 {
+            errors.push(format!("{name}: the legend at {above:?}, {below:?} by default"));
+        }
+    }
+    let values = prims("frame_calendar")
+        .iter()
+        .filter(|p| p["fill"] == "#6A6B6C")
+        .count();
+    if values == 0 {
+        errors.push("frame_calendar: no day's value".into());
+    }
+    assert!(errors.is_empty(), "{}", errors.join("; "));
 }
 
 /// Copies of cases with every format-pane ink, line and plot-area setting of G151 set, so both
@@ -507,7 +743,7 @@ fn base_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
         (
             "org_toggled",
             "org",
-            json!({"rows": org_rows(), "options": {"toggled": ["coo", "cto"]}}),
+            json!({"rows": org_rows(), "options": {"toggled": ["COO", "cto"]}}),
             640.0,
             320.0,
         ),
@@ -547,6 +783,66 @@ fn base_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             json!({"rows": org_images(), "options": {"leftToRight": true, "stylePreset": "bold"}}),
             600.0,
             400.0,
+        ),
+        // small subtrees spread between large ones (G109, 2026-12-23)
+        (
+            "org_spread",
+            "org",
+            json!({"rows": org_uneven_between()}),
+            1000.0,
+            300.0,
+        ),
+        (
+            "org_picture_urls",
+            "org",
+            json!({"rows": org_picture_urls()}),
+            900.0,
+            100.0,
+        ),
+        // a tree larger than its visual (G109, 2026-12-23): at its start on the root, moved, past
+        // its end, from right to left, left to right, and whole where it cannot be moved
+        ("org_moves", "org", json!({"rows": org_large()}), 420.0, 160.0),
+        (
+            "org_moves_moved_fr",
+            "org",
+            json!({"rows": org_large(), "first": 3, "firstAcross": 40, "lang": "fr"}),
+            420.0,
+            160.0,
+        ),
+        (
+            "org_moves_end",
+            "org",
+            json!({"rows": org_large(), "first": 9999, "firstAcross": 1e12, "options": {"stylePreset": "bold"}}),
+            420.0,
+            160.0,
+        ),
+        (
+            "org_moves_rtl",
+            "org",
+            json!({"rows": org_large(), "firstAcross": 12, "options": {"styleDirection": "rtl"}}),
+            420.0,
+            260.0,
+        ),
+        (
+            "org_moves_ltr_minimal",
+            "org",
+            json!({"rows": org_large(), "first": 20, "options": {"leftToRight": true, "stylePreset": "minimal"}}),
+            300.0,
+            200.0,
+        ),
+        (
+            "org_moves_in_a_file",
+            "org",
+            json!({"rows": org_large(), "firstAcross": 3, "options": {"still": true}}),
+            420.0,
+            260.0,
+        ),
+        (
+            "org_whole",
+            "org",
+            json!({"rows": org_large(), "options": {"whole": true}}),
+            420.0,
+            260.0,
         ),
         ("org_wide", "org", json!({"rows": wide}), 420.0, 200.0),
         ("org_numeric_ids", "org", json!({"rows": numeric}), 300.0, 260.0),
@@ -652,6 +948,15 @@ fn base_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
                    "theme": {"colors": ["#3B5BA9", "#C0504D", "#9BBB59"]}}),
             480.0,
             300.0,
+        ),
+        // every series drawn has a colour option (G109, 2026-12-23), past the sixth too
+        (
+            "mekko_twenty_colors",
+            "mekko",
+            json!({"rows": (0..20).map(|i| json!(["A", format!("S{i}"), 5 + i])).collect::<Vec<_>>(),
+                   "options": {"color6": "#010203", "color7": "#112233", "color13": "#445566", "color20": "#778899"}}),
+            300.0,
+            400.0,
         ),
         (
             "mekko_sorted_axis",
@@ -1332,7 +1637,7 @@ fn line_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
         (
             "line_emphasis",
             "linearea",
-            with(json!({"emphasize": "South", "labelMode": "none"})),
+            with(json!({"emphasize": "SOUTH", "labelMode": "none"})),
             560.0,
             320.0,
         ),
@@ -1485,6 +1790,35 @@ fn line_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             480.0,
             300.0,
         ),
+        // labels with their values' own dynamic formats, but where two rows are added up
+        (
+            "own_linearea",
+            "linearea",
+            json!({"rows": [["2024-01-01", "A", 1250000, null], ["2024-02-01", "A", 980, null],
+                            ["2024-03-01", "A", 45.5, null], ["2024-03-01", "A", 10, null], ["2024-04-01", "A", 300, null]],
+                   "own": [null, null, ["#,0.0,,\"M€\"", "$#,0", "$#,0", "$#,0", ""], null],
+                   "options": {"labelMode": "all"}, "lang": "fr"}),
+            560.0,
+            320.0,
+        ),
+        (
+            "own_calendar",
+            "calendar",
+            json!({"rows": [["2024-01-01", 5], ["2024-01-02", 7], ["2024-01-03", 1], ["2024-01-03", 2]],
+                   "own": [null, ["0\"€\"", "\"$\"0", "0\"€\"", "0\"€\""]],
+                   "text": {"labels": {"show": true, "size": 6}}, "options": {"view": "month"}}),
+            900.0,
+            500.0,
+        ),
+        (
+            "own_org",
+            "org",
+            json!({"rows": [["1", null, "Ada", 1250000, null], ["2", "1", "Bob", -40, null], ["3", "1", "Cy", 7, null]],
+                   "own": [null, null, null, ["#,0.0,,\" M€\"", "$#,0.00", null], null],
+                   "options": {"showValues": true}}),
+            600.0,
+            400.0,
+        ),
         (
             "empty_linearea",
             "linearea",
@@ -1515,11 +1849,19 @@ fn golden_text(got: &serde_json::Map<String, Value>) -> String {
     let cases: Vec<String> = got
         .iter()
         .map(|(k, v)| {
+            // the legend, of a case whose entries overflow its row
+            let legend = v.get("legend").map(|l| format!(",\n    \"legend\": {l}"));
+            // a tree larger than its visual has scroll bars
+            let scroll = match v.get("scroll") {
+                Some(s) => format!(",\n    \"scroll\": {}", list(s)),
+                None => String::new(),
+            };
             format!(
-                "  {}: {{\n    \"prims\": {},\n    \"hits\": {}\n  }}",
+                "  {}: {{\n    \"prims\": {},\n    \"hits\": {}{scroll}{}\n  }}",
                 json!(k),
                 list(&v["prims"]),
-                list(&v["hits"])
+                list(&v["hits"]),
+                legend.unwrap_or_default()
             )
         })
         .collect();
@@ -1529,13 +1871,19 @@ fn golden_text(got: &serde_json::Map<String, Value>) -> String {
 fn rust_results() -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     for (name, kind, input, w, h) in cases() {
-        out.insert(name.into(), chart_pack::layout(kind, &input, w, h).json());
+        let o = chart_pack::layout(kind, &input, w, h);
+        let json = if o.scroll.is_empty() {
+            o.json()
+        } else {
+            o.json_scrolled()
+        };
+        out.insert(name.into(), json);
     }
     out
 }
 
 /// The same JSON, numbers within 0.011 (both round to hundredths).
-fn same(a: &Value, b: &Value, at: &str) -> Result<(), String> {
+pub(crate) fn same(a: &Value, b: &Value, at: &str) -> Result<(), String> {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
             let (x, y) = (x.as_f64().unwrap_or(f64::NAN), y.as_f64().unwrap_or(f64::NAN));
@@ -1716,7 +2064,10 @@ fn the_text_cards_reach_every_visual() {
             .collect()
     };
     let mut kinds = std::collections::BTreeSet::new();
-    let all = cases().into_iter().chain(crate::waterfall_gauge_tests::cases());
+    let all = cases()
+        .into_iter()
+        .chain(crate::waterfall_gauge_tests::cases())
+        .chain(crate::table_pack_tests::cases());
     for (name, kind, input, w, h) in all.filter(|c| c.0.starts_with("text_")) {
         let mut plain = input.clone();
         plain.as_object_mut().unwrap().remove("text");
@@ -1736,7 +2087,8 @@ fn the_text_cards_reach_every_visual() {
             kinds.insert(kind);
         }
     }
-    assert_eq!(kinds.len(), VISUALS.len(), "{kinds:?}");
+    let carded = VISUALS.iter().filter(|d| !d.text.is_empty()).count();
+    assert_eq!(kinds.len(), carded, "{kinds:?}");
 }
 
 /// Scatter+'s R² text keeps clear of the point labels (G115).
@@ -2253,7 +2605,15 @@ fn ts_results() -> Option<Value> {
          var out = {{}};\n\
          for (var i = 0; i < cases.length; i++) {{\n\
            var c = cases[i];\n\
-           out[c.name] = M.layout(c.kind, c.input, c.w, c.h);\n\
+           var o = M.layout(c.kind, c.input, c.w, c.h);\n\
+           // what high contrast outlines or fills (the renderer has its own high contrast)\n\
+           var marks = (o.hollow || []).concat(o.solid || []);\n\
+           // an outline stands for no value, a filled area for one\n\
+           var points = {{}}; o.hits.forEach(function (h) {{ points[h.prim] = true; }});\n\
+           var wrong = (o.hollow || []).some(function (i) {{ return points[i]; }}) || (o.solid || []).some(function (i) {{ return !points[i]; }}) || (c.name === 'calendar_months' && marks.length === 0);\n\
+           out[c.name] = wrong || marks.some(function (i) {{ return !o.prims[i]; }}) ? {{error: 'bad marks'}} : {{prims: o.prims, hits: o.hits}};\n\
+           if (o.legend) {{ out[c.name].legend = o.legend; }}\n\
+           if (o.scroll && o.scroll.length) {{ out[c.name].scroll = o.scroll; }}\n\
          }}\n\
          fs.writeFileSync(process.argv[3], JSON.stringify(out));\n",
         layout_script().unwrap()
@@ -2729,7 +3089,16 @@ fn the_packaged_visuals_run_under_node() {
             "tip": ["show", 4], "selected": ["b|a|B"], "dimmed": 3, "menu": "b|a|B",
             "toggle": ["button", "true", "Collapse A"], "persisted": "[\"a\"]", "after_toggle": 2,
             "contrast": "#FFFF00", "cards": ["nodes", "tree", "links", "labels", "style"],
-            "images": [["data:image/png;base64,iVBORw0KGgo=", "circle(50%)", "true"]], "avatars": 3
+            "images": [["data:image/png;base64,iVBORw0KGgo=", "circle(50%)", "true"]], "avatars": 3,
+            // a tree larger than the visual: two labelled bars, no button at the start
+            "bars": [["vertical", "Move the tree up or down"], ["horizontal", "Move the tree sideways"]],
+            "at_start": [false, true],
+            // the wheel (Shift: sideways), a drag by its pixels and its click, the bars' keys, a page
+            // from a node, the button; the report is never written
+            "wheel": [2, 0], "wheel_shift": [2, 3], "drag": [0, 7], "drag_selects": 0, "click_selects": 1,
+            "keys": [[1, 7], [0, 7]], "paged": true, "focus_kept": true, "node_focus": true,
+            "button": ["button", "Back to the start"], "back": [[0, 0], false], "moved_persists": null,
+            "rtl_drag": 4
         },
         "venn": {
             "landing": "BIcraft Venn|Add fields to Item and Set to draw this visual.",
@@ -2752,7 +3121,7 @@ fn the_packaged_visuals_run_under_node() {
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "rects": 372, "targets": 2, "role": "listbox", "label": "Day: 2024-01-03, Count: 9",
             "tip": ["show", 2], "selected": ["2024-01-03"], "dimmed": 1, "menu": "2024-01-03",
-            "contrast": "#FFFF00", "cards": ["colors", "legend", "range", "categoryAxis", "style"]
+            "contrast": "#FFFF00", "cards": ["colors", "legend", "range", "labels", "categoryAxis", "style"]
         },
         "sankey": {
             "landing": "BIcraft Sankey|Add fields to Source, Destination and Weight to draw this visual.",
@@ -2843,19 +3212,31 @@ El.prototype.removeAttribute = function (k) { delete this.attrs[k]; };
 El.prototype.appendChild = function (c) { c.parentNode = this; this.children.push(c); return c; };
 El.prototype.removeChild = function (c) { var i = this.children.indexOf(c); if (i >= 0) { this.children.splice(i, 1); } c.parentNode = null; return c; };
 Object.defineProperty(El.prototype, "firstChild", { get: function () { return this.children.length ? this.children[0] : null; } });
-El.prototype.addEventListener = function (t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); };
+El.prototype.addEventListener = function (t, f, o) { if (o === true) { f.capture = true; } (this.listeners[t] = this.listeners[t] || []).push(f); };
+El.prototype.removeEventListener = function (t, f) { this.listeners[t] = (this.listeners[t] || []).filter(function (g) { return g !== f; }); };
+El.prototype.contains = function (e) { while (e) { if (e === this) { return true; } e = e.parentNode; } return false; };
+// `[name]`, or `[role=…][aria-orientation=…]`
+El.prototype.querySelectorAll = function (sel) {
+  var want = (sel.match(/\[[^\]]+\]/g) || []).map(function (s) { return s.slice(1, -1).split("="); }), out = [];
+  (function walk(e) { e.children.forEach(function (c) { if (want.every(function (w) { return w[0] in c.attrs && (w.length < 2 || c.attrs[w[0]] === w[1]); })) { out.push(c); } walk(c); }); })(this);
+  return out;
+};
+El.prototype.querySelector = function (sel) { return this.querySelectorAll(sel)[0] || null; };
+var FOCUSED = null;
 El.prototype.closest = function (sel) { var e = this; while (e) { if (e.attrs && "data-row" in e.attrs) { return e; } e = e.parentNode; } return null; };
 El.prototype.getBoundingClientRect = function () { return { left: 1, top: 2, width: 3, height: 4 }; };
-El.prototype.focus = function () {};
+El.prototype.focus = function () { FOCUSED = this; };
 El.prototype.all = function (tag, out) { out = out || []; for (var i = 0; i < this.children.length; i++) { var c = this.children[i]; if (c.tagName === tag) { out.push(c); } c.all(tag, out); } return out; };
-var document = { createElement: function (t) { return new El(t); }, createElementNS: function (ns, t) { return new El(t); } };
+var document = { createElement: function (t) { return new El(t); }, createElementNS: function (ns, t) { return new El(t); },
+  listeners: {}, parentNode: null, addEventListener: El.prototype.addEventListener, removeEventListener: El.prototype.removeEventListener };
 var window = {};
 function fire(target, type, extra) {
   var e = { type: type, target: target, clientX: 5, clientY: 6, ctrlKey: false, metaKey: false, shiftKey: false, stopped: false,
-    stopPropagation: function () { e.stopped = true; }, preventDefault: function () {} };
+    stopPropagation: function () { e.stopped = true; }, stopImmediatePropagation: function () { e.stopped = e.stoppedNow = true; }, preventDefault: function () {} };
   for (var k in extra || {}) { e[k] = extra[k]; }
   var n = target;
-  while (n && !e.stopped) { (n.listeners[type] || []).forEach(function (f) { f(e); }); n = n.parentNode; }
+  // on each element, the listeners of the capture phase first
+  while (n && !e.stopped) { (n.listeners[type] || []).slice().sort(function (a, b) { return (b.capture ? 1 : 0) - (a.capture ? 1 : 0); }).forEach(function (f) { if (!e.stoppedNow) { f.call(n, e); } }); n = n.parentNode; }
   return e;
 }
 function fakeId(k) { return { k: k, equals: function (o) { return !!o && o.k === k; }, getSelector: function () { return { data: [k] }; } }; }
@@ -2986,6 +3367,72 @@ Object.keys(CASES).forEach(function (kind) {
     var isvg = iEl.all("svg")[0];
     r.images = isvg.all("image").map(function (e) { return [e.attrs.href, e.attrs["clip-path"], e.attrs["aria-hidden"]]; });
     r.avatars = isvg.all("circle").filter(function (e) { return e.attrs.role !== "button"; }).length;
+  }
+  if (kind === "org") {
+    // moving a tree larger than the visual (G109)
+    var ids = [], ups = [], nums = [];
+    for (var q = 0; q < 85; q++) { ids.push("n" + q); ups.push(q ? "n" + Math.floor((q - 1) / 4) : null); nums.push(q); }
+    var big = function (locale, objects) {
+      var e = new El("div"), hs = makeHost(locale); var cs = [col("Id", "id", ids), col("Parent", "parent", ups)];
+      hs.cats = cs;
+      var vis = PLUGINS[kind].create({ element: e, host: hs });
+      vis.update({ dataViews: [dataView(cs, [col("Value", "value", nums, "0")], objects)], viewport: { width: 420, height: 110 } });
+      var m = { el: e, host: hs, vis: vis };
+      m.bars = function () { return e.all("rect").filter(function (b) { return b.attrs.role === "scrollbar"; }); };
+      m.start = m.bars().map(function (b) { return +b.attrs["aria-valuenow"]; });
+      m.at = function () { return m.bars().map(function (b, i) { return +b.attrs["aria-valuenow"] - m.start[i]; }); };
+      m.button = function () { return e.all("rect").filter(function (b) { return b.attrs["data-reset"]; })[0]; };
+      m.nodes = function () { return e.all("rect").filter(function (b) { return "data-node" in b.attrs; }); };
+      return m;
+    };
+    var drag = function (target, dx, dy) {
+      fire(target, "mousedown", { button: 0, clientX: 100, clientY: 50 });
+      fire(document, "mousemove", { clientX: 100 + dx / 2, clientY: 50 + dy / 2 });
+      fire(document, "mousemove", { clientX: 100 + dx, clientY: 50 + dy });
+      fire(document, "mouseup", {});
+    };
+    var m = big("en-US");
+    r.bars = m.bars().map(function (b) { return [b.attrs["aria-orientation"], b.attrs["aria-label"]]; });
+    r.at_start = [!!m.button(), m.start[1] > 0];
+    var svgOf = function () { return m.el.all("svg")[0]; };
+    fire(svgOf(), "wheel", { deltaX: 0, deltaY: 16, deltaMode: 0 });
+    r.wheel = m.at();
+    fire(svgOf(), "wheel", { deltaX: 0, deltaY: 24, deltaMode: 0, shiftKey: true });
+    r.wheel_shift = m.at();
+    drag(m.nodes()[0], -32, 16);
+    r.drag = m.at();
+    fire(m.nodes()[0], "click");
+    r.drag_selects = m.host.sel.length;
+    // a press that does not move is a click
+    drag(m.nodes()[0], 1, 1);
+    fire(m.nodes()[0], "click");
+    r.click_selects = m.host.sel.length;
+    fire(m.bars()[0], "keydown", { key: "ArrowDown" });
+    r.keys = [m.at()];
+    fire(m.bars()[0], "keydown", { key: "Home" });
+    r.keys.push(m.at());
+    var node = m.nodes()[0];
+    document.activeElement = node;
+    var before = m.at()[1];
+    FOCUSED = null;
+    fire(node, "keydown", { key: "PageDown", shiftKey: true });
+    r.paged = m.at()[1] > before + 5;
+    r.focus_kept = !!FOCUSED && (FOCUSED.attrs["data-node"] === node.attrs["data-node"] || FOCUSED.attrs.role === "scrollbar");
+    document.activeElement = null;
+    r.button = [m.button().attrs.role, m.button().attrs["aria-label"]];
+    fire(m.button(), "click");
+    r.back = [m.at(), !!m.button()];
+    r.moved_persists = m.host.persisted;
+    // the wheel moves the tree under a node that has the focus (the root, in the middle again): the
+    // element drawn anew for it takes the focus
+    var kept = m.nodes()[0];
+    document.activeElement = kept; FOCUSED = null;
+    fire(svgOf(), "wheel", { deltaX: 0, deltaY: 16, deltaMode: 0, shiftKey: true });
+    r.node_focus = !!FOCUSED && FOCUSED !== kept && FOCUSED.attrs["data-node"] === kept.attrs["data-node"];
+    document.activeElement = null;
+    var t2 = big("en-US", { style: { direction: "rtl" } });
+    drag(t2.nodes()[0], 32, 0);
+    r.rtl_drag = t2.at()[1];
   }
   if (["mekko", "scatter", "linearea"].indexOf(kind) >= 0) {
     // the Tooltips well (G151): its field after the point's own lines
@@ -3147,7 +3594,7 @@ fn rendered(s: &mut Session) -> Value {
 /// there, and the renderer shows them after a point's own tooltip lines; the others have none.
 #[test]
 fn the_tooltips_well_adds_its_fields_to_the_tooltips() {
-    let with_well = ["mekko", "scatter", "linearea", "waterfall", "gauge"];
+    let with_well = ["mekko", "scatter", "linearea", "waterfall", "gauge", "card"];
     for d in VISUALS {
         let caps = bicraft_engine::chart_pack::capabilities(d);
         let has = caps["dataRoles"]
@@ -3186,6 +3633,7 @@ fn the_tooltips_well_adds_its_fields_to_the_tooltips() {
             json!([{"role": "category", "field": "M[Grp]"}, {"role": "values", "field": "[Total]"}, tip]),
         ),
         ("gauge", json!([{"role": "value", "field": "[Total]"}, tip])),
+        ("card", json!([{"role": "values", "field": "[Total]"}, tip])),
     ];
     let mut added = Vec::new();
     for (i, (kind, f)) in fields.into_iter().enumerate() {

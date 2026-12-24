@@ -266,7 +266,9 @@ a model in another language in that language's order (Power BI Desktop 2.161.851
 gave the default order for the accents compared. BIcraft orders every text by the model's
 language (`TextOrder::for_culture`, the collation its PBIX writer stores): `ORDER BY`, `MIN`,
 `MAX`, `TOPN`, ranks and window functions, a visual's rows, legend and matrix columns, visual
-calculations, slicers, the Data view and exports, and the comparisons `<`, `<=`, `>` and `>=`.
+calculations, slicers, the Data view and exports, and the comparisons `<`, `<=`, `>` and `>=`. Since
+2026-12-23 the lists of values of an en-US model (the Data view, legends, matrix columns, slicers) go
+by this order too, as its sorted tables did, and so do the web page and the rows the app sorts itself.
 `=`, `==`, `<>`, `IN`, groups and relationships are the same in every language. Not observed:
 `<` and `=` between texts of a model in another language; the visuals of languages other than
 those named here.

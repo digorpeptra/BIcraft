@@ -20,7 +20,7 @@ use crate::app::Then;
 use crate::icons::{self, Icon};
 use crate::registry::Cmd;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const PAUSE: &str = "report.pause_visuals";
 pub const REFRESH: &str = "report.refresh_visuals";
@@ -197,6 +197,7 @@ pub fn banner(app: &mut App, ui: &mut Ui) {
                         can,
                         egui::Button::new(l.t("Resume visual queries", "Reprendre les requêtes des visuels")),
                     )
+                    .why(can, crate::ribbon::state(app, PAUSE).err().unwrap_or_default())
                     .clicked()
                 {
                     resume = true;
@@ -327,7 +328,7 @@ pub fn pending_strips(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> boo
         painter.galley(
             egui::pos2(b.min.x + 6.0, b.center().y - galley.size().y / 2.0),
             galley,
-            if can { t.text } else { t.text_faint },
+            if can { t.text } else { t.disabled },
         );
         if pointer.is_some_and(|p| strip.contains(p)) {
             on = true;
@@ -411,6 +412,10 @@ pub fn slicer_apply(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool 
         };
         let a11y = format!("{label} ({name}): {state}");
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, waits, &a11y));
+        let resp = resp.why(
+            waits,
+            l.t("Change the slicer first.", "Modifiez d'abord le segment."),
+        );
         let focused = resp.has_focus();
         let bg = if waits && resp.hovered() {
             t.hover
@@ -432,7 +437,7 @@ pub fn slicer_apply(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool 
         painter.galley(
             egui::pos2(b.min.x + 8.0, b.center().y - galley.size().y / 2.0),
             galley,
-            if waits { t.text } else { t.text_faint },
+            if waits { t.text } else { t.disabled },
         );
         if pointer.is_some_and(|p| b.contains(p)) {
             on = true;

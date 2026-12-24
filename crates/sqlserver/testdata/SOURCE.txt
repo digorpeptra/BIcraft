@@ -4,6 +4,8 @@ BIcraft with OpenSSL on 2026-11-18. They secure nothing: the key is public on pu
 - ca.pem: a self-signed test CA ("bicraft test CA", EC P-256, 100 years).
 - server.pem / server.key: a certificate for localhost and 127.0.0.1 signed by that CA
   (serverAuth, 100 years), and its PKCS#8 key.
+- self_signed_v1.pem: an X.509 version 1 certificate of the same key, signed by itself (no
+  extensions, 100 years), the kind SQL Server makes when it is given none (2026-12-23).
 
 Commands:
   openssl ecparam -name prime256v1 -genkey -noout -out ca.key
@@ -14,4 +16,6 @@ Commands:
   openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 36500 -sha256 \
     -extfile ext.cnf -out server.pem
   (ext.cnf: CA:FALSE, digitalSignature, serverAuth, subjectAltName localhost and 127.0.0.1)
+  openssl req -new -key server.key -subj "/CN=SSL_Self_Signed_Fallback" -out v1.csr
+  openssl x509 -req -in v1.csr -signkey server.key -days 36500 -sha256 -out self_signed_v1.pem
 The CA key was deleted.

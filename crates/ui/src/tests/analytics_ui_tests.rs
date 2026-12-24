@@ -337,3 +337,24 @@ fn find_anomalies_is_a_line_chart_card_with_its_options() {
     assert_eq!(analytics(&h, &line), Value::Null);
     assert_eq!(sent_lines(&h).len(), 3, "one command per gesture");
 }
+
+#[test]
+fn a_card_says_what_its_analytics_do_not_show() {
+    let mut h = open(false);
+    let line = visual_of(&h, "lineChart");
+    analytics_tab(&mut h, &line);
+    h.get_by_label("Forecast").click();
+    steps(&mut h, 3);
+    let why = "continuous X axis";
+    assert!(
+        h.query_by_label_contains(why).is_none(),
+        "nothing set, nothing said"
+    );
+    h.get_by_label("Add Forecast").scroll_to_me();
+    steps(&mut h, 3);
+    h.get_by_label("Add Forecast").click();
+    settle(&mut h);
+    assert_eq!(analytics(&h, &line)[0]["kind"], "forecast");
+    // the axis is a text column: the card says there is no forecast, and why
+    h.get_by_label_contains(why);
+}

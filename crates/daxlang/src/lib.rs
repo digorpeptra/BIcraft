@@ -16,6 +16,11 @@
 
 use std::ops::Range;
 
+mod user_functions;
+pub use user_functions::{
+    Doc, defined_functions, doc_above, function_at, param_doc, parse_doc, rename_doc_param, user_function,
+};
+
 /// What a piece of DAX text is, for its colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Class {

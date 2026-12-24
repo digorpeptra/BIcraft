@@ -28,6 +28,14 @@
     color: var(--bicraft-fg, CanvasText);
 }
 
+/* a visual read from right to left (docs/community-visuals.md "Reading direction") */
+.bicraft-rtl .bicraft-landing-title,
+.bicraft-rtl .bicraft-landing-text,
+.bicraft-rtl .bicraft-message {
+    text-align: right;
+    unicode-bidi: plaintext;
+}
+
 .bicraft-point:focus {
     outline: none;
     stroke: var(--bicraft-focus, #252423);

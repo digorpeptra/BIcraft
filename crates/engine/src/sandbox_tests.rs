@@ -25,7 +25,7 @@ fn root(s: &Session) -> PathBuf {
 
 /// A path outside any workspace root, absolute, as this OS writes it.
 fn outside_abs() -> String {
-    std::env::temp_dir()
+    TempDir::new("outside")
         .join("bicraft-outside.bim")
         .display()
         .to_string()
@@ -124,6 +124,7 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("translations.export", "out", PathKind::One),
     ("translations.import", "path", PathKind::One),
     ("model.document", "out", PathKind::One),
+    ("model.document", "reports", PathKind::Many),
     ("theme.import", "path", PathKind::One),
     ("theme.export", "path", PathKind::One),
     ("file.diff", "a", PathKind::Clearable),
@@ -143,6 +144,8 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("query.profile", "data_root", PathKind::Clearable),
     ("query.check", "data_root", PathKind::Clearable),
     ("query.expand_columns", "data_root", PathKind::Clearable),
+    ("query.export_template", "path", PathKind::One),
+    ("source.export_pbids", "path", PathKind::One),
     ("query.export", "out", PathKind::One),
     ("query.export", "data_root", PathKind::Clearable),
     ("query.folding", "data_root", PathKind::Clearable),

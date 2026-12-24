@@ -15,21 +15,24 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use bicraft_model::{Column, Measure, SemanticModel, Table};
 
-use crate::ast::{Define, Expr, FunctionParam, Query};
+use crate::ast::{Define, Expr, FunctionParam, Query, ShapeColumn, VisualShape};
 use crate::lexer::{self, Token, TokenKind};
 use crate::types::{Returns, ValueType};
+use crate::udf::{UdfParam, UdfSignature};
+use crate::udf_names::{Scoped, Site};
 use crate::{Context, Diagnostic, Raw, Severity, Span, Validation, parser, validate};
 
 /// Parses a DAX query without binding it; returns the tree (if syntactically valid) and the
 /// lexer/parser diagnostics.
 pub fn parse_query(text: &str) -> (Option<Query>, Vec<Diagnostic>) {
     let mut raw = Vec::new();
-    let tokens = lexer::lex_query(text, &mut raw);
+    let tokens = crate::visual_calc::merge_axes(text, lexer::lex_query(text, &mut raw));
     let query = parser::parse_query(&tokens, &mut raw);
-    (query, raw.into_iter().map(|r| r.locate(text)).collect())
+    (query, crate::locate_all(raw, text))
 }
 
 /// Validates a DAX query. Without a model only syntax, structure, arity and the query-level rules
@@ -42,7 +45,7 @@ pub fn validate_query(text: &str, ctx: &Context<'_>) -> Validation {
 /// that runs the query does not lex and parse it a second time.
 pub fn validate_query_parsed(text: &str, ctx: &Context<'_>) -> (Validation, Option<Query>) {
     let mut raw = Vec::new();
-    let tokens = lexer::lex_query(text, &mut raw);
+    let tokens = crate::visual_calc::merge_axes(text, lexer::lex_query(text, &mut raw));
     let query = parser::parse_query(&tokens, &mut raw);
     if let Some(q) = &query {
         let vtext = substitute_params(text, &tokens);
@@ -55,7 +58,7 @@ pub fn validate_query_parsed(text: &str, ctx: &Context<'_>) -> (Validation, Opti
         checker.check(&mut raw);
     }
     raw.sort_by_key(|r| r.span.start);
-    let diagnostics: Vec<Diagnostic> = raw.into_iter().map(|r| r.locate(text)).collect();
+    let diagnostics: Vec<Diagnostic> = crate::locate_all(raw, text);
     let valid = query.is_some() && diagnostics.iter().all(|d| d.severity != Severity::Error);
     (
         Validation {
@@ -133,6 +136,11 @@ const RESERVED: &[&str] = &[
     "DEFINE", "EVALUATE", "MEASURE", "COLUMN", "TABLE", "FUNCTION", "VAR", "RETURN", "ORDER", "BY", "START",
     "AT", "ASC", "DESC", "IN", "NOT", "TRUE", "FALSE",
 ];
+
+/// Whether `word` is a word of the query language, never a function's or a parameter's name.
+pub(crate) fn is_query_word(word: &str) -> bool {
+    one_of(RESERVED, word)
+}
 
 /// Functions that return a table (fallback while the typed catalog has no signature for them).
 const TABLE_FUNCTIONS: &[&str] = &[
@@ -232,6 +240,68 @@ fn up(s: &str) -> String {
 struct Function<'q> {
     params: &'q [FunctionParam],
     body: &'q Expr,
+    body_span: Span,
+}
+
+/// A query `TABLE`.
+#[derive(Clone, Copy)]
+struct QueryTable<'q> {
+    expr: &'q Expr,
+    shape: Option<&'q VisualShape>,
+}
+
+/// A column a table expression gives, as far as its text tells.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Inferred {
+    pub(crate) name: String,
+    /// The model column (table, column) it takes its name from.
+    pub(crate) from: Option<(String, String)>,
+}
+
+impl Inferred {
+    fn named(name: impl Into<String>) -> Self {
+        Inferred {
+            name: name.into(),
+            from: None,
+        }
+    }
+}
+
+/// The columns of each table `query` defines, in order, `DENSIFY`'s and the query's `COLUMN`s
+/// included; `None` where they cannot be told.
+pub(crate) fn table_definitions(
+    query: &Query,
+    text: &str,
+    model: &SemanticModel,
+) -> Vec<(String, Option<Vec<Inferred>>)> {
+    let mut checker = Checker::new(query, text, Some(model));
+    let mut out: Vec<(String, Option<Vec<Inferred>>)> = Vec::new();
+    for d in &query.defines {
+        let Define::Table { name, shape, .. } = d else {
+            continue;
+        };
+        if out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        let key = up(name);
+        let table = checker.tables.get(&key).copied();
+        // its own expression reads the model table it hides
+        let hides = model.table(name).is_some();
+        if hides {
+            checker.tables.remove(&key);
+        }
+        let mut columns = table.and_then(|t| checker.table_columns(&key, t, 0));
+        if let Some(t) = table.filter(|_| hides) {
+            let known = columns.clone().map(Rc::new);
+            checker.columns.borrow_mut().insert(format!("T:{key}"), known);
+            checker.tables.insert(key.clone(), t);
+        }
+        if let Some(c) = columns.as_mut().filter(|_| shape.is_none()) {
+            c.extend(checker.calculations(&key).map(Inferred::named));
+        }
+        out.push((name.clone(), columns));
+    }
+    out
 }
 
 struct Checker<'q> {
@@ -242,7 +312,7 @@ struct Checker<'q> {
     /// Query variables by upper-case name: (name as written, expression). First definition wins.
     vars: HashMap<String, (&'q str, &'q Expr)>,
     /// Query tables by upper-case name.
-    tables: HashMap<String, &'q Expr>,
+    tables: HashMap<String, QueryTable<'q>>,
     functions: HashMap<String, Function<'q>>,
     /// Upper-case names of query tables whose columns could not be inferred.
     opaque: HashSet<String>,
@@ -253,7 +323,7 @@ struct Checker<'q> {
     /// Without it, variables referencing variables could take exponential time.
     shapes: RefCell<HashMap<String, Shape>>,
     /// Memoized columns of query variables (`V:NAME`) and query tables (`T:NAME`).
-    columns: RefCell<HashMap<String, Option<Vec<String>>>>,
+    columns: RefCell<HashMap<String, Option<Rc<Vec<Inferred>>>>>,
     /// Spans of the `@parameters`, replaced by text literals for validation: what the validator
     /// infers from those stand-ins (runtime type warnings) does not apply to the real values.
     param_spans: Vec<Span>,
@@ -281,13 +351,26 @@ impl<'q> Checker<'q> {
                 Define::Var { name, expr, .. } => {
                     vars.entry(up(name)).or_insert((name.as_str(), expr));
                 }
-                Define::Table { name, expr, .. } => {
-                    tables.entry(up(name)).or_insert(expr);
+                Define::Table {
+                    name, expr, shape, ..
+                } => {
+                    tables.entry(up(name)).or_insert(QueryTable {
+                        expr,
+                        shape: shape.as_deref(),
+                    });
                 }
                 Define::Function {
-                    name, params, body, ..
+                    name,
+                    params,
+                    body,
+                    body_span,
+                    ..
                 } => {
-                    functions.entry(up(name)).or_insert(Function { params, body });
+                    functions.entry(up(name)).or_insert(Function {
+                        params,
+                        body,
+                        body_span: *body_span,
+                    });
                 }
                 Define::Measure { .. } | Define::Column { .. } => {}
             }
@@ -322,14 +405,14 @@ impl<'q> Checker<'q> {
     fn memo_columns(
         &self,
         key: String,
-        compute: impl FnOnce() -> Option<Vec<String>>,
-    ) -> Option<Vec<String>> {
+        compute: impl FnOnce() -> Option<Vec<Inferred>>,
+    ) -> Option<Rc<Vec<Inferred>>> {
         let cached = self.columns.borrow().get(&key).cloned();
         if let Some(c) = cached {
             return c;
         }
         self.columns.borrow_mut().insert(key.clone(), None);
-        let c = compute();
+        let c = compute().map(Rc::new);
         self.columns.borrow_mut().insert(key, c.clone());
         c
     }
@@ -414,6 +497,7 @@ impl<'q> Checker<'q> {
         for d in &q.defines {
             self.check_define(d, aug.as_ref(), diags);
         }
+        self.check_calculations(diags);
         for st in &q.statements {
             self.validate_expr(
                 &st.expr,
@@ -493,7 +577,7 @@ impl<'q> Checker<'q> {
                 }
             }
         }
-        self.check_function_calls(diags);
+        self.check_function_calls(aug.as_ref(), diags);
     }
 
     /// A circular dependency among query measures and columns fails the query when an `EVALUATE`
@@ -558,7 +642,7 @@ impl<'q> Checker<'q> {
                     if let Some((_, v)) = self.vars.get(&name) {
                         exprs.push(v);
                     } else if let Some(t) = self.tables.get(&name) {
-                        exprs.push(t);
+                        exprs.push(t.expr);
                     }
                 }
             }
@@ -706,6 +790,7 @@ impl<'q> Checker<'q> {
                 ));
             }
             check_hints(p, diags);
+            self.check_default(p, params, diags);
         }
         let up_name = up(name);
         let mut stack = vec![body];
@@ -725,6 +810,31 @@ impl<'q> Checker<'q> {
                 ));
             }
             push_children(e, &mut stack);
+        }
+    }
+
+    /// A default expression cannot use another optional parameter of its function.
+    fn check_default(&self, p: &FunctionParam, params: &[FunctionParam], diags: &mut Vec<Raw>) {
+        let Some(default) = &p.default else { return };
+        let optional: HashSet<String> = params
+            .iter()
+            .filter(|q| q.default.is_some())
+            .map(|q| up(&q.name))
+            .collect();
+        for span in name_spans(default, &optional) {
+            // a table of that name is meant instead
+            let named = self.slice(span).trim_matches('\'');
+            if self.model.is_some_and(|m| m.table(named).is_some()) || self.vars.contains_key(&up(named)) {
+                continue;
+            }
+            diags.push(Raw::error(
+                "default-uses-parameter",
+                span,
+                format!(
+                    "the default of `{}` uses `{named}`: a default expression cannot refer to an optional parameter",
+                    p.name
+                ),
+            ));
         }
     }
 
@@ -750,6 +860,7 @@ impl<'q> Checker<'q> {
                 name,
                 name_span,
                 expr,
+                shape,
                 ..
             } = d
             else {
@@ -758,7 +869,12 @@ impl<'q> Checker<'q> {
             if !done.insert(up(name)) {
                 continue;
             }
-            let columns = self.infer_columns(expr, 0);
+            let columns = self.infer_columns(expr, 0).map(|mut cols| {
+                // the column DENSIFY adds
+                let densify = shape.as_ref().and_then(|s| s.densify.as_ref());
+                cols.extend(densify.map(|c| c.name.clone()));
+                cols
+            });
             if columns.is_none() {
                 self.opaque.insert(up(name));
                 self.any_opaque = true;
@@ -792,12 +908,16 @@ impl<'q> Checker<'q> {
                 ..
             } = d
             {
-                let expression = self.slice(*expr_span).to_string();
+                // a visual calculation is no DAX the model's objects are checked with
+                let expression = self
+                    .shape_of(table)
+                    .is_none()
+                    .then(|| self.slice(*expr_span).to_string());
                 if let Some(t) = aug.table_mut(table)
                     && t.column(name).is_none()
                 {
                     t.columns.push(Column {
-                        expression: Some(expression),
+                        expression,
                         ..new_column(name.clone())
                     });
                 }
@@ -868,6 +988,8 @@ impl<'q> Checker<'q> {
             statement: false,
         };
         match d {
+            // `check_calculations`
+            Define::Column { table, .. } if self.shape_of(table).is_some() => {}
             Define::Measure {
                 table,
                 expr,
@@ -895,8 +1017,16 @@ impl<'q> Checker<'q> {
             Define::Var { expr, expr_span, .. } => {
                 self.validate_expr(expr, *expr_span, &plain(None), aug, diags)
             }
-            Define::Table { expr, expr_span, .. } => {
+            Define::Table {
+                expr,
+                expr_span,
+                shape,
+                ..
+            } => {
                 self.validate_expr(expr, *expr_span, &plain(None), aug, diags);
+                if let Some(shape) = shape {
+                    self.check_shape(shape, self.infer_columns(expr, 0).as_deref(), diags);
+                }
                 if self.shape(expr, &mut Vec::new(), 0) == Shape::Scalar {
                     diags.push(Raw::error(
                         "expected-table",
@@ -911,9 +1041,16 @@ impl<'q> Checker<'q> {
                 body_span,
                 ..
             } => {
+                // a default may read the parameters without one
+                let required: Vec<FunctionParam> =
+                    params.iter().filter(|p| p.default.is_none()).cloned().collect();
+                let default = Sub {
+                    params: &required,
+                    ..plain(None)
+                };
                 for p in params {
-                    if let (Some(default), Some(span)) = (&p.default, p.default_span) {
-                        self.validate_expr(default, span, &plain(None), aug, diags);
+                    if let (Some(e), Some(span)) = (&p.default, p.default_span) {
+                        self.validate_expr(e, span, &default, aug, diags);
                     }
                 }
                 self.validate_expr(
@@ -930,6 +1067,175 @@ impl<'q> Checker<'q> {
                 );
             }
         }
+    }
+
+    /// The visual shape of query table `table`.
+    fn shape_of(&self, table: &str) -> Option<&'q VisualShape> {
+        self.tables.get(&up(table))?.shape
+    }
+
+    /// The columns of query table `key` (upper case) when they can be told: its expression's, for
+    /// a visual shape then `DENSIFY`'s and the calculations'.
+    fn table_columns(&self, key: &str, t: QueryTable<'q>, depth: usize) -> Option<Vec<Inferred>> {
+        let mut cols = self.inferred(t.expr, depth)?;
+        if let Some(shape) = t.shape {
+            cols.extend(shape.densify.iter().map(|c| Inferred::named(c.name.clone())));
+            cols.extend(self.calculations(key).map(Inferred::named));
+        }
+        Some(cols)
+    }
+
+    /// The names of the `COLUMN` definitions of table `table`.
+    fn calculations<'s>(&'s self, table: &'s str) -> impl Iterator<Item = String> + 's {
+        self.query.defines.iter().filter_map(move |d| match d {
+            Define::Column { table: t, name, .. } if t.eq_ignore_ascii_case(table) => Some(name.clone()),
+            _ => None,
+        })
+    }
+
+    /// The columns a visual shape names: each one of the table's (`columns`, `None` when unknown),
+    /// in one place, on axes that exist and are given once.
+    fn check_shape(&self, shape: &VisualShape, columns: Option<&[String]>, diags: &mut Vec<Raw>) {
+        let mut axes = HashSet::new();
+        let mut used = HashSet::new();
+        let known = |c: &ShapeColumn, diags: &mut Vec<Raw>| {
+            let Some(columns) = columns else { return };
+            let found = columns.iter().filter(|n| n.eq_ignore_ascii_case(&c.name)).count();
+            if found != 1 {
+                diags.push(Raw::error(
+                    "shape-column",
+                    c.span,
+                    if found == 0 {
+                        format!("the table has no column [{}]", c.name)
+                    } else {
+                        format!(
+                            "the table has {found} columns named [{}]: rename them with SELECTCOLUMNS",
+                            c.name
+                        )
+                    },
+                ));
+            }
+        };
+        for axis in &shape.axes {
+            if !one_of(&crate::visual_calc::AXES, &axis.name) {
+                diags.push(Raw::error(
+                    "shape-axis",
+                    axis.name_span,
+                    format!("`{}` is no axis: use ROWS, COLUMNS or ROWPAGES", axis.name),
+                ));
+            } else if !axes.insert(up(&axis.name)) {
+                diags.push(Raw::error(
+                    "shape-axis",
+                    axis.name_span,
+                    format!("axis {} is given more than once", up(&axis.name)),
+                ));
+            }
+            for g in &axis.groups {
+                for c in g.columns.iter().chain(&g.total) {
+                    known(c, diags);
+                    if !used.insert(up(&c.name)) {
+                        diags.push(Raw::error(
+                            "shape-column",
+                            c.span,
+                            format!("[{}] stands in the visual shape more than once", c.name),
+                        ));
+                    }
+                }
+            }
+            axis.order_by.iter().for_each(|o| known(&o.column, diags));
+        }
+        if let (Some(c), Some(columns)) = (&shape.densify, columns)
+            && columns.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+        {
+            diags.push(Raw::error(
+                "shape-column",
+                c.span,
+                format!(
+                    "DENSIFY adds a column: the table already has one named [{}]",
+                    c.name
+                ),
+            ));
+        }
+    }
+
+    /// The `COLUMN`s of a table with a visual shape are visual calculations
+    /// (learn.microsoft.com/dax/virtual-column-statement-dax): they read the table's columns, walk
+    /// its axes, and may refer to each other in any order but a circle.
+    fn check_calculations(&self, diags: &mut Vec<Raw>) {
+        let mut done = HashSet::new();
+        for d in &self.query.defines {
+            let Define::Table {
+                name: table,
+                name_span,
+                expr,
+                shape: Some(shape),
+                ..
+            } = d
+            else {
+                continue;
+            };
+            if !done.insert(up(table)) {
+                continue;
+            }
+            let own = self.infer_columns(expr, 0);
+            let mut fields: Vec<&str> = own.iter().flatten().map(String::as_str).collect();
+            fields.extend(shape.densify.iter().map(|c| c.name.as_str()));
+            let columns: HashSet<String> = fields.iter().map(|f| up(f)).collect();
+            let calcs: Vec<(&str, Span, Span)> = self
+                .query
+                .defines
+                .iter()
+                .filter_map(|d| match d {
+                    Define::Column {
+                        table: t,
+                        name,
+                        name_span,
+                        expr_span,
+                        ..
+                    } if t.eq_ignore_ascii_case(table) => Some((name.as_str(), *name_span, *expr_span)),
+                    _ => None,
+                })
+                .collect();
+            fields.extend(calcs.iter().map(|c| c.0));
+            let mut refs: Vec<(String, Vec<String>)> = Vec::with_capacity(calcs.len());
+            for (name, at, span) in calcs {
+                if columns.contains(&up(name)) {
+                    diags.push(Raw::error(
+                        "duplicate-definition",
+                        at,
+                        format!("table `{table}` already has a column [{name}]"),
+                    ));
+                    continue;
+                }
+                let found = crate::visual_calc::check(self.slice(span), &fields, name);
+                refs.push((name.to_string(), found.refs));
+                for d in found.diagnostics {
+                    let at = shifted(d.span, span.start);
+                    if (d.code == "unknown-visual-field" && own.is_none())
+                        || (d.code == "unknown-function" && self.defines_function(self.slice(at)))
+                    {
+                        continue;
+                    }
+                    diags.push(Raw {
+                        severity: d.severity,
+                        code: d.code,
+                        message: d.message,
+                        span: at,
+                    });
+                }
+            }
+            if let Err(message) = crate::visual_calc::order(&refs) {
+                diags.push(Raw::error("circular-dependency", *name_span, message));
+            }
+        }
+    }
+
+    /// Whether `name` is a user-defined function of the query or the model.
+    fn defines_function(&self, name: &str) -> bool {
+        self.functions.contains_key(&up(name))
+            || self
+                .model
+                .is_some_and(|m| crate::udf::model_function(m, name).is_some())
     }
 
     fn slice(&self, span: Span) -> &'q str {
@@ -957,6 +1263,8 @@ impl<'q> Checker<'q> {
         // Parameter references whose type the placeholder cannot represent (references, lazy or
         // untyped parameters): errors on them are reported as warnings.
         let mut loose_params = HashSet::new();
+        // The parameters that may stand for a column.
+        let mut lazy_params = HashSet::new();
         for p in sub.params {
             let key = up(&p.name);
             if !referenced.contains(&key) || !params_bound.insert(key.clone()) {
@@ -965,6 +1273,9 @@ impl<'q> Checker<'q> {
             let (placeholder, strict) = param_placeholder(p);
             if !strict {
                 loose_params.insert(key);
+            }
+            if hint_words(p).any(|w| w == "EXPR" || w == "COLUMNREF" || w == "ANYREF") {
+                lazy_params.insert(up(&p.name));
             }
             prefix.push_str(&format!("VAR {} = {placeholder} ", p.name));
         }
@@ -1030,6 +1341,13 @@ impl<'q> Checker<'q> {
             let mut severity = d.severity;
             let mut code = d.code;
             let mut message = d.message;
+            // the query's own function hides the model's of that name, and a parameter is not the
+            // variable that stands in for it: `check_function_calls` checks both
+            if matches!(code, "argument-type" | "wrong-argument-count")
+                && (self.calls_defined(expr, mapped) || name_spans(expr, &params_bound).contains(&mapped))
+            {
+                continue;
+            }
             if (code.starts_with("runtime-") || code == "incompatible-comparison")
                 && stand_ins
                     .iter()
@@ -1062,6 +1380,10 @@ impl<'q> Checker<'q> {
                 }
                 _ => {}
             }
+            // `SUM ( c )` where `c` is passed as a reference: the column is the caller's
+            if code == "column-ref-expected" && name_spans(expr, &lazy_params).contains(&mapped) {
+                continue;
+            }
             if severity == Severity::Error
                 && loose_spans
                     .iter()
@@ -1079,54 +1401,115 @@ impl<'q> Checker<'q> {
         }
     }
 
-    /// Arity of calls to the query's user-defined functions.
-    fn check_function_calls(&self, diags: &mut Vec<Raw>) {
+    /// Whether `span` is a call of a function the query defines, or one of its arguments.
+    fn calls_defined(&self, expr: &Expr, span: Span) -> bool {
+        let mut stack = vec![expr];
+        while let Some(e) = stack.pop() {
+            if let Expr::Call {
+                name, args, span: s, ..
+            } = e
+                && self.functions.contains_key(&up(name))
+                && (*s == span || args.iter().flatten().any(|a| a.span() == span))
+            {
+                return true;
+            }
+            push_children(e, &mut stack);
+        }
+        false
+    }
+
+    /// The signature of the user-defined function `name`: the query's, else the model's.
+    fn signature_of(&self, name: &str) -> Option<(String, UdfSignature)> {
+        if crate::lookup_function(name).is_some() {
+            return None;
+        }
+        if let Some(f) = self.functions.get(&up(name)) {
+            // hints that are wrong themselves are reported where the function is defined
+            let mut wrong = Vec::new();
+            f.params.iter().for_each(|p| check_hints(p, &mut wrong));
+            if !wrong.is_empty() {
+                return None;
+            }
+            let slice = |s: Span| self.slice(s).trim().to_string();
+            return Some((
+                name.to_string(),
+                crate::udf::defined_signature(f.params, self.slice(f.body_span), &slice),
+            ));
+        }
+        let (stored, text) = crate::udf::model_function(self.model?, name)?;
+        Some((stored, crate::udf::parse_function(&text).ok()?))
+    }
+
+    /// Calls to user-defined functions: the arguments of the query's functions (the binder
+    /// checks the model's), and the parameters a function's body passes on to another function.
+    fn check_function_calls(&self, aug: Option<&Aug<'_>>, diags: &mut Vec<Raw>) {
         if self.functions.is_empty() {
             return;
         }
-        let mut stack: Vec<&Expr> = Vec::new();
+        let mut roots: Vec<(&Expr, &[FunctionParam])> = Vec::new();
         for d in &self.query.defines {
             match d {
                 Define::Measure { expr, .. }
                 | Define::Column { expr, .. }
                 | Define::Var { expr, .. }
-                | Define::Table { expr, .. } => stack.push(expr),
+                | Define::Table { expr, .. } => roots.push((expr, &[])),
                 Define::Function { params, body, .. } => {
-                    stack.push(body);
-                    stack.extend(params.iter().filter_map(|p| p.default.as_ref()));
+                    roots.push((body, params));
+                    roots.extend(params.iter().filter_map(|p| Some((p.default.as_ref()?, &[][..]))));
                 }
             }
         }
         for st in &self.query.statements {
-            stack.push(&st.expr);
-            stack.extend(st.order_by.iter().map(|k| &k.expr));
+            roots.push((&st.expr, &[]));
+            roots.extend(st.order_by.iter().map(|k| (&k.expr, &[][..])));
         }
-        while let Some(e) = stack.pop() {
-            if let Expr::Call { name, args, span, .. } = e
-                && crate::lookup_function(name).is_none()
-                && let Some(f) = self.functions.get(&up(name))
-            {
-                let max = f.params.len();
-                let min = f
-                    .params
-                    .iter()
-                    .rposition(|p| p.default.is_none())
-                    .map_or(0, |i| i.saturating_add(1));
-                let argc = args.len();
-                if argc < min || argc > max {
-                    let expected = if min == max {
-                        format!("{max}")
-                    } else {
-                        format!("{min} to {max}")
-                    };
-                    diags.push(Raw::error(
-                        "wrong-argument-count",
-                        *span,
-                        format!("{name} takes {expected} argument(s), got {argc}"),
-                    ));
+        let empty = SemanticModel::default();
+        let names = match aug {
+            Some(Aug::Overlay(base, extra)) => crate::index::Names::Overlay(base, extra),
+            Some(Aug::Full(m)) => crate::index::Names::Scan(m),
+            None => crate::index::Names::Scan(&empty),
+        };
+        let mut signatures: HashMap<String, Option<(String, UdfSignature)>> = HashMap::new();
+        for (root, params) in roots {
+            let own = crate::udf::defined_signature(params, "", &|_| String::new()).params;
+            visit_calls(root, &mut Vec::new(), &mut |name, args, span, scope| {
+                let Some((stored, sig)) = signatures
+                    .entry(up(name))
+                    .or_insert_with(|| self.signature_of(name))
+                else {
+                    return;
+                };
+                let parameter = |a: &Expr| -> Option<&UdfParam> {
+                    match a {
+                        Expr::Name { name, .. } if !scope.contains(&up(name)) => {
+                            own.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+                        }
+                        _ => None,
+                    }
+                };
+                if self.functions.contains_key(&up(name)) {
+                    // a parameter passed on is checked below, on its own type
+                    let is_var = |n: &str| scope.contains(&up(n)) || self.vars.contains_key(&up(n));
+                    let skip = |a: &Expr| parameter(a).is_some();
+                    crate::udf::check_args(names, stored, sig, args, span, &is_var, &skip, diags);
                 }
-            }
-            push_children(e, &mut stack);
+                for (to, a) in sig.params.iter().zip(args) {
+                    if let Some(a) = a
+                        && let Some(from) = parameter(a)
+                        && let Some(problem) = crate::udf::passing_problem(from, to)
+                    {
+                        diags.push(Raw::error(
+                            "argument-type",
+                            a.span(),
+                            format!(
+                                "{stored}: parameter `{}` ({}) {problem}",
+                                to.name,
+                                to.hints_label()
+                            ),
+                        ));
+                    }
+                }
+            });
         }
     }
 
@@ -1142,7 +1525,8 @@ impl<'q> Checker<'q> {
             | Expr::Bool { .. }
             | Expr::Column { .. }
             | Expr::Unary { .. }
-            | Expr::Binary { .. } => Shape::Scalar,
+            | Expr::Binary { .. }
+            | Expr::Chain { .. } => Shape::Scalar,
             Expr::Tuple { .. } => Shape::Unknown,
             Expr::TableCtor { .. } => Shape::Table,
             Expr::Name { name, .. } => {
@@ -1189,6 +1573,51 @@ impl<'q> Checker<'q> {
 
     /// Column names of a table expression, when they can be told statically.
     fn infer_columns(&self, expr: &Expr, depth: usize) -> Option<Vec<String>> {
+        let columns = self.inferred(expr, depth)?;
+        Some(columns.into_iter().map(|c| c.name).collect())
+    }
+
+    /// The model column (table, column) whose name a reference `table[name]` gives a column: itself, or
+    /// what a query table's column takes its name from; `[name]` is looked for in `rows`.
+    fn source(
+        &self,
+        table: Option<&str>,
+        name: &str,
+        rows: &[Inferred],
+        depth: usize,
+    ) -> Option<(String, String)> {
+        let of = |cols: &[Inferred]| {
+            let c = cols.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
+            c.from.clone()
+        };
+        let Some(table) = table else { return of(rows) };
+        let key = up(table);
+        if let Some(t) = self.tables.get(&key) {
+            if depth > MAX_INDIRECTION {
+                return None;
+            }
+            let next = depth.saturating_add(1);
+            return of(&self.memo_columns(format!("T:{key}"), || self.table_columns(&key, *t, next))?);
+        }
+        let t = self.model?.table(table)?;
+        Some((t.name.clone(), t.column(name)?.name.clone()))
+    }
+
+    /// The columns of a list of arguments ([`named_columns`]), those named by a reference with the
+    /// column they take the name from (`rows`: the table whose rows the arguments read).
+    fn with_sources(&self, columns: Vec<Written<'_>>, rows: &[Inferred], depth: usize) -> Vec<Inferred> {
+        let one = |c: Written<'_>| match c {
+            Written::Name(name) => Inferred::named(name),
+            Written::Column(table, name) => Inferred {
+                name: name.to_string(),
+                from: self.source(table, name, rows, depth),
+            },
+        };
+        columns.into_iter().map(one).collect()
+    }
+
+    /// The columns of a table expression, when they can be told statically.
+    fn inferred(&self, expr: &Expr, depth: usize) -> Option<Vec<Inferred>> {
         if depth > MAX_INDIRECTION {
             return None;
         }
@@ -1204,25 +1633,36 @@ impl<'q> Checker<'q> {
                     .max()
                     .unwrap_or(1);
                 if width <= 1 {
-                    Some(vec!["Value".into()])
+                    Some(vec![Inferred::named("Value")])
                 } else {
-                    Some((1..=width).map(|i| format!("Value{i}")).collect())
+                    Some(
+                        (1..=width)
+                            .map(|i| Inferred::named(format!("Value{i}")))
+                            .collect(),
+                    )
                 }
             }
             Expr::Name { name, .. } => {
                 let key = up(name);
                 if let Some((_, v)) = self.vars.get(&key) {
-                    return self.memo_columns(format!("V:{key}"), || self.infer_columns(v, next));
+                    return self
+                        .memo_columns(format!("V:{key}"), || self.inferred(v, next))
+                        .map(|c| c.to_vec());
                 }
                 if let Some(t) = self.tables.get(&key) {
-                    return self.memo_columns(format!("T:{key}"), || self.infer_columns(t, next));
+                    return self
+                        .memo_columns(format!("T:{key}"), || self.table_columns(&key, *t, next))
+                        .map(|c| c.to_vec());
                 }
                 let t = self.model?.table(name)?;
                 Some(
                     t.columns
                         .iter()
                         .filter(|c| !c.is_row_number())
-                        .map(|c| c.name.clone())
+                        .map(|c| Inferred {
+                            name: c.name.clone(),
+                            from: Some((t.name.clone(), c.name.clone())),
+                        })
                         .collect(),
                 )
             }
@@ -1232,28 +1672,32 @@ impl<'q> Checker<'q> {
                 if referenced_names(body).iter().any(|n| shadowed.contains(n)) {
                     return None;
                 }
-                self.infer_columns(body, next)
+                self.inferred(body, next)
             }
             Expr::Call { name, args, .. } => self.infer_call_columns(name, args, next),
             _ => None,
         }
     }
 
-    fn infer_call_columns(&self, name: &str, args: &[Option<Expr>], depth: usize) -> Option<Vec<String>> {
+    fn infer_call_columns(&self, name: &str, args: &[Option<Expr>], depth: usize) -> Option<Vec<Inferred>> {
         let arg = |i: usize| args.get(i).and_then(Option::as_ref);
+        // the table whose rows the arguments after it read
+        let rows = || arg(0).and_then(|t| self.inferred(t, depth)).unwrap_or_default();
         let upper = up(name);
         match upper.as_str() {
-            "SELECTCOLUMNS" => named_columns(args.get(1..)?, false),
+            "SELECTCOLUMNS" => Some(self.with_sources(named_columns(args.get(1..)?, false)?, &rows(), depth)),
             "ADDCOLUMNS" => {
-                let mut base = self.infer_columns(arg(0)?, depth)?;
-                base.extend(named_columns(args.get(1..)?, true)?);
+                let mut base = self.inferred(arg(0)?, depth)?;
+                base.extend(self.with_sources(named_columns(args.get(1..)?, true)?, &[], depth));
                 if base.len() > MAX_INFERRED_COLUMNS {
                     return None;
                 }
                 Some(base)
             }
-            "SUMMARIZECOLUMNS" => named_columns(args, false),
-            "SUMMARIZE" | "GROUPBY" => named_columns(args.get(1..)?, false),
+            "SUMMARIZECOLUMNS" => Some(self.with_sources(named_columns(args, false)?, &[], depth)),
+            "SUMMARIZE" | "GROUPBY" => {
+                Some(self.with_sources(named_columns(args.get(1..)?, false)?, &rows(), depth))
+            }
             "ROW" | "DATATABLE" => {
                 let mut out = Vec::new();
                 let pairs = if upper == "DATATABLE" {
@@ -1263,36 +1707,46 @@ impl<'q> Checker<'q> {
                 };
                 for a in pairs.iter().step_by(2) {
                     match a {
-                        Some(Expr::Str { value, .. }) => out.push(value.clone()),
+                        Some(Expr::Str { value, .. }) => out.push(Inferred::named(value.clone())),
                         _ => return None,
                     }
                 }
                 Some(out)
             }
-            "GENERATESERIES" => Some(vec!["Value".into()]),
-            "CALENDAR" | "CALENDARAUTO" => Some(vec!["Date".into()]),
+            // The rows added have the table's columns.
+            "ADDMISSINGITEMS" => {
+                let table = args.iter().flatten().find(|a| {
+                    !matches!(a, Expr::Column { .. })
+                        && !matches!(a, Expr::Call { name, .. } if up(name).starts_with("ROLLUP"))
+                })?;
+                self.inferred(table, depth)
+            }
+            "GENERATESERIES" => Some(vec![Inferred::named("Value")]),
+            "CALENDAR" | "CALENDARAUTO" => Some(vec![Inferred::named("Date")]),
             "FILTER" | "CALCULATETABLE" | "KEEPFILTERS" | "UNION" | "INTERSECT" | "EXCEPT"
-            | "RELATEDTABLE" => self.infer_columns(arg(0)?, depth),
-            "TOPN" | "SAMPLE" => self.infer_columns(arg(1)?, depth),
-            "TOPNSKIP" => self.infer_columns(arg(2)?, depth),
+            | "RELATEDTABLE" => self.inferred(arg(0)?, depth),
+            "TOPN" | "SAMPLE" => self.inferred(arg(1)?, depth),
+            "TOPNSKIP" => self.inferred(arg(2)?, depth),
             "DISTINCT" | "VALUES" | "ALL" | "ALLNOBLANKROW" | "ALLSELECTED" => {
-                let all_columns: Option<Vec<String>> = args
+                let all_columns: Option<Vec<Written<'_>>> = args
                     .iter()
                     .map(|a| match a {
-                        Some(Expr::Column { name, .. }) => Some(name.clone()),
+                        Some(Expr::Column { table, name, .. }) => {
+                            Some(Written::Column(table.as_deref(), name))
+                        }
                         _ => None,
                     })
                     .collect();
                 match all_columns {
-                    Some(cols) if !cols.is_empty() => Some(cols),
-                    _ if args.len() == 1 => self.infer_columns(arg(0)?, depth),
+                    Some(cols) if !cols.is_empty() => Some(self.with_sources(cols, &[], depth)),
+                    _ if args.len() == 1 => self.inferred(arg(0)?, depth),
                     _ => None,
                 }
             }
             "CROSSJOIN" | "NATURALINNERJOIN" | "NATURALLEFTOUTERJOIN" | "GENERATE" | "GENERATEALL" => {
                 let mut out = Vec::new();
                 for a in args {
-                    out.extend(self.infer_columns(a.as_ref()?, depth)?);
+                    out.extend(self.inferred(a.as_ref()?, depth)?);
                     if out.len() > MAX_INFERRED_COLUMNS {
                         return None;
                     }
@@ -1304,25 +1758,42 @@ impl<'q> Checker<'q> {
     }
 }
 
+/// `span` moved `by` bytes further.
+fn shifted(span: Span, by: usize) -> Span {
+    Span {
+        start: span.start.saturating_add(by),
+        end: span.end.saturating_add(by),
+    }
+}
+
+/// A column as an argument list writes it: a new name, or a reference (table, column) whose name it
+/// keeps.
+enum Written<'e> {
+    Name(&'e str),
+    Column(Option<&'e str>, &'e str),
+}
+
 /// Columns of `SELECTCOLUMNS`/`SUMMARIZE`-style argument lists: `"Name", expression` pairs and
 /// bare column references (which keep their name). Filter tables (calls, table names) are
 /// skipped; with `pairs_only`, only `"Name", expression` pairs are accepted.
-fn named_columns(args: &[Option<Expr>], pairs_only: bool) -> Option<Vec<String>> {
+fn named_columns(args: &[Option<Expr>], pairs_only: bool) -> Option<Vec<Written<'_>>> {
     let mut out = Vec::new();
     let mut i = 0;
     while let Some(a) = args.get(i) {
         match a {
             Some(Expr::Str { value, .. }) => {
-                out.push(value.clone());
+                out.push(Written::Name(value));
                 i = i.saturating_add(2);
                 continue;
             }
-            Some(Expr::Column { name, .. }) if !pairs_only => out.push(name.clone()),
+            Some(Expr::Column { table, name, .. }) if !pairs_only => {
+                out.push(Written::Column(table.as_deref(), name));
+            }
+            Some(Expr::Call { name, args, .. }) if !pairs_only && one_of(SUBTOTALS, name) => {
+                rollup_columns(args, &mut out);
+            }
             Some(Expr::Call { name, .. })
                 if !pairs_only
-                    && !name.eq_ignore_ascii_case("ROLLUPADDISSUBTOTAL")
-                    && !name.eq_ignore_ascii_case("ROLLUPGROUP")
-                    && !name.eq_ignore_ascii_case("ROLLUP")
                     && !name.eq_ignore_ascii_case("NONVISUAL")
                     && !name.eq_ignore_ascii_case("IGNORE") => {}
             Some(Expr::Name { .. }) if !pairs_only => {}
@@ -1331,6 +1802,28 @@ fn named_columns(args: &[Option<Expr>], pairs_only: bool) -> Option<Vec<String>>
         i = i.saturating_add(1);
     }
     Some(out)
+}
+
+/// The group-by modifiers that add subtotal rows.
+const SUBTOTALS: &[&str] = &["ROLLUPADDISSUBTOTAL", "ROLLUP", "ROLLUPGROUP"];
+
+/// The columns a group-by modifier adds: those it groups by and, for `ROLLUPADDISSUBTOTAL`, the
+/// names of its is-subtotal columns (learn.microsoft.com/dax/summarizecolumns-function-dax). Its
+/// filters add none.
+fn rollup_columns<'e>(args: &'e [Option<Expr>], out: &mut Vec<Written<'e>>) {
+    for a in args.iter().flatten() {
+        match a {
+            Expr::Column { table, name, .. } => out.push(Written::Column(table.as_deref(), name)),
+            Expr::Str { value, .. } => out.push(Written::Name(value)),
+            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("ROLLUPGROUP") => {
+                out.extend(args.iter().flatten().filter_map(|c| match c {
+                    Expr::Column { table, name, .. } => Some(Written::Column(table.as_deref(), name)),
+                    _ => None,
+                }));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn new_column(name: String) -> Column {
@@ -1507,6 +2000,33 @@ fn is_constant(e: &Expr, depth: usize) -> bool {
     }
 }
 
+/// Given a call's name, arguments and span, and the variables in scope (upper case).
+type OnCall<'a> = dyn FnMut(&str, &[Option<Expr>], Span, &[String]) + 'a;
+
+/// Runs `f` on every call of `e`: its name, its arguments, its span and the variables in scope
+/// (upper case). As deep as the parser nests expressions ([`crate::MAX_DEPTH`]).
+fn visit_calls(e: &Expr, scope: &mut Vec<String>, f: &mut OnCall<'_>) {
+    if let Expr::Var { bindings, body, .. } = e {
+        let depth = scope.len();
+        for b in bindings {
+            // a variable is visible only after its own definition
+            visit_calls(&b.value, scope, f);
+            scope.push(up(&b.name));
+        }
+        visit_calls(body, scope, f);
+        scope.truncate(depth);
+        return;
+    }
+    if let Expr::Call { name, args, span, .. } = e {
+        f(name, args, *span, scope);
+    }
+    let mut children = Vec::new();
+    push_children(e, &mut children);
+    for c in children {
+        visit_calls(c, scope, f);
+    }
+}
+
 pub(crate) fn push_children<'e>(e: &'e Expr, stack: &mut Vec<&'e Expr>) {
     match e {
         Expr::Call { args, .. } => stack.extend(args.iter().flatten()),
@@ -1515,6 +2035,7 @@ pub(crate) fn push_children<'e>(e: &'e Expr, stack: &mut Vec<&'e Expr>) {
             stack.push(lhs);
             stack.push(rhs);
         }
+        Expr::Chain { operands, .. } => stack.extend(operands.iter()),
         Expr::Var { bindings, body, .. } => {
             stack.extend(bindings.iter().map(|b| &b.value));
             stack.push(body);
@@ -1549,22 +2070,26 @@ fn referenced_names(expr: &Expr) -> BTreeSet<String> {
     out
 }
 
-/// Spans of the bare names in `names` (upper-case) inside an expression.
+/// Spans of the bare names in `names` (upper-case) inside an expression, but those that read a
+/// variable the expression defines.
 fn name_spans(expr: &Expr, names: &HashSet<String>) -> Vec<Span> {
     let mut out = Vec::new();
-    let mut stack = vec![expr];
-    while let Some(e) = stack.pop() {
-        match e {
-            Expr::Name { name, span, .. } if names.contains(&up(name)) => out.push(*span),
-            Expr::Column {
-                table: Some(t),
-                table_span: Some(span),
-                ..
-            } if names.contains(&up(t)) => out.push(*span),
-            _ => {}
+    Scoped::default().walk(expr, &mut |_, site| {
+        if let Site::Name {
+            name,
+            span,
+            var: None,
         }
-        push_children(e, &mut stack);
-    }
+        | Site::Qualifier {
+            name,
+            span,
+            var: None,
+        } = site
+            && names.contains(&up(name))
+        {
+            out.push(span);
+        }
+    });
     out
 }
 

@@ -126,7 +126,7 @@ fn every_template_chart_is_large_enough_for_desktop_to_draw() {
 }
 
 #[test]
-fn template_list_lists_thirteen_templates_in_each_language() {
+fn template_list_lists_every_template_in_each_language() {
     let s = Session::new();
     let mut names = Vec::new();
     for lang in ["en", "fr"] {
@@ -134,7 +134,7 @@ fn template_list_lists_thirteen_templates_in_each_language() {
             .execute_shared("template.list", &json!({"lang": lang}), None)
             .unwrap();
         let list = v["templates"].as_array().unwrap();
-        assert_eq!(list.len(), 13, "{lang}");
+        assert_eq!(list.len(), 14, "{lang}");
         let categories: Vec<&str> = v["categories"]
             .as_array()
             .unwrap()
@@ -153,6 +153,15 @@ fn template_list_lists_thirteen_templates_in_each_language() {
     }
     // the same templates, named in each language
     assert_ne!(names[0], names[1]);
+    // and each pictured in it
+    for t in bicraft_templates::list(bicraft_templates::Lang::En) {
+        assert_ne!(
+            bicraft_templates::thumbnail(&t.id, bicraft_templates::Lang::En),
+            bicraft_templates::thumbnail(&t.id, bicraft_templates::Lang::Fr),
+            "{}",
+            t.id
+        );
+    }
 }
 
 #[test]

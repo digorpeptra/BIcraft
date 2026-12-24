@@ -249,6 +249,53 @@ fn dax_query() {
     });
 }
 
+/// Long expressions whose check took a time growing with the square of their size (minutes for
+/// the first): each stays within the budget of the mutated inputs.
+#[test]
+fn long_expressions() {
+    let many = |n: usize, f: &dyn Fn(usize) -> String| -> String { (0..n).map(f).collect() };
+    let inputs = [
+        (
+            "SWITCH",
+            format!(
+                "SWITCH([Customer Count], {}0)",
+                many(40_000, &|i| format!("{i}, \"a\", "))
+            ),
+        ),
+        (
+            "variables",
+            format!(
+                "{} RETURN v0",
+                many(80_000, &|i| format!("VAR v{i} = v{} ", i / 2))
+            ),
+        ),
+        (
+            "diagnostics on one line",
+            format!("COALESCE({}1)", many(80_000, &|_| "Nope[x], ".into())),
+        ),
+        (
+            "columns of a row",
+            format!(
+                "COUNTROWS(ROW({}\"z\", 1))",
+                many(80_000, &|i| format!("\"k{i}\", 1, "))
+            ),
+        ),
+    ];
+    let model = model();
+    for (name, text) in inputs {
+        let ctx = Context {
+            model: Some(&model),
+            ..Context::default()
+        };
+        for kind in [ExprKind::Measure, ExprKind::CalculatedTable] {
+            let t = std::time::Instant::now();
+            let _ = validate_as(&text, &ctx, kind);
+            let took = t.elapsed();
+            assert!(took.as_secs() < 3, "{name}: {} bytes took {took:.2?}", text.len());
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // Deterministic mutation engine. The same block is copied into every crate's `tests/fuzz_smoke.rs`
 // (crates cannot share test code without a new crate); keep the copies identical. See

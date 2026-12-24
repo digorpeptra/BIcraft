@@ -1075,7 +1075,7 @@ pub(crate) fn set_image_props(
 }
 
 /// The image item a visual shows (`general.imageUrl`).
-fn image_item(v: &Visual) -> Option<String> {
+pub(crate) fn image_item(v: &Visual) -> Option<String> {
     let mut out = Vec::new();
     referenced(v.visual_extra.get("objects")?.get("general")?, &mut out, 0);
     out.into_iter().next()

@@ -8,7 +8,7 @@ use bicraft_model::{Column, Measure, Table};
 use crate::Raw;
 use crate::ast::{Expr, Variation};
 use crate::functions::{declares_columns, is_keyword_argument, lookup};
-use crate::index::Names;
+use crate::index::{Names, Variables};
 use crate::typecheck::quote_table;
 
 /// Binds `expr` against `names` (no model: arity and variables only); `home` is its home table.
@@ -18,7 +18,7 @@ pub fn bind(expr: &Expr, names: Option<Names<'_>>, home: Option<&str>, diags: &m
     let mut b = Binder {
         names,
         home,
-        scopes: Vec::new(),
+        scopes: Variables::default(),
         declared,
         diags,
     };
@@ -28,8 +28,8 @@ pub fn bind(expr: &Expr, names: Option<Names<'_>>, home: Option<&str>, diags: &m
 struct Binder<'c, 'm, 'd> {
     names: Option<Names<'m>>,
     home: Option<&'c str>,
-    /// Variables in scope, innermost last (stored upper-case).
-    scopes: Vec<String>,
+    /// Variables in scope.
+    scopes: Variables<()>,
     /// Column names introduced by ADDCOLUMNS & co. or by table constructors (upper-case).
     declared: HashSet<String>,
     diags: &'d mut Vec<Raw>,
@@ -37,8 +37,7 @@ struct Binder<'c, 'm, 'd> {
 
 impl Binder<'_, '_, '_> {
     fn is_var(&self, name: &str) -> bool {
-        let up = name.to_ascii_uppercase();
-        self.scopes.contains(&up)
+        self.scopes.position(name).is_some()
     }
 
     fn visit(&mut self, expr: &Expr) {
@@ -49,6 +48,7 @@ impl Binder<'_, '_, '_> {
                 self.visit(lhs);
                 self.visit(rhs);
             }
+            Expr::Chain { operands, .. } => operands.iter().for_each(|e| self.visit(e)),
             Expr::Tuple { items, .. } => items.iter().for_each(|e| self.visit(e)),
             Expr::TableCtor { rows, .. } => rows.iter().for_each(|e| self.visit(e)),
             Expr::Var { bindings, body, .. } => {
@@ -56,15 +56,14 @@ impl Binder<'_, '_, '_> {
                 for b in bindings {
                     // A variable is visible only after its own definition.
                     self.visit(&b.value);
-                    let up = b.name.to_ascii_uppercase();
-                    if self.scopes.get(depth..).is_some_and(|s| s.contains(&up)) {
+                    if self.scopes.position(&b.name).is_some_and(|at| at >= depth) {
                         self.diags.push(Raw::error(
                             "duplicate-variable",
                             b.name_span,
                             format!("variable `{}` is defined twice in the same VAR block", b.name),
                         ));
                     }
-                    self.scopes.push(up);
+                    self.scopes.push(&b.name, ());
                 }
                 self.visit(body);
                 self.scopes.truncate(depth);
@@ -82,7 +81,7 @@ impl Binder<'_, '_, '_> {
                 {
                     let mut found = Vec::new();
                     let scopes = &self.scopes;
-                    let is_var = |n: &str| scopes.contains(&n.to_ascii_uppercase());
+                    let is_var = |n: &str| scopes.position(n).is_some();
                     crate::udf::check_call(names, name, args, *span, &is_var, &mut found);
                     self.diags.extend(found);
                 }
@@ -421,6 +420,7 @@ pub(crate) fn collect_declared_columns(expr: &Expr, out: &mut HashSet<String>) {
                 stack.push(lhs);
                 stack.push(rhs);
             }
+            Expr::Chain { operands, .. } => stack.extend(operands.iter()),
             Expr::Tuple { items, .. } => stack.extend(items.iter()),
             Expr::Var { bindings, body, .. } => {
                 stack.extend(bindings.iter().map(|b| &b.value));

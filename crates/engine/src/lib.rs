@@ -36,9 +36,12 @@ mod cache_abf;
 mod calc_group;
 mod call_scope;
 mod canvas_edit;
+mod cdm;
+mod cdm_manifest;
 pub mod chart_pack;
 mod citest;
 mod citest_dax;
+mod citest_layout;
 mod citest_loc;
 mod citest_out;
 mod citest_rules;
@@ -49,9 +52,11 @@ mod clock;
 mod cloud_tokens;
 mod command_ui;
 mod commands;
+mod contrast;
 mod convert;
 mod copilot;
 mod cosmosdb;
+mod custom_visual_roles;
 mod custom_visuals;
 mod datasrc;
 mod date_table;
@@ -67,6 +72,7 @@ mod desktop_open;
 mod diagram_layout;
 mod diff;
 mod direct_query;
+mod direction;
 mod edit;
 mod editor_settings;
 mod envprofile;
@@ -94,10 +100,12 @@ mod images;
 mod import;
 mod interact;
 mod kusto;
+mod label_contrast;
 mod layout;
 mod lineage;
 mod m_assist;
 mod m_error_context;
+mod m_export;
 mod measure_template;
 mod merge;
 mod model_doc;
@@ -118,6 +126,7 @@ mod parameters;
 mod params;
 mod partition;
 mod paths;
+mod pbids;
 mod pbix_new;
 mod pbix_struct;
 mod perf;
@@ -145,6 +154,10 @@ mod rdl_outline;
 pub mod readers;
 mod recovery;
 mod redact;
+mod redact_find;
+mod redact_m;
+mod redact_patch;
+mod redact_sql;
 mod refresh;
 mod refresh_cache;
 mod refresh_info;
@@ -182,6 +195,7 @@ mod save;
 mod scripting;
 mod see_records;
 mod set_properties;
+mod shape_map_keys;
 mod shape_maps;
 mod shared;
 pub mod signin;
@@ -197,14 +211,22 @@ mod starburst;
 mod storage_mode;
 mod storage_stats;
 mod synonyms;
+pub mod table_pack;
 mod template;
 mod theme;
 mod theme_edit;
+mod tmdl_effects;
 mod tmdl_script;
 mod translations;
 mod translations_io;
+mod turn;
+mod turn_left;
+mod turn_rules;
 mod udf;
+mod udf_quick;
+mod udf_refs;
 mod ui_lang;
+mod unread;
 mod usage;
 mod usage_report;
 mod user_aggs;
@@ -409,9 +431,16 @@ pub struct Session {
     /// (`readers.rs`): `model.storage_stats` shows them while that model is not saved to a file
     /// (`source` is `None`). `file.open` and `model.new` reset it.
     pub vpax_statistics: Option<serde_json::Value>,
+    /// What the reader of the file the session's model was read from left out or remarked
+    /// (`readers.rs`: a `.vpax`, `.pbids`, M text, `.pqt`, Dataflow or CDM file): the snapshot's
+    /// `import`, also once the model is saved. `file.open` and `model.new` reset it.
+    pub import_notes: Option<serde_json::Value>,
     /// How `file.open_in_desktop` hands the saved file to the OS (`desktop_open.rs`). `None`
     /// (the default): [`open_with_default_app`]. Tests inject one so nothing is launched.
     pub external_opener: Option<ExternalOpener>,
+    /// Where `report.print` writes its PDF when no `out` is given (`export_pdf.rs`). `None` (the
+    /// default): `bicraft-print` in the system's temporary folder. Tests give one of their own.
+    pub print_dir: Option<PathBuf>,
     /// The live viewer's reader state (`interact.rs`): slicer selections, the data-point
     /// selection, the page shown. [`Session::snapshot`] shows the report under it; it is never
     /// saved. `view.interact` changes it.
@@ -703,6 +732,8 @@ pub struct Session {
     loading: Option<Loading>,
     /// The query steps' tables the previews keep for the next ones (`query_preview.rs`, G221).
     pub(crate) kept_steps: query_preview::KeptSteps,
+    /// The tables this session's queries load, kept for the next sessions (`preview_kept.rs`, G270).
+    pub(crate) kept_tables: preview::kept::KeptTables,
     /// The DAX query view's tabs of the open file (`dax_queries.rs`).
     pub(crate) dax_queries: dax_queries::State,
     /// The TMDL view's script tabs of the open file (`dax_queries.rs`).
@@ -738,6 +769,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "dax.define_query",
     "daxq.quick_query",
     "daxq.column_statistics",
+    "function.references",
     "dax.cancel",
     "dax.queries",
     "file.convert",
@@ -810,6 +842,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "tmdl.scripts",
     "report.summary",
     "report.validate",
+    "report.contrast",
     "report.check",
     "report.extract",
     "report.render",
@@ -818,6 +851,8 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "report.print",
     "visual.export_data",
     "query.export",
+    "query.export_template",
+    "source.export_pbids",
     "visual.props",
     "visual.options",
     "visual.copy",
@@ -1123,6 +1158,13 @@ impl Session {
             }))
         {
             out.insert("value_styles".into(), styles);
+        }
+        // and so do the icons in a theme colour (G147)
+        if !probe
+            && let Ok(Value::Object(out)) = &mut result
+            && let Ok(Some(n)) = catch_unwind(AssertUnwindSafe(|| icons::after_theme(self, id)))
+        {
+            out.insert("icons_recoloured".into(), n);
         }
         if result.is_ok() {
             mquery::after(self, queries);

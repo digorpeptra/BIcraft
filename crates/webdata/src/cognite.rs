@@ -145,6 +145,7 @@ pub fn options(args: &[Arg]) -> Result<odata::Options, ConnectError> {
         headers: Vec::new(),
         query: Vec::new(),
         timeout: None,
+        more_columns: false,
     })
 }
 

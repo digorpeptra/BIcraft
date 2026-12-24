@@ -1357,6 +1357,9 @@ pub use ocsp::{CertStatus, MAX_CACHED, OCSP_TIMEOUT, OcspMode};
 pub use tls::{HANDSHAKE_TIMEOUT, PemError, TlsAcceptor, install_crypto_provider};
 
 #[cfg(test)]
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

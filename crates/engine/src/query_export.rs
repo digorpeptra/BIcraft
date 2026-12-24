@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn writes_every_row_of_the_query_or_of_a_step() {
-        let dir = std::env::temp_dir().join(format!("bicraft-query-export-{}", std::process::id()));
+        let dir = crate::tempdir::TempDir::new("query-export");
         let mut s = Session::new();
         s.execute("model.new", &json!({"name": "Shop"})).unwrap();
         let m = "let\n    Source = #table(type table [Product = text, Qty = Int64.Type], {{\"Bike\", 2}, {\"=Car, red\", 1}, {\"Pen\", null}}),\n    Kept = Table.SelectRows(Source, each [Qty] <> 1)\nin\n    Kept";
@@ -123,6 +123,5 @@ mod tests {
         ] {
             assert!(s.execute("query.export", &bad).is_err(), "{bad}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

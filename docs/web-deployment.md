@@ -1151,7 +1151,7 @@ or the persisted logins (checked by value on the black-box run); the logins file
 
 ## Staged plan
 
-Estimates are focused engineering days, one person, including tests and docs; WSL CI must pass
+Estimates are focused engineering days, one person, including tests and docs; the Linux CI must pass
 for each item (the server is Linux-first).
 
 **Stage 1: internal MVP (~15 days).** One model per pod, one trusted team.

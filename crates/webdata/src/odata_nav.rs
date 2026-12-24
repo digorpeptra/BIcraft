@@ -27,8 +27,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bicraft_data::connect::{
-    Arg, ConnectError, ConnectErrorKind, FnParam, Lazy, LazyRecord, LazyRows, RemoteFunction, RemoteRows,
-    RemoteType, RemoteValue,
+    Arg, ConnectError, ConnectErrorKind, FnParam, Lazy, LazyRecord, LazyRows, Literal, RemoteFunction,
+    RemoteRows, RemoteType, RemoteValue,
 };
 use serde_json::{Map, Value};
 
@@ -66,10 +66,6 @@ impl std::fmt::Debug for Service {
 }
 
 impl Service {
-    fn origin(&self) -> String {
-        http::origin(&self.opts.url)
-    }
-
     fn refuse_offline(&self, url: &str) -> Result<(), ConnectError> {
         if self.offline {
             return Err(net(format!(
@@ -163,17 +159,22 @@ pub fn structural(
             }
             Ok(RemoteValue::List(out))
         }
-        Shape::Navigation { .. } => Err(net(format!(
-            "OData.Feed: the navigation property `{}` is not a structural value",
+        Shape::Undeclared | Shape::Navigation { .. } => Err(net(format!(
+            "OData.Feed: the property `{}` is not a structural value",
             p.name
         ))),
     }
 }
 
+/// A literal written in a URL's path, where a `/` of its own would end a segment.
+fn in_path(literal: &str) -> String {
+    http::encode(literal).replace('/', "%2F")
+}
+
 /// A key value in the URL syntax (`5`, `'O''Hara'`, a GUID; v2/v3 `5L` and `guid'…'`).
 fn key_literal(v: &Value, p: &Property, legacy: bool) -> Option<String> {
     match (p.edm.as_str(), v) {
-        ("Edm.String", Value::String(s)) => Some(format!("'{}'", http::encode(&s.replace('\'', "''")))),
+        ("Edm.String", Value::String(s)) => Some(format!("'{}'", in_path(&s.replace('\'', "''")))),
         ("Edm.Guid", Value::String(s)) if s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') => {
             Some(if legacy { format!("guid'{s}'") } else { s.clone() })
         }
@@ -190,17 +191,28 @@ fn key_literal(v: &Value, p: &Property, legacy: bool) -> Option<String> {
     }
 }
 
-/// An absolute URL from a payload, resolved against `at` (`None`: not a URL of the feed's
-/// origin, or not an http URL).
-fn absolute(link: &str, at: &str, origin: &str) -> Option<String> {
-    let url = if link.starts_with("http://") || link.starts_with("https://") {
-        link.to_string()
-    } else if link.starts_with('/') {
-        format!("{origin}{link}")
-    } else {
-        format!("{}{link}", odata::folder(at))
-    };
-    (http::check_url(&url).is_ok() && http::origin(&url) == origin).then_some(url)
+/// An absolute URL from a payload, resolved against `at` (`None`: not a URL of the origin of the
+/// feed `home`, or not an http URL).
+fn absolute(link: &str, at: &str, home: &str) -> Option<String> {
+    let url = http::on_origin(&http::resolve(at, &http::escape(link)), home)?;
+    http::check_url(&url).is_ok().then_some(url)
+}
+
+/// The next page's URL a page read at `at` names, `None` when it is the last one. A page that
+/// goes on elsewhere than on the feed's origin is an error, not the end of the rows.
+pub fn next_page(
+    link: Option<&str>,
+    at: &str,
+    home: &str,
+    what: &str,
+) -> Result<Option<String>, ConnectError> {
+    let Some(link) = link else { return Ok(None) };
+    absolute(link, at, home).map(Some).ok_or_else(|| {
+        net(format!(
+            "OData.Feed: the next page of {what} is on another host ({})",
+            http::clip(link)
+        ))
+    })
 }
 
 /// The URL of an entity: its id in the payload, else its collection's URL and its key.
@@ -209,10 +221,12 @@ fn entity_url(obj: &Map<String, Value>, ty: &str, svc: &Service, place: &Place) 
     let id = obj
         .get("@odata.id")
         .or_else(|| obj.get("odata.id"))
+        .or_else(|| obj.get("@id"))
         .or_else(|| obj.get("__metadata").and_then(|m| m.get("uri")))
         .and_then(Value::as_str);
-    if let Some(id) = id {
-        return absolute(id, at, &svc.origin());
+    // an id elsewhere (a host's own name behind a proxy) is not followed: the key says the same
+    if let Some(url) = id.and_then(|id| absolute(id, at, &svc.opts.url)) {
+        return Some(url);
     }
     let collection = place.collection.as_deref()?;
     let entity = svc.metadata.entities.get(ty)?;
@@ -246,6 +260,7 @@ fn link(
     let given = obj
         .get(&format!("{name}@odata.navigationLink"))
         .or_else(|| obj.get(&format!("{name}@odata.navigationLinkUrl")))
+        .or_else(|| obj.get(&format!("{name}@navigationLink")))
         .or_else(|| {
             obj.get(name)
                 .and_then(|v| v.get("__deferred"))
@@ -253,7 +268,7 @@ fn link(
         })
         .and_then(Value::as_str);
     match given {
-        Some(l) => absolute(l, entity.unwrap_or(at), &svc.origin()),
+        Some(l) => absolute(l, at, &svc.opts.url),
         None => entity.map(|e| format!("{e}/{}", http::encode(name))),
     }
 }
@@ -287,6 +302,12 @@ pub fn entity_row(
     let at = place.collection.clone().unwrap_or_else(|| svc.opts.url.clone());
     let mut out = Vec::with_capacity(columns.len());
     for p in columns {
+        if p.shape == Shape::Undeclared {
+            // the declared fields are the type's, whichever of them the query keeps
+            let of_type = svc.metadata.entities.get(ty).map(|t| t.columns.as_slice());
+            out.push(undeclared(obj, of_type.unwrap_or(columns), svc, budget)?);
+            continue;
+        }
         let Shape::Navigation { target, many } = &p.shape else {
             let v = obj.get(&p.name).unwrap_or(&Value::Null);
             out.push(structural(v, p, &svc.metadata, 0, budget)?);
@@ -325,9 +346,10 @@ pub fn entity_row(
                 let next = obj
                     .get(&format!("{}@odata.nextLink", p.name))
                     .or_else(|| obj.get(&format!("{}@odata.nextLinkUrl", p.name)))
+                    .or_else(|| obj.get(&format!("{}@nextLink", p.name)))
                     .or_else(|| v.get("__next"))
-                    .and_then(Value::as_str)
-                    .and_then(|n| absolute(n, to.as_deref().unwrap_or(&at), &svc.origin()));
+                    .and_then(Value::as_str);
+                let next = next_page(next, &at, &svc.opts.url, &format!("`{}`", p.name))?;
                 RemoteValue::Rows(Lazy(Arc::new(EntityRows {
                     svc: Arc::clone(svc),
                     collection: to.clone(),
@@ -356,6 +378,214 @@ pub fn entity_row(
         out.push(v);
     }
     Ok(out)
+}
+
+/// The entity `v` of the type `ty` read at `url` (a feed that is one entity): a record.
+pub fn entity_value(
+    v: &Value,
+    ty: &str,
+    svc: &Arc<Service>,
+    url: String,
+) -> Result<RemoteValue, ConnectError> {
+    let obj = single(v).ok_or_else(|| net(format!("OData.Feed: {} is not an entity", http::clip(&url))))?;
+    let columns = svc
+        .metadata
+        .entities
+        .get(ty)
+        .map(|t| t.columns.clone())
+        .unwrap_or_default();
+    let mut obj = obj.clone();
+    if !["@odata.id", "odata.id", "@id"]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+    {
+        let url = url.split(['?', '#']).next().unwrap_or(&url).to_string();
+        obj.insert("@odata.id".into(), Value::String(url));
+    }
+    let place = Place {
+        collection: None,
+        links: 0,
+    };
+    let mut budget = usize::MAX;
+    record(&obj, ty, &columns, svc, &place, &mut budget)
+}
+
+/// The names a context's fragment is made of, without the keys and the lists in parentheses:
+/// `People('a')/Home` is `People` and `Home`.
+pub fn steps(fragment: &str) -> Vec<String> {
+    let (mut out, mut depth, mut quoted) = (Vec::new(), 0usize, false);
+    let mut name = String::new();
+    for c in fragment.chars() {
+        match c {
+            '\'' if depth > 0 => quoted = !quoted,
+            _ if quoted => {}
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            '/' => out.push(std::mem::take(&mut name)),
+            c => name.push(c),
+        }
+    }
+    out.push(name);
+    out
+}
+
+/// Whether a step of a context names a property, not a type (`P.Boss`) nor what the answer is
+/// (`$entity`, v3 `@Element`).
+pub fn is_property(step: &str) -> bool {
+    !step.starts_with(['$', '@']) && !step.contains('.')
+}
+
+/// The property the `steps` of a context lead to, from an entity set or a singleton.
+fn property_at(m: &Metadata, steps: &[String]) -> Option<Property> {
+    let (set, rest) = steps.split_first()?;
+    let of_set = m.set(set).map(|s| s.entity_type.clone());
+    let mut ty = of_set.or_else(|| Some(m.singleton(set)?.entity_type.clone()))?;
+    let mut at = None;
+    for step in rest {
+        if !is_property(step) {
+            if step.contains('.') {
+                ty.clone_from(step);
+            }
+            continue;
+        }
+        let fields = m.entities.get(&ty).map(|t| &t.columns);
+        let p = fields
+            .or_else(|| m.complex.get(&ty))?
+            .iter()
+            .find(|p| p.name == *step)?;
+        let inner = match &p.shape {
+            Shape::Collection(item) => &item.shape,
+            s => s,
+        };
+        ty = match inner {
+            Shape::Complex(t) | Shape::Navigation { target: t, .. } => t.clone(),
+            _ => String::new(),
+        };
+        at = Some(p.clone());
+    }
+    at
+}
+
+/// The value `doc` read at `url`, whose context names a type or a property of an entity (`fragment`):
+/// typed as the metadata of `svc` says, else as JSON gives it. A complex value and an entity are the
+/// document itself, the others its `value` (*JSON Format*, §7 and §11).
+pub fn value_at(
+    doc: &Value,
+    fragment: &str,
+    svc: Option<&Arc<Service>>,
+    url: String,
+) -> Result<RemoteValue, ConnectError> {
+    let mut budget = bicraft_data::m::navigate::MAX_ITEMS;
+    let held = doc.get("value");
+    if let Some(p) = Property::of_type(fragment) {
+        let v = held.unwrap_or(&Value::Null);
+        return structural(v, &p, &Metadata::default(), 0, &mut budget);
+    }
+    let found = svc.and_then(|s| Some((s, property_at(&s.metadata, &steps(fragment))?)));
+    match (found, held) {
+        (
+            Some((
+                svc,
+                Property {
+                    shape: Shape::Navigation { target, .. },
+                    ..
+                },
+            )),
+            None,
+        ) => entity_value(doc, &target, svc, url),
+        (Some((svc, p)), held) if !p.is_navigation() => {
+            let v = match p.shape {
+                Shape::Complex(_) => doc,
+                _ => held.unwrap_or(&Value::Null),
+            };
+            structural(v, &p, &svc.metadata, 0, &mut budget)
+        }
+        _ => any_value(held.unwrap_or(doc), 0, &mut budget),
+    }
+}
+
+/// The fields of an entity that `columns` do not declare, as a record: those of its own type
+/// (`@odata.type`) when the metadata describes it, else by the type the payload gives each
+/// (`Age@odata.type`), else by their JSON form.
+fn undeclared(
+    obj: &Map<String, Value>,
+    columns: &[Property],
+    svc: &Service,
+    budget: &mut usize,
+) -> Result<RemoteValue, ConnectError> {
+    let named = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(|t| t.trim_start_matches('#'))
+    };
+    let own = named("@odata.type")
+        .or_else(|| named("odata.type"))
+        .and_then(|t| svc.metadata.entities.get(t));
+    let mut out = Vec::new();
+    for (name, v) in obj {
+        // annotations, and the verbose format's own
+        if name.contains('@') || name.starts_with("odata.") || name == "__metadata" {
+            continue;
+        }
+        if columns.iter().any(|c| c.name == *name) {
+            continue;
+        }
+        let declared = own.and_then(|t| t.columns.iter().find(|c| c.name == *name));
+        if declared.is_some_and(Property::is_navigation) {
+            continue;
+        }
+        let typed = named(&format!("{name}@odata.type")).and_then(|t| {
+            Property::primitive(name, t).or_else(|| Property::primitive(name, &format!("Edm.{t}")))
+        });
+        let value = match declared.or(typed.as_ref()) {
+            Some(p) => structural(v, p, &svc.metadata, 0, budget)?,
+            None => any_value(v, 0, budget)?,
+        };
+        out.push((name.clone(), value));
+    }
+    Ok(RemoteValue::Record(out))
+}
+
+/// A JSON value no metadata describes.
+pub(crate) fn any_value(v: &Value, depth: usize, budget: &mut usize) -> Result<RemoteValue, ConnectError> {
+    let too_much = |what: &str| {
+        ConnectError::new(
+            ConnectErrorKind::Limit,
+            format!("OData.Feed: an undeclared property holds {what}"),
+        )
+    };
+    if depth >= MAX_DEPTH {
+        return Err(too_much(&format!("values more than {MAX_DEPTH} deep")));
+    }
+    Ok(match v {
+        Value::Null => RemoteValue::Null,
+        Value::Bool(b) => RemoteValue::Logical(*b),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => RemoteValue::Int(i),
+            None => n
+                .as_f64()
+                .map_or_else(|| RemoteValue::Decimal(n.to_string()), RemoteValue::Double),
+        },
+        Value::String(s) => RemoteValue::Text(s.clone()),
+        Value::Array(items) => {
+            *budget = budget
+                .checked_sub(items.len())
+                .ok_or_else(|| too_much("more values than the row cap allows"))?;
+            RemoteValue::List(
+                items
+                    .iter()
+                    .map(|x| any_value(x, depth + 1, budget))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+        Value::Object(o) => RemoteValue::Record(
+            o.iter()
+                .filter(|(k, _)| !k.contains('@') && !k.starts_with("odata."))
+                .map(|(k, x)| Ok((k.clone(), any_value(x, depth + 1, budget)?)))
+                .collect::<Result<_, ConnectError>>()?,
+        ),
+    })
 }
 
 /// One entity as a record of its type's columns.
@@ -535,7 +765,6 @@ impl LazyRows for EntityRows {
         let columns = self.columns();
         let mut rows = Vec::new();
         let mut budget = max_rows;
-        let origin = self.svc.origin();
         let mut seen: HashSet<String> = HashSet::new();
         let (mut next, mut at) = match &self.first {
             Some((page, next)) => {
@@ -572,6 +801,7 @@ impl LazyRows for EntityRows {
             }
             self.svc.refuse_offline(&url)?;
             let doc = odata::get_json(&self.svc.client, &self.svc.opts, &url)?;
+            odata::stopped(&doc, &url)?;
             let page = doc.get("value").and_then(Value::as_array).ok_or_else(|| {
                 net(format!(
                     "OData.Feed: {} did not return a list of entities",
@@ -579,7 +809,7 @@ impl LazyRows for EntityRows {
                 ))
             })?;
             self.read_page(page, &columns, &mut rows, max_rows, &mut budget)?;
-            next = odata::next_link(&doc).and_then(|n| absolute(n, &url, &origin));
+            next = next_page(odata::next_link(&doc), &url, &self.svc.opts.url, &http::clip(&at))?;
             at = url;
         }
         Ok(RemoteRows {
@@ -629,7 +859,7 @@ pub fn returns(r: &Returns) -> RemoteType {
         Returns::Entities { many: false, .. } => RemoteType::Record,
         Returns::Value(p) => match p.shape {
             Shape::Primitive => p.ty,
-            Shape::Complex(_) => RemoteType::Record,
+            Shape::Complex(_) | Shape::Undeclared => RemoteType::Record,
             Shape::Duration | Shape::Collection(_) | Shape::Navigation { .. } => RemoteType::Any,
         },
         Returns::Unknown(_) => RemoteType::Any,
@@ -665,7 +895,25 @@ impl Function {
             })?;
             pairs.push((p.name.clone(), text));
         }
-        let at = http::join_path(&self.root, &http::encode(name));
+        let at = match &self.import.bound {
+            None => http::join_path(&self.root, &http::encode(name)),
+            Some(b) => {
+                // `Customers(1)/Sales.Orders`: the arguments of the key come first
+                let rest = pairs.split_off(b.key.len().min(pairs.len()));
+                let key = std::mem::replace(&mut pairs, rest);
+                let key = match (key.as_slice(), b.key.as_slice()) {
+                    ([], _) => String::new(),
+                    ([(_, v)], _) => format!("({})", in_path(v)),
+                    (many, names) => {
+                        let many = many.iter().zip(names);
+                        let parts = many.map(|((_, v), k)| format!("{}={}", http::encode(k), in_path(v)));
+                        format!("({})", parts.collect::<Vec<_>>().join(","))
+                    }
+                };
+                let to = http::join_path(&self.root, &http::encode(&b.to));
+                format!("{to}{key}/{}", http::encode(&b.function))
+            }
+        };
         let url = if self.svc.legacy {
             // v2/v3 service operations take their parameters as query options
             pairs.extend(self.svc.opts.query.iter().cloned());
@@ -673,7 +921,7 @@ impl Function {
         } else {
             let inside: Vec<String> = pairs
                 .iter()
-                .map(|(k, v)| format!("{}={}", http::encode(k), http::encode(v)))
+                .map(|(k, v)| format!("{}={}", http::encode(k), in_path(v)))
                 .collect();
             http::with_query(&format!("{at}({})", inside.join(",")), &self.svc.opts.query)
         };
@@ -692,7 +940,8 @@ impl Function {
 }
 
 /// An argument in the OData URL syntax for a parameter of type `ty` (`edm` its EDM name): `None`
-/// when BIcraft does not write it (a date and time, a binary, a duration, a complex value).
+/// when BIcraft does not write it (a value of another type than the parameter's, a complex value
+/// or a collection).
 fn parameter_literal(a: &Arg, ty: Option<RemoteType>, edm: &str, legacy: bool) -> Option<String> {
     let whole = |x: f64| (x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0).then_some(x as i64);
     Some(match (a, ty?) {
@@ -736,8 +985,46 @@ fn parameter_literal(a: &Arg, ty: Option<RemoteType>, edm: &str, legacy: bool) -
                 d
             }
         }
+        (
+            Arg::DateTime {
+                year,
+                month,
+                day,
+                millis,
+                offset_minutes,
+            },
+            t,
+        ) if t == RemoteType::DateTimeZone && offset_minutes.is_some()
+            || t == RemoteType::DateTime && offset_minutes.is_none() =>
+        {
+            odata::literal(
+                &Literal::DateTime {
+                    year: *year,
+                    month: *month,
+                    day: *day,
+                    millis: *millis,
+                    offset_minutes: *offset_minutes,
+                },
+                legacy,
+            )
+        }
+        (Arg::Time(ms), RemoteType::Time) => odata::literal(&Literal::Time(*ms), legacy),
+        (Arg::Duration(ms), _) if matches!(edm, "Edm.Duration" | "Edm.Time") => {
+            odata::literal(&Literal::Duration(*ms), legacy)
+        }
+        (Arg::Binary(b), RemoteType::Binary) if legacy => {
+            let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
+            format!("X'{hex}'")
+        }
+        (Arg::Binary(b), RemoteType::Binary) => format!("binary'{}'", base64url(b)),
         _ => return None,
     })
+}
+
+/// `bytes` in base64url without padding (the ABNF's `binaryValue`).
+fn base64url(bytes: &[u8]) -> String {
+    let text = crate::auth::base64(bytes);
+    text.trim_end_matches('=').replace('+', "-").replace('/', "_")
 }
 
 /// The value a function's answer holds: v4 `{"value": …}`, verbose `{"d": {"<name>": …}}` or `d`
@@ -876,6 +1163,7 @@ pub fn function_answers(body: &[u8], metadata: Metadata) -> Result<usize, Connec
             headers: Vec::new(),
             query: Vec::new(),
             timeout: None,
+            more_columns: false,
         },
         metadata: Arc::new(metadata),
         legacy: false,
@@ -952,6 +1240,7 @@ pub fn page_entities(body: &[u8], metadata: Metadata, set: &str) -> Result<usize
             headers: Vec::new(),
             query: Vec::new(),
             timeout: None,
+            more_columns: false,
         },
         metadata: Arc::new(metadata),
         legacy: false,
@@ -1065,6 +1354,7 @@ mod tests {
                 headers: Vec::new(),
                 query: Vec::new(),
                 timeout: None,
+                more_columns: false,
             },
             metadata: Arc::new(meta()),
             legacy: false,
@@ -1124,6 +1414,7 @@ mod tests {
                 headers: Vec::new(),
                 query: Vec::new(),
                 timeout: None,
+                more_columns: false,
             },
             metadata: Arc::new(meta()),
             legacy: false,

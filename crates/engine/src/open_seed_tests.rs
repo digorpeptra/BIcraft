@@ -218,3 +218,72 @@ fn a_damaged_part_is_an_error_read_by_ranges() {
         "{at_open} at opening, {at_query} at the query"
     );
 }
+
+/// A large `DataModel` left in its file: saved to the same file, it is read where it now is; the
+/// file changed by another program, or damaged, gives an error and no value, and no save.
+#[test]
+fn a_part_left_in_the_file_follows_it_or_fails() {
+    let dir = TempDir::new("open-left");
+    let path = dir.join("seed.pbix");
+    std::fs::write(&path, many_blocks()).unwrap();
+    let open = |path: &Path| {
+        super::set_ranged_min(0);
+        let mut s = Session::new();
+        let opened = s.execute("file.open", &json!({"path": path}));
+        super::set_ranged_min(super::RANGED_FROM);
+        opened.map(|_| s)
+    };
+    let deferred = |s: &Session| match &s.source {
+        Some(crate::Source::Package { package, .. }) => package.get("DataModel").unwrap().is_deferred(),
+        _ => panic!("no package"),
+    };
+    let sum = json!({"query": "EVALUATE ROW(\"s\", SUM(Sales[Amount]))"});
+    let count = json!({"query": "EVALUATE ROW(\"c\", DISTINCTCOUNT(Sales[Color]))"});
+    let mut s = open(&path).unwrap();
+    assert!(deferred(&s));
+    let want = row(&run(&mut s, "dax.evaluate", sum.clone()));
+    // the report alone edited: the part is copied, elsewhere in the new file
+    run(&mut s, "page.add", json!({"display_name": "A page more"}));
+    run(&mut s, "file.save", json!({}));
+    assert!(deferred(&s));
+    assert_eq!(
+        row(&run(&mut s, "dax.evaluate", count.clone())),
+        json!({"[c]": 3})
+    );
+
+    // another program writes the file: one byte of the part, the same size, the same time
+    let place = |path: &Path| {
+        let p = bicraft_opc::Package::open_deferring(path, &Default::default(), &["DataModel"]).unwrap();
+        let d = p.get("DataModel").unwrap().deferred.clone().unwrap();
+        usize::try_from(d.data_offset + d.size / 2).unwrap()
+    };
+    let mut s = open(&path).unwrap();
+    let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let from = place(&path);
+    for b in &mut bytes[from - 40_000..from + 40_000] {
+        *b ^= 0x10;
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let f = std::fs::File::options().write(true).open(&path).unwrap();
+    f.set_modified(time).unwrap();
+    drop(f);
+    // (what was read before is still right)
+    match s.execute("dax.evaluate", &sum) {
+        Ok(v) => assert_eq!(row(&v), want),
+        Err(said) => assert!(said.contains("changed") || said.contains("CRC"), "{said}"),
+    }
+    run(&mut s, "page.add", json!({"display_name": "Another"}));
+    assert!(s.execute("file.save", &json!({})).is_err());
+    assert!(
+        s.execute("file.save_as", &json!({"path": dir.join("copy.pbix")}))
+            .is_err()
+    );
+
+    // damaged before it is opened: said then, or by the first query
+    let said = open(&path)
+        .and_then(|mut s| s.execute("dax.evaluate", &sum))
+        .unwrap_err();
+    assert!(said.contains("CRC"), "{said}");
+    assert_eq!(want, json!({"[s]": 59_999u64 * 60_000}));
+}

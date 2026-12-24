@@ -1,6 +1,6 @@
 # Built-in report templates
 
-BIcraft ships 13 report templates, each in English and French: a model with synthetic data for a
+BIcraft ships 14 report templates, each in English and French: a model with synthetic data for a
 fictional organisation, its measures, a theme and a finished report. File › New shows them as a
 gallery; `template.new` creates one from the CLI, MCP or a batch (gap G153).
 
@@ -10,6 +10,7 @@ gallery; `template.new` creates one from the CLI, MCP or a batch (gap G153).
 | [`sales-pipeline`](#sales-pipeline) | Sales and marketing | Sales pipeline |
 | [`marketing-campaigns`](#marketing-campaigns) | Sales and marketing | Marketing campaigns |
 | [`finance-pnl`](#finance-pnl) | Finance | Finance P&L |
+| [`cash-flow`](#cash-flow) | Finance | Cash and receivables |
 | [`saas-metrics`](#saas-metrics) | Finance | SaaS metrics |
 | [`supply-chain`](#supply-chain) | Operations | Supply chain |
 | [`plant`](#plant) | Operations | Plant performance |
@@ -96,6 +97,23 @@ Finance · `finance-pnl` · Profit and loss by account and department, with budg
 
 ```sh
 bicraft-cli run --cmd 'template.new={"id": "finance-pnl", "lang": "en"}' --cmd 'file.save_as={"path": "Finance.pbip"}'
+```
+
+<a id="cash-flow"></a>
+
+### Cash and receivables
+
+Finance · `cash-flow` · Bank balance and its thirteen-week forecast, late invoices and who to call first.
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="images/templates/cash-flow-1.png" alt="Cash and receivables template, page 1 of 2: Cash, drawn by BIcraft's renderer" width="100%"><br><sub>1. Cash</sub></td>
+    <td width="50%" align="center"><img src="images/templates/cash-flow-2.png" alt="Cash and receivables template, page 2 of 2: Receivables, drawn by BIcraft's renderer" width="100%"><br><sub>2. Receivables</sub></td>
+  </tr>
+</table>
+
+```sh
+bicraft-cli run --cmd 'template.new={"id": "cash-flow", "lang": "en"}' --cmd 'file.save_as={"path": "Cash.pbip"}'
 ```
 
 <a id="saas-metrics"></a>
@@ -253,7 +271,7 @@ bicraft-cli run --cmd 'template.new={"id": "charity", "lang": "en"}' --cmd 'file
 
 ## Format
 
-Each template is a folder `assets/templates/<id>/`:
+Each template is a folder `crates/templates/templates/<id>/`:
 
 - `en.json`, `fr.json`: the template as BIcraft engine commands, one `{"command", "params"}`
   object per line, run in order. The model is typed in (`model.new`, `table.enter_data`,
@@ -265,16 +283,20 @@ Each template is a folder `assets/templates/<id>/`:
   `en-phone.json` and `fr-phone.json` add its phone layouts).
 - `*.svg`: the page backgrounds and icons the batches name by file name; `template.new` embeds
   them as data.
-- `meta.json`: `id`, `category`, `as_of` (the data's last date as written), `name`,
-  `description` and `pages` in each language, `thumbnail`, `variants`.
-- `thumb.png`: the first English page at a quarter of its size, by BIcraft's own renderer.
+- `meta.json`: `id`, `category`, `as_of` (the last date the pages show, as written), `dates` and
+  `quarters` (how the data moves, see [Dates](#dates)), `name`, `description` and `pages` in each
+  language, `thumbnail`, `variants`.
+- `thumb.png`, `thumb-fr.png`: the first page in English and in French at a quarter of its size, by
+  BIcraft's own renderer.
 - `SOURCE.txt`: how the folder was made.
 
 The `bicraft-templates` crate (layer 0) embeds the folder: its `build.rs` deflates each file on
 its own into two blobs, the gallery's (metadata and thumbnails, read with no file open) and the
-batches' (read when one is created). They add 2,502,229 bytes to each binary that includes them
-(measured 2026-12-03: 2,298,104 for the batches and images, 204,125 for the metadata and
-thumbnails, from 13.6 MB of files).
+batches' (read when one is created). They add 2,870,890 bytes to each binary that includes them
+(measured 2026-12-23: 2,424,194 for the batches and images, 446,696 for the metadata and
+thumbnails, from 14.5 MB of files; 2,502,229 on 2026-12-03, with thirteen templates and English
+thumbnails only). The browser app gets the metadata and thumbnails from its server when File › New
+shows them.
 
 ## Opened in Power BI Desktop
 
@@ -289,6 +311,9 @@ SaaS metrics and Supply chain were 20 to 44 px high, a size at which Desktop sho
 icon instead of the data ([render.md](render.md#the-smallest-chart-desktop-draws-2026-12-22)). They are now 54 px
 or more; the engine test `every_template_chart_is_large_enough_for_desktop_to_draw` keeps
 every template's charts above the limit.
+
+Cash and receivables, and the pages as they are since 2026-12-23 without the Fluent 2 base theme
+([The look](#the-look)), have not been opened in Desktop yet.
 
 ## Creating one
 
@@ -306,27 +331,68 @@ and Enter or Space picks one.
 ## Dates
 
 A template's data stops at its `as_of` date. So that a new report shows recent data,
-`template.new` moves every date of the typed-in data forward by whole calendar months: the
-number of months that brings `as_of` into the last complete month before today. "Today" is the
-`as_of` parameter, else the session's date (`view.set_as_of`), else the clock. The data never
-moves backward.
+`template.new` moves every date of the typed-in data forward until it ends in the last complete
+month before today. "Today" is the `as_of` parameter, else the session's date
+(`view.set_as_of`), else the clock. The data never moves backward. `meta.json`'s `dates` says in
+which steps it moves, so that what the pages compare stays comparable:
 
-- Each date keeps its day of the month, clipped to the target month's length (31 March moved by
-  one month is 30 April).
+| `dates` | Moves by | For | Templates |
+|---|---|---|---|
+| absent | whole months | the last twelve months, a schedule, a pipeline | SaaS metrics, Sales pipeline, People analytics, Project portfolio, Marketing campaigns |
+| `"weeks"` | whole weeks, up to six days short of the month's end | the last weeks: a Monday stays a Monday, a plant that stops at the weekend still does | Hospital operations, Plant performance, Customer support, Supply chain, Cash and receivables |
+| `{"until", "cut", "months"}` | whole years, then the rows of the tables in `cut` after the last complete month are left out | a year to date: January stays January, with its season, its budget and the same months of the year before | Retail executive, Finance P&L, Energy and utilities, Donations and grants |
+
+- With `dates: {…}` the data is written past `as_of`, to `until`, where two whole years end; the
+  tables in `months` (grants still to be decided) move by whole months all the same.
+- `quarters` lists text columns that name a quarter (`2026 Q2`, Marketing's lead cohorts): they
+  move by whole quarters, and the report's colours that name them follow.
+- By whole months, each date keeps its day of the month, clipped to the target month's length
+  (31 March moved by one month is 30 April).
 - A daily date table is rebuilt over the moved range, one row a day.
 - Columns derived from a date are computed again in the template's language: year, quarter,
   month number and name, year-month, weekday number and name, week number, month and week
   start.
 - The measures read the data's last date, so the report's periods, texts and targets follow.
 
-Moving by whole months keeps month totals and month-over-month patterns. The day of the week of
-a given date changes.
+Until 2026-12-23 every template moved by whole months. A Retail report created in January 2027 would
+have compared twelve months of sales with eleven and shown +17.5 % of growth instead of +5.5 %; one
+created in February, a year to date of one point; and Hospital operations put its Monday peak
+on a Saturday.
+
+## Your own data
+
+Every table has a description, shown with its name in the Data pane: what a row is, and whether to
+replace it, to set it, or to keep it.
+
+1. Replace the rows of the tables that hold facts (`Sales`, `Ticket`, `Actuals`…) and the lists
+   they point to (`Store`, `Agent`, `Account`…), keeping the column names and types: change the
+   table's source in the Power Query editor, or type over a small table with Enter data. The
+   measures and the pages follow the names.
+2. Keep the keys and codes a description names (`REV` for revenue, 1 for sales in store): the
+   measures read them.
+3. Rebuild `Date` when your dates go past it: it must hold every day of the data.
+4. Set your own targets in the hidden `Targets` or `Settings` table, and the date the data
+   describes in `Snapshot`, where the template has one.
+5. A colour given to a value by name (a channel, a store format, a shift) returns to the theme's
+   order when the value is renamed: set it again in the Format pane.
+
+## The look
+
+The templates' report names no base theme (`report.new {base_theme: "none"}`): they carry a whole
+theme of their own, drawn over Desktop's earlier plain look. Under the Fluent 2 base theme a new
+report has since 2026-12-13, Desktop puts a 40 px band with Sort and Filter buttons over each table,
+smooths the lines, and frames and fills the page navigator's buttons
+([render.md](render.md#fluent-2-base-theme-2026-12-14)): the last rows of three tables fell below
+their edge, and two navigators had a tab nobody could read.
 
 ## Refreshing the templates
 
-The templates are made outside the repository by a design step that drives BIcraft's CLI and
-writes each template's command batches (`<Key>.commands.json`, then `<Key>.post.json`; French
-keys end in `-fr`, phone layouts in `-phone`). To bring a new version in:
+A template's files are its source: change `en.json`, `fr.json` and `meta.json` in its folder, both
+languages together, then run steps 3 and 4 below. The first thirteen were made outside the
+repository by a design step that drives BIcraft's CLI and writes each template's command batches
+(`<Key>.commands.json`, then `<Key>.post.json`; French keys end in `-fr`, phone layouts in
+`-phone`). They have changed here since (2026-12-23), so importing an older batch would undo those
+changes. To bring in a new batch:
 
 1. `cargo xtask templates import --from DIR [--from DIR]…` copies the batches into each folder.
    It drops the steps that write files, copies the images they name and names them by file
@@ -339,4 +405,6 @@ keys end in `-fr`, phone layouts in `-phone`). To bring a new version in:
 4. `cargo xtask templates check` replays every template and layout in both languages and
    validates the model. The engine test
    `crates/engine/tests/report/templates_tests.rs` replays them too, saves each to PBIP and PBIX
-   and opens them again, in `cargo xtask ci`.
+   and opens them again, in `cargo xtask ci`; `templates_checks_tests.rs` beside it checks what a
+   reader sees: contrast, cut texts, table rows, bars from zero, totals, reading order, and the
+   dates on five days of creation.

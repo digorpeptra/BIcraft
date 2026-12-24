@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -30,6 +31,8 @@ const MAX_NAME: usize = 64;
 const MAX_DISPLAY: usize = 200;
 /// The API version a scaffold targets (powerbi-visuals-api, MIT).
 pub(crate) const API_VERSION: &str = "5.3.0";
+/// Most files `externalJS` may name, and `stringResources`.
+const MAX_LISTED: usize = 64;
 /// The generated module that registers the visual with the host page.
 const PLUGIN_MODULE: &str = "__bicraft_plugin.js";
 /// The data role kinds of capabilities.json.
@@ -61,7 +64,62 @@ pub(crate) struct Project {
     /// The localized strings (`stringResources/<locale>/resources.resjson`) by locale (`en-US`,
     /// `fr-FR`): each an object of texts by the `displayNameKey` capabilities.json names.
     pub string_resources: BTreeMap<String, Value>,
+    /// The plain scripts `pbiviz.json` `externalJS` names, in its order: (project path, text).
+    pub externals: Vec<(String, String)>,
     pub warnings: Vec<String>,
+}
+
+/// A JSON file of the project with its text, which its errors name the lines of.
+struct Manifest {
+    name: String,
+    text: String,
+    value: Value,
+}
+
+impl Manifest {
+    fn read(folder: &Path, name: &str) -> Result<Self, String> {
+        let path = folder.join(name);
+        let text = read_text(&path)?;
+        let value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: not valid JSON ({e})", path.display()))?;
+        Ok(Self {
+            name: name.to_string(),
+            text,
+            value,
+        })
+    }
+
+    /// `file:line:column` of the value at `keys` (names, and positions in lists as text); the
+    /// file alone when it is not there.
+    fn at(&self, keys: &[&str]) -> String {
+        let mut value = self.text.as_str();
+        for key in keys {
+            let inner = if value.starts_with('[') {
+                let list: Option<Vec<&RawValue>> = serde_json::from_str(value).ok();
+                list.zip(key.parse::<usize>().ok())
+                    .and_then(|(l, i)| l.get(i).copied())
+            } else {
+                let object: Option<BTreeMap<String, &RawValue>> = serde_json::from_str(value).ok();
+                object.and_then(|o| o.get(*key).copied())
+            };
+            match inner {
+                Some(v) => value = v.get(),
+                None => return self.name.clone(),
+            }
+        }
+        // `value` is a part of the text: where it starts is where its bytes are
+        let Some(offset) = (value.as_ptr() as usize).checked_sub(self.text.as_ptr() as usize) else {
+            return self.name.clone();
+        };
+        let (line, column) = crate::tmdl_script::line_col(&self.text, offset);
+        format!("{}:{line}:{column}", self.name)
+    }
+
+    /// The path at `keys`, or `default`; relative and without `..`, so it stays inside the
+    /// folder. With the name the manifest gives it.
+    fn path(&self, folder: &Path, keys: &[&str], rel: &str) -> Result<PathBuf, String> {
+        inside(folder, rel).map_err(|e| format!("{}: `{}` is `{rel}`: {e}", self.at(keys), keys.join(".")))
+    }
 }
 
 /// Reads a small file of the project, capped and refusing links and special files.
@@ -92,16 +150,14 @@ fn read_json(path: &Path) -> Result<Value, String> {
 }
 
 /// A path named in `pbiviz.json`: relative, without `..`, so it stays inside the folder.
-fn inside(folder: &Path, rel: &str, what: &str) -> Result<PathBuf, String> {
+fn inside(folder: &Path, rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
     if rel.trim().is_empty()
         || !p
             .components()
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
     {
-        return Err(format!(
-            "pbiviz.json `{what}` is `{rel}`: a path inside the project folder is needed"
-        ));
+        return Err("a path inside the project folder is needed".into());
     }
     no_links(folder, p)?;
     Ok(folder.join(p))
@@ -140,7 +196,14 @@ fn is_identifier(s: &str) -> bool {
         && s.len() <= MAX_NAME
 }
 
-/// The `.ts` / `.js` files under `src/` (project paths), skipping links and `node_modules`.
+/// Whether `path` is a JSX source, which is not compiled.
+fn is_jsx(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".tsx") || lower.ends_with(".jsx")
+}
+
+/// The `.ts` / `.js` files under `src/` (project paths), skipping links and `node_modules`; a
+/// `.tsx` or `.jsx` file by its name only (no text), so an import of it is refused as what it is.
 fn read_sources(folder: &Path) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     let mut total = 0usize;
@@ -159,7 +222,11 @@ fn read_sources(folder: &Path) -> Result<BTreeMap<String, String>, String> {
                     continue;
                 }
                 stack.push((entry.path(), child, depth + 1));
-            } else if meta.is_file() && bicraft_tsbuild::is_source(&name) && !name.contains('\\') {
+            } else if !meta.is_file() || name.contains('\\') {
+                continue;
+            } else if is_jsx(&name) && out.len() < bicraft_tsbuild::MAX_FILES {
+                out.insert(child, String::new());
+            } else if bicraft_tsbuild::is_source(&name) {
                 if out.len() >= bicraft_tsbuild::MAX_FILES {
                     return Err(format!(
                         "src/ holds more than {} source files",
@@ -204,22 +271,29 @@ fn entry_of(
     sources: &BTreeMap<String, String>,
     warnings: &mut Vec<String>,
 ) -> Result<String, String> {
-    let tsconfig = folder.join("tsconfig.json");
-    if fs::symlink_metadata(&tsconfig).is_ok_and(|m| m.is_file()) {
-        match read_json(&tsconfig) {
-            Ok(v) => {
-                if let Some(first) = v
+    if fs::symlink_metadata(folder.join("tsconfig.json")).is_ok_and(|m| m.is_file()) {
+        match Manifest::read(folder, "tsconfig.json") {
+            Ok(m) => {
+                if let Some(first) = m
+                    .value
                     .get("files")
                     .and_then(Value::as_array)
                     .and_then(|a| a.first())
                     .and_then(Value::as_str)
                 {
                     let rel = first.trim_start_matches("./").replace('\\', "/");
-                    if sources.contains_key(&rel) {
+                    if sources.contains_key(&rel) && bicraft_tsbuild::is_source(&rel) {
                         return Ok(rel);
                     }
+                    let why = if is_jsx(&rel) {
+                        "JSX, which is not compiled: write the elements with document.createElement in \
+                         a .ts file"
+                    } else {
+                        "which is not a .ts or .js file under src/"
+                    };
                     return Err(format!(
-                        "tsconfig.json `files` names `{first}`, which is not a .ts or .js file under src/"
+                        "{}: `files` names `{first}`, {why}",
+                        m.at(&["files", "0"])
                     ));
                 }
             }
@@ -242,14 +316,14 @@ pub(crate) fn read_project(folder: &Path) -> Result<Project, String> {
     if !fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
         return Err(format!("{} is not a folder", folder.display()));
     }
-    let manifest = folder.join("pbiviz.json");
-    if !manifest.exists() {
+    if !folder.join("pbiviz.json").exists() {
         return Err(format!(
             "{} has no pbiviz.json: not a visual project (visual.scaffold writes one)",
             folder.display()
         ));
     }
-    let pbiviz = read_json(&manifest)?;
+    let manifest = Manifest::read(folder, "pbiviz.json")?;
+    let pbiviz = &manifest.value;
     let visual = pbiviz
         .get("visual")
         .filter(|v| v.is_object())
@@ -257,7 +331,8 @@ pub(crate) fn read_project(folder: &Path) -> Result<Project, String> {
     let guid = text_at(visual, &["guid"]).ok_or("pbiviz.json has no `visual.guid`")?;
     if !bicraft_pbix::pbiviz::valid_guid(guid) {
         return Err(format!(
-            "pbiviz.json `visual.guid` `{guid}`: ASCII letters, digits and _ only (at most {})",
+            "{}: `visual.guid` is `{guid}`: ASCII letters, digits and _ only (at most {})",
+            manifest.at(&["visual", "guid"]),
             bicraft_pbix::pbiviz::MAX_GUID
         ));
     }
@@ -268,7 +343,8 @@ pub(crate) fn read_project(folder: &Path) -> Result<Project, String> {
     let version = text_at(visual, &["version"]).unwrap_or("1.0.0.0").to_string();
     if version.len() > 32 || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return Err(format!(
-            "pbiviz.json `visual.version` `{version}`: digits and dots, as 1.0.0.0"
+            "{}: `visual.version` is `{version}`: digits and dots, as 1.0.0.0",
+            manifest.at(&["visual", "version"])
         ));
     }
     let class_name = text_at(visual, &["visualClassName"])
@@ -276,20 +352,22 @@ pub(crate) fn read_project(folder: &Path) -> Result<Project, String> {
         .to_string();
     if !is_identifier(&class_name) {
         return Err(format!(
-            "pbiviz.json `visual.visualClassName` `{class_name}` is not a JavaScript name"
+            "{}: `visual.visualClassName` is `{class_name}`, not a JavaScript name",
+            manifest.at(&["visual", "visualClassName"])
         ));
     }
-    let api_version = text_at(&pbiviz, &["apiVersion"])
+    let api_version = text_at(pbiviz, &["apiVersion"])
         .unwrap_or(API_VERSION)
         .to_string();
     if api_version.len() > 32 || !api_version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return Err(format!(
-            "pbiviz.json `apiVersion` `{api_version}`: digits and dots, as {API_VERSION}"
+            "{}: `apiVersion` is `{api_version}`: digits and dots, as {API_VERSION}",
+            manifest.at(&["apiVersion"])
         ));
     }
     let mut warnings = Vec::new();
-    let caps_rel = text_at(&pbiviz, &["capabilities"]).unwrap_or("capabilities.json");
-    let capabilities = read_json(&inside(folder, caps_rel, "capabilities")?)?;
+    let caps_rel = text_at(pbiviz, &["capabilities"]).unwrap_or("capabilities.json");
+    let capabilities = read_json(&manifest.path(folder, &["capabilities"], caps_rel)?)?;
     if !capabilities.is_object() {
         return Err(format!("{caps_rel} is not a JSON object"));
     }
@@ -302,21 +380,22 @@ pub(crate) fn read_project(folder: &Path) -> Result<Project, String> {
             "{caps_rel} declares no data roles: the visual takes no fields"
         ));
     }
-    let style_rel = text_at(&pbiviz, &["style"]).unwrap_or("style/visual.css");
+    let style_rel = text_at(pbiviz, &["style"]).unwrap_or("style/visual.css");
     if !style_rel.to_ascii_lowercase().ends_with(".css") {
         return Err(format!(
-            "pbiviz.json `style` is `{style_rel}`: BIcraft packages plain CSS only (LESS is not \
-             compiled); write the styles to a .css file and name it there"
+            "{}: `style` is `{style_rel}`: BIcraft packages plain CSS only (LESS is not \
+             compiled); write the styles to a .css file and name it there",
+            manifest.at(&["style"])
         ));
     }
-    let css = read_text(&inside(folder, style_rel, "style")?)?;
-    let icon = match text_at(&pbiviz, &["assets", "icon"]) {
+    let css = read_text(&manifest.path(folder, &["style"], style_rel)?)?;
+    let icon = match text_at(pbiviz, &["assets", "icon"]) {
         None => {
             warnings.push("pbiviz.json names no icon (`assets.icon`): the package has none".into());
             None
         }
         Some(rel) => {
-            let bytes = read_small(&inside(folder, rel, "assets.icon")?)?;
+            let bytes = read_small(&manifest.path(folder, &["assets", "icon"], rel)?)?;
             if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 return Err(format!("{rel} is not a PNG image"));
             }
@@ -325,7 +404,8 @@ pub(crate) fn read_project(folder: &Path) -> Result<Project, String> {
     };
     let sources = read_sources(folder)?;
     let entry = entry_of(folder, &sources, &mut warnings)?;
-    let string_resources = read_string_resources(folder, &mut warnings)?;
+    let string_resources = read_string_resources(folder, &manifest, &mut warnings)?;
+    let externals = read_externals(folder, &manifest, &mut warnings)?;
     Ok(Project {
         folder: folder.to_path_buf(),
         guid: guid.to_string(),
@@ -339,9 +419,96 @@ pub(crate) fn read_project(folder: &Path) -> Result<Project, String> {
         sources,
         entry,
         string_resources,
+        externals,
         warnings,
-        pbiviz,
+        pbiviz: manifest.value,
     })
+}
+
+/// The paths a list of `pbiviz.json` names, each with the place it is named at.
+fn listed(manifest: &Manifest, key: &str) -> Result<Vec<(String, String)>, String> {
+    let list = match manifest.value.get(key) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) if a.len() <= MAX_LISTED => a,
+        Some(Value::Array(a)) => {
+            return Err(format!(
+                "{}: `{key}` names {} files; at most {MAX_LISTED} are read",
+                manifest.at(&[key]),
+                a.len()
+            ));
+        }
+        Some(_) => {
+            return Err(format!(
+                "{}: `{key}` must be a list of paths",
+                manifest.at(&[key])
+            ));
+        }
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for (i, item) in list.iter().enumerate() {
+        let at = manifest.at(&[key, &i.to_string()]);
+        let Some(rel) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(format!("{at}: `{key}` must be a list of paths"));
+        };
+        let rel = rel.replace('\\', "/");
+        out.push((rel.strip_prefix("./").unwrap_or(&rel).to_string(), at));
+    }
+    Ok(out)
+}
+
+/// The scripts of `pbiviz.json` `externalJS` (Microsoft Learn, "Power BI visual project
+/// structure": the JavaScript libraries the visual uses), files of the project in the order they
+/// are loaded. An npm package or a web address is refused with its place.
+fn read_externals(
+    folder: &Path,
+    manifest: &Manifest,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (rel, at) in listed(manifest, "externalJS")? {
+        let refused = |why: &str| Err(format!("{at}: `externalJS` names `{rel}`, {why}"));
+        if rel.contains("://") || rel.starts_with("//") {
+            return refused(
+                "a web address: nothing is downloaded; save the script in the project and name it",
+            );
+        }
+        if rel
+            .split('/')
+            .any(|part| part.eq_ignore_ascii_case("node_modules"))
+        {
+            return refused(
+                "an npm package: packages are not bundled; copy the script the package gives to web \
+                 pages into the project and name it",
+            );
+        }
+        if !rel.to_ascii_lowercase().ends_with(".js") {
+            return refused("which is not a .js file");
+        }
+        let path = match inside(folder, &rel) {
+            Ok(p) => p,
+            Err(e) => return refused(&e),
+        };
+        if out.iter().any(|(name, _)| *name == rel) {
+            warnings.push(format!("{at}: `{rel}` is named twice: it is loaded once"));
+            continue;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(m) if !m.is_file() => return refused("which is not a plain file"),
+            Ok(m) if m.len() > bicraft_tsbuild::MAX_FILE_BYTES as u64 => {
+                return refused(&format!(
+                    "which is {} bytes; at most {} per source file",
+                    m.len(),
+                    bicraft_tsbuild::MAX_FILE_BYTES
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => return refused(&format!("which cannot be read: {e}")),
+        }
+        let text = read_text_capped(&path, bicraft_tsbuild::MAX_FILE_BYTES as u64)
+            .map_err(|e| format!("{at}: {e}"))?;
+        out.push((rel, text));
+    }
+    Ok(out)
 }
 
 /// Most locales of `stringResources/` read, and most texts of one.
@@ -355,46 +522,122 @@ fn is_locale_name(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// The project's `stringResources/<locale>/resources.resjson` files (Microsoft Learn, "Add the
-/// locale in Power BI for Power BI visuals"): each locale's texts by key; other values are left
-/// out, and a locale folder without the file with a warning.
+/// The locales Power BI shows a visual's texts in (Microsoft Learn, "Add the locale in Power BI
+/// for Power BI visuals", "Supported languages").
+const LOCALES: &[&str] = &[
+    "ar-SA",
+    "bg-BG",
+    "ca-ES",
+    "cs-CZ",
+    "da-DK",
+    "de-DE",
+    "el-GR",
+    "en-US",
+    "es-ES",
+    "et-EE",
+    "eu-ES",
+    "fi-FI",
+    "fr-FR",
+    "gl-ES",
+    "he-IL",
+    "hi-IN",
+    "hr-HR",
+    "hu-HU",
+    "id-ID",
+    "it-IT",
+    "ja-JP",
+    "kk-KZ",
+    "ko-KR",
+    "lt-LT",
+    "lv-LV",
+    "ms-MY",
+    "nb-NO",
+    "nl-NL",
+    "pl-PL",
+    "pt-BR",
+    "pt-PT",
+    "ro-RO",
+    "ru-RU",
+    "sk-SK",
+    "sl-SI",
+    "sr-Cyrl-RS",
+    "sr-Latn-RS",
+    "sv-SE",
+    "th-TH",
+    "tr-TR",
+    "uk-UA",
+    "vi-VN",
+    "zh-CN",
+    "zh-TW",
+];
+
+/// The texts of one resource file: its string values by key, the others left out.
+fn texts_of(map: Map<String, Value>) -> Map<String, Value> {
+    map.into_iter()
+        .filter(|(_, v)| v.is_string())
+        .take(MAX_STRINGS)
+        .collect()
+}
+
+/// The project's localized texts by locale (Microsoft Learn, "Add the locale in Power BI for
+/// Power BI visuals"): the files `pbiviz.json` `stringResources` names (each `{locale, values}`),
+/// then `stringResources/<locale>/resources.resjson` (a text by key), whose texts replace the
+/// former's of the same key. A locale folder without its file is left out with a warning.
 fn read_string_resources(
     folder: &Path,
+    manifest: &Manifest,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Value>, String> {
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    for (rel, at) in listed(manifest, "stringResources")? {
+        let path = inside(folder, &rel).map_err(|e| format!("{at}: `stringResources` names `{rel}`: {e}"))?;
+        let mut file = read_json(&path).map_err(|e| format!("{at}: {e}"))?;
+        let locale = text_at(&file, &["locale"]).map(str::to_string);
+        let values = file.get_mut("values").map(Value::take);
+        let (Some(locale), Some(Value::Object(values))) = (locale, values) else {
+            return Err(format!(
+                "{at}: {rel} must be an object of `locale` and `values` (a text by key)"
+            ));
+        };
+        if !is_locale_name(&locale) {
+            return Err(format!("{at}: {rel}: `{locale}` is not a locale such as fr-FR"));
+        }
+        out.entry(locale).or_default().extend(texts_of(values));
+    }
     no_links(folder, Path::new("stringResources"))?;
     let dir = folder.join("stringResources");
-    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-        return Ok(out);
-    }
-    let mut names = Vec::new();
-    for entry in fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
-        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir()) && is_locale_name(&name) {
-            names.push(name);
+    if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir()) && is_locale_name(&name) {
+                names.push(name);
+            }
+        }
+        names.sort();
+        for name in names.into_iter().take(MAX_LOCALES) {
+            let rel = format!("stringResources/{name}/resources.resjson");
+            let path = folder.join(&rel);
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                warnings.push(format!("{rel} is missing: the locale `{name}` is left out"));
+                continue;
+            }
+            let Value::Object(map) = read_json(&path)? else {
+                return Err(format!("{rel} is not a JSON object of texts"));
+            };
+            out.entry(name).or_default().extend(texts_of(map));
         }
     }
-    names.sort();
-    for name in names.into_iter().take(MAX_LOCALES) {
-        let rel = format!("stringResources/{name}/resources.resjson");
-        let path = folder.join(&rel);
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            warnings.push(format!("{rel} is missing: the locale `{name}` is left out"));
-            continue;
+    for locale in out.keys() {
+        if !LOCALES.iter().any(|l| l.eq_ignore_ascii_case(locale)) {
+            warnings.push(format!(
+                "`{locale}` is not a locale Power BI shows a visual in (fr-FR, de-DE, …): its texts are \
+                 packed but not shown"
+            ));
         }
-        let Value::Object(map) = read_json(&path)? else {
-            return Err(format!("{rel} is not a JSON object of texts"));
-        };
-        let texts: Map<String, Value> = map
-            .into_iter()
-            .filter(|(_, v)| v.is_string())
-            .take(MAX_STRINGS)
-            .collect();
-        out.insert(name, Value::Object(texts));
     }
-    Ok(out)
+    Ok(out.into_iter().map(|(k, v)| (k, Value::Object(v))).collect())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -455,36 +698,78 @@ fn exports_class(p: &Project) -> bool {
     })
 }
 
+/// How [`build_with`] and [`visual_pack`] write a project.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Style {
+    /// The script, the styles and the package's JSON made smaller.
+    pub minify: bool,
+    /// The script ends with its source map, sources included.
+    pub source_map: bool,
+}
+
+impl Style {
+    fn of(p: &Value) -> Result<Self, String> {
+        Ok(Self {
+            minify: opt_bool(p, "minify")?.unwrap_or(false),
+            source_map: opt_bool(p, "source_map")?.unwrap_or(false),
+        })
+    }
+}
+
 /// Compiles the project's TypeScript with its registration module into one script.
 pub(crate) fn build(p: &Project) -> Result<bicraft_tsbuild::Output, String> {
+    build_with(p, Style::default())
+}
+
+/// [`build`], after the project's `externalJS` scripts, written in `style`.
+pub(crate) fn build_with(p: &Project, style: Style) -> Result<bicraft_tsbuild::Output, String> {
     if !exports_class(p) {
         return Err(format!(
             "{} does not export the class `{}` (pbiviz.json `visual.visualClassName`)",
             p.entry, p.class_name
         ));
     }
-    let mut files = p.sources.clone();
-    files.insert(PLUGIN_MODULE.into(), plugin_module(p));
-    let mut out = bicraft_tsbuild::bundle(&files, PLUGIN_MODULE)?;
-    out.modules.retain(|m| m != PLUGIN_MODULE);
-    // The bundle's exports (`default`: the plugin) as a global named after the guid, as the
-    // `pbiviz` tools' webpack build names its library: Power BI Desktop 2.159 registers a visual
-    // without it but never draws it (docs/formats/pbiviz.md "Seen in Desktop").
     if p.guid.as_bytes().first().is_none_or(|b| b.is_ascii_digit()) {
         return Err(format!(
             "the guid `{}` must start with a letter or `_` (it names the visual's script)",
             p.guid
         ));
     }
-    out.js = format!("var {} = {}", p.guid, out.js);
+    let mut files = p.sources.clone();
+    files.insert(PLUGIN_MODULE.into(), plugin_module(p));
+    // The bundle's exports (`default`: the plugin) as a global named after the guid, as the
+    // `pbiviz` tools' webpack build names its library: Power BI Desktop 2.159 registers a visual
+    // without it but never draws it (docs/formats/pbiviz.md "Seen in Desktop").
+    let options = bicraft_tsbuild::Options {
+        global: Some(p.guid.clone()),
+        externals: p.externals.clone(),
+        minify: style.minify,
+        source_map: style.source_map,
+    };
+    let mut out = bicraft_tsbuild::bundle_with(&files, PLUGIN_MODULE, &options)?;
+    out.modules.retain(|m| m != PLUGIN_MODULE);
+    // in the script itself: the page a visual runs in loads no other file
+    if let Some(map) = &out.source_map {
+        if !out.js.ends_with('\n') {
+            out.js.push('\n');
+        }
+        out.js
+            .push_str("//# sourceMappingURL=data:application/json;charset=utf-8;base64,");
+        out.js.push_str(&crate::render::base64(map.as_bytes()));
+        out.js.push('\n');
+    }
     Ok(out)
 }
 
 /// The `.pbiviz` bytes of a built project: `package.json` and `resources/<guid>.pbiviz.json`
 /// (docs/formats/pbiviz.md "The file").
 pub(crate) fn package(p: &Project, js: &str) -> Result<Vec<u8>, String> {
+    zip(package_files(p, js)?)
+}
+
+fn zip(files: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, String> {
     let mut pkg = bicraft_opc::Package::default();
-    for (name, bytes) in package_files(p, js)? {
+    for (name, bytes) in files {
         pkg.put(&name, bytes, false);
     }
     let bytes = pkg
@@ -502,6 +787,10 @@ pub(crate) fn package(p: &Project, js: &str) -> Result<Vec<u8>, String> {
 
 /// The entries of a built project's `.pbiviz`: `package.json`, then the `.pbiviz.json`.
 pub(crate) fn package_files(p: &Project, js: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    package_files_in(p, js, Style::default())
+}
+
+fn package_files_in(p: &Project, js: &str, style: Style) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut visual = p.pbiviz.get("visual").cloned().unwrap_or_else(|| json!({}));
     if let Value::Object(v) = &mut visual {
         v.insert("guid".into(), json!(p.guid));
@@ -516,12 +805,17 @@ pub(crate) fn package_files(p: &Project, js: &str) -> Result<Vec<(String, Vec<u8
         .map(|b| format!("data:image/png;base64,{}", crate::render::base64(b)))
         .unwrap_or_default();
     let file = format!("resources/{}.pbiviz.json", p.guid);
+    let css = if style.minify {
+        bicraft_tsbuild::minify_css(&p.css)
+    } else {
+        p.css.clone()
+    };
     let mut body = json!({
         "visual": visual,
         "apiVersion": p.api_version,
         "author": author,
         "capabilities": p.capabilities,
-        "content": {"js": js, "css": p.css, "iconBase64": icon},
+        "content": {"js": js, "css": css, "iconBase64": icon},
     });
     // the localized strings by locale, under `stringResources` as the open-source
     // powerbi-visuals-webpack-plugin writes them (docs/formats/pbiviz.md "Localized strings")
@@ -537,7 +831,14 @@ pub(crate) fn package_files(p: &Project, js: &str) -> Result<Vec<(String, Vec<u8
         "resources": [{"resourceId": "rId0", "sourceType": 5, "file": file}],
         "metadata": {"pbivizjson": {"resourceId": "rId0"}},
     });
-    let json_bytes = |v: &Value| serde_json::to_vec_pretty(v).map_err(|e| format!("cannot write JSON: {e}"));
+    let json_bytes = |v: &Value| {
+        if style.minify {
+            serde_json::to_vec(v)
+        } else {
+            serde_json::to_vec_pretty(v)
+        }
+        .map_err(|e| format!("cannot write JSON: {e}"))
+    };
     Ok(vec![
         ("package.json".to_string(), json_bytes(&manifest)?),
         (file, json_bytes(&body)?),
@@ -565,31 +866,41 @@ fn out_path(p: &Value, folder: &Path, default: &str) -> Result<PathBuf, String> 
     }
 }
 
-/// `visual.build {folder, out?}`: compiles the project to one JavaScript file.
+/// `visual.build {folder, out?, minify?, source_map?}`: compiles the project to one JavaScript
+/// file.
 pub(crate) fn visual_build(_s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["folder", "out"])?;
+    allow(p, &["folder", "out", "minify", "source_map"])?;
+    let style = Style::of(p)?;
     let project = read_project(Path::new(str_param(p, "folder")?))?;
     let out = out_path(p, &project.folder, "dist/visual.js")?;
-    let built = build(&project)?;
+    let built = build_with(&project, style)?;
     write_out(&out, built.js.as_bytes())?;
     Ok(json!({
         "guid": project.guid,
         "entry": project.entry,
         "modules": built.modules,
+        "external_js": external_names(&project),
         "out": out.display().to_string(),
         "js_bytes": built.js.len(),
+        "source_map_bytes": built.source_map.as_ref().map(String::len),
         "warnings": project.warnings,
     }))
 }
 
-/// `visual.pack {folder, out?}`: builds the project and writes its `.pbiviz`.
+fn external_names(p: &Project) -> Vec<&str> {
+    p.externals.iter().map(|(n, _)| n.as_str()).collect()
+}
+
+/// `visual.pack {folder, out?, minify?, source_map?}`: builds the project and writes its
+/// `.pbiviz`.
 pub(crate) fn visual_pack(_s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["folder", "out"])?;
+    allow(p, &["folder", "out", "minify", "source_map"])?;
+    let style = Style::of(p)?;
     let project = read_project(Path::new(str_param(p, "folder")?))?;
     let default = format!("dist/{}.{}.pbiviz", project.guid, project.version);
     let out = out_path(p, &project.folder, &default)?;
-    let built = build(&project)?;
-    let bytes = package(&project, &built.js)?;
+    let built = build_with(&project, style)?;
+    let bytes = zip(package_files_in(&project, &built.js, style)?)?;
     write_out(&out, &bytes)?;
     Ok(json!({
         "guid": project.guid,
@@ -598,9 +909,12 @@ pub(crate) fn visual_pack(_s: &mut Session, p: &Value) -> Result<Value, String> 
         "api_version": project.api_version,
         "entry": project.entry,
         "modules": built.modules,
+        "external_js": external_names(&project),
+        "locales": project.string_resources.keys().collect::<Vec<_>>(),
         "out": out.display().to_string(),
         "bytes": bytes.len(),
         "js_bytes": built.js.len(),
+        "source_map_bytes": built.source_map.as_ref().map(String::len),
         "has_icon": project.icon.is_some(),
         "warnings": project.warnings,
     }))
@@ -1339,20 +1653,20 @@ pub(crate) fn visual_scaffold(_s: &mut Session, p: &Value) -> Result<Value, Stri
         ("assets/icon.png".into(), icon_png()?),
     ];
     if spec {
-        let mut extra = vec![(
-            "src/spec.ts".to_string(),
-            crate::spec_visual::SPEC_TS.as_bytes().to_vec(),
-        )];
         // the Spec visual imports BIcraft's visual runtime
-        for (name, text) in crate::visual_runtime::FILES {
-            extra.push((
-                format!("{}/{name}", crate::visual_runtime::FOLDER),
-                text.as_bytes().to_vec(),
-            ));
-        }
+        let mut extra = BTreeMap::from([
+            (
+                "src/visual.ts".to_string(),
+                crate::spec_visual::VISUAL_TS.to_string(),
+            ),
+            ("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string()),
+        ]);
+        crate::visual_runtime::add_sources(&mut extra);
+        extra.remove("src/visual.ts");
+        let extra: Vec<(String, Vec<u8>)> = extra.into_iter().map(|(n, t)| (n, t.into_bytes())).collect();
         files.splice(5..5, extra);
     }
-    // its data role and format option names in English and French
+    // its data role and format option names in each language
     for (locale, texts) in &strings {
         files.push((
             format!("stringResources/{locale}/resources.resjson"),

@@ -21,6 +21,7 @@
 
 mod folder;
 mod format;
+pub mod levels;
 mod map;
 mod merge;
 mod par;

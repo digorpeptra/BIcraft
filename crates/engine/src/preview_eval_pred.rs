@@ -37,6 +37,7 @@ use bicraft_vertipaq::CellValue;
 
 use bicraft_vertipaq::system::TextStorage;
 
+use super::once::Rows;
 use super::{
     ColId, Engine, Fail, Scope, Tab, TabId, V, compare_vals, equal_vals, internal, reads_data, same_value,
     strictly_equal, subset, truth,
@@ -556,7 +557,14 @@ impl Engine<'_, '_> {
                 };
                 (*c, None, true, e)
             };
-        self.with_parts(pred, s, |eng| {
+        let rows = Rows::of_column(c);
+        if let Some((env, body)) = self.free_vars(pred, s, &rows) {
+            let s = Scope { env: &env, ..*s };
+            return self.with_parts(body, &s, &rows, |eng| {
+                eng.codes_where_holds(c, domain_fc, blank_row, body, &s)
+            });
+        }
+        self.with_parts(pred, s, &rows, |eng| {
             eng.codes_where_holds(c, domain_fc, blank_row, pred, s)
         })
     }

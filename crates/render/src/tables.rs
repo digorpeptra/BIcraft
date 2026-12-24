@@ -428,7 +428,7 @@ fn cell_icon(cv: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
             crate::draw_image(cv, &img, x, y, size, size, 1.0, None);
         }
     } else {
-        draw_icon(cv, name, x, y, size);
+        cv.upright(x, size, |cv| draw_icon(cv, name, x, y, size));
     }
 }
 
@@ -549,6 +549,9 @@ pub struct Layout {
     pub widths: HashMap<usize, f32>,
     /// (grid column, descending)
     pub sort: Vec<(usize, bool)>,
+    /// A table's header cells are regions of the hit map (`head_hits`: the table of Show as a
+    /// table, whose headers sort it), as a matrix's always are.
+    pub head_hits: bool,
     /// Rows of the whole grid when more than those drawn (the engine's `total_rows`): the
     /// scrollbar's content.
     pub rows: Option<usize>,
@@ -733,6 +736,7 @@ impl Layout {
             header_pt: num("header_font_size", 6.0, 40.0),
             widths,
             sort,
+            head_hits: t.get("head_hits").and_then(Value::as_bool) == Some(true),
             rows: None,
             first: 0,
             offset: 0,
@@ -1494,7 +1498,7 @@ pub fn grid_table(
                 al,
             );
             // a matrix's column header: its right-click menu copies it (G190)
-            if matrix
+            if (matrix || lay.head_hits)
                 && let (Some(x), Some(w)) = (col_x.get(i).copied(), col_w.get(i).copied())
                 && in_view(x, w)
                 && w > 0.0
@@ -1907,7 +1911,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                         return image_cell(r.get(i).unwrap_or(&Value::Null));
                     }
                     let x = r.get(i).unwrap_or(&Value::Null);
-                    let t = fmt_cell(x, Some(&c.cf()), &ctx.loc, false);
+                    let t = fmt_cell(x, ds.cf(k, i).as_ref(), &ctx.loc, false);
                     let mut cell = Cell::styled(t, ds.styles.get(&(k, i)), f.col_styles.get(&i));
                     cell.value = Some(plain_cell(x, &ctx.loc));
                     // an image URL icon goes before a text column's text only
@@ -1937,7 +1941,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                     // the total row's sparkline (Desktop draws one there)
                     (Some(x), Some(st)) => spark_cell(x, st, ctx),
                     (Some(x), None) if c.image => image_cell(x),
-                    (Some(x), None) => Cell::text(fmt_cell(x, Some(&c.cf()), &ctx.loc, false)),
+                    (Some(x), None) => Cell::text(fmt_cell(x, Some(&c.total_cf()), &ctx.loc, false)),
                     (None, _) if i == 0 => Cell::text(ctx.t("total", "Total")),
                     (None, _) => Cell::text(String::new()),
                 })
@@ -1949,7 +1953,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                 .enumerate()
                 .map(|(i, c)| {
                     if sums.get(i).copied().unwrap_or(false) {
-                        Cell::text(fmt_val(sum_col(rows, i), Some(&c.cf()), &ctx.loc, false))
+                        Cell::text(fmt_val(sum_col(rows, i), Some(&c.total_cf()), &ctx.loc, false))
                     } else {
                         Cell::text(if i == 0 {
                             ctx.t("total", "Total")
@@ -1994,7 +1998,11 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                     .map(|(i, c)| {
                         (
                             c.name.clone(),
-                            crate::hits::cell(r.get(i).unwrap_or(&Value::Null), c, ctx),
+                            crate::hits::cell_as(
+                                r.get(i).unwrap_or(&Value::Null),
+                                &ds.cf_in(r, i).unwrap_or_default(),
+                                ctx,
+                            ),
                         )
                     })
                     .collect();
@@ -2008,7 +2016,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
             .collect();
     }
     // Fluent 2: the grid under the visual's action buttons
-    if ctx.fluent2 && !ctx.classic {
+    if ctx.fluent2 && !ctx.classic && !lay.head_hits {
         let top = action_band(cv, ctx, b, f, true);
         let rest = Bx {
             w: b.w,
@@ -2185,7 +2193,12 @@ const MAX_BODY_ROWS: usize = 2 * MAX_GRID_ROWS;
 
 /// Whether a matrix's row member at path `p` shows its children: the engine's expansion
 /// (Desktop's `expansionStates`), else a uniform depth (`row_levels`).
-fn row_open(exp: Option<&crate::data::Expansion>, row_levels: Option<usize>, nr: usize, p: &[Value]) -> bool {
+pub(crate) fn row_open(
+    exp: Option<&crate::data::Expansion>,
+    row_levels: Option<usize>,
+    nr: usize,
+    p: &[Value],
+) -> bool {
     match exp {
         Some(e) => e.expanded(p, nr),
         None => !p.is_empty() && p.len() < row_levels.unwrap_or(nr).clamp(usize::from(nr > 0), nr),
@@ -2194,7 +2207,7 @@ fn row_open(exp: Option<&crate::data::Expansion>, row_levels: Option<usize>, nr:
 
 /// Row member paths of each depth 1 to `nr` (the row fields `r_i` of `rows`): the engine's
 /// order for the subtotal levels (`order`, by depth), else the rows', at most `cap` each.
-fn member_levels(
+pub(crate) fn member_levels(
     rows: &[&[Value]],
     order: &HashMap<usize, Vec<Vec<Value>>>,
     r_i: &[usize],
@@ -2219,7 +2232,7 @@ fn member_levels(
 /// A matrix's body rows, depth-first over its row members `levels`: a member's row (with its
 /// subtotal on top, Desktop's default), its children when `open`, then its subtotal row when
 /// `closing` (subtotals at the bottom); at most `cap` rows.
-fn outline(
+pub(crate) fn outline(
     levels: &[Vec<Vec<Value>>],
     open: &dyn Fn(&[Value]) -> bool,
     closing: &dyn Fn(usize) -> bool,
@@ -2321,21 +2334,54 @@ pub fn matrix_outline(d: &Value, r_i: &[usize], table: &Value) -> Vec<(Vec<Value
 }
 
 /// The key of a member path: its values' keys, joined.
-fn path_key<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
+pub(crate) fn path_key<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
     vals.map(key_of).collect::<Vec<_>>().join("\u{1}")
+}
+
+/// The row of the data a matrix's values were read in: a leaf row, or a subtotal level's (the
+/// level, its row).
+#[derive(Debug, Clone, Copy)]
+enum Place {
+    Leaf(usize),
+    Level(usize, usize),
+}
+
+/// A row of a [`Cube`].
+pub(crate) struct CubeRow {
+    pub(crate) cells: Vec<Value>,
+    /// Where they were read; `None`: added up here.
+    at: Option<Place>,
+}
+
+impl CubeRow {
+    /// The format of its value in column `c`.
+    pub(crate) fn cf(&self, ds: &Dataset, c: usize) -> Option<crate::fmt::ColFmt> {
+        let col = ds.cols.get(c)?;
+        Some(match self.at {
+            Some(Place::Leaf(k)) => col.cf_as(ds.fmts.get(k, c)),
+            Some(Place::Level(n, k)) => col.cf_as(ds.subtotals.get(n).and_then(|l| l.fmts.get(k, c))),
+            None => col.cf(),
+        })
+    }
 }
 
 /// Every (row depth, column depth) level of a matrix, keyed by member path: the leaf rows
 /// (with their index, for conditional formatting), the engine's subtotal levels, and sums of
 /// the additive values for the levels the engine did not send.
-struct Cube {
-    cells: HashMap<(usize, usize, String), (Vec<Value>, Option<usize>)>,
+pub(crate) struct Cube {
+    cells: HashMap<(usize, usize, String), CubeRow>,
     /// Row member paths of each row depth (levels sent by the engine: in its order).
-    order: HashMap<usize, Vec<Vec<Value>>>,
+    pub(crate) order: HashMap<usize, Vec<Vec<Value>>>,
 }
 
 impl Cube {
-    fn new(ds: &Dataset, r_i: &[usize], c_i: &[usize], v_i: &[usize], need: (usize, usize)) -> Cube {
+    pub(crate) fn new(
+        ds: &Dataset,
+        r_i: &[usize],
+        c_i: &[usize],
+        v_i: &[usize],
+        need: (usize, usize),
+    ) -> Cube {
         let (nr, nc) = (r_i.len(), c_i.len());
         let path = |row: &[Value], r: usize, c: usize| {
             path_key(
@@ -2349,19 +2395,25 @@ impl Cube {
         for (k, row) in ds.rows.iter().enumerate() {
             cells
                 .entry((nr, nc, path(row, nr, nc)))
-                .or_insert_with(|| (row.clone(), Some(k)));
+                .or_insert_with(|| CubeRow {
+                    cells: row.clone(),
+                    at: Some(Place::Leaf(k)),
+                });
         }
         let mut order: HashMap<usize, Vec<Vec<Value>>> = HashMap::new();
         let mut sent = std::collections::HashSet::new();
-        for l in &ds.subtotals {
+        for (n, l) in ds.subtotals.iter().enumerate() {
             if l.rows > nr || l.cols > nc || (l.rows, l.cols) == (nr, nc) {
                 continue;
             }
             sent.insert((l.rows, l.cols));
-            for row in &l.data {
+            for (k, row) in l.data.iter().enumerate() {
                 cells
                     .entry((l.rows, l.cols, path(row, l.rows, l.cols)))
-                    .or_insert_with(|| (row.clone(), None));
+                    .or_insert_with(|| CubeRow {
+                        cells: row.clone(),
+                        at: Some(Place::Level(n, k)),
+                    });
             }
             if l.cols == 0 && l.rows > 0 {
                 order.insert(
@@ -2401,14 +2453,15 @@ impl Cube {
                     }
                 }
                 for (k, s) in sums {
-                    cells.insert((r, c, k), (s, None));
+                    let row = CubeRow { cells: s, at: None };
+                    cells.insert((r, c, k), row);
                 }
             }
         }
         Cube { cells, order }
     }
 
-    fn get(&self, r: usize, c: usize, key: String) -> Option<&(Vec<Value>, Option<usize>)> {
+    pub(crate) fn get(&self, r: usize, c: usize, key: String) -> Option<&CubeRow> {
         self.cells.get(&(r, c, key))
     }
 }
@@ -2417,7 +2470,7 @@ fn json_num(x: f64) -> Value {
     serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number)
 }
 
-fn prefix(row: &[Value], r_i: &[usize], d: usize) -> Vec<Value> {
+pub(crate) fn prefix(row: &[Value], r_i: &[usize], d: usize) -> Vec<Value> {
     r_i.iter()
         .take(d)
         .map(|i| row.get(*i).cloned().unwrap_or(Value::Null))
@@ -2647,7 +2700,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         let r = p.len();
         let row_key = path_key(p.iter());
         // the level read for the last column slot: its value fields' columns follow each other
-        let mut last: Option<(usize, Option<&(Vec<Value>, Option<usize>)>)> = None;
+        let mut last: Option<(usize, Option<&CubeRow>)> = None;
         vc.iter()
             .filter_map(|g| slots.get(*g))
             .map(|(s, j)| {
@@ -2672,7 +2725,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                         hit
                     }
                 };
-                let x = hit.and_then(|(row, _)| vi.and_then(|i| row.get(*i)));
+                let x = hit.and_then(|h| vi.and_then(|i| h.cells.get(*i)));
                 if let Some(st) = vi.and_then(|i| ds.cols.get(*i)).and_then(|c| c.spark.as_ref()) {
                     return spark_cell(x.unwrap_or(&Value::Null), st, ctx);
                 }
@@ -2683,11 +2736,12 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                 }
                 let t = x
                     .filter(|x| !x.is_null())
-                    .map(|x| fmt_cell(x, col_cf(vi).as_ref(), &ctx.loc, false))
+                    .map(|x| fmt_cell(x, vi.and_then(|i| hit?.cf(ds, *i)).as_ref(), &ctx.loc, false))
                     .unwrap_or_default();
-                let st = hit
-                    .and_then(|(_, k)| *k)
-                    .and_then(|k| vi.and_then(|i| ds.styles.get(&(k, *i))));
+                let st = hit.and_then(|h| match &h.at {
+                    Some(Place::Leaf(k)) => vi.and_then(|i| ds.styles.get(&(*k, *i))),
+                    _ => None,
+                });
                 let cs = vi.and_then(|i| f.col_styles.get(i));
                 let mut cell = Cell::styled(t, if leaf { st } else { None }, cs);
                 cell.bold = bold || !leaf;

@@ -35,19 +35,20 @@ use bicraft_model::DataType;
 
 use super::super::Fail;
 use super::super::store::Key;
+use super::groupcodes::{GroupCodes, Groups};
 use super::ranks::first_texts;
 use super::storage::cells::CellItem;
 use super::topn::{TopKey, top_rows};
 use super::tuples::Tuples;
 use super::{
-    ColId, Engine, Ext, RowB, Scope, TCol, Tab, V, arg, currency, dax_error, days_in_month, keyword, need,
-    num, order_vals, push_row, serial, subset, text_of, truth, unsupported, ymd,
+    ColId, Engine, Ext, RowB, Scope, TCol, Tab, V, arg, big_whole, currency, dax_error, days_in_month,
+    keyword, need, num, order_vals, push_row, serial, subset, text_of, truth, unsupported, ymd,
 };
 
 /// Most rows a table function builds.
 const MAX_TABLE_ROWS: usize = 2_000_000;
 
-/// Values or rows [`Engine::groups_past`] hashes at a time.
+/// Rows [`Engine::groups_past`] hashes at a time.
 const HASH_BLOCK: usize = 65_536;
 
 #[cfg(test)]
@@ -136,7 +137,7 @@ pub(super) fn stored_row_key(r: &[V], keys: &bicraft_vertipaq::system::TextStora
 pub(super) fn sort_cmp(lang: TextOrder, a: &V, b: &V) -> Ordering {
     let rank = |v: &V| match v {
         V::Blank => 0,
-        V::Num(_) | V::Cur(_) | V::Date(_) => 1,
+        V::Num(_) | V::Whole(_) | V::Cur(_) | V::Date(_) => 1,
         V::Text(_) => 2,
         V::Bool(_) => 3,
     };
@@ -178,7 +179,7 @@ pub(super) fn sort_rows<'v>(
                         _ => (v, Vec::new()),
                     })
                 })
-                .collect::<Option<Vec<(&V, Vec<u32>)>>>()
+                .collect::<Option<Vec<(&V, Vec<u8>)>>>()
         },
         |a, b| {
             first(&|k, _| {
@@ -280,11 +281,53 @@ fn rows_of_columns(cols: Vec<Vec<V>>, n: usize) -> Vec<Vec<V>> {
     rows
 }
 
+/// The rows of the group-by values `keys` in groups, in the order of their first rows, the columns
+/// `rolled` blank: the values of each and the positions of its rows. `before`: the rows the table
+/// has already.
+fn groups_of_values(
+    keys: &[Vec<V>],
+    rolled: &[usize],
+    texts: &bicraft_vertipaq::system::TextStorage,
+    before: usize,
+    f: &str,
+) -> Result<Groups, Fail> {
+    let mut index: HashMap<Vec<Option<Key>>, usize> = HashMap::new();
+    let mut found: Vec<(Vec<V>, Vec<usize>)> = Vec::new();
+    for (r, k) in keys.iter().enumerate() {
+        let kv: Vec<V> = k
+            .iter()
+            .enumerate()
+            .map(|(gi, v)| if rolled.contains(&gi) { V::Blank } else { v.clone() })
+            .collect();
+        let id = stored_row_key(&kv, texts);
+        match index.get(&id) {
+            Some(at) => {
+                if let Some((_, m)) = found.get_mut(*at) {
+                    m.push(r);
+                }
+            }
+            None => {
+                index.insert(id, found.len());
+                found.push((kv, vec![r]));
+                cap_rows(before.saturating_add(found.len()), f)?;
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn cap_rows(n: usize, f: &str) -> Result<(), Fail> {
+    if n > max_table_rows() {
+        return unsupported(format!("{f}() builds more than {MAX_TABLE_ROWS} rows"));
+    }
+    Ok(())
+}
+
 /// A group-by column of `SUMMARIZE`: its lineage and where its value is read.
-struct GroupCol {
-    col: TCol,
+pub(super) struct GroupCol {
+    pub(super) col: TCol,
     /// Position in the summarized table's columns; `None`: a column related to its rows.
-    pos: Option<usize>,
+    pub(super) pos: Option<usize>,
 }
 
 impl Engine<'_, '_> {
@@ -358,7 +401,11 @@ impl Engine<'_, '_> {
                 let mut all = scope;
                 all.extend(new.iter().cloned());
                 self.check_names(&all, f)?;
-                let mut vals = match self.each_direct_items(&t, &items, s)? {
+                let mut vals = match self.each_direct_items(
+                    &t,
+                    &items.iter().map(|(_, e)| *e).collect::<Vec<_>>(),
+                    s,
+                )? {
                     Some(added) => {
                         // (a table with subtotals keeps its levels below, a text its spelling)
                         if let Tab::Tuples {
@@ -497,7 +544,7 @@ impl Engine<'_, '_> {
                         rows.push(r);
                         keys.push(vec![id, j as u64]);
                     }
-                    self.cap_rows(rows.len(), f)?;
+                    cap_rows(rows.len(), f)?;
                 }
                 let cols2 = match cols2 {
                     Some(c) => c,
@@ -533,7 +580,7 @@ impl Engine<'_, '_> {
                     marked |= m;
                     let vals = self.tab_values(&t)?;
                     let total = rows.len().saturating_mul(vals.len());
-                    self.cap_rows(total, f)?;
+                    cap_rows(total, f)?;
                     self.tick(total)?;
                     let mut next = Vec::with_capacity(total);
                     let mut next_keys = Vec::with_capacity(total);
@@ -599,7 +646,7 @@ impl Engine<'_, '_> {
                         }
                     }
                     rows.extend(self.tab_values(t)?.iter().cloned());
-                    self.cap_rows(rows.len(), f)?;
+                    cap_rows(rows.len(), f)?;
                 }
                 // a column without lineage holds one spelling per stored value, the first met
                 // (Desktop 2.161.732.0: `UNION({"apple"}, {"APPLE"})` gave `apple` twice)
@@ -740,75 +787,26 @@ impl Engine<'_, '_> {
 
     /// Whether the rows of `t` surely make more than `cap` groups of `groups`, found from the
     /// columns' codes without reading the rows as values. The groups are told apart by a hash of
-    /// each value as [`stored_row_key`] identifies it, and a column that cannot be read this way
+    /// their values' numbers ([`Engine::group_codes`]), and a column that cannot be read this way
     /// is left out: either can only make fewer groups, never more. `false` proves nothing.
     fn groups_past(&mut self, t: &Tab, groups: &[GroupCol], s: &Scope, cap: usize) -> Result<bool, Fail> {
-        let Tab::Rows { table, rows, .. } = t else {
+        let Tab::Rows { rows, .. } = t else {
             return Ok(false);
         };
         if rows.len() <= cap {
             return Ok(false);
         }
-        let own = self.value_cols(*table);
-        let path = self.expanded_in(s.fc, *table);
-        // per column: the relationships from a row of `t` to its row (the codes, their codes on
-        // the other side, the first row of each), its codes and the hash of each one's value
-        let mut cols = Vec::with_capacity(groups.len());
+        let mut read = Vec::with_capacity(groups.len());
         let mut most = 1usize;
-        let keys = self.text_keys();
-        let hash = |v: &V| {
-            let mut h = std::hash::DefaultHasher::new();
-            v.stored_key(&keys).hash(&mut h);
-            h.finish()
-        };
         for g in groups {
-            let (c, hops) = match g.pos {
-                Some(p) => (own.get(p).copied(), Some(Vec::new())),
-                None => (
-                    g.col.lin,
-                    match g.col.lin {
-                        Some(c) => super::hops_to(&path, self.col_table(c)?),
-                        None => None,
-                    },
-                ),
-            };
-            let (Some(c), Some(hops)) = (c, hops) else {
-                continue;
-            };
-            let via: Option<Vec<_>> = hops
-                .into_iter()
-                .map(|r| {
-                    let (from, to) = self.rels.get(r).map(|r| (r.from, r.to))?;
-                    let first = self.col(to).ok()?.rows_of_codes()?;
-                    Some((self.col(from).ok()?, self.rel_map(r, true).ok()?, first))
-                })
-                .collect();
             // a column that fails to load fails where the rows are read
-            let (Some(via), Ok(d)) = (via, self.col(c)) else {
-                continue;
-            };
-            most = most.saturating_mul(d.values.len().saturating_add(1));
-            cols.push((via, d));
+            if let Some(c) = self.group_codes(t, g, s, usize::MAX)? {
+                most = most.saturating_mul(c.classes());
+                read.push(c);
+            }
         }
         if most <= cap {
             return Ok(false);
-        }
-        let blank = hash(&V::Blank);
-        let mut read = Vec::with_capacity(cols.len());
-        for (via, d) in cols {
-            let n = d.values.len();
-            let blocks = bicraft_scan::pool::map(n.div_ceil(HASH_BLOCK), |b| {
-                d.values
-                    .iter()
-                    .skip(b.saturating_mul(HASH_BLOCK))
-                    .take(HASH_BLOCK)
-                    .map(|v| hash(&V::of_cell(v)))
-                    .collect::<Vec<u64>>()
-            });
-            let Some(blocks) = blocks else {
-                return Ok(false);
-            };
-            read.push((via, d, blocks.concat()));
         }
         let mut seen: HashSet<u64> = HashSet::new();
         for block in rows.chunks(HASH_BLOCK) {
@@ -816,19 +814,8 @@ impl Engine<'_, '_> {
             self.tick(0)?;
             for row in block {
                 let mut h = std::hash::DefaultHasher::new();
-                for (via, d, hashes) in &read {
-                    let mut at = Some(*row);
-                    for (from, map, first) in via {
-                        at = at.and_then(|r| {
-                            let to = *map.get(from.codes.get(r as usize)? as usize)?;
-                            first.get(to as usize).copied().filter(|r| *r != super::NONE)
-                        });
-                    }
-                    let value = at.map(|r| d.codes.get(r as usize).unwrap_or(0));
-                    value
-                        .and_then(|code| hashes.get(code as usize))
-                        .unwrap_or(&blank)
-                        .hash(&mut h);
+                for c in &read {
+                    c.class(*row).hash(&mut h);
                 }
                 seen.insert(h.finish());
             }
@@ -839,11 +826,61 @@ impl Engine<'_, '_> {
         Ok(false)
     }
 
-    fn cap_rows(&self, n: usize, f: &str) -> Result<(), Fail> {
-        if n > max_table_rows() {
-            return unsupported(format!("{f}() builds more than {MAX_TABLE_ROWS} rows"));
+    /// [`Engine::group_codes`] of every group-by column of `t`'s rows; `None` when one has none, or
+    /// when a column holds many more values than there are rows.
+    fn all_group_codes(
+        &mut self,
+        t: &Tab,
+        groups: &[GroupCol],
+        s: &Scope,
+    ) -> Result<Option<Vec<GroupCodes>>, Fail> {
+        let most = t.len().saturating_mul(2).saturating_add(1024);
+        if !super::storage_engine() || groups.is_empty() {
+            return Ok(None);
         }
-        Ok(())
+        let (mut out, mut span) = (Vec::with_capacity(groups.len()), Some(1u64));
+        for g in groups {
+            let Some(c) = self.group_codes(t, g, s, most)? else {
+                return Ok(None);
+            };
+            span = span.and_then(|n| n.checked_mul(c.classes() as u64));
+            out.push(c);
+        }
+        Ok(span.map(|_| out))
+    }
+
+    /// The values of the columns `groups` in every row of `t`.
+    fn group_values(&mut self, t: &Tab, groups: &[GroupCol], s: &Scope) -> Result<Vec<Vec<V>>, Fail> {
+        // more groups than a table may hold: refused before every row is read as values
+        if self.groups_past(t, groups, s, max_table_rows())? {
+            cap_rows(usize::MAX, "SUMMARIZE")?;
+        }
+
+        // the group-by values of every row
+        let vals = self.tab_values(t)?;
+        let mut keys: Vec<Vec<V>> = Vec::with_capacity(t.len());
+        self.tick(t.len().saturating_mul(groups.len().max(1)))?;
+        for (r, row) in vals.iter().enumerate() {
+            let mut k = Vec::with_capacity(groups.len());
+            for g in groups {
+                k.push(match (g.pos, t) {
+                    (Some(p), _) => row.get(p).cloned().unwrap_or(V::Blank),
+                    (None, Tab::Rows { table, rows, .. }) => {
+                        let Some(c) = g.col.lin else {
+                            return super::internal();
+                        };
+                        let rc = [RowB::Row {
+                            table: *table,
+                            row: rows.get(r).copied().unwrap_or(0),
+                        }];
+                        self.related_value(c, &rc, s.fc, true)?
+                    }
+                    (None, Tab::Tuples { .. }) => return super::internal(),
+                });
+            }
+            keys.push(k);
+        }
+        Ok(keys)
     }
 
     /// Two columns with one name are an error (two lineage columns of different tables may share
@@ -1032,35 +1069,20 @@ impl Engine<'_, '_> {
         }
         self.check_names(&cols, f)?;
 
-        // more groups than a table may hold: refused before every row is read as values
-        if self.groups_past(&t, &groups, s, max_table_rows())? {
-            self.cap_rows(usize::MAX, f)?;
-        }
-
-        // the group-by values of every row
-        let vals = self.tab_values(&t)?;
-        let mut keys: Vec<Vec<V>> = Vec::with_capacity(t.len());
-        self.tick(t.len().saturating_mul(groups.len().max(1)))?;
-        for (r, row) in vals.iter().enumerate() {
-            let mut k = Vec::with_capacity(groups.len());
-            for g in &groups {
-                k.push(match (g.pos, &t) {
-                    (Some(p), _) => row.get(p).cloned().unwrap_or(V::Blank),
-                    (None, Tab::Rows { table, rows, .. }) => {
-                        let Some(c) = g.col.lin else {
-                            return super::internal();
-                        };
-                        let rc = [RowB::Row {
-                            table: *table,
-                            row: rows.get(r).copied().unwrap_or(0),
-                        }];
-                        self.related_value(c, &rc, s.fc, true)?
-                    }
-                    (None, Tab::Tuples { .. }) => return super::internal(),
-                });
+        // the groups from the columns' codes, else from the values of every row
+        let codes = self.all_group_codes(&t, &groups, s)?;
+        let keys = match &codes {
+            Some(_) => Vec::new(),
+            None => self.group_values(&t, &groups, s)?,
+        };
+        let _members = match (&codes, items.is_empty()) {
+            (Some(_), false) => {
+                let n = t.len();
+                let what = move || format!("the rows of each group of {n}");
+                Some(self.charge_bytes(&what, n.saturating_mul(16))?)
             }
-            keys.push(k);
-        }
+            _ => None,
+        };
 
         // groups at each ROLLUP level: every column, then without the last rolled-up items
         let levels = units.len();
@@ -1076,7 +1098,11 @@ impl Engine<'_, '_> {
         // first in Sales); related columns after them
         let mut by_place: Vec<usize> = (0..groups.len()).collect();
         by_place.sort_by_key(|gi| (groups.get(*gi).and_then(|g| g.pos).unwrap_or(usize::MAX), *gi));
-        if rolled_from.is_some() {
+        if rolled_from.is_some()
+            && let (Some(cols), Tab::Rows { rows, .. }) = (&codes, &t)
+        {
+            ranks = self.first_rows_of_codes(rows, cols)?;
+        } else if rolled_from.is_some() {
             self.tick(keys.len().saturating_mul(groups.len()))?;
             for k in &keys {
                 for (m, v) in ranks.iter_mut().zip(k) {
@@ -1092,34 +1118,17 @@ impl Engine<'_, '_> {
                 .flatten()
                 .copied()
                 .collect();
-            let mut index: HashMap<Vec<Option<Key>>, usize> = HashMap::new();
-            let mut found: Vec<(Vec<V>, Vec<usize>)> = Vec::new();
-            for (r, k) in keys.iter().enumerate() {
-                let kv: Vec<V> = k
-                    .iter()
-                    .enumerate()
-                    .map(|(gi, v)| {
-                        if rolled_at.contains(&gi) {
-                            V::Blank
-                        } else {
-                            v.clone()
-                        }
-                    })
-                    .collect();
-                let id = stored_row_key(&kv, &text_keys);
-                match index.get(&id) {
-                    Some(at) => {
-                        if let Some((_, m)) = found.get_mut(*at) {
-                            m.push(r);
-                        }
-                    }
-                    None => {
-                        index.insert(id, found.len());
-                        found.push((kv, vec![r]));
-                        self.cap_rows(out_rows.len().saturating_add(found.len()), f)?;
+            let mut found: Groups = match (&codes, &t) {
+                (Some(cols), Tab::Rows { rows, .. }) => {
+                    let before = out_rows.len();
+                    let full = |n: usize| cap_rows(before.saturating_add(n), f);
+                    match self.groups_of_codes(rows, cols, &rolled_at, !items.is_empty(), &full)? {
+                        Some(found) => found,
+                        None => return super::internal(),
                     }
                 }
-            }
+                _ => groups_of_values(&keys, &rolled_at, &text_keys, out_rows.len(), f)?,
+            };
             if rolled_from.is_some() {
                 let rank = |gi: usize, v: &V| {
                     ranks
@@ -1412,13 +1421,9 @@ impl Engine<'_, '_> {
                     .map(|(_, c)| *c)
                     .collect();
                 self.group_cols = active.clone();
-                // the facts matching no row of a table whose blank row View as hides still
-                // group under blank for the measures (Desktop 2.160)
-                let shown = self.show_hidden_blank;
-                self.show_hidden_blank = shown || !items.is_empty();
-                let combos = self.combos(fc, &active, true);
-                self.show_hidden_blank = shown;
-                let combos = combos?;
+                let combos = self.listing(!items.is_empty(), |eng| {
+                    eng.combos(fc, &active, super::Narrowed::Own)
+                })?;
                 // the sums of several columns in one pass
                 let mut sums: Vec<_> = direct.iter().flatten().copied().collect();
                 if self.cells_apply(&scope, &active, &combos) {
@@ -1625,6 +1630,23 @@ impl Engine<'_, '_> {
         let date = matches!(a, V::Date(_)) || matches!(b, V::Date(_));
         let cur = !date && [&a, &b, &st].iter().any(|v| matches!(v, V::Cur(_)));
         let mut vals = Vec::new();
+        // whole numbers a double may not hold are counted as such
+        if let Some([from, to, step]) = self.whole_series([&a, &b, &st], args) {
+            let rows = to.saturating_sub(from).checked_div(step).unwrap_or(0);
+            if rows >= MAX_TABLE_ROWS as i128 {
+                return unsupported(format!("{f}() builds more than {MAX_TABLE_ROWS} rows"));
+            }
+            self.tick(usize::try_from(rows).unwrap_or(0))?;
+            let mut x = from;
+            while x <= to {
+                vals.push(vec![V::whole_result(x)]);
+                x = x.saturating_add(step);
+            }
+            return Ok(Tab::tuples(
+                vec![TCol::named("Value", Some(DataType::Int64))],
+                vals,
+            ));
+        }
         if x1 >= x0 {
             let span = ((x1 - x0) / dx).floor();
             if span >= MAX_TABLE_ROWS as f64 {
@@ -1665,6 +1687,23 @@ impl Engine<'_, '_> {
             Some(if int { DataType::Int64 } else { DataType::Double })
         };
         Ok(Tab::tuples(vec![TCol::named("Value", ty)], vals))
+    }
+
+    /// The bounds and the increment (positive) of a `GENERATESERIES` as whole numbers, when they are
+    /// and a double may not hold one of them.
+    fn whole_series(&mut self, of: [&V; 3], args: &[Option<Expr>]) -> Option<[i128; 3]> {
+        if !of.iter().any(|v| matches!(v, V::Whole(_))) {
+            return None;
+        }
+        let mut out = [0; 3];
+        for (i, (v, slot)) in of.iter().zip(&mut out).enumerate() {
+            *slot = i128::from(v.as_whole()?);
+            if !matches!(v, V::Whole(_)) && arg(args, i).is_some_and(|e| self.is_whole(e, &[]) == Some(false))
+            {
+                return None;
+            }
+        }
+        Some(out)
     }
 
     fn top_n_table(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
@@ -1718,12 +1757,15 @@ impl Engine<'_, '_> {
         let direct = self.tuple_keys(&t, &keys_of);
         let keys = match &direct {
             Some(_) => Vec::new(),
-            None => self.each_with(&t, s, |eng, inner| {
-                keys_of
-                    .iter()
-                    .map(|(e, _)| eng.scalar(e, inner))
-                    .collect::<Result<Vec<V>, Fail>>()
-            })?,
+            None => match self.each_direct_items(&t, &order, s)? {
+                Some(keys) => rows_of_columns(keys, len),
+                None => self.each_with(&t, s, |eng, inner| {
+                    order
+                        .iter()
+                        .map(|e| eng.scalar(e, inner))
+                        .collect::<Result<Vec<V>, Fail>>()
+                })?,
+            },
         };
         let tuple_rows = match &t {
             Tab::Tuples { rows, .. } => Some(rows.clone()),
@@ -1920,7 +1962,10 @@ impl Engine<'_, '_> {
                     V::Blank
                 } else {
                     match c.ty {
-                        Some(DataType::Int64) => V::Num(num(&v)?.unwrap_or(0.0).trunc()),
+                        Some(DataType::Int64) => match big_whole(&v) {
+                            Some(n) => V::whole(n),
+                            None => V::whole_of(num(&v)?.unwrap_or(0.0).trunc()),
+                        },
                         Some(DataType::Double) => V::Num(num(&v)?.unwrap_or(0.0)),
                         Some(DataType::String) => V::Text(text_of(&v)),
                         Some(DataType::Boolean) => V::Bool(truth(&v)?),
@@ -1943,6 +1988,27 @@ impl Engine<'_, '_> {
         Ok(Tab::tuples(cols, out))
     }
 
+    /// Whether the value of `e` is a whole number, by its type in the row contexts `rc`; `None`: its
+    /// type is not known.
+    pub(super) fn is_whole(&mut self, e: &Expr, rc: &[RowB]) -> Option<bool> {
+        let mut scope: Vec<TCol> = Vec::new();
+        for b in rc.iter().rev() {
+            if let RowB::Tuple { cols, .. } = b {
+                scope.extend(cols.iter().cloned());
+            }
+        }
+        self.type_in(e, &scope)
+            .map(|t| matches!(t, DataType::Int64 | DataType::Boolean))
+    }
+
+    /// The type of the values of `body` on the rows of `src`, when it can be told.
+    pub(super) fn iterated_type(&mut self, src: &Expr, body: &Expr) -> Option<DataType> {
+        match self.static_cols(src, 0) {
+            Some(cols) => self.type_with(body, cols, 0),
+            None => self.static_type(body, 0),
+        }
+    }
+
     /// [`Engine::static_type`] with `[Name]` read as a column of a table with columns `scope`.
     fn type_in(&mut self, e: &Expr, scope: &[TCol]) -> Option<DataType> {
         let saved = std::mem::replace(&mut self.type_scope, scope.to_vec());
@@ -1959,6 +2025,45 @@ impl Engine<'_, '_> {
         let t = self.static_type(e, depth);
         self.type_scope = saved;
         t
+    }
+
+    /// The type of a visual calculation over a table of columns `cols`, `None` when its values say
+    /// it. Visual calculations compute dates as numbers: one whose use of a date cannot be told is
+    /// refused.
+    pub(super) fn calculation_type(&mut self, e: &Expr, cols: &[TCol]) -> Result<Option<DataType>, Fail> {
+        let date = Some(DataType::DateTime);
+        let mut dates = false;
+        let mut stack = vec![e];
+        while let Some(x) = stack.pop() {
+            match x {
+                Expr::Column { .. } => dates |= self.type_with(x, cols.to_vec(), 0) == date,
+                Expr::Call { args, .. } => stack.extend(args.iter().flatten()),
+                Expr::Unary { operand, .. } => stack.push(operand),
+                Expr::Binary { op, lhs, rhs, .. } => {
+                    if op == "&"
+                        && [lhs, rhs]
+                            .iter()
+                            .any(|x| self.type_with(x, cols.to_vec(), 0) == date)
+                    {
+                        return unsupported("a date joined to a text in a visual calculation");
+                    }
+                    stack.push(lhs);
+                    stack.push(rhs);
+                }
+                Expr::Chain { operands, .. } => stack.extend(operands),
+                Expr::Var { bindings, body, .. } => {
+                    stack.extend(bindings.iter().map(|b| &b.value));
+                    stack.push(body);
+                }
+                Expr::TableCtor { rows: items, .. } | Expr::Tuple { items, .. } => stack.extend(items),
+                Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } | Expr::Name { .. } => {}
+            }
+        }
+        let ty = self.type_with(e, cols.to_vec(), 0);
+        if ty.is_none() && dates {
+            return unsupported("a visual calculation of dates whose type cannot be told");
+        }
+        Ok(ty)
     }
 
     /// The columns `[Value]`, or `[Value1]`, `[Value2]`… of a table constructor of `width`
@@ -2270,32 +2375,17 @@ impl Engine<'_, '_> {
                 "^" => Some(D::Double),
                 _ => {
                     let (a, b) = (self.static_type(lhs, d)?, self.static_type(rhs, d)?);
-                    // Numbers: the engine's rules, as the evaluator applies them
-                    // (`currency::binary_kind`: Currency × Currency is a double, Currency ×
-                    // double is Currency, …).
-                    let kind = |t: DataType| match t {
-                        D::Int64 | D::Boolean => Some(currency::Kind::Int),
-                        D::Decimal => Some(currency::Kind::Currency),
-                        D::Double => Some(currency::Kind::Real),
-                        _ => None,
-                    };
-                    let c = op.chars().next().unwrap_or('+');
-                    Some(match (a, b) {
-                        // a date plus a number, or a date minus anything, is a date; a number
-                        // minus a date is a number (Desktop 2.159)
-                        (D::DateTime, _) | (_, D::DateTime) if c == '+' => D::DateTime,
-                        (D::DateTime, _) if c == '-' => D::DateTime,
-                        _ => match (kind(a), kind(b)) {
-                            (Some(ka), Some(kb)) => match currency::binary_kind(c, ka, kb) {
-                                currency::Kind::Int => D::Int64,
-                                currency::Kind::Currency => D::Decimal,
-                                currency::Kind::Real => D::Double,
-                            },
-                            _ => D::Double,
-                        },
-                    })
+                    Some(arithmetic_type(op, a, b))
                 }
             },
+            Expr::Chain { operands, ops, .. } => {
+                let mut rest = operands.iter();
+                let mut t = self.static_type(rest.next()?, d)?;
+                for (op, x) in ops.iter().zip(rest) {
+                    t = arithmetic_type(op, t, self.static_type(x, d)?);
+                }
+                Some(t)
+            }
             Expr::Var { bindings, body, .. } => {
                 // the tables and scalars it binds, for an iterator over them and the variables
                 // the body reads (`VAR x = 1 RETURN x` is an integer, as in the engine; Desktop
@@ -2407,13 +2497,16 @@ impl Engine<'_, '_> {
                         (Some(D::Int64), Some(D::Int64)) => Some(D::Int64),
                         _ => Some(D::Double),
                     },
-                    "AVERAGE" | "AVERAGEX" | "MEDIAN" | "MEDIANX" | "DIVIDE" | "STDEV.S" | "STDEV.P"
-                    | "VAR.S" | "VAR.P" | "SQRT" | "POWER" | "LN" | "LOG" | "EXP" | "PERCENTILE.INC" => {
-                        match (up.as_str(), first(self)) {
-                            ("AVERAGE" | "MEDIAN", Some(D::Decimal)) => Some(D::Decimal),
-                            _ => Some(D::Double),
-                        }
-                    }
+                    // visual calculations: the value of the cells they walk to
+                    "RUNNINGSUM" | "PREVIOUS" | "NEXT" | "FIRST" | "LAST" | "COLLAPSE" | "COLLAPSEALL"
+                    | "EXPAND" | "EXPANDALL" | "LOOKUP" | "LOOKUPWITHTOTALS" => first(self),
+                    "ISATLEVEL" => Some(D::Boolean),
+                    "MOVINGAVERAGE" | "AVERAGE" | "AVERAGEX" | "MEDIAN" | "MEDIANX" | "DIVIDE"
+                    | "STDEV.S" | "STDEV.P" | "VAR.S" | "VAR.P" | "SQRT" | "POWER" | "LN" | "LOG" | "EXP"
+                    | "PERCENTILE.INC" => match (up.as_str(), first(self)) {
+                        ("MOVINGAVERAGE" | "AVERAGE" | "MEDIAN", Some(D::Decimal)) => Some(D::Decimal),
+                        _ => Some(D::Double),
+                    },
                     // two-argument MIN and MAX: the wider type of both (Desktop 2.159)
                     "MIN" | "MAX" if args.len() == 2 => {
                         let a = first(self);
@@ -2471,6 +2564,14 @@ impl Engine<'_, '_> {
                         };
                         if a == b { a } else { None }
                     }
+                    // a value, then a case and its result in turns, and the others' result
+                    "SWITCH" => {
+                        let n = args.len();
+                        let results = (2..n).filter(|i| i % 2 == 0 || i.saturating_add(1) == n);
+                        let mut of = results.map(|i| arg(args, i).and_then(|x| self.static_type(x, d)));
+                        let t = of.next().flatten();
+                        if of.all(|x| x == t) { t } else { None }
+                    }
                     "RELATED" | "IGNORE" | "MAXA" | "MINA" => first(self),
                     // the expression's type, as CALCULATE (Desktop 2.160: an integer measure's
                     // TOTALYTD is int64)
@@ -2500,6 +2601,34 @@ impl Engine<'_, '_> {
             }
             _ => None,
         }
+    }
+}
+
+/// The type of `a op b` for `+`, `-`, `*` and `/`. Numbers: the engine's rules, as the evaluator
+/// applies them (`currency::binary_kind`: Currency × Currency is a double, Currency × double is
+/// Currency, …).
+fn arithmetic_type(op: &str, a: DataType, b: DataType) -> DataType {
+    use DataType as D;
+    let kind = |t: DataType| match t {
+        D::Int64 | D::Boolean => Some(currency::Kind::Int),
+        D::Decimal => Some(currency::Kind::Currency),
+        D::Double => Some(currency::Kind::Real),
+        _ => None,
+    };
+    let c = op.chars().next().unwrap_or('+');
+    match (a, b) {
+        // a date plus a number, or a date minus anything, is a date; a number minus a date is a
+        // number (Desktop 2.159)
+        (D::DateTime, _) | (_, D::DateTime) if c == '+' => D::DateTime,
+        (D::DateTime, _) if c == '-' => D::DateTime,
+        _ => match (kind(a), kind(b)) {
+            (Some(ka), Some(kb)) => match currency::binary_kind(c, ka, kb) {
+                currency::Kind::Int => D::Int64,
+                currency::Kind::Currency => D::Decimal,
+                currency::Kind::Real => D::Double,
+            },
+            _ => D::Double,
+        },
     }
 }
 

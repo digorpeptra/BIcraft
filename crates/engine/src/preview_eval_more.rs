@@ -23,8 +23,8 @@ use bicraft_dax::ast::Expr;
 use super::super::{Fail, number_order};
 use super::ranks::InOrder;
 use super::{
-    ColId, Dir, Engine, FCtx, RowB, Scope, TCol, Tab, TabId, V, arg, dax_error, need, num, strictly_equal,
-    unsupported,
+    ColId, Dir, Engine, FCtx, RowB, Scope, TCol, Tab, TabId, V, arg, dax_error, need, num, place_of,
+    strictly_equal, unsupported, whole_median,
 };
 
 /// Scalar functions this module evaluates.
@@ -57,6 +57,20 @@ pub(super) fn handles(up: &str) -> bool {
             | "AVERAGEA"
             | "RANK.EQ"
     )
+}
+
+/// The values sorted, blanks aside, when all are whole numbers and a double may not hold one.
+fn big_wholes(vals: &[V]) -> Option<Vec<i64>> {
+    if !vals.iter().any(|v| matches!(v, V::Whole(_))) {
+        return None;
+    }
+    let mut xs = vals
+        .iter()
+        .filter(|v| !v.is_blank())
+        .map(V::as_whole)
+        .collect::<Option<Vec<i64>>>()?;
+    xs.sort_unstable();
+    Some(xs)
 }
 
 /// The `k`-th percentile of sorted `xs` (Excel's interpolation); `exclusive`: `.EXC`.
@@ -96,23 +110,27 @@ impl Engine<'_, '_> {
             .collect())
     }
 
-    /// Non-blank numbers of a column (`col_fn`) or of an iterator's expression.
-    fn numbers(
+    /// The values of a column (`col_fn`) or of an iterator's expression.
+    fn values_of(
         &mut self,
         up: &str,
         args: &[Option<Expr>],
         s: &Scope,
         iterator: bool,
-    ) -> Result<Vec<f64>, Fail> {
-        let vals = if iterator {
+    ) -> Result<Vec<V>, Fail> {
+        if iterator {
             let t = self.table(need(args, 0, up)?, s)?;
-            self.each(&t, need(args, 1, up)?, s)?
+            self.each(&t, need(args, 1, up)?, s)
         } else {
             let c = self.col_arg(need(args, 0, up)?, s.rc, up)?;
-            self.column_values(c, s.fc)?
-        };
+            self.column_values(c, s.fc)
+        }
+    }
+
+    /// The numbers among the values of [`Engine::values_of`], blanks aside.
+    fn numbers_of(up: &str, vals: &[V], iterator: bool) -> Result<Vec<f64>, Fail> {
         let mut out = Vec::with_capacity(vals.len());
-        for v in &vals {
+        for v in vals {
             match v {
                 V::Blank => {}
                 V::Text(_) if up.ends_with('A') && !iterator => out.push(0.0),
@@ -405,7 +423,12 @@ impl Engine<'_, '_> {
                 Ok(self.non_blank(f, args, s)?.map_or(V::Blank, |(_, _, r)| r))
             }
             "MAXA" | "MINA" => {
-                let xs = self.numbers(up, args, s, false)?;
+                let vals = self.values_of(up, args, s, false)?;
+                if let Some(xs) = big_wholes(&vals) {
+                    let best = if up == "MAXA" { xs.last() } else { xs.first() };
+                    return Ok(best.map_or(V::Blank, |n| V::whole(*n)));
+                }
+                let xs = Self::numbers_of(up, &vals, false)?;
                 let best = xs.iter().copied().fold(None, |acc: Option<f64>, x| {
                     Some(match acc {
                         None => x,
@@ -416,7 +439,7 @@ impl Engine<'_, '_> {
                 Ok(best.map_or(V::Blank, V::Num))
             }
             "RANK.EQ" => {
-                let v = num(&self.scalar(need(args, 0, up)?, s)?)?;
+                let v = self.scalar(need(args, 0, up)?, s)?;
                 let c = self.col_arg(need(args, 1, up)?, s.rc, up)?;
                 let asc = match arg(args, 2) {
                     Some(e) => match super::keyword(e).as_deref() {
@@ -426,13 +449,14 @@ impl Engine<'_, '_> {
                     },
                     None => false,
                 };
-                let Some(v) = v else {
+                if v.is_blank() {
                     return Ok(V::Blank);
-                };
+                }
+                let v = place_of(&v)?;
                 let mut xs = Vec::new();
                 for x in self.column_values(c, s.fc)? {
-                    if let Some(x) = num(&x)? {
-                        xs.push(x);
+                    if !x.is_blank() {
+                        xs.push(place_of(&x)?);
                     }
                 }
                 if !xs.contains(&v) {
@@ -454,7 +478,14 @@ impl Engine<'_, '_> {
                         | "VARX.S"
                         | "VARX.P"
                 );
-                let mut xs = self.numbers(up, args, s, iterator)?;
+                let vals = self.values_of(up, args, s, iterator)?;
+                if up == "MEDIANX"
+                    && let Some(xs) = big_wholes(&vals)
+                {
+                    let xs: Vec<(i64, u64)> = xs.into_iter().map(|x| (x, 1)).collect();
+                    return Ok(whole_median(&xs, xs.len() as u64));
+                }
+                let mut xs = Self::numbers_of(up, &vals, iterator)?;
                 let n = xs.len() as f64;
                 match up {
                     "PRODUCT" | "PRODUCTX" => Ok(if xs.is_empty() {

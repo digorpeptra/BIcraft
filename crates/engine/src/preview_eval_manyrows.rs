@@ -11,7 +11,9 @@ use bicraft_dax::ast::Expr;
 
 use super::super::Fail;
 use super::storage::Ranked;
-use super::{Agg, Bind, ColId, Combos, Engine, Env, FCtx, FKind, Scope, Tab, V, keyword, num};
+use super::{
+    Agg, Bind, ColId, Combos, Engine, Env, FCtx, FKind, Scope, Tab, V, keyword, place_of, rank_among,
+};
 
 /// Ranks per task.
 const CHUNK: usize = 1 << 14;
@@ -214,7 +216,7 @@ impl Engine<'_, '_> {
     /// Whether the `CALCULATE` filter `a` gives the same filter for every row: `ALL`,
     /// `ALLNOBLANKROW`, `REMOVEFILTERS` or `ALLEXCEPT` of tables and columns, or a comparison of a
     /// model column with a constant or a scalar variable.
-    fn rowless_filter(&mut self, a: &Expr, env: &Env) -> bool {
+    pub(super) fn rowless_filter(&mut self, a: &Expr, env: &Env) -> bool {
         match a {
             Expr::Call { name, args, .. } => {
                 ["ALL", "ALLNOBLANKROW", "REMOVEFILTERS", "ALLEXCEPT"]
@@ -232,6 +234,27 @@ impl Engine<'_, '_> {
             }
             _ => false,
         }
+    }
+
+    /// Whether the values `RANKX` ranks by `body` depend on the filters on the ranked columns: the
+    /// context transition replaces those, but the filter arguments of a `CALCULATE` are evaluated
+    /// before it, in the context `RANKX` is in (`CALCULATE([m], FILTER(Sales, …))` keeps the rows
+    /// of `Sales` seen there, and with them their products).
+    pub(super) fn ranks_by_outer(&mut self, body: &Expr, env: &Env) -> bool {
+        let Expr::Call { name, args, .. } = body else {
+            return false;
+        };
+        let modifier = |f: &Expr| {
+            matches!(f, Expr::Call { name, .. } if ["USERELATIONSHIP", "CROSSFILTER"]
+                .iter()
+                .any(|m| name.eq_ignore_ascii_case(m)))
+        };
+        name.eq_ignore_ascii_case("CALCULATE")
+            && args
+                .iter()
+                .skip(1)
+                .flatten()
+                .any(|f| !modifier(f) && !self.rowless_filter(f, env))
     }
 
     /// The item `RANKX(ALL(…), [m] …)` of a grouping by `groups` for each of `combos`, when
@@ -308,18 +331,12 @@ fn fixed(e: &Expr, env: &Env) -> bool {
 /// The rank of each of `xs` among the sorted values, as [`Engine::rankx`] gives it; `None` for a
 /// value that is no number or not one that sorts.
 fn ranks(xs: &[V], among: &Ranked, by: &Ranking) -> Option<Vec<V>> {
-    let among = if by.dense { &among.1 } else { &among.0 };
     let rank = |v: &V| {
-        let x = num(v).ok()?.unwrap_or(0.0);
-        if x.is_nan() {
+        let x = place_of(v).ok()?;
+        if x.0.is_nan() {
             return None;
         }
-        let better = if by.asc {
-            among.partition_point(|y| *y < x)
-        } else {
-            among.len().saturating_sub(among.partition_point(|y| *y <= x))
-        };
-        Some(V::Num(better as f64 + 1.0))
+        Some(rank_among(among, x, by.asc, by.dense))
     };
     let parts = bicraft_scan::pool::map(xs.len().div_ceil(CHUNK), |k| {
         let from = k.saturating_mul(CHUNK);

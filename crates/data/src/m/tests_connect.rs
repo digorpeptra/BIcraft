@@ -199,6 +199,9 @@ impl Source for FakeSource {
                 .collect(),
         })
     }
+    fn may_hold_binary(&self) -> bool {
+        true
+    }
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.log.lock().unwrap().calls.push(format!("columns {path:?}"));
         Ok(self.table(path)?.columns.clone())
@@ -241,7 +244,9 @@ impl Source for FakeSource {
                     .map(|r| idx.iter().map(|&i| r[i].clone()).collect())
                     .collect();
             }
-            for j in &q.joins {
+            for (at, j) in q.joins.iter().enumerate() {
+                let cut = q.join_limits.iter().find(|(i, _)| *i == at);
+                let cut = cut.map_or(usize::MAX, |(_, n)| *n as usize);
                 let right = self.table(&j.table)?.clone();
                 let at = |cols: &[RemoteColumn], n: &str| cols.iter().position(|c| c.name == n).unwrap();
                 let mut rows = Vec::new();
@@ -250,6 +255,7 @@ impl Source for FakeSource {
                         .rows
                         .iter()
                         .filter(|x| j.filter.iter().all(|p| holds(p, &right.columns, x)))
+                        .take(cut)
                         .filter(|x| {
                             j.keys.iter().all(|k| {
                                 // an upper-cased key: `UPPER([RTRIM(]key[)])` of both sides
@@ -293,7 +299,14 @@ impl Source for FakeSource {
             .cloned()
             .collect();
         if let Some(g) = &q.group {
-            return Ok(grouped(g, &t.columns, &rows));
+            let mut groups = grouped(g, &t.columns, &rows);
+            let columns = groups.columns.clone();
+            groups
+                .rows
+                .retain(|r| q.having.iter().all(|p| holds(p, &columns, r)));
+            sort_rows(&mut groups.rows, &columns, &q.sort);
+            groups.rows.truncate(q.limit.map_or(usize::MAX, |n| n as usize));
+            return Ok(groups);
         }
         if !q.joins.is_empty() {
             return Ok(RemoteRows {
@@ -301,26 +314,7 @@ impl Source for FakeSource {
                 rows,
             });
         }
-        if !q.sort.is_empty() {
-            // like SQL's ORDER BY: nulls first ascending (M's order), numbers by value
-            let at = |n: &str| t.columns.iter().position(|c| c.name == n).unwrap();
-            rows.sort_by(|x, y| {
-                for k in &q.sort {
-                    let i = at(&k.column);
-                    let o = match (&x[i], &y[i]) {
-                        (RemoteValue::Null, RemoteValue::Null) => std::cmp::Ordering::Equal,
-                        (RemoteValue::Null, _) => std::cmp::Ordering::Less,
-                        (_, RemoteValue::Null) => std::cmp::Ordering::Greater,
-                        (a, b) => number(a).partial_cmp(&number(b)).unwrap(),
-                    };
-                    let o = if k.descending { o.reverse() } else { o };
-                    if o.is_ne() {
-                        return o;
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
-        }
+        sort_rows(&mut rows, &t.columns, &q.sort);
         if let Some(n) = q.limit {
             rows.truncate(n as usize);
         }
@@ -422,6 +416,12 @@ impl Source for FakeSource {
         true
     }
     fn folds_join(&self) -> bool {
+        true
+    }
+    fn folds_having(&self) -> bool {
+        true
+    }
+    fn folds_join_limit(&self) -> bool {
         true
     }
     fn folds_upper_key(&self) -> bool {
@@ -1231,8 +1231,7 @@ fn groupings_fold_with_m_semantics() {
 fn groupings_that_do_not_fold_run_locally() {
     let cases = [
         // a key of a non-binary collation, a datetime key, an average, a typed aggregate, a
-        // local grouping, a comparer, a function of the query's own, a limit before it,
-        // a step after it
+        // local grouping, a comparer, a function of the query's own, a limit before it
         "Table.Group($T, {\"label\"}, {{\"n\", each Table.RowCount(_)}})",
         "Table.Group($T, {\"at\"}, {{\"n\", each Table.RowCount(_)}})",
         "Table.Group($T, {\"paid\"}, {{\"a\", each List.Average([id])}})",
@@ -1241,15 +1240,68 @@ fn groupings_that_do_not_fold_run_locally() {
         "Table.Group($T, {\"status\"}, {{\"n\", each Table.RowCount(_)}}, GroupKind.Global, Comparer.OrdinalIgnoreCase)",
         "let F = (l) => 0 in Table.Group($T, {\"paid\"}, {{\"s\", each F([id])}})",
         "Table.Group(Table.FirstN($T, 2), {\"paid\"}, {{\"n\", each Table.RowCount(_)}})",
-        "Table.SelectRows(Table.Group($T, {\"paid\"}, {{\"n\", each Table.RowCount(_)}}), each [n] > 1)",
     ];
     for g in cases {
         let (folded, local, queries) = both(g);
         let local = rows_by_value(&local);
         assert_eq!(rows_by_value(&folded), local, "{g}");
-        let grouped_by_source = queries.iter().any(|q| q.group.is_some());
-        let after = g.starts_with("Table.SelectRows(Table.Group");
-        assert_eq!(grouped_by_source, after, "{g}");
+        assert!(queries.iter().all(|q| q.group.is_none()), "{g}");
+    }
+}
+
+/// Sorts like SQL's `ORDER BY`: nulls first ascending (M's order), numbers by value.
+fn sort_rows(rows: &mut [Vec<RemoteValue>], columns: &[RemoteColumn], sort: &[crate::connect::SortKey]) {
+    let at = |n: &str| columns.iter().position(|c| c.name == n).unwrap();
+    rows.sort_by(|x, y| {
+        for k in sort {
+            let i = at(&k.column);
+            let o = match (&x[i], &y[i]) {
+                (RemoteValue::Null, RemoteValue::Null) => std::cmp::Ordering::Equal,
+                (RemoteValue::Null, _) => std::cmp::Ordering::Less,
+                (_, RemoteValue::Null) => std::cmp::Ordering::Greater,
+                (a, b) => number(a).partial_cmp(&number(b)).unwrap(),
+            };
+            let o = if k.descending { o.reverse() } else { o };
+            if o.is_ne() {
+                return o;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+}
+
+/// Conditions on the groups, their order and how many are kept fold after a grouping, in that
+/// order only.
+#[test]
+fn steps_after_a_grouping_fold_with_m_semantics() {
+    let groups =
+        "Table.Group($T, {\"id\"}, {{\"n\", each Table.RowCount(_)}, {\"s\", each List.Sum([ratio])}})";
+    // (the steps, the conditions, sort keys and limit sent)
+    let cases = [
+        ("Table.SelectRows($G, each [n] >= 1 and [id] > 1)", (1, 0, None)),
+        ("Table.SelectRows($G, each [s] <> null)", (1, 0, None)),
+        (
+            "Table.FirstN(Table.Sort(Table.SelectRows($G, each [id] <> 2), {{\"id\", Order.Descending}}), 1)",
+            (1, 1, Some(1)),
+        ),
+        // a condition after the cut, a column added: run here
+        (
+            "Table.SelectRows(Table.FirstN(Table.Sort($G, {\"id\"}), 2), each [id] > 1)",
+            (0, 1, Some(2)),
+        ),
+        (
+            "Table.SelectRows(Table.AddColumn($G, \"m\", each [n] + 1), each [m] > 1)",
+            (0, 0, None),
+        ),
+        ("Table.SelectRows($G, each [n] + 1 > 1)", (0, 0, None)),
+    ];
+    for (steps, sent) in cases {
+        let (folded, local, queries) = both(&steps.replace("$G", groups));
+        assert_eq!(rows_by_value(&folded), rows_by_value(&local), "{steps}");
+        assert_eq!(queries.len(), 1, "{steps}");
+        let q = &queries[0];
+        assert!(q.group.is_some(), "{steps}");
+        assert_eq!((q.having.len(), q.sort.len(), q.limit), sent, "{steps}");
     }
 }
 
@@ -2245,4 +2297,73 @@ fn native_queries_need_a_database_of_a_connector() {
     // the query is text
     let r = load_m_with(&native("Result = Value.NativeQuery(Db, 1)"), &opts);
     assert!(matches!(&r, Err(Error::Evaluation { .. })), "{r:?}");
+}
+
+/// A source of one table, files with their bytes; `by_column`: it writes its values into columns.
+fn fake_files(by_column: bool) -> (SourceOptions, Arc<Mutex<Log>>) {
+    let log = Arc::new(Mutex::new(Log::default()));
+    let files = FakeTable {
+        name: "files",
+        columns: vec![col("id", RemoteType::Int64), col("raw", RemoteType::Binary)],
+        rows: (1..=3)
+            .map(|i| vec![RemoteValue::Int(i), RemoteValue::Binary(vec![0; 4])])
+            .collect(),
+        ..codes()
+    };
+    let mut connectors = Connectors::new();
+    connectors.push(Arc::new(Fake {
+        tables: vec![files],
+        log: Arc::clone(&log),
+        fail_with: None,
+        by_column,
+    }));
+    let opts = SourceOptions {
+        connectors,
+        shared: fake(None).0.shared,
+        ..SourceOptions::default()
+    };
+    (opts, log)
+}
+
+/// A model holds no binary column: a load does not ask the source for one and names it, whether
+/// the source writes rows or columns; one it is sent all the same (a query that folds nothing) is
+/// dropped once read; a query that converts it loads it.
+#[test]
+fn a_binary_column_is_left_out_of_a_load() {
+    for by_column in [false, true] {
+        let (opts, log) = fake_files(by_column);
+        let t = load_m_with(&template("files", "Result = TableSource"), &opts).unwrap();
+        assert_eq!(t.left_out(), ["raw"]);
+        assert!(t.column("raw").is_none());
+        assert_eq!(t.row_count(), 3);
+        let asked = log.lock().unwrap().queries.last().unwrap().columns.clone();
+        assert_eq!(asked, Some(vec!["id".to_string()]));
+
+        let native = "let S = Fake.Catalogs(\"h\", \"p\"), C = S{[Name = \"main\"]}[Data] in \
+                      Value.NativeQuery(C, \"files\")";
+        let t = load_m_with(native, &opts).unwrap();
+        assert_eq!((t.left_out(), t.row_count()), (&["raw".to_string()][..], 3));
+
+        let steps = "Result = Table.TransformColumns(TableSource, {{\"raw\", Binary.Length}})";
+        let t = load_m_with(&template("files", steps), &opts).unwrap();
+        assert!(t.left_out().is_empty());
+        assert_eq!(t.column("raw").unwrap().values, vec![CellValue::Int(4); 3]);
+
+        let e = load_m_with(
+            &template("files", "Result = Table.SelectColumns(TableSource, {\"raw\"})"),
+            &opts,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("raw"), "{e}");
+        // a column the table lost is missed beside a binary one as without it
+        for columns in ["{\"id\", \"gone\"}", "{\"id\", \"raw\", \"gone\"}"] {
+            let steps = format!("Result = Table.SelectColumns(TableSource, {columns})");
+            let r = load_m_with(&template("files", &steps), &opts);
+            // (the source's words, in the fake)
+            assert!(
+                r.is_err_and(|e| e.to_string().contains("unresolved column")),
+                "{columns}"
+            );
+        }
+    }
 }

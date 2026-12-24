@@ -107,7 +107,7 @@ pub(crate) fn load(s: &Session, path: &Path, label: &str) -> Result<Side, String
                 })
             });
         }
-        match bicraft_pbix::read_report(&package) {
+        match crate::turn::read_package(&package) {
             Ok(r) => side.report = Some(r),
             Err(e) => side.report_error = Some(e.to_string()),
         }
@@ -133,7 +133,7 @@ pub(crate) fn load(s: &Session, path: &Path, label: &str) -> Result<Side, String
             side.model = Some(bicraft_pbip::read_model(&project).map_err(|e| e.to_string())?);
         }
         if project.report.is_some() {
-            match bicraft_pbip::read_report(&project) {
+            match crate::turn::read_project(&project) {
                 Ok(mut r) => {
                     // a legacy report.json lists no resources: its StaticResources files are
                     // the report's, as a PBIX's `Report/StaticResources/` parts are

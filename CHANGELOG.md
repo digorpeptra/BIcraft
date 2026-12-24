@@ -10,6 +10,381 @@ files.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-24
+
+### Added
+
+- A new date table can name its columns in the model's language, French or English
+  (`model.add_date_table {localized_names}`, G345).
+- [A page](docs/visuals.md) shows BIcraft's seventeen visuals for Power BI, each with its fields, its
+  options and its own download, for people who use only Power BI.
+- `DeltaLake.Table` in Power Query reads the last version of a Delta Lake table from its folder
+  (`Folder.Contents`): commits, checkpoints, partition columns, columns mapped by name. A table with
+  deletion vectors or a feature BIcraft does not know is refused by name (G108).
+- BIcraft's fourteen visuals read from right to left, or as the reader's language does, with one
+  setting of their Style card, Reading direction; unset, they draw as before. Not opened in Power BI
+  Desktop yet (G274).
+- Three visuals of BIcraft's that read from either side, which Power BI's built-in ones do not. BIcraft
+  Card: a figure, or a card per figure or per item, scrolling. BIcraft List slicer: a list or buttons, one
+  item or several, with a search box. BIcraft Matrix: rows that expand, subtotals and totals, headers
+  that stay in place while it scrolls. Not opened in Power BI Desktop yet (G274).
+- An inserted icon can be changed in place: another icon, colour or line width (Change icon in its
+  menu, `icon.set`). An icon in a theme colour follows a theme change.
+- Document the model can also say where other reports use the model's objects.
+- Translations can be imported for a language BIcraft has no regional formats for, such as `cy-GB`.
+- The query detail lists the scans of row iterators (`SUMX`, `FILTER`…).
+- The report templates' pictures are in French when the app is.
+- On a server, a signed-in reader who comes back to a report finds the page, slicers and filters they
+  left; **Reset view** goes back to the report as saved. `--viewer-logins-dir` keeps them, and the
+  owner's list of embed tokens, across a restart.
+- With a screen reader, an embedded report and the browser's viewer can be worked: the pages, every item
+  of a slicer, a range, dates or a text to type, data points, drill and drill through.
+- Under the Kubernetes controller, a workspace's `spec.readers` can hold a reader to model roles, and
+  asking for its embed page no longer wakes it without a valid embed token. The API no longer tells a
+  reader the other readers of a workspace.
+- Replicas of a server that share `--viewer-logins-dir` share the lists of embed tokens issued and
+  revoked.
+- An embedded report exports or prints the pages its reader picks: the one shown, all, or a range.
+- Maps place and fill regions, states and provinces, by name in the interface's languages, ISO code or
+  abbreviation, without any online service. The column's data category, the levels above it and the
+  legend tell namesakes apart; the places not found are counted on the map and named in a tooltip.
+- A shape map takes the property its areas are matched by, says what matches, and can show the regions
+  of a country.
+- Text boxes edit Hebrew, Arabic and mixed text where it is drawn: the caret, the selection, the arrows
+  and the mouse follow what is seen; in a formula the syntax stays from left to right (G254).
+- `OData.Feed` reads one entity, a value or a singleton at its URL, open types, `$count`, and the
+  structured values and links of Atom entries. `Html.Table` takes `:not()` and more selectors.
+- SQL Server: `sql_variant` and CLR columns such as `hierarchyid` are read, and the unnamed or repeated
+  columns of a native query get names.
+- DuckDB 2.0's files are read, with their `.wal`. Large DuckDB and SQLite tables load on every thread: 10 M
+  rows of six columns in 0.29 s and 0.76 s (10.35 s and 12.86 s before; 4 threads, Linux).
+- SQLite files left in the middle of a transaction, with computed columns or with full-text tables are read.
+- A DAX user-defined function has quick queries (evaluate it, define and evaluate it, with the
+  functions it calls), Find references and Rename parameter; its signature and doc comment show as
+  it is typed and under the pointer. Arguments are checked as the DAX reference states it, in a
+  query's own functions too (G97).
+- The TMDL view asks before it raises the compatibility level, saying which objects need it, and its
+  preview counts and lists what a script adds, changes, removes and leaves the same (G98).
+- BIcraft's visuals take more of their look in the Format pane: axis titles with their own font, gridline
+  width and style, axis line, plot area and bar borders on the histogram, bullet, box plot and
+  dumbbell; a range and gridlines on the bullet; the medians' values on the box plot; axis titles on
+  the Marimekko and Line / Area+; the days' values and the legend above on the calendar; the axis range,
+  gridlines and legend position on the Spec visual. Unset, they draw as before. Not opened in Power BI
+  Desktop yet (G151).
+- Power Query functions read the optional arguments they ignored (G108): list and table functions match
+  by a key selector, a comparer or both; `Table.Group` takes a comparer; splitters and delimiters count
+  from the end; missing columns can be added as null; `Text.ToBinary` writes single-byte code pages and
+  byte order marks. `Table.ClearDown` is new, and `Number.Random`, `Number.RandomBetween` and
+  `Text.NewGuid` run in a refresh.
+- The app from the keyboard and with a screen reader (G84): every control has a name, a role and its
+  state; the arrows walk the Data view's grid; a chart's points are read as the keyboard reaches
+  them, and its values as a table; in the browser, the page says what the focus is on. Escape closes every
+  dialog, or the list open in it. Hints and the outlines of fields are darker, to be read in the
+  three themes. Not tried with a screen reader yet.
+- **Redact a copy** keeps every byte that is no secret, takes a `model.bim` and a report on a published
+  model too, and finds more: accounts, tokens and keys in custom visuals' settings, bookmarks,
+  annotations, comments and steps. `dry_run` (`bicraft-cli redact FILE --dry-run`) lists what would go
+  and where, without the values (G104).
+- `.pbids` files of MySQL, PostgreSQL, Oracle, Db2, SAP, Azure storage and dataflows open; a Common Data
+  Model folder reads all its partitions with their formats and types; a Dataflow keeps its query groups.
+  What a file holds and BIcraft does not use is listed (G103).
+- A model's queries export to a Power Query template (`.pqt`), and a query's source to a `.pbids` file.
+  Neither has been opened in Power BI Desktop or Power Query yet (G103).
+- A fourteenth report template, Cash and receivables: the bank balance and its thirteen-week forecast,
+  late invoices and who to call first.
+- Every table of the report templates says what a row is, and whether to replace, set or keep it.
+- `report.new {base_theme: "none"}` starts a report without Desktop's Fluent 2 base theme.
+- A chart's tooltip no longer needs the pointer right on a point: in a line or area chart it shows the
+  nearest category from anywhere in the plot, with a vertical line and a dot on each line, and thin
+  columns, slices and small bubbles are caught from a few pixels away. Clicks act as before (G332).
+- `report.validate` and the report checks of `test` warn when a series' data labels lie inside their
+  bars with less than 4.5:1 of contrast.
+- BIcraft's fourteen visuals speak German, Spanish, Brazilian Portuguese, Japanese and Simplified
+  Chinese beside English and French, with each language's number and date marks. Not opened in Power
+  BI Desktop in these languages yet (G311).
+- In high contrast, BIcraft's visuals tell their series and values apart by hatchings, dashes, shapes
+  and sizes, in Power BI and in BIcraft's own drawing (G312).
+- Reports read from right to left: a page or a visual can be given a reading direction, from right to left
+  or the model's language's. Tables, matrices, slicers, cards, legends and axes then start from the right, on
+  screen, in images and in PDFs. By default none is set and a report is drawn from left to right as before,
+  in Arabic or Hebrew too. Power BI Desktop has no such setting and shows it from left to right, which
+  BIcraft says at every save (G256).
+- Contrast of a report's colours, and of a theme's, by WCAG 2.1's ratios: `report.contrast` (Check contrast in
+  the command palette) lists each pair of colours, and the project tests' `contrast` rule fails those under
+  a minimum you can set (G343).
+- Project tests can hold pages to a composition: edges on a grid or columns, regular gutters, cards of one height in a row,
+  category charts with a sort of their own, at most so many slicers a page. Each rule runs only when asked for (G343).
+- `OData.Feed` calls the functions bound to an entity, an entity set or a singleton, sends dates, times,
+  durations and binary values to functions, and filters durations and times in the service; its
+  Navigator lists singletons as tables of one row (G69).
+- `Value.NativeQuery` on SQL Server takes dates, times and dates with times as parameters (G68).
+- Power Query keeps metadata on values: `meta`, `Value.Metadata`, `Value.ReplaceMetadata` and
+  `Value.RemoveMetadata` work on any value and on the items of lists and records; before, `Value.Metadata`
+  gave an empty record. Steps over a table still drop the metadata of its cells (G331).
+- A DAX query with `WITH VISUAL SHAPE`, the form Power BI Desktop sends for a visual with visual
+  calculations, is checked and run; it was refused as a syntax error (G318).
+- A chart's legend too long for its room scrolls, in the app and in the HTML viewer, with the wheel or
+  the keyboard; a funnel of many stages scrolls too. An exported page says how many entries are
+  out of view ("+7") (G315).
+- Pies, donuts, funnels and treemaps say how many negative values they do not draw. A funnel no longer
+  draws a negative stage as if it were positive (G315).
+- The HTML viewer draws charts short of room as the app does: legends at the sides, up to 60 series,
+  waterfall labels, small charts without their axes, one legend for small multiples (G315).
+- In the browser, a workspace without an open file says so and has a button to its files.
+- BIcraft Card, List slicer and Matrix speak the seven languages of the other visuals, and the matrix writes
+  each total with its own dynamic format. In all BIcraft's visuals long Japanese and Chinese names no longer
+  overrun their place, axes shorten numbers as the language does (`1,5 Mio.`), and the Spec visual explains a
+  broken spec in the reader's language. Not opened in Power BI Desktop yet (G377, G311).
+- The language server knows the model's DAX user-defined functions, and those a query defines:
+  completion, hover, signature help, go to definition, references and rename (G97).
+- Manage relationships sorts by any column, filters by cardinality and direction, and has a menu on each
+  row (G128).
+- The cards of the Model view can show their source database, keep the columns of their relationships when
+  collapsed, and put them first; the layout keeps the choice (`diagram.set`).
+- The TMDL view shows the model's tree, whose menu scripts an object into a tab or onto the clipboard.
+- The Visualizations pane has a Theme tab, and tables and matrices have style presets.
+- Mark as date table can take the mark away; a folded ribbon group has key tips (G283).
+- In high contrast, report pages and their PDFs tell a chart's series apart by hatchings, point shapes
+  and dashes, and the legend shows the same ones: columns, bars, lines, areas, pies, treemaps,
+  waterfalls, scatter charts, ribbons and maps (G312).
+- A report read from right to left can be written so that Power BI Desktop shows it so too: Turn for Power
+  BI Desktop, in the page's Format tab, or `report.turn_for_desktop`, off by default. Tables, most charts, new cards, list
+  slicers, titles and places are turned with Desktop's own settings; BIcraft keeps the author's order and the edits made in
+  Desktop, and each save names what Desktop leaves from left to right. No file written so has been opened in Desktop yet (G256).
+- Views and `Odbc.Query` statements over SQLite and DuckDB files run `UNION`, `INTERSECT`, `EXCEPT`,
+  `JOIN … USING`, `COUNT(DISTINCT …)`, `FILTER`, `GROUP_CONCAT` and `STRING_AGG`; SQLite's collations;
+  DuckDB's `QUALIFY`, `EXCLUDE`, `ORDER BY ALL`, date literals and differences of timestamps.
+- DuckDB's GEOMETRY columns load as well-known text (`POINT (1 2)`). SQLite tables without a rowid or with
+  computed columns load on every thread, and so do DuckDB tables once their nested columns are removed.
+- A query comparing a DuckDB column that declares a collation is refused; it compared bytes, a wrong answer.
+- The Build pane shows the field wells of an imported custom visual, under the names, kinds and limits
+  its package declares; fields are bound and checked as in a built-in visual, and its placeholder lists
+  them. BIcraft still never runs its script (G80).
+- A custom visual project can use its own JavaScript libraries (`externalJS`) and name its files of
+  translated texts (`stringResources`); `visual.pack` and `visual.build` take `minify` for a smaller
+  package and `source_map` to debug it in TypeScript. What is refused is named by its file and line (G80).
+- The BIcraft Spec visual stacks areas and lines as well as bars, by value or to 100 %: positive and
+  negative values apart, a missing value left out of its row's stack, in small multiples, from either side
+  and in high contrast. Not opened in Power BI Desktop yet (G105).
+- Power Query reads text files of fixed width: `Csv.Document` splits at a list of positions, and at any
+  delimiter of a list or at white space; `ExtraValues.List` and `CsvStyle.QuoteAlways` work. `Text.Contains`,
+  `Text.StartsWith`, `Text.EndsWith` and `Text.PositionOf` use a comparer written in the query,
+  `Text.Proper` knows the Turkish `i`, a column changed to `datetimezone` takes the refresh's offset, and
+  dates such as `13 de agosto de 2025 15:43:00 -03:00` are read (G108).
+- In the browser, a screen reader's own keys find the whole app: its panes, lists and buttons are offered as
+  headings, lists and buttons, once asked for or as soon as the keyboard moves the focus. Not tried with a
+  screen reader yet (G84).
+- A table a DAX query defines (`DEFINE TABLE T = …`) is read like a table of the model: `T[c]` in the
+  result and in `SUM`, `VALUES`, `SUMMARIZECOLUMNS` or a filter, and `COLUMN T[x]`; before, its columns
+  came out as `[c]` and `T[c]` was refused. Renaming a model column from an editor follows it into the
+  tables of open queries (G347).
+- After opening a `.pbids`, `.vpax`, `.pqt`, Dataflow or CDM file, or importing objects from one, the app
+  lists what was left out of the model (Import notes), and again from the status bar or File › Info.
+- A Common Data Model folder opens from its manifest (`*.manifest.cdm.json`), with its schema documents
+  and its CSV and Parquet partitions.
+- Redact a copy can show first what it would replace, by kind and place, without showing the values. It
+  also replaces the tables, schemas and databases a native SQL query reads from.
+- The legends of BIcraft's own visuals and of Spec visuals scroll when their names do not fit, in the app
+  and in Power BI, and say how many are out of view; the last names were left out without a word. Not
+  opened in Power BI Desktop yet (G315).
+- The HTML viewer draws a treemap's details, a donut's total, the names of a scatter's points, ribbon
+  charts, smooth and stepped lines, the titles, cards and KPIs of the Fluent 2 theme, and small multiples
+  on one value scale (G315).
+- BIcraft Org Chart: BIcraft draws the pictures held in the data (`data:` addresses) on screen, in PNG
+  and in PDF, as Power BI does; a tree too large to be read in its visual is moved by dragging it, with
+  the wheel or from the keyboard, and a button takes it back. Every series of a BIcraft Marimekko takes a
+  colour of its own, not the first six only. Not opened in Power BI Desktop yet (G109).
+- Show as a table: the table scrolls through every row, its rows select data points and cross-filter as
+  the visual does, its headers sort it (Shift+click for several columns), **Remove sort** takes the sort
+  away, and the table goes under or beside the visual, all from the keyboard too. A visual's header now
+  shows under the pointer. `visual.set_sort` takes several fields (`then`).
+
+### Changed
+
+- A server sends a reader nothing of what other callers did, no condition of a filter hidden from
+  readers and, under model roles, no query text; an embedded report comes with no text of its model.
+- A PBIX of 10 M rows is written in 2.4 s instead of 3.5 s (4 threads, Linux), and a large one opens with less than
+  half the memory.
+- A TMDL script that would leave a relationship, a sort-by column, a hierarchy level or a role without
+  its column or table, or two objects of the same name, is refused whole instead of applied (G98).
+- BIcraft's visuals no longer draw everything again when only the selection changes (G151).
+- JSON files, workbooks, SQLite and DuckDB files load two to five times faster and use a fifth to
+  two thirds of the memory; in the Power Query editor, a step below a group by shows again nine times
+  faster after an edit above it, over a file of a million rows.
+- More DirectQuery visuals are answered by a grouped query at the source instead of reading the rows
+  back: measures made of several sums (`DIVIDE`, differences, `CALCULATE` with a filter, shares of a
+  total, last year's value, year to date), `COUNTROWS` of a `FILTER`, and relationships on dates. The
+  source sends fewer groups and joins fewer tables. Over 5 million rows in a local PostgreSQL, a unit
+  price by category and year takes 0.6 s instead of 6.6 (G10).
+- Texts come in one order everywhere, the model language's: the Data view, legends, matrix columns,
+  small multiples and slicers of an English model listed `école` after `z`, where its sorted tables put it
+  beside `ecole`; the HTML page and the app's query previews had orders of their own (G253).
+- `MIN` and `MAX` of a text over some rows, and a `SUMMARIZE` of a large table, are faster and take less
+  memory (G233).
+- Power Query dates, times and durations keep seven decimals of a second instead of three; a load into the
+  model still keeps the milliseconds. A `datetimezone` turned into a date, a time, a datetime or a number
+  is taken at the local time, and dates written with a format in `ar-SA` are in the Hijri calendar (G330).
+- `List.Modes` of an empty list and `List.LastN` without a count are errors, `Geography.ToWellKnownText`
+  writes `POINT(1 2)`, and `try` of an `Error.Record` always gives its six fields, as Microsoft's
+  reference pages say (G330).
+- The browser app downloads 6.96 MB in gzip first instead of 7.29 MB: the fonts with Calibri's widths come
+  when a text needs them.
+- DirectQuery visuals with a filter on a measure, a top N filter or measures of two fact tables are
+  answered by grouped queries too, instead of reading the rows back. PostgreSQL, MySQL and MariaDB
+  apply those filters themselves where they can (G10).
+- On MySQL and MariaDB, a DirectQuery visual over two related tables is about twice as fast (G281).
+- Power Query steps that still went row by row are two to five times faster over large tables: columns
+  added with `try`, lists or your own functions, a group by that is local, ignores case or computes an
+  expression, columns split from the end or merged by a function, rows of a Parquet file or a database.
+  A refresh of a million distinct texts takes a third less time (G248).
+- Averages, sums and counts over the products, stores or customers of each cell, `RANKX` over what a
+  report selects, `ADDCOLUMNS`, `TOPN` and `SELECTEDVALUE` of another column of the same table answer
+  much faster when the measure is a ratio or a growth; several that were refused past the time
+  allowed now answer (G238, G240).
+- Charts under the Fluent 2 theme take Power BI Desktop's margins, so they show the same number of
+  categories before scrolling; the names of bars, the labels over columns, the gap between two series
+  and a card's accent bar in its rounded corners stand where Desktop draws them (G227, G334).
+- A chart turned into a BIcraft Spec visual (`visual.set_spec`) keeps its second grouping field, as small
+  multiples; it was dropped (G105).
+- A large BIcraft Org Chart is no longer shrunk until its boxes cannot be read: a picture or a PDF of it
+  shows it from its first root, as on screen. Small branches are spread evenly between large ones (G109).
+
+### Fixed
+
+- Sums of more than 128 terms, `ALLSELECTED` in a variable of a `FILTER`, and a query table's column named like a
+  measure give the right value where several conditions are read together (G285).
+- Totals and averages in SQL over a DuckDB file were wrong by a power of ten when the values had different
+  numbers of decimals (`SUM(COALESCE(price, 0))`), and its `ANTI`, `SEMI`, `ASOF` and `POSITIONAL` joins ran as
+  inner joins: these are now refused by name (G164).
+- In a SQLite file, a column added later with a default written as a name or in parentheses is no longer blank
+  in the older rows, nor a key typed `[INTEGER]` in every row; `SUM` of whole numbers kept as texts is a
+  whole number, and a write-ahead log over 256 MB is read (G161).
+- The privacy firewall also stops a private value sent in a filter on grouped rows or as a parameter of a native query (G69).
+- `OData.Feed` no longer sends the `Authorization` and `Cookie` headers of a query to another host the feed
+  redirects to, and a key a web address repeats is no longer in an error (G69).
+- `Table.RowCount` of a Dataverse table of more than 5,000 rows counts them all; the service's own count
+  stops there (G69).
+- `OData.Feed` of an address that is one property reads it with its type; `More Columns` holds undeclared
+  fields only, whatever columns are kept (G69).
+- A column that does not exist, chosen beside a binary one, is an error instead of being left out (G68).
+- A Delta table whose last commits are missing is refused; it was loaded at an older version (G108).
+- Two equal `datetimezone` values are one key again in `Table.Distinct`, groups and joins, and a sum of
+  durations or a list of dates past what M holds is an error (G330).
+- A Parquet file with a timestamp far out of range, such as DuckDB's `infinity`, loads with an error in that cell; the
+  whole table was refused. A small damaged one can no longer ask for gigabytes of memory (G330).
+- In an embedded report, a table or a slicer of more than 1,000 rows scrolls to its last one; it stopped at
+  the first 1,000.
+- A measure's dynamic format string, and a calculation item's, is drawn on the page: each value has the
+  format its own context gives, in tables, matrices and their totals, cards, KPIs, data labels, tooltips,
+  titles and CSV exports, in BIcraft's own visuals, here and in Power BI, in decomposition trees and in the
+  HTML viewer. One that cannot be evaluated is said (G345).
+- Over a DirectQuery table, a visual whose measure has a dynamic format string is answered by a grouped
+  query, as any other; it read every row of the table (G345).
+- The HTML viewer writes the scaling commas and the literal text of a format string (`#,0.0,, "M€"`).
+- The expression of a calculation item can call the model's functions (G345).
+- A DAX query that finds no data in a file never refreshed advises a refresh (G345).
+- A setting that names a value in another case than the data (`NORD` for `Nord`) is that value's: its colour is
+  edited in place instead of doubled, and a Sankey's node colours, expanded matrix members, organization
+  chart nodes, the emphasized series, the choice of BIcraft's slicer, a key influencers class and data groups
+  find it. A group column in French no longer takes `École` and `école` in two groups (G369).
+- In dark mode, the numbers, the yes/no values and the sort mark of a command's answer, and the "Update model"
+  buttons of the DAX query view, are readable (G373).
+- `OData.Feed` no longer takes a page on another host, or an error in the middle of a page, for the end of
+  the rows: it says so instead of loading part of them.
+- `Web.Contents` reads gzip and deflate answers, follows redirects and waits before it asks again as
+  Microsoft documents, and reads pages in their own character set.
+- A SQL Server that made its own certificate is accepted when the connection trusts any certificate.
+- A password written in a web address is no longer repeated in an error.
+- A report template chosen over unsaved changes shows at once; the File view stayed open over it.
+- Two identifiers of 17 to 19 digits next to one another are two keys: products related by such numbers
+  each showed the sales of both (G285).
+- `RANKX` over `CALCULATE` with a filter that reads data (`FILTER(Sales, …)`) ranks among the right
+  values (G285).
+- A visual grouped by a table joined one-to-one keeps its blank row when the other table is filtered
+  (G285).
+- A Parquet column of no declared type gets the type all its values give, not the first rows' (G285).
+- In high contrast, BIcraft's visuals drew no box, whisker or median of a box plot, no band or
+  target of a bullet, no value of a gauge and no link of a Sankey: they show again, and a calendar's day
+  without data is told from a day with data. Seen in a browser, not yet in Power BI Desktop (G151).
+- Report pages drawn by BIcraft: data labels no longer lie on one another, negative values keep
+  their label, waterfalls draw theirs, charts of more than twelve series draw them all, 100 % charts
+  draw negative shares, legends say how many entries did not fit, small multiples have a legend,
+  and small charts give up their axes before their data (G146).
+- A DirectQuery visual under a filter that keeps blanks on a related table ("is blank", "is not
+  Bikes") counted the rows of the values it dropped (G10).
+- Files made to do harm no longer end the program, hang it or fill the memory where new tests found they
+  could: SVG images, XML documents, test files, best-practice rule files and a custom visual's sources stop at a bound.
+- Long JSON objects, M records, DAX expressions with thousands of variables or `SWITCH` cases, and files with
+  thousands of repeated headers are read in a time in keeping with their size; a new report from a template is
+  made faster.
+- A report made from a template in January or later compares the same months of both years: Retail
+  executive would have shown +17.5 % of growth in January 2027 instead of +5.5 %. Weekly templates keep
+  their weekdays, and the budget, the seasons and the cohorts follow the date.
+- The report templates show all the rows of their tables again, their texts all read on their
+  background, Plant performance's bars start at zero, and the keyboard goes through a page from
+  its title down (G153).
+- With the value axis hidden, bar charts under a Fluent 2 theme put the label of a bar too long for it
+  inside the bar's end, draw no gridlines when only the theme asks for them, and take a custom
+  theme's axis text sizes, as Power BI Desktop 2.161 does (G334).
+- Temporary folders BIcraft makes (a view's Convert and Redact on a server, `bicraft-cli diff --git`,
+  a Python or R script) go after an internal error too, are open to their owner only on Linux and
+  macOS, and one left by a crash is removed a day later. A PDF made for printing stays in the
+  temporary folder for a day, no longer for good (G336).
+- Whole numbers of 16 to 19 digits, such as identifiers, keep all their digits in queries, visuals,
+  slicers, filters, `FORMAT` and exported data. Two identifiers next to one another could be taken for one, and
+  a total over them was then wrong; a filter on such a number was refused (G286).
+- The best-practice rule on unnecessary measures no longer names a hidden measure the open report uses, in a title for
+  instance (G343).
+- The average, median, percentile and trend lines of a large chart read every row, no longer the points
+  drawn or the first 1,000 rows; a trend no longer changes as its chart scrolls (G309).
+- A table with a binary column (`varbinary`, `rowversion`, `BLOB`…) loads: a Power BI model holds no
+  such column, so it is left out and named in the load's warnings, for every source. One such value
+  refused the whole table before (G68).
+- File listings (`Folder.Files`, `SharePoint.Files`, HDFS, Amazon S3, Azure) load as they are, without
+  their contents and attributes (G69, G58).
+- A SharePoint site that is busy is asked again after the wait it names (G69).
+- `Number.From("12.3%")` is 0.123 exactly, and `Number.Log(x, 10)` and `Duration.TotalHours` no longer
+  miss the last digit (G330).
+- A sum or a product of more than about 250 operands is no longer refused as too deep (G317).
+- In a DAX user-defined function, a variable that has a parameter's name keeps its own value
+  (`(t) => VAR t = 2 RETURN t` is 2), and a variable of the caller or of the function no longer takes
+  the place of a table or an argument of the same name (G97).
+- Two values the model's language keeps apart by case (`ILIK` and `ilik` in Turkish, `École` and `école` in
+  English) are no longer shown as one: a slicer ticks, a click marks and a colour goes to the value picked,
+  in the app, the browser's viewer and the exports. Analyze a data point tells them apart too, and the
+  Filters pane ticks a value the report spells in another case (G293).
+- An Excel sheet with a row inside a comment or a CDATA section could give a row too many (G277).
+- In a model with two fact tables, a DirectQuery visual of one could show an empty row for a month or a
+  product that has none, and read the other table whole to find out (G10).
+- A DirectQuery visual could show blanks where another visual of the page had sent the same query, and
+  could ignore a filter on a measure when it had too many values to evaluate (G10).
+- The best-practice rules finish on models of thousands of columns and measures: finding duplicate
+  measures used to stop at 1,000 or so and report the rest as not evaluated (G287).
+- A sheet of an Excel workbook whose last column has its first value far down (past 65,536 rows) and no header
+  refreshes again; the refresh said the column was not in the source (G285).
+- Under a role that hides a dimension's blank row, a line chart no longer draws the facts without a match under a
+  blank legend, which no other visual showed (G285).
+- With several roles, a visual and `TOPN` list the blank group of the facts whose key matches nothing, as
+  `SUMMARIZECOLUMNS` did: their rows add up to their total again (G285).
+- **Show items with no data** no longer lists an identifier of 17 to 19 digits a second time without its value,
+  and past 100,000 items adds none instead of the first ones (G285).
+- Shift+F10 and the Menu key open a visual's menu at every press in the browser, not one press out of two or
+  three (G84).
+- A model whose related identifiers of 16 to 19 digits are next to one another saves to a PBIX: they were taken
+  for a repeated key, and the save was refused (G323).
+- Visual calculations keep all the digits of whole numbers of 16 to 19 digits, and two such identifiers next to
+  one another are two members of an axis: a running sum counted one of them only (G324).
+- Small multiples draw every category of a panel instead of a scroll bar that could not be used, and a
+  narrow ribbon chart no longer cuts its first category name (G315).
+- An embedded report can be left with the keyboard: Tab goes through its visuals and page tabs and out of
+  the frame, where it stayed among the tabs.
+- Two actions of a reader at almost the same time, such as a slicer's item and a page tab, both hold; the
+  second undid the first.
+- An embedded report comes back by itself after its server restarts, its workspace sleeps or the server had
+  no room for it.
+- Export to PDF of the page shown works in an embedded report, and Print in the browser prints the report:
+  the first was refused, the second printed an error page.
+
 ## [0.13.0] - 2026-12-23
 
 ### Added
@@ -44,6 +419,11 @@ files.
   0.60 instead of 1.32, a small one 0.49 instead of 0.71. The file is read while the window is made,
   and the page shown is computed before the others and the checks. The status bar says which table is
   loading (G270, G271).
+- A project without saved data opens faster from the second time on, when its queries read local files or
+  nothing outside the project: a page over a million rows made by a query is drawn in 0.35 s instead
+  of 9.5 (Linux, 4 threads). The rows are kept in a cache folder of this user, never in the project,
+  and read back only while the query, its parameters and the content of its files are the same.
+  `BICRAFT_TABLE_CACHE=off` keeps nothing (G270).
 - Files load faster. On four threads, 10 million rows of 6 columns load from CSV in 0.5 s instead of
   3.6 to 4 s, with a third of the memory, and from Parquet in 0.23 s instead of 0.7 to 0.9 s;
   importing that CSV into a `.pbix` takes 6.0 to 6.5 s instead of 15 to 16 s (G261, G262).
@@ -1529,7 +1909,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.14.0
 [0.13.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.13.0
 [0.12.1]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.12.1
 [0.12.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.12.0

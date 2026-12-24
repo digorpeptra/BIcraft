@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use bicraft_dax::Span;
 use bicraft_dax::deps::ObjectRef;
 use bicraft_dax::rename::Renamer;
 use bicraft_engine::Session;
@@ -21,10 +22,12 @@ use serde_json::{Value, json};
 use crate::embedded::{self, Code};
 use crate::position::{self, Pos, range};
 use crate::project::Project;
-use crate::refs::{dax_pieces, file_uri};
+use crate::refs::{dax_file_edits, file_uri};
 
 /// One replacement in a text: its bytes and the new text.
-type Replace = (Range<usize>, String);
+pub type Replace = (Range<usize>, String);
+/// A replacement between two places of a file.
+pub type PlacedEdit = (Pos, Pos, String);
 
 /// The engine's rename of `target` to `new_name`, on a copy of `model`: the renamed model, or the
 /// engine's refusal.
@@ -54,7 +57,7 @@ pub fn engine_run(model: &SemanticModel, id: &str, params: &Value) -> Result<Sem
 
 /// The bytes of the name written after an entry's keyword on its line (`measure 'A b' = …`,
 /// `ref table Sales`); `None` when the line does not start that way.
-fn declared_name(line: &str) -> Option<Range<usize>> {
+pub fn declared_name(line: &str) -> Option<Range<usize>> {
     let lead = line.len().saturating_sub(line.trim_start().len());
     let mut at = lead;
     let word_end = |from: usize| -> usize {
@@ -236,7 +239,7 @@ fn dax_edits(
     text: &str,
     target: &ObjectRef,
     new_name: &str,
-) -> Vec<(Pos, Pos, String)> {
+) -> Vec<PlacedEdit> {
     let mut out = Vec::new();
     for e in embedded::find(text, file) {
         if e.code != Code::Dax {
@@ -271,7 +274,7 @@ fn apply(text: &str, mut edits: Vec<Replace>) -> String {
 
 /// What an edit of the TMDL files must leave as the engine leaves it: the tables' names, their
 /// columns' and measures' names and DAX, sort-by columns, calculated tables' DAX, relationships
-/// (and whether each is active) and row filters.
+/// (and whether each is active), row filters and user-defined functions.
 pub fn summary(m: &SemanticModel) -> Vec<String> {
     let mut out = Vec::new();
     for t in &m.tables {
@@ -303,8 +306,31 @@ pub fn summary(m: &SemanticModel) -> Vec<String> {
             ));
         }
     }
+    for name in bicraft_dax::udf::model_function_names(m) {
+        let text = bicraft_dax::udf::model_function(m, &name).map(|f| f.1);
+        out.push(format!("function {name} = {}", text.unwrap_or_default()));
+    }
     out.sort();
     out
+}
+
+/// The project's model, or why nothing in it can be renamed.
+pub fn model_of(project: &Project) -> Result<&SemanticModel, String> {
+    project
+        .session
+        .model
+        .as_ref()
+        .ok_or_else(|| "the model could not be read, so nothing can be renamed".to_string())
+}
+
+/// What a rename replaces in each text.
+pub struct Edits<'a> {
+    /// In the DAX of a TMDL file (its name, its text): places in the file.
+    pub dax: &'a dyn Fn(&str, &str) -> Vec<PlacedEdit>,
+    /// In a TMDL file's own entries.
+    pub entries: &'a dyn Fn(&str, &str) -> Vec<Replace>,
+    /// In the text of an open `.dax` file.
+    pub query: &'a dyn Fn(&str) -> Vec<(Span, String)>,
 }
 
 /// The workspace edit that renames `target` to `new_name` across the project's TMDL files and
@@ -315,29 +341,42 @@ pub fn rename(
     new_name: &str,
     open: &[(String, String)],
 ) -> Result<Value, String> {
-    let model = project
-        .session
-        .model
-        .as_ref()
-        .ok_or_else(|| "the model could not be read, so nothing can be renamed".to_string())?;
+    let model = model_of(project)?;
+    let renamed = engine_rename(model, target, new_name)?;
+    let renamer = Renamer::new(model);
+    let edits = Edits {
+        dax: &|file, text| dax_edits(&renamer, file, text, target, new_name),
+        entries: &|file, text| entry_edits(file, text, target, new_name),
+        query: &|text| dax_file_edits(model, &renamer, text, target, new_name),
+    };
+    workspace_edit(project, &renamed, &edits, open)
+}
+
+/// The workspace edit that makes `edits` in the project's TMDL files and in `open`, its open
+/// `.dax` files (URI, text), once the files so edited read as `renamed`, the model as the engine's
+/// rename leaves it.
+pub fn workspace_edit(
+    project: &Project,
+    renamed: &SemanticModel,
+    edits: &Edits,
+    open: &[(String, String)],
+) -> Result<Value, String> {
     let def = project
         .definition()
         .ok_or_else(|| "renaming needs a model saved as TMDL files (a `definition/` folder)".to_string())?;
-    let renamed = engine_rename(model, target, new_name)?;
-    let renamer = Renamer::new(model);
     let mut changes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut edited = Vec::new();
     for (file, text) in &project.docs {
         let mut replaces: Vec<Replace> = Vec::new();
         let mut text_edits = Vec::new();
-        for (start, end, new) in dax_edits(&renamer, file, text, target, new_name) {
+        for (start, end, new) in (edits.dax)(file, text) {
             text_edits.push(json!({"range": range(start, end), "newText": new}));
             // back to the file's bytes, for reading the edited files
             let a = position::offset(text, start);
             let b = position::offset(text, end);
             replaces.push((a..b, new));
         }
-        for (r, new) in entry_edits(file, text, target, new_name) {
+        for (r, new) in (edits.entries)(file, text) {
             text_edits.push(json!({
                 "range": range(position::position(text, r.start), position::position(text, r.end)),
                 "newText": new,
@@ -352,7 +391,7 @@ pub fn rename(
     // the files so edited must read as the engine's rename leaves the model
     let reread = bicraft_tmdl::read_documents(&edited)
         .map_err(|e| format!("the renamed TMDL files would not read: {e}; rename it in BIcraft instead"))?;
-    if summary(&reread) != summary(&renamed) {
+    if summary(&reread) != summary(renamed) {
         return Err(
             "the TMDL files name this object where this server cannot rewrite it; rename it in BIcraft, \
              which rewrites the whole model"
@@ -360,20 +399,13 @@ pub fn rename(
         );
     }
     for (uri, text) in open {
-        let mut text_edits = Vec::new();
-        for piece in dax_pieces(text) {
-            let Some(sub) = text.get(piece.span.start..piece.span.end) else {
-                continue;
-            };
-            for (span, new) in renamer
-                .edits(sub, piece.site(), target, new_name)
-                .map(|e| e.0)
-                .unwrap_or_default()
-            {
-                let at = |b: usize| position::position(text, piece.span.start.saturating_add(b));
-                text_edits.push(json!({"range": range(at(span.start), at(span.end)), "newText": new}));
-            }
-        }
+        let text_edits: Vec<Value> = (edits.query)(text)
+            .into_iter()
+            .map(|(span, new)| {
+                let at = |b: usize| position::position(text, b);
+                json!({"range": range(at(span.start), at(span.end)), "newText": new})
+            })
+            .collect();
         if !text_edits.is_empty() {
             changes.entry(uri.clone()).or_default().extend(text_edits);
         }

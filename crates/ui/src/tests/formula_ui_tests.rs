@@ -109,11 +109,11 @@ fn open_with(caps: Caps, reader: bool, make: impl Fn() -> Session + 'static) -> 
     h
 }
 
-fn open(reader: bool) -> Harness<'static, App> {
+pub(super) fn open(reader: bool) -> Harness<'static, App> {
     open_with(Caps::DESKTOP, reader, session)
 }
 
-fn press(h: &mut Harness<'_, App>, key: Key, modifiers: Modifiers) {
+pub(super) fn press(h: &mut Harness<'_, App>, key: Key, modifiers: Modifiers) {
     for pressed in [true, false] {
         h.event_modifiers(
             Event::Key {
@@ -129,7 +129,7 @@ fn press(h: &mut Harness<'_, App>, key: Key, modifiers: Modifiers) {
     steps(h, 3);
 }
 
-fn type_text(h: &mut Harness<'_, App>, s: &str) {
+pub(super) fn type_text(h: &mut Harness<'_, App>, s: &str) {
     h.event(Event::Text(s.into()));
     steps(h, 2);
 }
@@ -140,7 +140,7 @@ fn bar_text(h: &Harness<'_, App>) -> String {
 }
 
 /// Puts the cursor in the editor, at the end of its text.
-fn focus_end(h: &mut Harness<'_, App>) {
+pub(super) fn focus_end(h: &mut Harness<'_, App>) {
     // near its top left: a long text's node reaches below the window
     let r = h.get_by_role(Role::MultilineTextInput).rect();
     let pos = r.min + egui::vec2(8.0, 6.0);
@@ -187,7 +187,7 @@ fn until(h: &mut Harness<'_, App>, what: &str, ok: impl Fn(&App) -> bool) {
     panic!("never: {what}");
 }
 
-fn pick_total(h: &mut Harness<'_, App>) {
+pub(super) fn pick_total(h: &mut Harness<'_, App>) {
     h.get_by_label("Total").click();
     steps(h, 4);
     until(h, "Total's DAX", |a| {

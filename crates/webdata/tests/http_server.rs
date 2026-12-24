@@ -858,6 +858,24 @@ fn odata_singletons_and_function_imports_are_listed() {
             ["AddressOf", "function (Customer as number) as record", "Function"],
             ["AllTags", "function () as any", "Function"],
             ["AverageWait", "function () as any", "Function"],
+            [
+                "Echo",
+                "function (At as nullable datetimezone, For as nullable duration, Clock as nullable time, \
+                 Mark as nullable binary) as text",
+                "Function"
+            ],
+            // the bound functions, on each set and singleton of the type they are bound to
+            [
+                "Customers/Sales.Orders",
+                "function (ID as number) as table",
+                "Function"
+            ],
+            ["Me/Sales.Orders", "function () as table", "Function"],
+            [
+                "Orders/Sales.Cheapest",
+                "function (Count as number) as table",
+                "Function"
+            ],
         ]
     );
     // listing reads the singleton and calls no function
@@ -873,6 +891,93 @@ fn odata_singletons_and_function_imports_are_listed() {
     .unwrap_err();
     assert!(e.to_string().contains("action import"), "{e}");
     assert!(targets(&srv, "/sales/Reset").is_empty());
+    let e = load(&format!(
+        "OData.Feed({}){{[Name=\"Orders/Sales.Close\"]}}[Data]",
+        lit(&srv.url("/sales/"))
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("is an action"), "{e}");
+}
+
+/// A bound function is called on the entity its first arguments name by their key, on the
+/// singleton, or on the whole entity set; the entities it returns keep their own navigation.
+#[test]
+fn odata_bound_functions_are_called_on_what_they_are_bound_to() {
+    let srv = shop();
+    let t = load(&format!(
+        "let S = OData.Feed({}), F = (n) => S{{[Name=n]}}[Data], \
+         Own = F(\"Customers/Sales.Orders\")(2), Mine = F(\"Me/Sales.Orders\")(), \
+         Low = F(\"Orders/Sales.Cheapest\")(1) in \
+         #table({{\"v\"}}, {{{{Own{{0}}[ID]}}, {{Table.RowCount(Mine)}}, {{Low{{0}}[ID]}}, \
+         {{Low{{0}}[Customer][Name]}}}})",
+        lit(&srv.url("/sales/"))
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["12"], ["2"], ["12"], ["Bob"]]);
+    assert_eq!(targets(&srv, "/sales/Customers(2)/Sales.Orders()").len(), 1);
+    assert_eq!(targets(&srv, "/sales/Me/Sales.Orders()").len(), 1);
+}
+
+/// Dates with their offset, durations, times and binary values are sent to a function in the
+/// URL syntax of OData v4 *Part 2: URL Conventions* (5.1.1.14.1); a value of another type is not.
+#[test]
+fn odata_function_parameters_of_date_time_duration_and_binary() {
+    let srv = shop();
+    let call = |args: &str| {
+        load(&format!(
+            "#table({{\"v\"}}, {{{{OData.Feed({}){{[Name=\"Echo\"]}}[Data]({args})}}}})",
+            lit(&srv.url("/sales/"))
+        ))
+    };
+    let t = call(
+        "#datetimezone(2026, 1, 5, 10, 20, 30.5, 2, 0), #duration(1, 0, 90, 0), #time(8, 5, 0), \
+         #binary({251, 255, 1, 2})",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&t),
+        [["At=2026-01-05T10:20:30.500+02:00,For=duration'P1DT1H30M',Clock=08:05:00,Mark=binary'-_8BAg'"]]
+    );
+    assert_eq!(
+        rows(&call("null, #duration(0, 0, 0, -5), null, null").unwrap()),
+        [["At=null,For=duration'-PT5S',Clock=null,Mark=null"]]
+    );
+    assert!(call("null, 5, null, null").is_err());
+    // a `datetime` has no offset: M's own type check refuses it, an error value
+    let before = srv.seen().len();
+    let t = call("#datetime(2026, 1, 5, 0, 0, 0), null, null, null").unwrap();
+    assert_eq!(rows(&t), [["null"]]);
+    assert!(paths_since(&srv, before).iter().all(|p| !p.contains("Echo")));
+}
+
+/// A duration property compares with a duration in the service, the rows those a local filter
+/// keeps.
+#[test]
+fn odata_duration_filters_fold() {
+    let srv = shop();
+    let feed = format!(
+        "OData.Feed({}){{[Name=\"Customers\",Signature=\"table\"]}}[Data]",
+        lit(&srv.url("/sales/"))
+    );
+    for op in [">", "<=", "=", "<>"] {
+        let filter = |t: &str| {
+            format!(
+                "Table.SelectColumns(Table.SelectRows({t}, each [Wait] {op} #duration(0, 1, 0, 0)), {{\"ID\"}})"
+            )
+        };
+        let before = srv.seen().len();
+        let folded = load(&filter(&feed)).unwrap();
+        let sent: Vec<String> = srv.seen()[before..]
+            .iter()
+            .filter_map(|r| r.query("$filter"))
+            .collect();
+        assert!(
+            !sent.is_empty() && sent.iter().all(|f| f.contains("duration'PT1H'")),
+            "{op}: {sent:?}"
+        );
+        let local = load(&filter(&format!("Table.Buffer({feed})"))).unwrap();
+        assert_eq!(rows(&folded), rows(&local), "{op}");
+    }
 }
 
 /// A singleton is its entity, read when used, its navigation properties from its URL.

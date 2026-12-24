@@ -203,6 +203,20 @@ Left ([G270](gaps-open.md#g270-a-projects-tables-are-loaded-again-in-every-sessi
 [G271](gaps-open.md#g271-the-window-is-there-later-than-200-ms-2026-12-23)): the start screen is not there within
 200 ms, nor a small report's page within 100 ms of its opening.
 
+### A project's tables, from the second session on (2026-12-23)
+
+The rows a session loads from its queries are kept for the next one
+([storage-engine.md](storage-engine.md#tables-kept-between-sessions-cratesenginesrcpreview_keptrs-2026-12-23-g270)).
+**Measured** on Linux, 4 virtual cores, 16 GB, a release build without link-time optimization: `bicraft-cli render` of a project's page,
+a column chart and a table over `Sales` (1,000,000 rows, 5 columns, no kept data), from the start of the program to its
+end. Three runs each (the first session once), the picture the same byte for byte. The window was not timed.
+
+| `Sales` comes from | Nothing kept | The first session, which keeps the rows | The next ones | Kept file |
+|---|---:|---:|---:|---:|
+| numbers and texts made by M | 7.90 / 9.46 / 11.05 s | 9.13 s | 0.29 / 0.35 / 0.37 s | 19 MB |
+| a CSV file of 35 MB | 1.55 / 1.60 / 1.78 s | 2.10 s | 0.35 / 0.35 / 0.40 s | 19 MB |
+| the same with a column added, a filter and the column removed | 2.57 / 2.63 / 2.81 s | 2.68 s | 0.33 / 0.36 / 0.50 s | 16 MB |
+
 ## Opening a file from disk
 
 `apps/bicraft-desktop/src/tests/open_speed_tests.rs` opens a `.pbix` and a `.pbip` that BIcraft

@@ -16,6 +16,7 @@
 //! (temporary sibling, then rename) and `file.save` keeps the previous file as `<name>.bak`
 //! unless `backup` is false. Any error leaves the file as it was.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use bicraft_model::SemanticModel;
@@ -188,7 +189,7 @@ pub(crate) fn build_package_with(
             };
             format!("the report edits cannot be written into this package{also}: {e}")
         })?;
-        let back = bicraft_pbix::read_report(&next)
+        let back = crate::turn::read_package(&next)
             .map_err(|e| format!("internal check failed: the written report does not read back: {e}"))?;
         written = next;
         report_out = Some((back, change));
@@ -215,11 +216,17 @@ fn package_format(package: &bicraft_opc::Package) -> &'static str {
     }
 }
 
-/// The session's unsaved model and report: what [`build_package`] writes.
-fn pending(s: &Session) -> (Option<&SemanticModel>, Option<&Report>) {
+/// Whether a save writes the report: it has unsaved edits, or the unsaved model decides how it is
+/// turned for Power BI Desktop.
+fn writes_report(s: &Session) -> bool {
+    s.report_dirty || (s.dirty && s.report.as_ref().is_some_and(crate::turn::follows_model))
+}
+
+/// The session's unsaved model and report, as its file holds it: what [`build_package`] writes.
+fn pending(s: &Session) -> (Option<&SemanticModel>, Option<Cow<'_, Report>>) {
     let model = s.model.as_ref().filter(|_| s.dirty);
-    let report = s.report.as_ref().filter(|_| s.report_dirty);
-    (model, report)
+    let report = s.report.as_ref().filter(|_| writes_report(s));
+    (model, report.map(|r| crate::turn::for_file(r, s.model.as_ref())))
 }
 
 /// Commits a written package to the session; returns the save's `model_saved` / `report_*`
@@ -287,7 +294,7 @@ fn save_package(s: &mut Session, backup: bool) -> Result<Value, String> {
         return Err(crate::workbook_import::save_refused(path));
     }
     let (m, r) = pending(s);
-    let mut built = build_package_with(package, m, r, s.data_root.as_deref())?;
+    let mut built = build_package_with(package, m, r.as_deref(), s.data_root.as_deref())?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
     crate::editor_settings::put_in_package(s, &mut built.package)?;
     let bak = if backup {
@@ -340,7 +347,7 @@ fn save_package_as(s: &mut Session, path: PathBuf, ext: &str, overwrite: bool) -
         return Err("no package is open".into());
     };
     let (m, r) = pending(s);
-    let mut built = build_package_with(package, m, r, s.data_root.as_deref())?;
+    let mut built = build_package_with(package, m, r.as_deref(), s.data_root.as_deref())?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
     crate::editor_settings::put_in_package(s, &mut built.package)?;
     create_dir(path.parent().unwrap_or(Path::new("")))?;
@@ -392,7 +399,7 @@ fn check_project_name(name: &str) -> Result<(), String> {
 }
 
 /// Refuses to create a project over an existing one.
-fn check_project_free(dir: &Path, name: &str) -> Result<(), String> {
+pub(crate) fn check_project_free(dir: &Path, name: &str) -> Result<(), String> {
     for item in [
         format!("{name}.pbip"),
         format!("{name}.SemanticModel"),
@@ -442,14 +449,19 @@ enum NewReport {
 }
 
 /// Writes the session's report into a freshly created project, or reads the blank one back.
-fn report_for_new_project(report: Option<&Report>, source: &Source) -> Result<NewReport, String> {
+fn report_for_new_project(
+    report: Option<&Report>,
+    model: Option<&SemanticModel>,
+    source: &Source,
+) -> Result<NewReport, String> {
     let Source::Project { project, path } = source else {
         return Ok(NewReport::Blank(Err("not a project".into())));
     };
     match report {
         Some(r) => {
             // Legacy-only keys are translated or dropped, never written (convert.rs).
-            bicraft_pbip::save_report(project, &crate::convert::pbir_form(r).0).map_err(|e| {
+            let r = crate::convert::pbir_form(r).0;
+            bicraft_pbip::save_report(project, &crate::turn::for_file(&r, model)).map_err(|e| {
                 format!(
                     "{} was created, but its report could not be written: {e}",
                     path.display()
@@ -458,7 +470,7 @@ fn report_for_new_project(report: Option<&Report>, source: &Source) -> Result<Ne
             Ok(NewReport::Written)
         }
         None => Ok(NewReport::Blank(
-            bicraft_pbip::read_report(project)
+            crate::turn::read_project(project)
                 .map(Box::new)
                 .map_err(|e| e.to_string()),
         )),
@@ -503,7 +515,32 @@ fn with_data_root(
 pub(crate) fn file_save(s: &mut Session, p: &Value) -> Result<Value, String> {
     // a BIcraft visual the edited report no longer uses leaves with its package (ROADMAP M12.4)
     crate::builtin_visuals::drop_unused(s);
-    with_data_root(s, p, file_save_inner)
+    let mut out = with_data_root(s, p, file_save_inner)?;
+    warn_direction(s, &mut out);
+    Ok(out)
+}
+
+/// Says in the result of a save that Power BI Desktop shows the visuals read from right to left
+/// the other way or, for a file written turned for it, which parts it leaves so (`not_turned`, G256);
+/// nothing for a `.bim`, which holds no report.
+fn warn_direction(s: &Session, out: &mut Value) {
+    if matches!(s.source, Some(Source::Bim { .. })) {
+        return;
+    }
+    if let Some(w) = crate::direction::save_warning(s) {
+        push_warning(out, w);
+    }
+    if s.report.as_ref().is_some_and(crate::turn::on) && !crate::convert::source_is_legacy(s) {
+        let (count, left) = crate::turn_left::of(s);
+        for w in crate::turn_left::warnings(s, count, &left) {
+            push_warning(out, w);
+        }
+        if !left.is_empty()
+            && let Some(o) = out.as_object_mut()
+        {
+            o.insert("not_turned".into(), crate::turn_left::json(&left));
+        }
+    }
 }
 
 pub(crate) fn file_save_as(s: &mut Session, p: &Value) -> Result<Value, String> {
@@ -515,6 +552,7 @@ pub(crate) fn file_save_as(s: &mut Session, p: &Value) -> Result<Value, String> 
     for w in crate::dax_queries::into_new_project(s) {
         push_warning(&mut out, w);
     }
+    warn_direction(s, &mut out);
     Ok(out)
 }
 
@@ -537,7 +575,7 @@ fn file_save_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
     let format = match source {
         Source::Package { .. } => return save_package(s, backup),
         Source::Project { project, .. } => {
-            let report = s.report.as_ref().filter(|_| s.report_dirty);
+            let report = s.report.as_ref().filter(|_| writes_report(s));
             let long = crate::paths::project_long_paths(project, s.model.as_ref(), report);
             if let Some((message, _)) = crate::paths::describe(&long) {
                 warnings.push(message);
@@ -562,13 +600,15 @@ fn file_save_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
             if let Some(r) = report {
                 let (r, dropped) = crate::convert::pbir_form(r);
                 warnings.extend(crate::convert::dropped_warning(&dropped));
-                bicraft_pbip::save_report(project, &r).map_err(|e| {
-                    if s.model.is_some() {
-                        format!("the model was saved, but the report could not be: {e}")
-                    } else {
-                        e.to_string()
-                    }
-                })?;
+                bicraft_pbip::save_report(project, &crate::turn::for_file(&r, s.model.as_ref())).map_err(
+                    |e| {
+                        if s.model.is_some() {
+                            format!("the model was saved, but the report could not be: {e}")
+                        } else {
+                            e.to_string()
+                        }
+                    },
+                )?;
                 report_saved = true;
                 converted = project.report_format != ReportFormat::Pbir;
             }
@@ -715,7 +755,7 @@ fn file_save_as_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
                 long_paths = Some(details);
             }
             let source = create_project(dir, name, model, format)?;
-            new_report = Some(report_for_new_project(s.report.as_ref(), &source)?);
+            new_report = Some(report_for_new_project(s.report.as_ref(), Some(model), &source)?);
             if let (Some(text), Source::Project { project, .. }) = (&s.diagram_layout, &source) {
                 bicraft_pbip::write_diagram_layout(project, text).map_err(|e| {
                     format!("the project was created, but its model diagram could not be written: {e}")
@@ -789,7 +829,7 @@ pub(crate) fn project_new(s: &mut Session, p: &Value) -> Result<Value, String> {
         .and_then(|r| crate::convert::dropped_warning(&crate::convert::pbir_form(r).1));
     // A model read from a PBIX keeps engine spellings that TMSL/TMDL do not accept.
     let source = create_project(&dir, name, &model, format)?;
-    let report = report_for_new_project(s.report.as_ref(), &source)?;
+    let report = report_for_new_project(s.report.as_ref(), Some(&model), &source)?;
     s.source = Some(source);
     s.cache_abf = None;
     s.model = Some(model);
@@ -812,6 +852,7 @@ pub(crate) fn project_new(s: &mut Session, p: &Value) -> Result<Value, String> {
     for w in queries_warning {
         push_warning(&mut out, w);
     }
+    warn_direction(s, &mut out);
     Ok(out)
 }
 

@@ -1,6 +1,9 @@
 //! Pages, table b-tree traversal (rowid tables, and the index b-trees of `WITHOUT ROWID`
 //! tables) and overflow chains.
 
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::header::{HEADER_LEN, TextEncoding, be_u16, be_u32};
 use crate::record::{Row, Value, decode_record, read_varint};
 use crate::{Result, corrupt};
@@ -46,29 +49,31 @@ impl<'a> PageSource<'a> {
 /// Pages already reached during one traversal: a page reached twice means a cycle or pages
 /// shared between cells, both of which are corruption. This bounds every traversal by the
 /// number of pages in the file.
-struct Visited {
-    bits: Vec<u64>,
+pub(crate) struct Visited {
+    /// Atomic, so that threads reading parts of one table share it.
+    bits: Vec<AtomicU64>,
 }
 
 impl Visited {
-    fn new(page_count: u32) -> Self {
+    pub(crate) fn new(page_count: u32) -> Self {
         let words = (page_count as usize) / 64 + 1;
-        Self { bits: vec![0; words] }
+        Self {
+            bits: (0..words).map(|_| AtomicU64::new(0)).collect(),
+        }
     }
 
-    fn insert(&mut self, page: u32) -> Result<()> {
+    pub(crate) fn insert(&self, page: u32) -> Result<()> {
         let word = (page / 64) as usize;
         let bit = 1u64 << (page % 64);
         let slot = self
             .bits
-            .get_mut(word)
+            .get(word)
             .ok_or_else(|| corrupt(format!("page {page} out of range")))?;
-        if *slot & bit != 0 {
+        if slot.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
             return Err(corrupt(format!(
                 "page {page} is reached twice (cycle or shared page)"
             )));
         }
-        *slot |= bit;
         Ok(())
     }
 }
@@ -149,15 +154,15 @@ fn local_payload_max(p: u64, usable: u32, max_local: u64) -> u64 {
 }
 
 /// Assemble a cell payload of `total` bytes whose first bytes start at `start` on `page`.
-fn read_payload(
+fn read_payload<'p>(
     src: &PageSource<'_>,
-    visited: &mut Visited,
-    page: &[u8],
+    visited: &Visited,
+    page: &'p [u8],
     page_no: u32,
     start: usize,
     total: u64,
     index: bool,
-) -> Result<Vec<u8>> {
+) -> Result<Cow<'p, [u8]>> {
     let usable = u64::from(src.usable_size);
     // An honest payload never needs more pages than the file has, which also caps allocation.
     if total > u64::from(src.page_count) * usable {
@@ -179,7 +184,7 @@ fn read_payload(
         .get(start..local_end)
         .ok_or_else(|| corrupt(format!("page {page_no}: cell payload runs past the page")))?;
     if local == total {
-        return Ok(local_bytes.to_vec());
+        return Ok(Cow::Borrowed(local_bytes));
     }
     let mut out = Vec::with_capacity(total_usize);
     out.extend_from_slice(local_bytes);
@@ -198,7 +203,164 @@ fn read_payload(
         out.extend_from_slice(data);
         next = be_u32(ov, 0)?;
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
+}
+
+/// The leaf pages of the rowid table rooted at `root`, in rowid order.
+pub(crate) fn table_leaves(src: &PageSource<'_>, root: u32, visited: &Visited) -> Result<Vec<u32>> {
+    let mut leaves = Vec::new();
+    // the pages still to visit, the next one last, each with its depth
+    let mut todo = vec![(root, 0usize)];
+    while let Some((page_no, depth)) = todo.pop() {
+        if depth >= MAX_DEPTH {
+            return Err(corrupt(format!("b-tree deeper than {MAX_DEPTH} levels")));
+        }
+        visited.insert(page_no)?;
+        let page = src.page(page_no)?;
+        let hdr = page_header(page, page_no)?;
+        match hdr.kind {
+            TABLE_LEAF => leaves.push(page_no),
+            TABLE_INTERIOR => {
+                todo.push((hdr.right_child, depth + 1));
+                for i in (0..hdr.n_cells).rev() {
+                    let off = cell_offset(page, &hdr, i, page_no)?;
+                    todo.push((be_u32(page, off)?, depth + 1));
+                }
+            }
+            _ => {
+                return Err(corrupt(format!(
+                    "page {page_no}: index page inside a table b-tree"
+                )));
+            }
+        }
+    }
+    Ok(leaves)
+}
+
+/// A run of rows of a `WITHOUT ROWID` table: a leaf page's, or the one that a cell of an interior
+/// page holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    Leaf(u32),
+    Cell(u32, usize),
+}
+
+/// The parts of the `WITHOUT ROWID` table rooted at `root`, in primary-key order: an interior
+/// page's cell comes after its left child's rows and before the next child's.
+pub(crate) fn index_parts(src: &PageSource<'_>, root: u32, visited: &Visited) -> Result<Vec<Part>> {
+    enum Todo {
+        Page(u32, usize),
+        Cell(u32, usize),
+    }
+    let mut parts = Vec::new();
+    // what is still to visit, the next one last
+    let mut todo = vec![Todo::Page(root, 0)];
+    while let Some(next) = todo.pop() {
+        let (page_no, depth) = match next {
+            Todo::Cell(page_no, i) => {
+                parts.push(Part::Cell(page_no, i));
+                continue;
+            }
+            Todo::Page(page_no, depth) => (page_no, depth),
+        };
+        if depth >= MAX_DEPTH {
+            return Err(corrupt(format!("b-tree deeper than {MAX_DEPTH} levels")));
+        }
+        visited.insert(page_no)?;
+        let page = src.page(page_no)?;
+        let hdr = page_header(page, page_no)?;
+        match hdr.kind {
+            INDEX_LEAF => parts.push(Part::Leaf(page_no)),
+            INDEX_INTERIOR => {
+                todo.push(Todo::Page(hdr.right_child, depth + 1));
+                for i in (0..hdr.n_cells).rev() {
+                    let off = cell_offset(page, &hdr, i, page_no)?;
+                    todo.push(Todo::Cell(page_no, i));
+                    todo.push(Todo::Page(be_u32(page, off)?, depth + 1));
+                }
+            }
+            _ => {
+                return Err(corrupt(format!(
+                    "page {page_no}: table page inside an index b-tree"
+                )));
+            }
+        }
+    }
+    Ok(parts)
+}
+
+/// The payload of each row of one part of a `WITHOUT ROWID` table.
+pub(crate) fn part_payloads(
+    src: &PageSource<'_>,
+    part: Part,
+    visited: &Visited,
+    mut each: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let (page_no, only) = match part {
+        Part::Leaf(page_no) => (page_no, None),
+        Part::Cell(page_no, i) => (page_no, Some(i)),
+    };
+    let page = src.page(page_no)?;
+    let hdr = page_header(page, page_no)?;
+    let cells = only.map_or(0..hdr.n_cells, |i| i..i.saturating_add(1));
+    for i in cells {
+        each(&index_cell(src, visited, page, page_no, &hdr, i)?)?;
+    }
+    Ok(())
+}
+
+/// The payload of cell `i` of an index page: a leaf cell is the payload size then the payload;
+/// an interior cell has its 4-byte left child first.
+fn index_cell<'p>(
+    src: &PageSource<'_>,
+    visited: &Visited,
+    page: &'p [u8],
+    page_no: u32,
+    hdr: &PageHeader,
+    i: usize,
+) -> Result<Cow<'p, [u8]>> {
+    let mut off = cell_offset(page, hdr, i, page_no)?;
+    if hdr.kind == INDEX_INTERIOR {
+        off += 4;
+    }
+    let (payload_len, n1) = read_varint(page, off)?;
+    read_payload(src, visited, page, page_no, off + n1, payload_len, true)
+}
+
+/// The payload of each cell of a table leaf page, with its rowid.
+pub(crate) fn leaf_payloads<'a>(
+    src: &PageSource<'a>,
+    page_no: u32,
+    visited: &Visited,
+    mut each: impl FnMut(i64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let page = src.page(page_no)?;
+    let hdr = page_header(page, page_no)?;
+    if hdr.kind != TABLE_LEAF {
+        return Err(corrupt(format!("page {page_no} is not a table leaf")));
+    }
+    for i in 0..hdr.n_cells {
+        let (rowid, payload) = leaf_cell(src, visited, page, page_no, &hdr, i)?;
+        each(rowid, &payload)?;
+    }
+    Ok(())
+}
+
+/// Cell `i` of a table leaf page: its rowid and payload.
+fn leaf_cell<'p>(
+    src: &PageSource<'_>,
+    visited: &Visited,
+    page: &'p [u8],
+    page_no: u32,
+    hdr: &PageHeader,
+    i: usize,
+) -> Result<(i64, Cow<'p, [u8]>)> {
+    let off = cell_offset(page, hdr, i, page_no)?;
+    let (payload_len, n1) = read_varint(page, off)?;
+    let (rowid, n2) = read_varint(page, off + n1)?;
+    let start = off + n1 + n2;
+    let payload = read_payload(src, visited, page, page_no, start, payload_len, false)?;
+    Ok((rowid as i64, payload))
 }
 
 /// How the values of a stored record map onto a table's declared columns.
@@ -225,6 +387,27 @@ impl RowLayout {
             real: vec![false; n],
             defaults: vec![Value::Null; n],
         }
+    }
+
+    /// Whether the record's values are the declared columns, in order.
+    fn in_order(&self) -> bool {
+        self.storage.iter().enumerate().all(|(ci, s)| *s == Some(ci))
+    }
+
+    /// [`RowLayout::build`] of a layout [`RowLayout::in_order`]: the record itself, changed in place.
+    fn build_in_order(&self, rowid: i64, mut record: Vec<Value>) -> Vec<Value> {
+        for ci in record.len()..self.storage.len() {
+            record.push(self.defaults.get(ci).cloned().unwrap_or(Value::Null));
+        }
+        if let Some(v) = self.rowid_alias.and_then(|ci| record.get_mut(ci)) {
+            *v = Value::Integer(rowid);
+        }
+        for (v, _) in record.iter_mut().zip(&self.real).filter(|(_, real)| **real) {
+            if let Value::Integer(i) = v {
+                *v = Value::Real(*i as f64);
+            }
+        }
+        record
     }
 
     fn build(&self, rowid: i64, record: Vec<Value>) -> Vec<Value> {
@@ -269,6 +452,8 @@ struct Frame {
 pub struct Rows<'a> {
     src: PageSource<'a>,
     layout: RowLayout,
+    /// [`RowLayout::in_order`].
+    in_order: bool,
     stack: Vec<Frame>,
     visited: Visited,
     failed: bool,
@@ -296,9 +481,18 @@ impl<'a> Rows<'a> {
         Self::start(src, root, layout, true)
     }
 
+    fn build(&self, rowid: i64, record: Vec<Value>) -> Vec<Value> {
+        if self.in_order {
+            self.layout.build_in_order(rowid, record)
+        } else {
+            self.layout.build(rowid, record)
+        }
+    }
+
     fn start(src: PageSource<'a>, root: u32, layout: RowLayout, index: bool) -> Result<Self> {
         let mut rows = Self {
             src,
+            in_order: layout.in_order(),
             layout,
             stack: Vec::new(),
             visited: Visited::new(src.page_count),
@@ -334,48 +528,22 @@ impl<'a> Rows<'a> {
 
     fn leaf_row(&mut self, page_no: u32, hdr: &PageHeader, i: usize) -> Result<Row> {
         let page = self.src.page(page_no)?;
-        let off = cell_offset(page, hdr, i, page_no)?;
-        let (payload_len, n1) = read_varint(page, off)?;
-        let (rowid, n2) = read_varint(page, off + n1)?;
-        let payload = read_payload(
-            &self.src,
-            &mut self.visited,
-            page,
-            page_no,
-            off + n1 + n2,
-            payload_len,
-            false,
-        )?;
+        let (rowid, payload) = leaf_cell(&self.src, &self.visited, page, page_no, hdr, i)?;
         let record = decode_record(&payload, self.src.encoding)?;
-        let rowid = rowid as i64;
         Ok(Row {
             rowid,
-            values: self.layout.build(rowid, record),
+            values: self.build(rowid, record),
         })
     }
 
-    /// The row held by cell `i` of an index page: a leaf cell is the payload size then the
-    /// payload; an interior cell has its 4-byte left child first.
+    /// The row held by cell `i` of an index page.
     fn index_row(&mut self, page_no: u32, hdr: &PageHeader, i: usize) -> Result<Row> {
         let page = self.src.page(page_no)?;
-        let mut off = cell_offset(page, hdr, i, page_no)?;
-        if hdr.kind == INDEX_INTERIOR {
-            off += 4;
-        }
-        let (payload_len, n1) = read_varint(page, off)?;
-        let payload = read_payload(
-            &self.src,
-            &mut self.visited,
-            page,
-            page_no,
-            off + n1,
-            payload_len,
-            true,
-        )?;
+        let payload = index_cell(&self.src, &self.visited, page, page_no, hdr, i)?;
         let record = decode_record(&payload, self.src.encoding)?;
         Ok(Row {
             rowid: 0,
-            values: self.layout.build(0, record),
+            values: self.build(0, record),
         })
     }
 
@@ -484,9 +652,48 @@ mod tests {
         assert!(local_payload(70000, 65536) <= 65501);
     }
 
+    /// A record changed in place gives the values the general mapping gives.
+    #[test]
+    fn records_in_order_are_mapped_in_place() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) % n
+        };
+        for _ in 0..5_000 {
+            let n = below(5) as usize;
+            let mut value = |i: i64| match below(3) {
+                0 => Value::Integer(i),
+                1 => Value::Real(0.5),
+                _ => Value::Text("a".into()),
+            };
+            let record: Vec<Value> = (0..7).map(&mut value).collect();
+            let defaults = (10..10 + n as i64).map(&mut value).collect();
+            let record = record.into_iter().take(below(8) as usize).collect::<Vec<_>>();
+            let layout = RowLayout {
+                storage: (0..n).map(Some).collect(),
+                rowid_alias: (n > 0 && below(2) == 0).then(|| below(n as u64) as usize),
+                real: (0..n).map(|_| below(2) == 0).collect(),
+                defaults,
+            };
+            assert!(layout.in_order());
+            assert_eq!(
+                layout.build_in_order(42, record.clone()),
+                layout.build(42, record)
+            );
+        }
+        let swapped = RowLayout {
+            storage: vec![Some(1), Some(0)],
+            ..RowLayout::plain(2)
+        };
+        assert!(!swapped.in_order());
+    }
+
     #[test]
     fn visited_detects_repeat() {
-        let mut v = Visited::new(10);
+        let v = Visited::new(10);
         v.insert(3).unwrap();
         assert!(v.insert(3).is_err());
         assert!(v.insert(10).is_ok());

@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use bicraft_locale::collation::{TextIdentity, TextOrder};
 use egui::{Align2, CornerRadius, Id, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -148,16 +149,23 @@ impl Static {
     }
 
     /// Sorts the rows shown on `sort` (`None`: the order they were read in).
-    fn sort_on(&mut self, sort: Option<(String, bool)>) {
+    fn sort_on(&mut self, lang: TextOrder, sort: Option<(String, bool)>) {
         self.order.clear();
         if let Some((name, desc)) = &sort
             && let Some(c) = self.columns.iter().position(|x| x.name == *name)
         {
             let mut order: Vec<usize> = (0..self.rows.len()).collect();
             let at = |i: usize| self.rows.get(i).and_then(|r| r.get(c)).unwrap_or(&Value::Null);
+            // each text's key is made once
+            let keys: Vec<Vec<u8>> = (0..self.rows.len())
+                .map(|i| at(i).as_str().map_or_else(Vec::new, |s| lang.sort_key(s)))
+                .collect();
             // stable: equal values keep the order they were read in
             order.sort_by(|a, b| {
-                let o = cmp_cells(at(*a), at(*b));
+                let o = match (at(*a), at(*b)) {
+                    (Value::String(_), Value::String(_)) => keys.get(*a).cmp(&keys.get(*b)),
+                    (x, y) => cmp_cells(lang, x, y),
+                };
                 if *desc { o.reverse() } else { o }
             });
             self.order = order;
@@ -166,9 +174,27 @@ impl Static {
     }
 }
 
-/// The order of two cells: blanks first, then booleans, numbers, and text (case-insensitive,
-/// then exact).
-fn cmp_cells(a: &Value, b: &Value) -> std::cmp::Ordering {
+/// The open model's language.
+fn culture(app: &App) -> Option<&str> {
+    app.loaded
+        .as_ref()
+        .and_then(|l| l.snap.pointer("/model/culture"))
+        .and_then(Value::as_str)
+}
+
+/// The order of texts in the open model's language, the engine's.
+pub(crate) fn text_order(app: &App) -> TextOrder {
+    TextOrder::for_culture(culture(app))
+}
+
+/// Which texts the open model stores as one value, as the engine does (docs/text-order.md).
+pub(crate) fn text_identity(app: &App) -> TextIdentity {
+    TextIdentity::for_culture(culture(app))
+}
+
+/// The order of two cells: blanks first, then booleans, numbers, and text (in the model's
+/// language, as the engine lists a column's values).
+pub(crate) fn cmp_cells(lang: TextOrder, a: &Value, b: &Value) -> std::cmp::Ordering {
     let rank = |v: &Value| match v {
         Value::Null => 0,
         Value::Bool(_) => 1,
@@ -182,9 +208,7 @@ fn cmp_cells(a: &Value, b: &Value) -> std::cmp::Ordering {
             .as_f64()
             .unwrap_or(f64::NAN)
             .total_cmp(&y.as_f64().unwrap_or(f64::NAN)),
-        (Value::String(x), Value::String(y)) => {
-            x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y))
-        }
+        (Value::String(x), Value::String(y)) => lang.compare(x, y),
         _ => rank(a)
             .cmp(&rank(b))
             .then_with(|| a.to_string().cmp(&b.to_string())),
@@ -248,6 +272,8 @@ pub struct DataView {
     pub values: Option<Values>,
     /// The Column tools' name being typed: (column, text).
     pub name_edit: Option<(String, String)>,
+    /// The row the keyboard moves to, once it is drawn.
+    key_row: Option<usize>,
     /// The visible rows the last frame drew.
     pub visible: std::ops::Range<usize>,
     widths: HashMap<String, f32>,
@@ -884,7 +910,7 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
             .color(t.text),
     );
     let r = ui.add(
-        egui::TextEdit::singleline(&mut app.cmd.data.search)
+        crate::text_box::TextEdit::singleline(&mut app.cmd.data.search)
             .hint_text(l.t("Search", "Rechercher"))
             .desired_width(ui.available_width()),
     );
@@ -1019,7 +1045,7 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         let con = shown_col.as_deref() == Some(c.as_str());
                         let icon = if calc { Icon::Calculator } else { Icon::Column };
                         let r = row(ui, icon, c, con, false, indent, &t);
-                        let label = crate::tr!(l, "Column {name}[{c}]", "Colonne {name}[{c}]", name, c);
+                        let label = crate::tr!(l, "{c}, column of {name}", "{c}, colonne de {name}", c, name);
                         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, con, &label));
                         if r.clicked() {
                             pick_column = Some((name.clone(), c.clone()));
@@ -1056,7 +1082,12 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         continue;
                     }
                     let r = row(ui, Icon::List, name, false, false, 0.0, &t);
-                    let label = crate::tr!(l, "Preview query {name}", "Aperçu de la requête {name}", name);
+                    let label = crate::tr!(
+                        l,
+                        "{name}, preview the query",
+                        "{name}, aperçu de la requête",
+                        name
+                    );
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                     if r.on_hover_text(l.t(
                         "Preview the query's first rows",
@@ -1463,7 +1494,8 @@ fn grid(app: &mut App, ui: &mut Ui, t: &Tokens, l: Lang) -> Vec<Act> {
                 }
                 // a drag on the right edge resizes the column
                 let edge = Rect::from_min_max(pos2(r.max.x - 3.0, r.min.y), pos2(r.max.x + 3.0, r.max.y));
-                let er = ui.interact(edge, salt.with(("edge", c)), Sense::drag());
+                // (the pointer's only: no stop for the focus between two headers)
+                let er = ui.interact(edge, salt.with(("edge", c)), Sense::DRAG);
                 if er.hovered() || er.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
                 }
@@ -1499,6 +1531,7 @@ fn grid(app: &mut App, ui: &mut Ui, t: &Tokens, l: Lang) -> Vec<Act> {
                             }
                             widths.len().saturating_sub(1)
                         };
+                        keys(app, ui, &resp, r, (n, widths.len()), &mut acts);
                         if resp.clicked()
                             && let Some(p) = resp.interact_pointer_pos()
                         {
@@ -1563,15 +1596,34 @@ fn grid(app: &mut App, ui: &mut Ui, t: &Tokens, l: Lang) -> Vec<Act> {
                             x += w;
                             ui.painter().vline(x - 0.5, row_r.y_range(), line);
                         }
-                        // the cells of this row for the accessibility tree: the first column's text
-                        let first = app.cmd.data.cell(r, 0).map(text).unwrap_or_default();
-                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, &first));
+                        // the row for the accessibility tree: its first cell names it, and it is
+                        // described by all of them
+                        let words = |c: usize| app.cmd.data.cell(r, c).map(text).unwrap_or_default();
+                        let first = match words(0) {
+                            s if s.is_empty() => crate::tr!(l, "Row {n}", "Ligne {n}", n = r + 1),
+                            s => s,
+                        };
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Row, true, &first));
+                        ui.ctx().accesskit_node_builder(resp.id, |node| {
+                            node.set_row_index(r);
+                            node.set_selected((0..widths.len()).any(|c| in_sel(r, c)));
+                            let all: Vec<String> = cols
+                                .iter()
+                                .enumerate()
+                                .take(MAX_SPOKEN)
+                                .map(|(c, col)| format!("{}: {}", col.name, words(c)))
+                                .collect();
+                            node.set_description(all.join(", "));
+                        });
                     }
                 });
         });
     // Ctrl+C on the grid (no text being typed)
     let copy = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
-    if copy && !ui.ctx().egui_wants_keyboard_input() && app.cmd.data.sel.is_some() {
+    let typing = ui
+        .memory(|m| m.focused())
+        .is_some_and(|id| egui::text_edit::TextEditState::load(ui.ctx(), id).is_some());
+    if copy && !typing && app.cmd.data.sel.is_some() {
         acts.push(Act::Copy);
     }
     let dv = &mut app.cmd.data;
@@ -1580,6 +1632,89 @@ fn grid(app: &mut App, ui: &mut Ui, t: &Tokens, l: Lang) -> Vec<Act> {
     }
     dv.visible = visible;
     acts
+}
+
+/// Most cells of a row described to a screen reader.
+const MAX_SPOKEN: usize = 30;
+
+/// The keys of row `r` of the grid (`size`: its rows and columns) while it has the focus: the
+/// arrows move the selected cell, Shift and the arrows extend the selection, Home and End go to
+/// the row's first and last cell. The focus follows the cell from row to row, and leaves the grid
+/// upwards from the first one. The live region says the cell reached.
+fn keys(app: &mut App, ui: &Ui, resp: &egui::Response, r: usize, size: (usize, usize), acts: &mut Vec<Act>) {
+    use egui::Key as K;
+    let (rows, cols) = size;
+    if app.cmd.data.key_row == Some(r) {
+        app.cmd.data.key_row = None;
+        resp.request_focus();
+        return;
+    }
+    if !resp.has_focus() || rows == 0 || cols == 0 {
+        return;
+    }
+    let (last_row, last_col) = (rows - 1, cols - 1);
+    ui.ctx().memory_mut(|m| {
+        m.set_focus_lock_filter(
+            resp.id,
+            egui::EventFilter {
+                tab: false,
+                horizontal_arrows: true,
+                vertical_arrows: r > 0,
+                escape: false,
+            },
+        );
+    });
+    let at = app.cmd.data.sel.map(|(_, end)| end);
+    let col = at.map_or(0, |(_, c)| c).min(last_col);
+    let shift = ui.input(|i| i.modifiers.shift);
+    let plain = ui.input(|i| !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt);
+    // the focus came with Tab: the cell of this row is the one selected
+    if resp.gained_focus() && app.keyboard.keyboard && at.is_none_or(|(x, _)| x != r) {
+        reach(app, r, col, false, acts);
+        return;
+    }
+    let pressed = |k: K| plain && ui.input(|i| i.key_pressed(k));
+    let to = if pressed(K::ArrowLeft) {
+        (r, col.saturating_sub(1))
+    } else if pressed(K::ArrowRight) {
+        (r, col.saturating_add(1).min(last_col))
+    } else if pressed(K::Home) {
+        (r, 0)
+    } else if pressed(K::End) {
+        (r, last_col)
+    } else if pressed(K::ArrowDown) {
+        (r.saturating_add(1).min(last_row), col)
+    } else if pressed(K::ArrowUp) && r > 0 {
+        (r - 1, col)
+    } else {
+        return;
+    };
+    if to == (r, col) && at.is_some_and(|(x, _)| x == r) {
+        return;
+    }
+    if to.0 != r {
+        app.cmd.data.key_row = Some(to.0);
+        // a row above or below the ones shown is drawn once the grid scrolls to it
+        let down = to.0 > r;
+        let by = vec2(0.0, if down { ROW_H } else { -ROW_H });
+        ui.scroll_to_rect(resp.rect.translate(by), None);
+        ui.ctx().memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    reach(app, to.0, to.1, shift, acts);
+}
+
+/// Selects the cell the keyboard reached, and says it.
+fn reach(app: &mut App, r: usize, c: usize, extend: bool, acts: &mut Vec<Act>) {
+    acts.push(Act::Cell(r, c, extend));
+    let name = app
+        .cmd
+        .data
+        .cols()
+        .get(c)
+        .map(|x| x.name.clone())
+        .unwrap_or_default();
+    let cell = app.cmd.data.cell(r, c).map(text).unwrap_or_default();
+    app.status = format!("{name}: {}", clip(&cell, 100));
 }
 
 /// A column header's right-click menu: sort, clear its sort or filter, copy the column, then the
@@ -1730,6 +1865,7 @@ pub fn open_menu(app: &mut App, column: &str, at: egui::Pos2) {
 /// Sorts the view on `column` (`None`: no sort); a grid read once sorts the rows it holds, or,
 /// when the source has more, reads the source's first rows in that order.
 pub fn set_sort(app: &mut App, sort: Option<(String, bool)>) {
+    let lang = text_order(app);
     let dv = &mut app.cmd.data;
     if let Some(s) = &mut dv.stat {
         if s.sort != sort {
@@ -1741,7 +1877,7 @@ pub fn set_sort(app: &mut App, sort: Option<(String, bool)>) {
                 start_static(app, call.title, call.id, params, call.records);
                 return;
             }
-            s.sort_on(sort);
+            s.sort_on(lang, sort);
             dv.sel = None;
         }
         return;
@@ -1833,7 +1969,7 @@ fn menu_ui(app: &mut App, ctx: &egui::Context) {
                     custom = crate::data_filter::menu_section(ui, c, current.as_ref(), l);
                 }
                 let r = ui.add(
-                    egui::TextEdit::singleline(&mut m.search)
+                    crate::text_box::TextEdit::singleline(&mut m.search)
                         .hint_text(l.t("Search", "Rechercher"))
                         .desired_width(f32::INFINITY),
                 );
@@ -2018,15 +2154,16 @@ pub(crate) fn picker(
     label: &str,
     current: &str,
     list: &[(&str, &str, &str)],
-    enabled: bool,
+    can: &Result<(), String>,
     l: Lang,
 ) -> Option<String> {
+    let enabled = can.is_ok();
     let mut picked = None;
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).font(theme::font(11.5)));
         ui.add_enabled_ui(enabled, |ui| {
             let r = egui::ComboBox::from_id_salt(("bicraft-col-tools", id))
-                .selected_text(label_of(list, current, l))
+                .selected_text(widgets::choice(ui, label_of(list, current, l), 150.0))
                 .width(150.0)
                 .show_ui(ui, |ui| {
                     for (code, en, fr) in list {
@@ -2038,6 +2175,7 @@ pub(crate) fn picker(
                 });
             r.response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label));
+            crate::panes::reason(r.response, l, can);
         });
     });
     picked
@@ -2071,7 +2209,7 @@ pub fn column_tools(app: &mut App, ui: &mut Ui) {
                 }
                 let r = ui.add_enabled(
                     enabled,
-                    egui::TextEdit::singleline(&mut edit.1).desired_width(150.0),
+                    crate::text_box::TextEdit::singleline(&mut edit.1).desired_width(150.0),
                 );
                 r.widget_info(|| {
                     egui::WidgetInfo::labeled(
@@ -2080,6 +2218,7 @@ pub fn column_tools(app: &mut App, ui: &mut Ui) {
                         l.t("Column name", "Nom de la colonne"),
                     )
                 });
+                let r = crate::panes::reason(r, l, &can);
                 let done = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let new = edit.1.trim().to_string();
                 if done && !new.is_empty() && new != column {
@@ -2092,49 +2231,11 @@ pub fn column_tools(app: &mut App, ui: &mut Ui) {
                 l.t("Data type", "Type de données"),
                 &col.data_type,
                 DATA_TYPES,
-                enabled,
+                &can,
                 l,
             );
             if let Some(d) = dt {
                 set = Some(("data_type", json!(d)));
-            }
-        });
-    });
-    widgets::group(ui, l, crate::registry::group_text("Format", l), |ui| {
-        widgets::rows(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let fmt = col.format_string.clone().unwrap_or_default();
-            if let Some(f) = picker(ui, "format", l.t("Format", "Format"), &fmt, FORMATS, enabled, l) {
-                set = Some(("format_string", if f.is_empty() { Value::Null } else { json!(f) }));
-            }
-            let sum = col.summarize_by.clone().unwrap_or_else(|| "none".into());
-            if let Some(s) = picker(
-                ui,
-                "summarize",
-                l.t("Summarization", "Synthèse"),
-                &sum,
-                SUMMARIZE,
-                enabled,
-                l,
-            ) {
-                set = Some(("summarize_by", json!(s)));
-            }
-        });
-    });
-    widgets::group(ui, l, crate::registry::group_text("Properties", l), |ui| {
-        widgets::rows(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let cat = col.data_category.clone().unwrap_or_default();
-            if let Some(c) = picker(
-                ui,
-                "category",
-                l.t("Data category", "Catégorie de données"),
-                &cat,
-                CATEGORIES,
-                enabled,
-                l,
-            ) {
-                set = Some(("data_category", if c.is_empty() { Value::Null } else { json!(c) }));
             }
             // sort by column: the column itself or another of the table
             let others: Vec<(String, String)> = std::iter::once((String::new(), String::new()))
@@ -2165,13 +2266,46 @@ pub fn column_tools(app: &mut App, ui: &mut Ui) {
                 l.t("Sort by column", "Trier par colonne"),
                 &cur,
                 &list,
-                enabled,
+                &can,
                 l,
             ) {
                 set = Some((
                     "sort_by_column",
                     if s.is_empty() { Value::Null } else { json!(s) },
                 ));
+            }
+        });
+    });
+    widgets::group(ui, l, crate::registry::group_text("Format", l), |ui| {
+        widgets::rows(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let fmt = col.format_string.clone().unwrap_or_default();
+            if let Some(f) = picker(ui, "format", l.t("Format", "Format"), &fmt, FORMATS, &can, l) {
+                set = Some(("format_string", if f.is_empty() { Value::Null } else { json!(f) }));
+            }
+            let sum = col.summarize_by.clone().unwrap_or_else(|| "none".into());
+            if let Some(s) = picker(
+                ui,
+                "summarize",
+                l.t("Summarization", "Synthèse"),
+                &sum,
+                SUMMARIZE,
+                &can,
+                l,
+            ) {
+                set = Some(("summarize_by", json!(s)));
+            }
+            let cat = col.data_category.clone().unwrap_or_default();
+            if let Some(c) = picker(
+                ui,
+                "category",
+                l.t("Data category", "Catégorie de données"),
+                &cat,
+                CATEGORIES,
+                &can,
+                l,
+            ) {
+                set = Some(("data_category", if c.is_empty() { Value::Null } else { json!(c) }));
             }
         });
     });

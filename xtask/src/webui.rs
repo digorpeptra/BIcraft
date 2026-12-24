@@ -9,8 +9,8 @@
 //! Tools, Rust only: the `wasm32-unknown-unknown` target (`rustup target add`) and the
 //! wasm-bindgen CLI of exactly the version in Cargo.lock (`cargo install wasm-bindgen-cli
 //! --version <v> --locked --root DIR`), found as `BICRAFT_WASM_BINDGEN`, in
-//! `BICRAFT_WEBUI_TOOLS/bin` or on `PATH`. `wasm-opt` (binaryen) is used when `--wasm-opt` is
-//! given and it is on `PATH`.
+//! `BICRAFT_WEBUI_TOOLS/bin` or on `PATH`. `wasm-opt` (binaryen, optional) makes the module smaller
+//! when `--wasm-opt` is given, or when `BICRAFT_WASM_OPT` names it (what `cargo xtask dist` goes by).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,40 @@ const PARTS: [(&str, &str, Option<&str>); 3] = [
     ("bicraft-lucide", "lucide.bin", Some("icons.bin")),
     ("bicraft-templates", "index.bin", Some("templates.bin")),
     ("bicraft-ui", "lang-", None),
+];
+
+/// The parts that are files of the repository, as they are.
+const PART_FILES: [(&str, &str); 6] = [
+    ("crates/render/geo/ne_50m_basemap.bin", "basemap.bin"),
+    ("crates/render/geo/ne_10m_regions.bin", "regions.bin"),
+    (
+        "crates/render/fonts/carlito/Carlito-Regular-subset.ttf",
+        "metric-sans-regular.ttf",
+    ),
+    (
+        "crates/render/fonts/carlito/Carlito-Bold-subset.ttf",
+        "metric-sans-bold.ttf",
+    ),
+    (
+        "crates/render/fonts/carlito/Carlito-Italic-subset.ttf",
+        "metric-sans-italic.ttf",
+    ),
+    (
+        "crates/render/fonts/carlito/Carlito-BoldItalic-subset.ttf",
+        "metric-sans-bold-italic.ttf",
+    ),
+];
+
+/// What `wasm-opt` may use: what rustc and wasm-bindgen write already, so a browser that runs the
+/// module runs the optimised one.
+const WASM_OPT: [&str; 7] = [
+    "-Oz",
+    "--enable-bulk-memory",
+    "--enable-nontrapping-float-to-int",
+    "--enable-sign-ext",
+    "--enable-mutable-globals",
+    "--enable-reference-types",
+    "--enable-multivalue",
 ];
 
 const TARGET: &str = "wasm32-unknown-unknown";
@@ -119,6 +153,24 @@ fn wasm_bindgen(want: &str) -> Result<PathBuf, String> {
             seen.join(", ")
         ))
     }
+}
+
+/// The `wasm-opt` `BICRAFT_WASM_OPT` names.
+pub fn named_wasm_opt() -> Option<PathBuf> {
+    bicraft_env::var_os("BICRAFT_WASM_OPT")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Makes the module `bg` smaller, in place.
+fn wasm_opt(bg: &Path) -> Result<(), String> {
+    let exe = named_wasm_opt().unwrap_or_else(|| PathBuf::from("wasm-opt"));
+    let small = bg.with_extension("opt.wasm");
+    let mut c = Command::new(&exe);
+    c.args(WASM_OPT).arg("-o").arg(&small).arg(bg);
+    run(c, &format!("wasm-opt {}", WASM_OPT[0]))
+        .map_err(|e| format!("{e}: {} (binaryen, docs/webui.md)", exe.display()))?;
+    std::fs::rename(&small, bg).map_err(|e| format!("{}: {e}", bg.display()))
 }
 
 /// The workspace's target folder (`cargo metadata`: honours `CARGO_TARGET_DIR` and config).
@@ -216,20 +268,9 @@ pub fn bundle(out: Option<PathBuf>, opt: bool) -> Result<PathBuf, String> {
     .arg(&wasm);
     run(c, "wasm-bindgen --target web")?;
     write_parts(&messages, &out.join("parts"))?;
-    let bg = out.join("bicraft_web_bg.wasm");
     if opt {
-        let mut c = Command::new("wasm-opt");
-        c.args([
-            "-Oz",
-            "--enable-bulk-memory",
-            "--enable-nontrapping-float-to-int",
-            "-o",
-        ])
-        .arg(&bg)
-        .arg(&bg);
-        if let Err(e) = run(c, "wasm-opt -Oz") {
-            eprintln!("note: wasm-opt failed or is missing ({e}); keeping the unoptimized module");
-        }
+        let bg = out.join("bicraft_web_bg.wasm");
+        wasm_opt(&bg)?;
     }
     report(&out)?;
     Ok(out)
@@ -251,7 +292,7 @@ fn out_dir(messages: &str, name: &str) -> Option<PathBuf> {
         .and_then(|m| m["out_dir"].as_str().map(PathBuf::from))
 }
 
-/// Writes the files of [`PARTS`] into `to`.
+/// Writes the files of [`PARTS`] and [`PART_FILES`] into `to`.
 fn write_parts(messages: &str, to: &Path) -> Result<(), String> {
     let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     std::fs::create_dir_all(to).map_err(|e| err(to, e))?;
@@ -275,6 +316,10 @@ fn write_parts(messages: &str, to: &Path) -> Result<(), String> {
         if !found {
             return Err(format!("{}: no {start}*", from.display()));
         }
+    }
+    for (file, name) in PART_FILES {
+        let from = root().join(file);
+        std::fs::copy(&from, to.join(name)).map_err(|e| err(&from, e))?;
     }
     Ok(())
 }

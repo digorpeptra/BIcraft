@@ -153,8 +153,14 @@ fn bits_at(data: &[u8], bit: usize, width: usize) -> u64 {
     if width == 0 {
         return 0;
     }
-    let mut v: u128 = 0;
     let first = bit / 8;
+    // one word holds the value and the bits before it, the common case
+    if width <= 56
+        && let Some(word) = le_u64(data, first)
+    {
+        return (word >> (bit % 8)) & ((1u64 << width) - 1);
+    }
+    let mut v: u128 = 0;
     let last = (bit + width - 1) / 8;
     for (k, byte) in data.get(first..=last).unwrap_or_default().iter().enumerate() {
         v |= u128::from(*byte) << (8 * k);
@@ -340,11 +346,7 @@ fn overflow_string(img: &Image, mut block: i64, offset: i32, max: usize) -> Resu
 /// column then has an Empty NULL mask).
 pub(crate) fn strings(seg: &Segment, what: &str, budget: &mut usize) -> Result<Vec<Option<Vec<u8>>>> {
     let mut spend = |len: usize| -> Result<()> {
-        *budget = budget.checked_sub(len).ok_or_else(|| {
-            unsupported(format!(
-                "{what} holds more text in one row group than BIcraft reads at once"
-            ))
-        })?;
+        *budget = budget.checked_sub(len).ok_or_else(|| too_much_text(what))?;
         Ok(())
     };
     let all = |v: Vec<Vec<u8>>| v.into_iter().map(Some).collect();
@@ -356,6 +358,42 @@ pub(crate) fn strings(seg: &Segment, what: &str, budget: &mut usize) -> Result<V
         15 => dict_fsst(seg.bytes()?, seg.count, &mut spend),
         c => Err(refuse(c, what)),
     }
+}
+
+/// A segment's distinct strings; `None` is a NULL the segment records itself.
+pub(crate) type Entries = Vec<Option<Vec<u8>>>;
+
+/// A string segment as its distinct strings and, per row, which one it holds: a Dictionary's, a
+/// DictFSST's kept as a dictionary, or one string per row. The caller pays for each distinct
+/// string once.
+pub(crate) fn coded_strings(seg: &Segment, what: &str, budget: &mut usize) -> Result<(Entries, Vec<u32>)> {
+    let (entries, codes) = match seg.compression {
+        4 => {
+            let (entries, codes) = dictionary_parts(seg.bytes()?, seg.count)?;
+            (entries.into_iter().map(Some).collect(), codes)
+        }
+        15 => dict_fsst_parts(seg.bytes()?, seg.count)?,
+        _ => {
+            let strings = strings(seg, what, budget)?;
+            let codes = (0..strings.len())
+                .map(|i| u32::try_from(i).map_err(|_| corrupt("a segment of too many strings")))
+                .collect::<Result<_>>()?;
+            return Ok((strings, codes));
+        }
+    };
+    let bytes: usize = entries.iter().flatten().map(Vec::len).sum();
+    *budget = budget.checked_sub(bytes).ok_or_else(|| too_much_text(what))?;
+    let codes = codes
+        .into_iter()
+        .map(|c| u32::try_from(c).map_err(|_| corrupt("a dictionary index")))
+        .collect::<Result<_>>()?;
+    Ok((entries, codes))
+}
+
+fn too_much_text(what: &str) -> crate::Error {
+    unsupported(format!(
+        "{what} holds more text in one row group than BIcraft reads at once"
+    ))
 }
 
 pub(crate) type Spend<'s> = &'s mut dyn FnMut(usize) -> Result<()>;
@@ -397,6 +435,22 @@ fn uncompressed_strings(seg: &Segment, spend: Spend) -> Result<Vec<Vec<u8>>> {
 }
 
 fn dictionary(b: &[u8], count: usize, spend: Spend) -> Result<Vec<Vec<u8>>> {
+    let (entries, codes) = dictionary_parts(b, count)?;
+    codes
+        .into_iter()
+        .map(|c| {
+            let s = entries
+                .get(c)
+                .ok_or_else(|| corrupt("a dictionary entry past its index"))?;
+            spend(s.len())?;
+            Ok(s.clone())
+        })
+        .collect()
+}
+
+/// A Dictionary segment's entries and each row's: entry 0 is the empty string of NULL and empty
+/// rows.
+fn dictionary_parts(b: &[u8], count: usize) -> Result<(Vec<Vec<u8>>, Vec<usize>)> {
     let header = |i: usize| {
         le_u32(b, 4 * i)
             .map(|v| v as usize)
@@ -414,17 +468,17 @@ fn dictionary(b: &[u8], count: usize, spend: Spend) -> Result<Vec<Vec<u8>>> {
             .map(|v| v as usize)
             .ok_or_else(|| corrupt("a dictionary index past its segment"))
     };
-    let selection = unpack(b, 20, count.div_ceil(32) * 32, width)?;
-    let mut out = Vec::with_capacity(count);
-    for &s in selection.iter().take(count) {
-        let s = s as usize;
-        if s == 0 {
-            out.push(Vec::new());
-            continue;
-        }
-        if s >= index_count {
-            return Err(corrupt("a dictionary entry past its index"));
-        }
+    let mut codes: Vec<usize> = unpack(b, 20, count.div_ceil(32) * 32, width)?
+        .into_iter()
+        .map(|s| s as usize)
+        .collect();
+    codes.truncate(count);
+    if codes.iter().any(|&s| s != 0 && s >= index_count) {
+        return Err(corrupt("a dictionary entry past its index"));
+    }
+    let mut entries = Vec::with_capacity(index_count);
+    entries.push(Vec::new());
+    for s in 1..index_count {
         let end = index(s)?;
         let len = end
             .checked_sub(index(s - 1)?)
@@ -432,14 +486,13 @@ fn dictionary(b: &[u8], count: usize, spend: Spend) -> Result<Vec<Vec<u8>>> {
         let start = dict_end
             .checked_sub(end)
             .ok_or_else(|| corrupt("a dictionary string before its segment"))?;
-        spend(len)?;
-        out.push(
+        entries.push(
             b.get(start..start + len)
                 .ok_or_else(|| corrupt("a dictionary string past its segment"))?
                 .to_vec(),
         );
     }
-    Ok(out)
+    Ok((entries, codes))
 }
 
 fn fsst(b: &[u8], count: usize, spend: Spend) -> Result<Vec<Vec<u8>>> {
@@ -491,6 +544,24 @@ fn fsst(b: &[u8], count: usize, spend: Spend) -> Result<Vec<Vec<u8>>> {
 /// entries as they are, mode 1 FSST-encodes them, mode 2 FSST-encodes one entry per row, in
 /// order, with no row indexes (`dict_fsst/decompression.cpp`).
 fn dict_fsst(b: &[u8], count: usize, spend: Spend) -> Result<Vec<Option<Vec<u8>>>> {
+    let (entries, codes) = dict_fsst_parts(b, count)?;
+    codes
+        .into_iter()
+        .enumerate()
+        .map(|(row, c)| {
+            let s = entries
+                .get(c)
+                .ok_or_else(|| corrupt(format!("a DictFSST row {row} past its entries")))?;
+            if let Some(s) = s {
+                spend(s.len())?;
+            }
+            Ok(s.clone())
+        })
+        .collect()
+}
+
+/// A DictFSST segment's entries (entry 0 the NULL) and each row's.
+fn dict_fsst_parts(b: &[u8], count: usize) -> Result<(Entries, Vec<usize>)> {
     let bad = |what: &str| corrupt(format!("a DictFSST segment with {what}"));
     let u32_at = |at: usize| le_u32(b, at).map(|v| v as usize).ok_or_else(|| bad("no header"));
     let byte = |at: usize| {
@@ -551,47 +622,32 @@ fn dict_fsst(b: &[u8], count: usize, spend: Spend) -> Result<Vec<Option<Vec<u8>>
             _ => Ok(bytes.to_vec()),
         }
     };
-    let mut out = Vec::with_capacity(count);
-    if mode == 2 {
-        if entries != count.saturating_add(1) {
-            return Err(bad(&format!(
-                "{entries} entries for {count} rows stored one by one"
-            )));
-        }
-        let mut at = lengths.first().copied().unwrap_or(0) as usize;
-        for &len in lengths.iter().skip(1) {
-            let len = len as usize;
-            let s = entry(at, len)?;
-            spend(s.len())?;
-            out.push(Some(s));
-            at = at
-                .checked_add(len)
-                .ok_or_else(|| bad("entry offsets past its dictionary"))?;
-        }
-        return Ok(out);
+    if mode == 2 && entries != count.saturating_add(1) {
+        return Err(bad(&format!(
+            "{entries} entries for {count} rows stored one by one"
+        )));
     }
     let mut values = Vec::with_capacity(entries);
     let mut at = 0usize;
-    for &len in &lengths {
+    for (i, &len) in lengths.iter().enumerate() {
         let len = len as usize;
-        values.push(entry(at, len)?);
+        let s = entry(at, len)?;
+        values.push((i > 0).then_some(s));
         at = at
             .checked_add(len)
             .ok_or_else(|| bad("entry offsets past its dictionary"))?;
     }
-    for i in unpack(b, index_at, count, index_width)? {
-        let i = i as usize;
-        if i == 0 {
-            out.push(None);
-            continue;
-        }
-        let s = values
-            .get(i)
-            .ok_or_else(|| bad(&format!("row index {i} past its {entries} entries")))?;
-        spend(s.len())?;
-        out.push(Some(s.clone()));
+    if mode == 2 {
+        return Ok((values, (1..=count).collect()));
     }
-    Ok(out)
+    let codes = unpack(b, index_at, count, index_width)?
+        .into_iter()
+        .map(|i| match i as usize {
+            i if i < values.len() => Ok(i),
+            i => Err(bad(&format!("row index {i} past its {entries} entries"))),
+        })
+        .collect::<Result<_>>()?;
+    Ok((values, codes))
 }
 
 #[cfg(test)]

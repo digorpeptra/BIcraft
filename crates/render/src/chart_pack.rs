@@ -4,28 +4,38 @@
 //!
 //! The same layouts are written in TypeScript for the visuals that run inside Power BI
 //! (`crates/engine/src/chart_pack/*.ts`): both compute the same primitives and hits from the same
-//! input, `{rows: [[cell…]…], options: {…}, lang: "en" | "fr"}`, which the engine's golden tests
+//! input, `{rows: [[cell…]…], options: {…}, lang: "en" | "fr" | "de" | "es" | "pt" | "ja" | "zh"}`, which the engine's golden tests
 //! compare (`crates/engine/tests/report/chart_pack_tests.rs`). Any change here goes to the
 //! TypeScript too. The arithmetic stays within what both languages compute alike (IEEE doubles,
 //! `floor`, `sqrt`, our own number formatting); text widths are estimated, never measured.
 //!
 //! The input is hostile: rows, texts and lists are capped and every loop is bounded.
 
+use std::collections::{HashMap, HashSet};
+
+use bicraft_locale::collation::{EquivalenceKey, TextIdentity};
 use serde_json::{Map, Value, json};
 
 use crate::canvas::Canvas;
 use crate::charts::Bx;
-use crate::data::{Ctx, Dataset, get, sk};
-use crate::look::Look;
+use crate::data::{Ctx, Dataset, arr, get, sk};
+use crate::inks::Ink;
+use crate::legends::{Place, SWATCH};
+use crate::look::{Look, clip_to, width_units};
 use crate::spec::{Prim, TextOpts, dressed, fmt_auto, r2, text_opts};
 
 pub mod calendar;
+pub mod card;
 pub mod gauge;
 pub mod linearea;
+pub mod matrix;
 pub mod mekko;
 pub mod org;
+mod pivot;
 pub mod sankey;
 pub mod scatter;
+pub mod slicer;
+pub mod table;
 pub mod venn;
 pub mod waterfall;
 
@@ -43,6 +53,9 @@ pub const KINDS: &[&str] = &[
     "linearea",
     "waterfall",
     "gauge",
+    "card",
+    "slicer",
+    "matrix",
 ];
 
 /// The data roles each kind reads, in the order of its input's cells.
@@ -68,6 +81,9 @@ pub fn roles(kind: &str) -> &'static [&'static str] {
             "previous",
             "multiples",
         ],
+        "card" => &["category", "values"],
+        "slicer" => &["field"],
+        "matrix" => &["Rows", "Columns", "Values"],
         _ => &[],
     }
 }
@@ -78,6 +94,7 @@ pub fn multi_role(kind: &str) -> Option<(&'static str, usize)> {
     match kind {
         "waterfall" => Some(("values", waterfall::MAX_MEASURES)),
         "sankey" => Some(("steps", sankey::MAX_STEPS)),
+        "card" => Some(("values", card::MAX_FIELDS)),
         _ => None,
     }
 }
@@ -105,15 +122,34 @@ pub struct Out {
     pub prims: Vec<Prim>,
     /// `{row, prim, …}`: `prim` indexes `prims`, `row` the input row (or -1).
     pub hits: Vec<Value>,
+    /// The primitives a visual read from right to left keeps as they are (a dial).
+    pub kept: Vec<crate::direction::Kept>,
+    /// A line chart's plot area (x, y, w, h), its points among the hits (`series`, `point`).
+    pub plot: Option<(f64, f64, f64, f64)>,
+    /// The scroll bars (the table pack's visuals, an organization chart larger than its visual).
+    pub scroll: Vec<table::Scroll>,
+    /// The legend whose entries overflow its row.
+    pub legend: Option<crate::legends::LegendView>,
 }
 
 impl Out {
     /// The golden tests' form (the TypeScript writes the same object).
     pub fn json(&self) -> Value {
-        json!({
+        let mut o = json!({
             "prims": self.prims.iter().map(Prim::json).collect::<Vec<_>>(),
             "hits": self.hits,
-        })
+        });
+        if let Some(l) = &self.legend {
+            o["legend"] = l.json();
+        }
+        o
+    }
+
+    /// [`Self::json`] with the scroll bars (the table pack's golden form).
+    pub fn json_scrolled(&self) -> Value {
+        let mut o = self.json();
+        o["scroll"] = self.scroll.iter().map(table::Scroll::json).collect();
+        o
     }
 
     pub(crate) fn hit(&mut self, row: i64, extra: Value) {
@@ -147,8 +183,29 @@ pub(crate) fn fill_at(input: &Value, key: &str, row: i64) -> Option<String> {
         .map(str::to_ascii_uppercase)
 }
 
-/// The layout of a visual of the pack by its kind (an unknown kind draws nothing).
+/// The layout of a visual of the pack by its kind (an unknown kind draws nothing), turned from
+/// right to left as its Style card says for the input's `locale` ([`crate::direction`]; kit.ts
+/// `turn`).
 pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
+    let mut out = laid_out(kind, input, w, h);
+    let direction = options_of(input).get("styleDirection").and_then(Value::as_str);
+    let locale = input.get("locale").and_then(Value::as_str).unwrap_or("");
+    if crate::direction::turned(direction, locale) {
+        crate::direction::mirror(&mut out.prims, w, &out.kept);
+        if let Some((x, _, wide, _)) = &mut out.plot {
+            *x = w - *x - *wide;
+        }
+        for s in &mut out.scroll {
+            s.mirror(w);
+        }
+        if let Some(l) = &mut out.legend {
+            l.mirror(w);
+        }
+    }
+    out
+}
+
+fn laid_out(kind: &str, input: &Value, w: f64, h: f64) -> Out {
     match kind {
         "org" => org::layout(input, w, h),
         "venn" => venn::layout(input, w, h),
@@ -159,6 +216,9 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         "linearea" => linearea::layout(input, w, h),
         "waterfall" => waterfall::layout(input, w, h),
         "gauge" => gauge::layout(input, w, h),
+        "card" => card::layout(input, w, h),
+        "slicer" => slicer::layout(input, w, h),
+        "matrix" => matrix::layout(input, w, h),
         _ => Out::default(),
     }
 }
@@ -173,7 +233,7 @@ pub(crate) fn chars(s: &str) -> usize {
 
 /// A text's estimated width (no font is measured, so both drawers agree).
 pub(crate) fn est(s: &str, size: f64) -> f64 {
-    chars(s) as f64 * size * 0.55
+    width_units(s) as f64 * size * 0.55
 }
 
 pub(crate) fn clip(s: &str, n: usize) -> String {
@@ -195,7 +255,7 @@ pub(crate) fn fit(s: &str, size: f64, width: f64) -> String {
     if n < 2.0 || !n.is_finite() {
         return String::new();
     }
-    clip(s, n.min(1e6) as usize)
+    clip_to(s, n.min(1e6) as usize)
 }
 
 /// A cell as text: numbers as BIcraft writes them, booleans as true / false, else "".
@@ -225,17 +285,29 @@ pub(crate) fn cell_label(input: &Value, k: usize, v: Option<&Value>) -> String {
         .collect();
     if let Some(Value::String(s)) = v
         && !f.is_empty()
-        && let Some(l) = crate::spec::parse_iso(s)
-            .and_then(|ms| crate::fmt::date_label(ms, &f, if is_fr(input) { "fr" } else { "en" }))
+        && let Some(l) =
+            crate::spec::parse_iso(s).and_then(|ms| crate::fmt::date_label(ms, &f, lang_of(input)))
     {
         return l;
     }
     match v {
-        Some(Value::Number(_)) => {
-            crate::spec::local_num(&cell_text(v), if is_fr(input) { "fr" } else { "en" })
-        }
+        Some(Value::Number(_)) => crate::spec::local_num(&cell_text(v), lang_of(input)),
         _ => cell_text(v),
     }
+}
+
+/// The format string of cell `k` of row `row` when its measure's is dynamic: the input's `own`,
+/// one list of a format string per row for each such cell of the rows, else null (kit.ts
+/// `ownFormat`).
+pub(crate) fn own_format(input: &Value, k: usize, row: usize) -> Option<&str> {
+    input.get("own")?.get(k)?.get(row)?.as_str()
+}
+
+/// `v`, cell `k` of row `row`, written with its own format string ([`own_format`]); `None`
+/// without one (kit.ts `ownText`).
+pub(crate) fn own_text(input: &Value, k: usize, row: usize, v: f64) -> Option<String> {
+    let f = own_format(input, k, row).filter(|f| !f.trim().is_empty())?;
+    Some(waterfall::fmt_num(v, f, lang_of(input)))
 }
 
 pub(crate) fn cell_num(v: Option<&Value>) -> Option<f64> {
@@ -294,8 +366,9 @@ pub(crate) fn look_of(input: &Value) -> Look {
     Look::flat(options_of(input), input.get("theme"))
 }
 
-pub(crate) fn is_fr(input: &Value) -> bool {
-    input.get("lang").and_then(Value::as_str) == Some("fr")
+/// The language of the input's `lang` (`visual_words::lang_of`).
+pub(crate) fn lang_of(input: &Value) -> &'static str {
+    crate::visual_words::lang_of(input.get("lang").and_then(Value::as_str).unwrap_or(""))
 }
 
 pub(crate) fn opt_num(o: &Value, k: &str, lo: f64, hi: f64, def: f64) -> f64 {
@@ -323,6 +396,123 @@ pub(crate) fn opt_color(o: &Value, k: &str, def: &str) -> String {
             c.to_ascii_uppercase()
         }
         _ => def.to_string(),
+    }
+}
+
+/// `named` as `texts` spell them: a name that is one of them itself, else the first of them equal to
+/// it up to the case of ASCII letters, else the name (the TypeScript's `respelled`, which has no
+/// better rule: Power BI does not tell a visual the model's language). BIcraft's own drawing has
+/// the values already as the model tells them apart ([`spell`]).
+pub(crate) fn respelled<'a>(named: &[String], texts: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
+    let all: HashSet<&str> = texts.clone().collect();
+    if named.iter().all(|n| all.contains(n.as_str())) {
+        return named.to_vec();
+    }
+    let mut low: HashMap<String, &str> = HashMap::new();
+    for t in texts {
+        low.entry(t.to_ascii_lowercase()).or_insert(t);
+    }
+    named
+        .iter()
+        .map(|n| {
+            if all.contains(n.as_str()) {
+                return n.clone();
+            }
+            low.get(&n.to_ascii_lowercase())
+                .map_or_else(|| n.clone(), |t| (*t).to_string())
+        })
+        .collect()
+}
+
+/// Writes the values the options of `input` name (a Sankey's node colours, an organization
+/// chart's toggled nodes, a line's emphasized series, a slicer's choice) as its rows spell them:
+/// two texts are one value when the model stores them as one (`same`, docs/text-order.md).
+/// `input.spelled` tells the layouts that no other spelling is one.
+fn spell(input: &mut Value, kind: &str, same: TextIdentity) {
+    let (path, cells): (&str, &[usize]) = match kind {
+        "org" => ("/options/toggled", &[0]),
+        "linearea" => ("/options/emphasize", &[1]),
+        "slicer" => ("/selected", &[0]),
+        "sankey" => ("/options/nodeColors", &[0, 1, 3, 4, 5, 6]),
+        _ => return,
+    };
+    let named: Vec<&str> = match input.pointer(path) {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(l)) => l.iter().filter_map(|x| x.get(0).unwrap_or(x).as_str()).collect(),
+        _ => return,
+    };
+    // each spelling the rows have of a value named
+    let keys: HashSet<EquivalenceKey> = named
+        .iter()
+        .filter(|n| !n.is_empty())
+        .map(|n| same.key(n))
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut spelled: HashMap<EquivalenceKey, Vec<String>> = HashMap::new();
+    for t in arr(get(input, "rows"))
+        .iter()
+        .flat_map(|r| cells.iter().filter_map(|c| r.get(*c)?.as_str()))
+    {
+        if seen.insert(t) {
+            let k = same.key(t);
+            if keys.contains(&k) {
+                spelled.entry(k).or_default().push(t.to_string());
+            }
+        }
+    }
+    let one = |n: &str| match spelled.get(&same.key(n)) {
+        Some(l) if !l.iter().any(|t| t == n) => l.first().cloned(),
+        _ => None,
+    };
+    let new = match input.pointer(path) {
+        Some(Value::String(s)) => one(s).map(Value::from),
+        // a node is one of several columns' values: each spelling takes the colour, after the
+        // colours of the texts named themselves
+        Some(Value::Array(l)) if kind == "sankey" => {
+            let texts: HashSet<&str> = named.iter().copied().collect();
+            let mut out = l.clone();
+            let mut done: HashSet<EquivalenceKey> = HashSet::new();
+            for p in l {
+                let (Some(n), Some(c)) = (p.get(0).and_then(Value::as_str), p.get(1)) else {
+                    continue;
+                };
+                if !done.insert(same.key(n)) {
+                    continue;
+                }
+                for t in spelled.get(&same.key(n)).into_iter().flatten() {
+                    if !texts.contains(t.as_str()) {
+                        out.push(json!([t, c]));
+                    }
+                }
+            }
+            Some(Value::Array(out))
+        }
+        Some(Value::Array(l)) => Some(
+            l.iter()
+                .map(|x| x.as_str().and_then(one).map_or_else(|| x.clone(), Value::from))
+                .collect(),
+        ),
+        _ => None,
+    };
+    if let (Some(new), Some(at)) = (new, input.pointer_mut(path)) {
+        *at = new;
+    }
+    input["spelled"] = json!(true);
+}
+
+/// [`respelled`], unless [`spell`] did it.
+pub(crate) fn respelled_in<'a>(
+    input: &Value,
+    named: Vec<String>,
+    texts: impl Iterator<Item = &'a str> + Clone,
+) -> Vec<String> {
+    if input.get("spelled") == Some(&Value::Bool(true)) {
+        named
+    } else {
+        respelled(&named, texts)
     }
 }
 
@@ -360,6 +550,7 @@ pub(crate) fn line(x1: f64, y1: f64, x2: f64, y2: f64, stroke: &str, width: f64)
         y2: r2(y2),
         stroke: stroke.to_string(),
         width: r2(width),
+        ink: Ink::Plain,
     }
 }
 
@@ -369,6 +560,7 @@ pub(crate) fn poly(points: &[(f64, f64)], fill: &str, opacity: f64) -> Prim {
         points: points.iter().map(|&(x, y)| (r2(x), r2(y))).collect(),
         fill: fill.to_string(),
         opacity,
+        ink: Ink::Plain,
     }
 }
 
@@ -423,11 +615,13 @@ pub(crate) fn legend_extra(k: &Look, t: &TextOpts) -> f64 {
     (t.set.size - k.name).max(0.0)
 }
 
-/// A legend row at `y` (swatch 10×10 and name in the legend's text `t`) from `x0`, items
-/// dropped once the row is full.
+/// A legend row at `y` (swatch 10×10 and name in the legend's text `t`) from `x0`, from the entry
+/// the reader scrolled to (the input's `legendFirst`) with how many are out of view when they do
+/// not all fit; `ink` tells item `i` from the others in high contrast.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn legend(
-    out: &mut Vec<Prim>,
+    out: &mut Out,
+    input: &Value,
     k: &Look,
     names: &[String],
     colors: &[String],
@@ -435,20 +629,32 @@ pub(crate) fn legend(
     y: f64,
     right: f64,
     t: &TextOpts,
+    ink: &dyn Fn(usize) -> Ink,
 ) {
-    let mut x = x0;
     let size = t.set.size;
-    let cy = y + 5.0 + legend_extra(k, t) / 2.0;
-    for (name, color) in names.iter().zip(colors) {
-        let name = fit(name, size, 140.0);
-        let wd = 14.0 + est(&name, size);
-        if x + wd > right {
-            break;
-        }
-        out.push(k.swatch(x, cy - 5.0, 10.0, color));
-        out.push(dressed(text(x + 14.0, cy, name, size, k.label, "start"), t));
-        x += wd + 14.0;
+    let extra = legend_extra(k, t);
+    let cy = y + 5.0 + extra / 2.0;
+    let at = Place {
+        x0,
+        right,
+        top: y - 4.0,
+        height: 20.0 + extra,
+        bar: y + 12.0 + extra,
+        gap: 14.0,
+        size,
+    };
+    let want = table::whole(input.get("legendFirst"), 1_000_000, 0);
+    let row = crate::legends::row(names, &|s| fit(s, size, 140.0), at, want, k.text);
+    for (i, x, name) in row.entries {
+        let color = colors.get(i).map_or("", String::as_str);
+        out.prims.push(k.swatch(x, cy - 5.0, 10.0, color).inked(ink(i)));
+        out.prims
+            .push(dressed(text(x + SWATCH, cy, name, size, k.label, "start"), t));
     }
+    if let Some((x, s)) = row.mark {
+        out.prims.push(dressed(text(x, cy, s, size, k.label, "start"), t));
+    }
+    out.legend = row.view;
 }
 
 /// One of `items` (`def` when the option is missing or not one of them).
@@ -466,35 +672,27 @@ pub(crate) fn opt_text(o: &Value, k: &str, max: usize) -> String {
 }
 
 /// A share in percent with `d` decimals: `42%`, `42,5 %` in French (a no-break space).
-pub(crate) fn pct_label(v: f64, d: u32, fr: bool) -> String {
-    let s = crate::spec::fmt_fixed(v, d);
-    if fr {
-        format!("{}\u{a0}%", crate::spec::local_num(&s, "fr"))
-    } else {
-        format!("{s}%")
-    }
+pub(crate) fn pct_label(v: f64, d: u32, lang: &str) -> String {
+    crate::visual_words::percent(&crate::spec::local_num(&crate::spec::fmt_fixed(v, d), lang), lang)
 }
 
-/// A number short enough for an axis or a label: thousands as K, millions as M, billions as B
-/// (one decimal when not whole), else with `d` decimals (`None`: 0 or 2, as [`fmt_auto`]).
-pub(crate) fn compact(v: f64, d: Option<u32>) -> String {
+/// A number short enough for an axis or a label, as `lang`'s culture writes it: in thousands from
+/// 10,000, in millions or billions with its suffix (`1.5M`, `1,5 Mio.`; one decimal when not whole),
+/// else with `d` decimals (`None`: 0 or 2, as [`fmt_auto`]).
+pub(crate) fn compact(v: f64, d: Option<u32>, lang: &str) -> String {
     let a = v.abs();
-    let scaled = |x: f64, unit: &str| {
-        let d = if (x - x.floor()).abs() < 1e-9 { 0 } else { 1 };
-        format!("{}{unit}", crate::spec::fmt_fixed(x, d))
-    };
-    if a >= 1e9 {
-        scaled(v / 1e9, "B")
+    let u = if a >= 1e9 {
+        1e9
     } else if a >= 1e6 {
-        scaled(v / 1e6, "M")
+        1e6
     } else if a >= 1e4 {
-        scaled(v / 1e3, "K")
+        1e3
     } else {
-        match d {
-            None => fmt_auto(v),
-            Some(d) => crate::spec::fmt_fixed(v, d),
-        }
-    }
+        return crate::spec::num_text(v, d, 1.0, lang);
+    };
+    let x = v / u;
+    let d = u32::from((x - x.floor()).abs() >= 1e-9);
+    crate::spec::num_text(v, Some(d), u, lang)
 }
 
 /// Most dashes one call draws.
@@ -587,7 +785,64 @@ pub(crate) fn plot_back(out: &mut Vec<Prim>, o: &Value, x: f64, y: f64, w: f64, 
     let c = opt_color(o, "plotColor", "");
     if !c.is_empty() {
         let t = opt_num(o, "plotTransparency", 0.0, 100.0, 0.0);
-        out.push(rect(x, y, w, h, &c, r2(1.0 - t / 100.0)));
+        out.push(plot_rect(x, y, w, h, &c, r2(1.0 - t / 100.0)));
+    }
+}
+
+/// A plot area's background (`role: plot`: left out in high contrast).
+pub(crate) fn plot_rect(x: f64, y: f64, w: f64, h: f64, fill: &str, opacity: f64) -> Prim {
+    let mut p = rect(x, y, w, h, fill, opacity);
+    if let Prim::Rect { deco, .. } = &mut p {
+        deco.role = "plot";
+    }
+    p
+}
+
+/// The input's names of its `fields` (columns of `names`), joined by commas: an axis title.
+pub(crate) fn names_of(input: &Value, fields: &[usize]) -> String {
+    let l: Vec<String> = fields
+        .iter()
+        .filter_map(|i| input.get("names")?.get(*i)?.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect())
+        .collect();
+    l.join(", ")
+}
+
+/// The value axis's title `s` in a row above the plot from `top`; the row's height (0 without a
+/// title).
+pub(crate) fn title_above(out: &mut Vec<Prim>, k: &Look, s: &str, t: &TextOpts, top: f64, w: f64) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let size = t.set.size;
+    let grow = (size - k.tick).max(0.0);
+    let f = fit(s, size, w - 2.0 * PAD);
+    if !f.is_empty() {
+        out.push(dressed(
+            text(PAD, top + 6.0 + grow / 2.0, f, size, k.text, "start"),
+            t,
+        ));
+    }
+    16.0 + grow
+}
+
+/// The height of the category axis's title row (0 without a title).
+pub(crate) fn title_row(k: &Look, s: &str, t: &TextOpts) -> f64 {
+    if s.is_empty() {
+        0.0
+    } else {
+        14.0 + (t.set.size - k.tick).max(0.0)
+    }
+}
+
+/// The category axis's title `s` between `x0` and `x1`, its row ending at `foot`.
+pub(crate) fn title_below(out: &mut Vec<Prim>, k: &Look, s: &str, t: &TextOpts, x0: f64, x1: f64, foot: f64) {
+    let size = t.set.size;
+    let f = fit(s, size, x1 - x0);
+    if !f.is_empty() {
+        let y = foot - 5.0 - (size - k.tick).max(0.0) / 2.0;
+        out.push(dressed(text(x1, y, f, size, k.text, "end"), t));
     }
 }
 
@@ -658,8 +913,23 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
         "formats": formats,
         "names": names,
         "options": get(cp, "options"),
-        "lang": if lang.to_ascii_lowercase().starts_with("fr") { "fr" } else { "en" },
+        "lang": crate::visual_words::lang_of(lang),
     });
+    // the format strings of the values whose measure has a dynamic one, row by row
+    let own: Vec<Option<Vec<String>>> = cols
+        .iter()
+        .map(|c| {
+            let c = c.filter(|c| ds.cols.get(*c).is_some_and(crate::data::Col::has_own_formats))?;
+            Some(
+                (0..ds.rows.len())
+                    .map(|r| ds.cf(r, c).map_or_else(String::new, |f| f.fmt))
+                    .collect(),
+            )
+        })
+        .collect();
+    if !ds.empty && own.iter().any(Option::is_some) {
+        input["own"] = json!(own);
+    }
     // the colours a measure sets row by row (`data.row_colors`), when the data has a category: Power
     // BI gives a row its own colour only on the categories' rows
     let grouping: &[&str] = match kind {
@@ -730,8 +1000,54 @@ pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
     }
     let mut input = input_of(v, ds, &ctx.ui_lang);
     input["theme"] = crate::spec::theme_value(ctx);
-    let out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
-    let targets = targets(kind, &input, &out, ds, ctx);
+    input["locale"] = json!(ctx.locale);
+    input["first"] = json!(ctx.scrolled_to());
+    input["legendFirst"] = json!(ctx.scrolled_legend());
+    if crate::reads_rtl(v) {
+        crate::direction::set(&mut input["options"], "styleDirection");
+    }
+    if kind == "slicer" {
+        slicer::add_input(&mut input, v);
+    }
+    spell(&mut input, kind, ctx.identity);
+    if kind == "matrix" {
+        input["firstAcross"] = json!(ctx.scrolled_across());
+        let pivot = pivot::Pivot::read(&mut input, ds, ctx);
+        let out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
+        pivot.draw(cv, &input, &out, v, ds, ctx);
+        table::scroll_regions(cv, ctx, &out, 0);
+        return Ok(());
+    }
+    if kind == "slicer" {
+        // its items are choices, not data points: a click filters the page
+        let out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
+        crate::own_hits::draw(cv, &out.prims, &[], v, ds, &[], ctx);
+        slicer::hits(cv, &input, &out, ds, ctx);
+        table::scroll_regions(cv, ctx, &out, 0);
+        return Ok(());
+    }
+    if kind == "org" {
+        // where the reader moved a tree larger than the visual; nowhere yet: its own start
+        let name = ctx.ix.page_visual().1;
+        for (k, key) in [
+            ("first", name.clone()),
+            ("firstAcross", crate::hits::across_key(&name)),
+        ] {
+            input[k] = ctx.scroll.get(&key).map_or(Value::Null, |n| json!(n));
+        }
+        if !input["options"].is_object() {
+            input["options"] = json!({});
+        }
+        input["options"]["whole"] = json!(ctx.whole_trees);
+        // a file has no button to press
+        input["options"]["still"] = json!(!ctx.ix.on());
+    }
+    let mut out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
+    crate::legends::push_bar(&mut out.prims, out.legend.as_ref(), ctx);
+    let mut targets = targets(kind, &input, &out, ds, ctx);
+    if let Some(area) = out.plot.filter(|_| ctx.ix.on()) {
+        linearea::stops(cv, &out, area, &mut targets, ds, ctx);
+    }
     // the columns of the selection ids (the TypeScript's `idOf` columns)
     let id_roles: &[&str] = match kind {
         "org" => &["id"],
@@ -742,11 +1058,83 @@ pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
         "linearea" => &["axis", "series"],
         "waterfall" => &["category", "group", "subtotal"],
         "gauge" => &["trend", "multiples"],
+        "card" => &["category"],
         _ => &["source", "destination", "steps"],
     };
     let ids = crate::own_hits::id_cols(ds, id_roles);
     crate::own_hits::draw(cv, &out.prims, &targets, v, ds, &ids, ctx);
+    if kind == "org" {
+        pictures(cv, &input, &out);
+        reset_region(cv, &out, ctx);
+    }
+    crate::legends::regions(cv, out.legend.as_ref(), ctx);
+    table::scroll_regions(cv, ctx, &out, 0);
     Ok(())
+}
+
+/// Most pixels decoded for the pictures of one organization chart; the nodes past it keep their
+/// placeholder.
+const MAX_PICTURE_PIXELS: u64 = 64_000_000;
+
+/// Draws an organization chart's pictures over their avatars, clipped round, as its TypeScript
+/// does: those inside their `data:` URL only ([`org::is_picture`]), so nothing is ever fetched. A
+/// broken one leaves the avatar's letter.
+fn pictures(cv: &mut Canvas, input: &Value, out: &Out) {
+    let rows = rows_of(input, org::MAX_NODES);
+    // a small picture's worth of pixels a device pixel: sharp when a PDF or an SVG is zoomed in
+    let density = cv.scale.clamp(0.1, 16.0) * if cv.recording() { 4.0 } else { 1.0 };
+    let mut left = MAX_PICTURE_PIXELS;
+    let mut done: std::collections::HashMap<&str, Option<tiny_skia::Pixmap>> = Default::default();
+    for h in &out.hits {
+        if h.get("picture").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let at = |k: &str| {
+            h.get(k)
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+        };
+        let url = at("row")
+            .and_then(|r| rows.get(r))
+            .and_then(|r| r.get(4))
+            .and_then(Value::as_str);
+        let (Some(url), Some(Prim::Circle { cx, cy, r, .. })) =
+            (url, at("avatar").and_then(|a| out.prims.get(a)))
+        else {
+            continue;
+        };
+        let (cx, cy, r) = (*cx as f32, *cy as f32, *r as f32);
+        let img = done.entry(url).or_insert_with(|| {
+            if left == 0 {
+                return None;
+            }
+            let img = crate::imgs::picture(url)?;
+            left = left.saturating_sub(u64::from(img.width()) * u64::from(img.height()));
+            // every avatar of a chart has one size
+            crate::imgs::round(&img, (2.0 * r * density).ceil() as u32)
+        });
+        if let Some(img) = img {
+            cv.image(img, cx - r, cy - r, 2.0 * r, 2.0 * r, 1.0);
+        }
+    }
+}
+
+/// Records where the button that takes a moved tree back to its start is, for the app, which lays
+/// its own over it (`crates/ui/src/visual_scroll.rs`): the position is the reader's view state.
+fn reset_region(cv: &mut Canvas, out: &Out, ctx: &Ctx<'_>) {
+    let button = out
+        .hits
+        .iter()
+        .find(|h| h.get("reset").is_some())
+        .and_then(|h| h.get("prim"))
+        .and_then(Value::as_u64)
+        .and_then(|p| out.prims.get(usize::try_from(p).ok()?));
+    if let Some(shape) = button.and_then(|p| crate::own_hits::shapes_of(p).into_iter().next()) {
+        cv.hit(
+            ctx.ix
+                .hit(shape, ctx.ix.menu("tree_reset", json!({})), Vec::new()),
+        );
+    }
 }
 
 /// What each hit of a layout selects and shows, as the visual's TypeScript (`*_visual.ts`
@@ -766,18 +1154,19 @@ fn targets(
     match kind {
         "waterfall" => return waterfall::targets(input, out, ds, ctx),
         "gauge" => return gauge::targets(out, ds, ctx),
+        "card" => return card::targets(out, ds, ctx),
         _ => {}
     }
     let rows = rows_of(input, 100_000);
     let col = |role: &str| role_col(ds, role);
     let text_at = |r: usize, k: usize| cell_text(rows.get(r).and_then(|x| x.get(k)));
-    let field = |k: usize, en: &'static str, fr: &'static str| {
+    let field = |k: usize, en: &'static str| {
         let role = roles(kind).get(k).copied().unwrap_or("");
         col(role)
             .and_then(|c| ds.cols.get(c))
             .map(|c| c.name.clone())
             .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| word(ctx, en, fr))
+            .unwrap_or_else(|| word(ctx, en))
     };
     let num = |h: &Value, k: &str| h.get(k).and_then(Value::as_f64).unwrap_or(f64::NAN);
     let s = |h: &Value, k: &str| h.get(k).map(|x| cell_text(Some(x))).unwrap_or_default();
@@ -817,6 +1206,8 @@ fn targets(
         // the Tooltips well's fields, after the point's own lines
         let extra = |r: Option<usize>| r.map(|r| tooltip_lines(ds, r, ctx)).unwrap_or_default();
         let (rows_sel, tip): (Vec<usize>, Vec<(String, String)>) = match kind {
+            // the button that takes the tree back ([`reset_region`])
+            "org" if h.get("reset").is_some() => continue,
             "org" => {
                 if h.get("toggle").and_then(Value::as_bool) == Some(true) {
                     // the collapse button (its dot, then its sign): a click toggles the node,
@@ -826,9 +1217,9 @@ fn targets(
                     let label = row.map(|r| text_at(r, 2)).filter(|s| !s.is_empty());
                     let id = s(h, "id");
                     let what = if open {
-                        word(ctx, "Collapse", "Réduire")
+                        word(ctx, "Collapse")
                     } else {
-                        word(ctx, "Expand", "Développer")
+                        word(ctx, "Expand")
                     };
                     list.push(Target {
                         prims: vec![prim, prim + 1],
@@ -845,10 +1236,7 @@ fn targets(
                 (one(row), tip)
             }
             "venn" => {
-                let items = (
-                    word(ctx, "Items", "Éléments"),
-                    num_text(ds, None, num(h, "n"), ctx),
-                );
+                let items = (word(ctx, "Items"), num_text(ds, None, num(h, "n"), ctx));
                 match h.get("set").and_then(Value::as_u64) {
                     Some(_) => {
                         let name = row.map(|r| text_at(r, 1)).unwrap_or_default();
@@ -871,12 +1259,11 @@ fn targets(
                         let mut name = inside.join(" ∩ ");
                         if !outside.is_empty() {
                             name.push_str(&format!(
-                                " ({}{})",
-                                word(ctx, "not ", "sans "),
-                                outside.join(", ")
+                                " ({})",
+                                crate::visual_words::fill(&ctx.ui_lang, "not {0}", &[&outside.join(", ")])
                             ));
                         }
-                        (Vec::new(), vec![(word(ctx, "Region", "Zone"), name), items])
+                        (Vec::new(), vec![(word(ctx, "Region"), name), items])
                     }
                 }
             }
@@ -892,7 +1279,7 @@ fn targets(
                         data_type: "double".into(),
                     };
                     tip.push((
-                        word(ctx, "Share of the category", "Part de la catégorie"),
+                        word(ctx, "Share of the category"),
                         crate::fmt::fmt_cell(&json!(share), Some(&pct), &ctx.loc, false),
                     ));
                 }
@@ -903,7 +1290,12 @@ fn targets(
                 let mut tip = at(col("date"));
                 if let Some(vc) = col("value") {
                     let name = ds.cols.get(vc).map(|c| c.name.clone()).unwrap_or_default();
-                    tip.push((name, num_text(ds, Some(vc), num(h, "value"), ctx)));
+                    let v = num(h, "value");
+                    // a day that one row gives keeps the format of its value
+                    let own = row
+                        .filter(|r| cell_num(ds.rows.get(*r).and_then(|x| x.get(vc))) == Some(v))
+                        .and_then(|r| crate::own_hits::cell_text(ds, vc, r, ctx));
+                    tip.push((name, own.unwrap_or_else(|| num_text(ds, Some(vc), v, ctx))));
                 }
                 (one(row), tip)
             }
@@ -914,10 +1306,7 @@ fn targets(
                         .iter()
                         .filter_map(|r| r.as_u64().and_then(|r| usize::try_from(r).ok()))
                         .collect();
-                    let tip = vec![(
-                        word(ctx, "Points", "Points"),
-                        num_text(ds, None, num(h, "n"), ctx),
-                    )];
+                    let tip = vec![(word(ctx, "Points"), num_text(ds, None, num(h, "n"), ctx))];
                     (sel, tip)
                 }
                 None => {
@@ -954,9 +1343,9 @@ fn targets(
                         .filter(|r| rows.get(*r).is_some_and(|x| sankey::path_links(x, &src, &dst)))
                         .collect();
                     let tip = vec![
-                        (field(0, "Source", "Source"), s(h, "sourceLabel")),
-                        (field(1, "Destination", "Destination"), s(h, "targetLabel")),
-                        (field(2, "Weight", "Poids"), value(num(h, "value"))),
+                        (field(0, "Source"), s(h, "sourceLabel")),
+                        (field(1, "Destination"), s(h, "targetLabel")),
+                        (field(2, "Weight"), value(num(h, "value"))),
                     ];
                     (sel, tip)
                 } else {
@@ -967,14 +1356,11 @@ fn targets(
                                 .is_some_and(|x| sankey::path_of(x).iter().any(|(_, t)| *t == name))
                         })
                         .collect();
-                    let mut tip = vec![(word(ctx, "Node", "Nœud"), s(h, "label"))];
-                    for (k, en, fr) in [
-                        ("inflow", "Incoming", "Entrant"),
-                        ("outflow", "Outgoing", "Sortant"),
-                    ] {
+                    let mut tip = vec![(word(ctx, "Node"), s(h, "label"))];
+                    for (k, en) in [("inflow", "Incoming"), ("outflow", "Outgoing")] {
                         let x = num(h, k);
                         if x > 0.0 {
-                            tip.push((word(ctx, en, fr), value(x)));
+                            tip.push((word(ctx, en), value(x)));
                         }
                     }
                     (sel, tip)
@@ -988,6 +1374,7 @@ fn targets(
             tip,
             faded: h.get("fade").and_then(Value::as_bool) == Some(true),
             send: None,
+            stop: None,
         });
     }
     list
@@ -996,3 +1383,7 @@ fn targets(
 #[cfg(test)]
 #[path = "chart_pack_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "chart_pack_org_tests.rs"]
+mod org_tests;

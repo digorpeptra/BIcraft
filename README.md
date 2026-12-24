@@ -44,8 +44,8 @@
 ## What it does
 
 - **Reports**: pages, visuals, themes, filters, conditional formatting, bookmarks, drillthrough,
-  PNG and PDF export, and [fourteen visuals of its own](docs/community-visuals.md) (org chart, Sankey,
-  Waterfall+, box plot…) that also work in Power BI.
+  PNG and PDF export, and seventeen visuals of its own (org chart, Sankey,
+  Waterfall+, box plot…) that also work in Power BI: [see and download them](docs/visuals.md).
 - **Models**: tables, measures, relationships, roles, calculation groups and translations, with DAX
   checked as you type and [bulk edits](docs/bulk-editing.md) in one undo step.
 - **Data**: its own Power Query engine loads and refreshes files, databases and cloud services,
@@ -66,14 +66,14 @@ The full list is in [FEATURES.md](docs/FEATURES.md).
 ## Install
 
 Download the archive of your system from the
-[releases page](https://github.com/digorpeptra/BIcraft/releases) (current: **v0.13.0**), extract it
+[releases page](https://github.com/digorpeptra/BIcraft/releases) (current: **v0.14.0**), extract it
 and run `bicraft`. No installation is needed.
 
 | System | File |
 |---|---|
-| Windows 10 or later, x64 | `bicraft-0.13.0-windows-x64.zip`, or `-portable.zip` to keep the settings beside the app |
-| Linux x64 | `bicraft-0.13.0-x86_64.AppImage`, or `bicraft-0.13.0-linux-x64.tar.gz` |
-| macOS 11 or later | `bicraft-0.13.0-macos-arm64.tar.gz` (Apple silicon) or `-macos-x64.tar.gz` (Intel) |
+| Windows 10 or later, x64 | `bicraft-0.14.0-windows-x64.zip`, or `-portable.zip` to keep the settings beside the app |
+| Linux x64 | `bicraft-0.14.0-x86_64.AppImage`, or `bicraft-0.14.0-linux-x64.tar.gz` |
+| macOS 11 or later | `bicraft-0.14.0-macos-arm64.tar.gz` (Apple silicon) or `-macos-x64.tar.gz` (Intel); they can come a few days after the others |
 
 The programs are not signed yet: Windows may warn on the first run, and macOS asks you to
 [allow them once](docs/install.md). [Installing](docs/install.md) has the details for each system.
@@ -114,30 +114,31 @@ this dashboard from nothing with `bicraft-cli run --file`:
 
 ## Templates
 
-Thirteen finished reports with synthetic data, in English and French: File › New in the app, or
+Fourteen finished reports with synthetic data, in English and French: File › New in the app, or
 `template.new`. Every page is in the [gallery](docs/templates.md#gallery).
 
 <table>
   <tr>
-    <td width="25%" align="center"><a href="docs/templates.md#retail"><img src="assets/templates/retail/thumb.png" alt="Retail executive: Sales, margin and tickets by month, store and channel, against last year." width="100%"></a><br><sub><a href="docs/templates.md#retail">Retail executive</a></sub></td>
-    <td width="25%" align="center"><a href="docs/templates.md#sales-pipeline"><img src="assets/templates/sales-pipeline/thumb.png" alt="Sales pipeline: Open pipeline by stage, coverage and attainment by rep, and the quarter's forecast." width="100%"></a><br><sub><a href="docs/templates.md#sales-pipeline">Sales pipeline</a></sub></td>
-    <td width="25%" align="center"><a href="docs/templates.md#marketing-campaigns"><img src="assets/templates/marketing-campaigns/thumb.png" alt="Marketing campaigns: Spend, leads, pipeline and revenue by campaign and channel, year on year." width="100%"></a><br><sub><a href="docs/templates.md#marketing-campaigns">Marketing campaigns</a></sub></td>
-    <td width="25%" align="center"><a href="docs/templates.md#finance-pnl"><img src="assets/templates/finance-pnl/thumb.png" alt="Finance P&amp;L: Profit and loss by account and department, with budget against actual to date." width="100%"></a><br><sub><a href="docs/templates.md#finance-pnl">Finance P&amp;L</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#retail"><img src="crates/templates/templates/retail/thumb.png" alt="Retail executive: Sales, margin and tickets by month, store and channel, against last year." width="100%"></a><br><sub><a href="docs/templates.md#retail">Retail executive</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#sales-pipeline"><img src="crates/templates/templates/sales-pipeline/thumb.png" alt="Sales pipeline: Open pipeline by stage, coverage and attainment by rep, and the quarter's forecast." width="100%"></a><br><sub><a href="docs/templates.md#sales-pipeline">Sales pipeline</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#marketing-campaigns"><img src="crates/templates/templates/marketing-campaigns/thumb.png" alt="Marketing campaigns: Spend, leads, pipeline and revenue by campaign and channel, year on year." width="100%"></a><br><sub><a href="docs/templates.md#marketing-campaigns">Marketing campaigns</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#finance-pnl"><img src="crates/templates/templates/finance-pnl/thumb.png" alt="Finance P&amp;L: Profit and loss by account and department, with budget against actual to date." width="100%"></a><br><sub><a href="docs/templates.md#finance-pnl">Finance P&amp;L</a></sub></td>
   </tr>
   <tr>
-    <td width="25%" align="center"><a href="docs/templates.md#saas-metrics"><img src="assets/templates/saas-metrics/thumb.png" alt="SaaS metrics: Recurring revenue, its movements and net retention by signup cohort." width="100%"></a><br><sub><a href="docs/templates.md#saas-metrics">SaaS metrics</a></sub></td>
-    <td width="25%" align="center"><a href="docs/templates.md#supply-chain"><img src="assets/templates/supply-chain/thumb.png" alt="Supply chain: Weekly on time in full, stock cover and stock-outs, and supplier delays and scores." width="100%"></a><br><sub><a href="docs/templates.md#supply-chain">Supply chain</a></sub></td>
-    <td width="25%" align="center"><a href="docs/templates.md#plant"><img src="assets/templates/plant/thumb.png" alt="Plant performance: Overall equipment effectiveness by line and shift, downtime causes, scrap and yield." width="100%"></a><br><sub><a href="docs/templates.md#plant">Plant performance</a></sub></td>
-    <td width="25%" align="center"><a href="docs/templates.md#energy"><img src="assets/templates/energy/thumb.png" alt="Energy and utilities: Electricity and gas use by site against forecast and weather, peaks, cost and carbon." width="100%"></a><br><sub><a href="docs/templates.md#energy">Energy and utilities</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#saas-metrics"><img src="crates/templates/templates/saas-metrics/thumb.png" alt="SaaS metrics: Recurring revenue, its movements and net retention by signup cohort." width="100%"></a><br><sub><a href="docs/templates.md#saas-metrics">SaaS metrics</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#supply-chain"><img src="crates/templates/templates/supply-chain/thumb.png" alt="Supply chain: Weekly on time in full, stock cover and stock-outs, and supplier delays and scores." width="100%"></a><br><sub><a href="docs/templates.md#supply-chain">Supply chain</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#plant"><img src="crates/templates/templates/plant/thumb.png" alt="Plant performance: Overall equipment effectiveness by line and shift, downtime causes, scrap and yield." width="100%"></a><br><sub><a href="docs/templates.md#plant">Plant performance</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#energy"><img src="crates/templates/templates/energy/thumb.png" alt="Energy and utilities: Electricity and gas use by site against forecast and weather, peaks, cost and carbon." width="100%"></a><br><sub><a href="docs/templates.md#energy">Energy and utilities</a></sub></td>
   </tr>
   <tr>
-    <td width="25%" align="center"><a href="docs/templates.md#project-portfolio"><img src="assets/templates/project-portfolio/thumb.png" alt="Project portfolio: Project schedule and milestones, budget against cost, performance indices and risks." width="100%"></a><br><sub><a href="docs/templates.md#project-portfolio">Project portfolio</a></sub></td>
-    <td width="25%" align="center"><a href="docs/templates.md#support"><img src="assets/templates/support/thumb.png" alt="Customer support: Service levels by priority and channel, the open queue and each agent's workload." width="100%"></a><br><sub><a href="docs/templates.md#support">Customer support</a></sub></td>
-    <td width="25%" align="center"><a href="docs/templates.md#people-analytics"><img src="assets/templates/people-analytics/thumb.png" alt="People analytics: Headcount, hires and leavers by team, attrition and why people leave." width="100%"></a><br><sub><a href="docs/templates.md#people-analytics">People analytics</a></sub></td>
-    <td width="25%" align="center"><a href="docs/templates.md#care"><img src="assets/templates/care/thumb.png" alt="Hospital operations: Emergency arrivals and waits against the four-hour standard, bed occupancy and discharges." width="100%"></a><br><sub><a href="docs/templates.md#care">Hospital operations</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#project-portfolio"><img src="crates/templates/templates/project-portfolio/thumb.png" alt="Project portfolio: Project schedule and milestones, budget against cost, performance indices and risks." width="100%"></a><br><sub><a href="docs/templates.md#project-portfolio">Project portfolio</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#support"><img src="crates/templates/templates/support/thumb.png" alt="Customer support: Service levels by priority and channel, the open queue and each agent's workload." width="100%"></a><br><sub><a href="docs/templates.md#support">Customer support</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#people-analytics"><img src="crates/templates/templates/people-analytics/thumb.png" alt="People analytics: Headcount, hires and leavers by team, attrition and why people leave." width="100%"></a><br><sub><a href="docs/templates.md#people-analytics">People analytics</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#care"><img src="crates/templates/templates/care/thumb.png" alt="Hospital operations: Emergency arrivals and waits against the four-hour standard, bed occupancy and discharges." width="100%"></a><br><sub><a href="docs/templates.md#care">Hospital operations</a></sub></td>
   </tr>
   <tr>
-    <td width="25%" align="center"><a href="docs/templates.md#charity"><img src="assets/templates/charity/thumb.png" alt="Donations and grants: Gifts and donors by channel, grants in the pipeline and income by fund." width="100%"></a><br><sub><a href="docs/templates.md#charity">Donations and grants</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#charity"><img src="crates/templates/templates/charity/thumb.png" alt="Donations and grants: Gifts and donors by channel, grants in the pipeline and income by fund." width="100%"></a><br><sub><a href="docs/templates.md#charity">Donations and grants</a></sub></td>
+    <td width="25%" align="center"><a href="docs/templates.md#cash-flow"><img src="crates/templates/templates/cash-flow/thumb.png" alt="Cash and receivables: Bank balance and its thirteen-week forecast, late invoices and who to call first." width="100%"></a><br><sub><a href="docs/templates.md#cash-flow">Cash and receivables</a></sub></td>
   </tr>
 </table>
 

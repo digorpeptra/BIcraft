@@ -43,7 +43,7 @@ fn file_new_lists_the_templates_and_creates_one() {
     let mut h = app(|| report_session(1));
     h.get_by_label("Report templates");
     let all = english();
-    assert_eq!(all.len(), 13);
+    assert_eq!(all.len(), 14);
     for t in &all {
         assert!(shows(&h, t), "{} missing", t.name);
     }
@@ -107,6 +107,7 @@ fn a_template_asks_before_replacing_unsaved_changes() {
     assert!(h.state().sent.iter().any(|c| c.id == "template.new"));
     let pages: Vec<String> = h.state().page_names().into_iter().map(|p| p.1).collect();
     assert_eq!(pages, retail.pages);
+    assert!(h.state().backstage.is_none(), "the new report is shown");
 }
 
 /// The start screen reads the pictures of the cards in view only: the others wait to be scrolled

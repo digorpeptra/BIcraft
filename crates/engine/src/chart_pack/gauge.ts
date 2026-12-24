@@ -7,9 +7,11 @@
 // (docs/formats/visual-look.md). The TypeScript twin of crates/render/src/chart_pack/gauge.rs.
 "use strict";
 
-import { Out, PAD, Prim, axisInk, cellLabel, cellNum, circle, dressed, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, lookOfInput, optBool, optColor, optNum, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
-import { TextOpts, domain, inside, localNum, textOpts } from "./spec";
+import { Out, PAD, Prim, axisInk, cellLabel, cellNum, circle, dressed, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, langOf, ownFormat, lookOfInput, optBool, optColor, optNum, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { TextOpts, domain, inside, localNum, percentText, textOpts } from "./spec";
 import { Look, band, bar, color, dim, dot, lineWidth, minimal, mix, part, pushCard, textW } from "./runtime/style";
+import { word } from "./runtime/strings";
+import { Kept } from "./runtime/direction";
 import { formatNumber } from "./runtime/format";
 import { rowColorIn } from "./runtime/fills";
 
@@ -50,7 +52,7 @@ function optVal(o: any, k: string): number | null {
 /** A value written with its field's whole format string (scaling commas included); without one, as the pack writes numbers. */
 export function fmtNum(v: number, f: string, lang: string): string {
     const g = Array.from(f).slice(0, 200).join("");
-    return g.trim() === "" ? localNum(fmtAuto(v), lang) : formatNumber(v, g.trim(), lang === "fr" ? "fr-FR" : "en-US");
+    return g.trim() === "" ? localNum(fmtAuto(v), lang) : formatNumber(v, g.trim(), lang);
 }
 
 export function signed(v: number, s: string): string {
@@ -58,8 +60,8 @@ export function signed(v: number, s: string): string {
 }
 
 export function pctText(p: number, lang?: string): string {
-    const s = fmtFixed(p * 100, 1);
-    return signed(p, String(lang || "").slice(0, 2).toLowerCase() === "fr" ? s.replace(".", ",") + " %" : s + "%");
+    const l = lang || "";
+    return signed(p, percentText(localNum(fmtFixed(p * 100, 1), l), l));
 }
 
 /** sin and cos of `t` in [0, π] by their series (the same arithmetic in the Rust, so both drawers agree to the last bit). */
@@ -148,7 +150,7 @@ function frac(g: G, v: number): number {
 
 function prepare(input: any, k: Look, keep: number[]): G | null {
     const o = optionsOf(input);
-    const lang = input && input.lang === "fr" ? "fr" : "en";
+    const lang = langOf(input);
     // the value's text: the Data labels card (its size -1 when not set)
     const tl = textIn(input, "labels", -1, k.label);
     const rows = rowsOf(input, MAX_ROWS);
@@ -235,8 +237,10 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
         ref = prev;
         refKind = "previous";
     }
-    const f = typeof input.formats === "object" && Array.isArray(input.formats) && typeof input.formats[1] === "string" ? input.formats[1] : "";
-    const fr = lang === "fr";
+    // the value's own format, dynamic, else its field's; the scale keeps the field's
+    const scaleF = typeof input.formats === "object" && Array.isArray(input.formats) && typeof input.formats[1] === "string" ? input.formats[1] : "";
+    const own = ownFormat(input, 1, cur.row);
+    const f = own !== null ? own : scaleF;
     let varText = "";
     let varInk = k.label;
     let refText = "";
@@ -249,16 +253,16 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
             varText += " (" + pctText(diff / Math.abs(ref), lang) + ")";
         }
         const bare = varText;
-        varText += refKind === "target" ? (fr ? " vs cible" : " vs target") : fr ? " vs précédent" : " vs previous";
+        varText = word(lang, refKind === "target" ? "{0} vs target" : "{0} vs previous", varText);
         const good = lower ? diff <= 0 : diff >= 0;
         // a colour from a measure on the gauge's row, else the option's
         const fx = rowColorIn(input ? input.fills : undefined, good ? "colors.good" : "colors.bad", cur.row);
         varInk = fx !== null ? fx : optColor(o, good ? "goodColor" : "badColor", (good ? GOOD : BAD)[k.night ? 1 : 0]);
-        refText = (refKind === "target" ? (fr ? "Cible : " : "Target: ") : fr ? "Précédent : " : "Previous: ") + fmtNum(ref, f, lang);
+        refText = word(lang, refKind === "target" ? "Target: {0}" : "Previous: {0}", fmtNum(ref, f, lang));
         varTexts = [varText, bare, diffText];
     }
     const lit = highlighted(input);
-    const ticks: [number, string][] = edges.slice(1, edges.length - 1).map((t) => [t, fmtNum(t, f, lang)] as [number, string]);
+    const ticks: [number, string][] = edges.slice(1, edges.length - 1).map((t) => [t, fmtNum(t, scaleF, lang)] as [number, string]);
     let sLo = Infinity;
     let sHi = -Infinity;
     for (const q of pts) {
@@ -268,8 +272,8 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
     const scaleInk = optColor(o, "scaleColor", k.text);
     return {
         ticks,
-        sparkLo: [sLo, fmtNum(sLo, f, lang)],
-        sparkHi: [sHi, fmtNum(sHi, f, lang)],
+        sparkLo: [sLo, fmtNum(sLo, scaleF, lang)],
+        sparkHi: [sHi, fmtNum(sHi, scaleF, lang)],
         pts,
         row: cur.row,
         val,
@@ -291,8 +295,8 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
         valText: !shownOr(tl, true) ? "" : unitText(tl, val, Math.abs(val), lang, fmtNum(val, f, lang)),
         tl,
         vsOwn: tl.set.size > 0 ? tl.set.size : null,
-        minText: fmtNum(min, f, lang),
-        maxText: fmtNum(max, f, lang),
+        minText: fmtNum(min, scaleF, lang),
+        maxText: fmtNum(max, scaleF, lang),
         varText,
         varTexts,
         varInk,
@@ -399,10 +403,13 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
         }
         return;
     }
+    // the dial is read clockwise in every language: from right to left it is not turned
+    const dial = p.length;
     const cx = w / 2;
     const cy = PAD + 4 + (tickTexts ? top : 0) + R;
     const thick = R * 0.26;
     for (let j = 0; j < g.bands.length; j++) {
+        (out.hollow = out.hollow || []).push(p.length);
         p.push(arc(cx, cy, R - thick, R, frac(g, g.edges[j]), frac(g, g.edges[j + 1]), g.bands[j]));
     }
     const fv = frac(g, g.val);
@@ -411,11 +418,14 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     if (fv > 0) {
         out.hits.push(valueHit(g, p.length));
         const a = arc(cx, cy, r0, r1, 0, fv, g.valueFill);
+        // high contrast: the value filled over the outlined bands (highlighted, its part alone)
+        (out.solid = out.solid || []).push(...(g.lit ? [] : [p.length]));
         p.push(g.lit ? dim(a) : a);
         if (g.hv !== null) {
             const fh = frac(g, g.hv);
             if (fh > 0) {
                 out.hits.push(valueHit(g, p.length));
+                out.solid.push(p.length);
                 p.push(arc(cx, cy, r0, r1, 0, fh, g.valueFill));
             }
         }
@@ -510,6 +520,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     if (pick !== null) {
         p.push(textW(cx, varY(pick[1]), pick[0], pick[1], g.varInk, "middle", 0, 600));
     }
+    out.kept = [{ from: dial, to: p.length, cx }];
     if (trendH > 0) {
         spark(out, k, g, input, PAD + 4, h - PAD - trendH, w - PAD - 4, h - PAD - 4);
     }
@@ -543,6 +554,7 @@ function bulletStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: num
         for (let j = 0; j < nb; j++) {
             const a = xOf(g.edges[j]);
             const sq = nb === 1 ? "" : j === 0 ? "r" : j === nb - 1 ? "l" : "x";
+            (out.hollow = out.hollow || []).push(p.length);
             p.push(band(k, a, by0, xOf(g.edges[j + 1]) - a, bh, g.bands[j], sq));
         }
         const vh = bh * 0.42;
@@ -643,7 +655,7 @@ function multiples(input: any, rows: any[][]): [string, number[]][] | null {
     for (let i = 0; i < rows.length; i++) {
         let name = cellLabel(input, MULTIPLES, rows[i][MULTIPLES]);
         if (name === "") {
-            name = input && input.lang === "fr" ? "(Vide)" : "(Blank)";
+            name = word(langOf(input), "(Blank)");
         }
         const g = groups.find((x) => x[0] === name);
         if (g) {
@@ -703,7 +715,8 @@ function shifted(p: Prim, dx: number, dy: number): Prim {
 /** Lays out `{rows: [[trend, value, target, min, max, threshold1, threshold2, threshold3, previous, multiples]], formats, options}` in a `w`×`h` visual: one gauge, or with a `multiples` field a grid of gauges, one per value, each named above it. */
 export function layoutGauge(input: any, w: number, h: number): Out {
     const k = lookOfInput(input);
-    const out: Out = { prims: [], hits: [] };
+    const kept: Kept[] = [];
+    const out: Out = { prims: [], hits: [], kept };
     const rows = rowsOf(input, MAX_ROWS);
     const groups = multiples(input, rows);
     if (groups === null) {
@@ -745,6 +758,11 @@ export function layoutGauge(input: any, w: number, h: number): Out {
         const one: Out = { prims: [], hits: [] };
         drawOne(one, k, g, input, cw, ch - band);
         const base = out.prims.length;
+        for (const x of one.kept || []) {
+            kept.push({ from: x.from + base, to: x.to + base, cx: x.cx + ox });
+        }
+        out.hollow = (out.hollow || []).concat((one.hollow || []).map((i) => i + base));
+        out.solid = (out.solid || []).concat((one.solid || []).map((i) => i + base));
         for (const p of one.prims) {
             out.prims.push(shifted(p, ox, oy + band));
         }

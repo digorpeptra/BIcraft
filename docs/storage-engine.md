@@ -136,8 +136,19 @@ backup's header and directory, `metadata.sqlitedb`, then each column when a quer
 - **Damaged files.** Each block is checked when it is decoded, so damage in a column nobody reads
   no longer stops the file from opening: the query that reads the column says it. Whatever the
   range decoder does not read is decompressed whole by the reference decoder, whose error is shown.
-- **Memory.** The compressed part is held twice (the package's and the store's) instead of once
-  beside the backup: 333 MB at the peak of a first answer over 10 M rows, 296 MB before.
+- **The part stays in the file** (G263, `preview_store_part.rs`). `file.open` does not read the
+  `DataModel` part into memory: the package keeps where it is, and the store reads each block's bytes
+  from the file when it decodes it. Smaller parts are read as before.
+- **The CRC-32 is taken beside the first answer, not before it.** From the moment the part is
+  opened, a thread reads it whole, takes the CRC-32 of each piece of 64 KiB and compares the whole's with
+  the package's. No value leaves the store before that is done. The reads made meanwhile note the
+  CRC-32 of their pieces, compared when the thread ends; later reads are compared at once. A
+  save compares the CRC-32 as it copies the part.
+- **A file changed by another program** gives an error, never other values: by its size and
+  time, and by the pieces' CRC-32 when these are the same. What was decoded before the change is still
+  answered. After BIcraft saves the file, the store reads the part where it now is (`rebind`).
+- **Memory.** 117 MB at the peak of a first answer over 10 M rows, 309 MB when the part was held
+  twice (the package's and the store's).
 
 ## Kernels: `bicraft-scan` (L0)
 
@@ -358,7 +369,10 @@ vectorize, so it brings ~10–20 % on the scans, mostly from unpacking.
   integers (whole numbers only when every sum stays exact in a double); real-number sums and
   `MEDIAN` / `STDEV` / `VAR` use per-group histograms (the reference's own arithmetic) when they
   fit in 4 Mi slots, else real-number sums are compensated (within a few ulps of the reference,
-  whose own order is arbitrary) and the others take the reference path.
+  whose own order is arbitrary) and the others read lists of the values each group holds with their
+  rows (`value_counts`, 2026-12-23, G241): the rows' groups and codes are written by ranges of
+  groups, each range sorted by one task, and each group's result computed over its values in the
+  order of their codes, as over a histogram, so to the same bits.
 - **Whole-column aggregations** (no filter, no grouping): sums, counts, min / max and distinct
   counts by one parallel scan; the aggregations that need every value (`MEDIAN`, `STDEV`, `VAR`,
   real-number sums) from the rows per code of the whole column, counted once (RLE runs one step
@@ -390,7 +404,9 @@ vectorize, so it brings ~10–20 % on the scans, mostly from unpacking.
 - **`RANKX(ALL(T[c]…), body)`** (`rank_values`), when the body transitions the row context (a
   measure, `CALCULATE`): the values ranked among are computed once, sorted, and every row's rank
   is a binary search. The context transition replaces the filters on the ranked columns, so they
-  are left out of the key, and the table serves every row of the grouping.
+  are left out of the key, and the table serves every row of the grouping. They stay in the key when
+  `body` is a `CALCULATE` with a filter argument that reads data (`FILTER(Sales, …)`): filter
+  arguments are evaluated before the transition, in the context `RANKX` is in (2026-12-23, G285).
 - **Runs**: a block whose predicate column lies in one RLE run of one id is judged on that id
   (kept or dropped whole), a block whose grouping columns lie in runs has one group, and the sum
   kernels then take their loop without mask or groups (`Packed::run_through`). A grouping by one
@@ -533,7 +549,7 @@ the row-by-row result under these conditions, and any other expression takes the
 - **Averages and counts** need the number of rows with a value. It is known when a term has a value
   in every row of the cell, or when a single term has any.
 - **Not taken**: doubles, `/` and any other function, `VAR` inside the expression, more than 8 terms
-  or 8 columns in one.
+  or 8 columns in one. These are evaluated [by blocks of rows](#row-expressions-by-blocks-preview_eval_blocksrs-2026-12-23-g234).
 
 The items of a grouping get it for every cell at once (above). A cell evaluated on its own (a
 visual's measure, `CALCULATE`) gets it too (`terms_total`): the filters on columns of few values
@@ -545,6 +561,37 @@ query detail (`dax.evaluate {detail: true}`, the Performance analyzer) lists suc
 folded to the source, as before.
 
 Measures: [benchmarks.md](benchmarks.md#margins-and-running-totals-2026-12-22).
+
+### Row expressions by blocks (`preview_eval_blocks.rs`, 2026-12-23, G234)
+
+`SUMX(Sales, Sales[Qty] * (Sales[Price] - RELATED(Product[Cost])))` over doubles, a margin divided
+by the amount, a body with `VAR`: the evaluator visited every row, on one thread, when the columns
+read had more than 4 M combinations of values or the body a `VAR`.
+
+- **A program over blocks.** The body becomes a list of operations, each over the values the
+  earlier ones left for 1,024 rows, on the worker pool. An operation is the evaluator's own
+  function on the same values (Currency's rounding and types, blanks, dates), with a direct form
+  for two numbers. A column is a table of its values by code, `RELATED` the same through the key;
+  a part that reads one column of at most 65,536 values and holds another function (`YEAR`, a
+  comparison of texts) is evaluated by the evaluator once per value; a part that reads no row
+  (`MAX('Date'[Date])`) once.
+- **Errors are values.** A branch not taken drops them, as the evaluator never meets them there. A
+  row whose result is one (a Currency divided by zero) leaves the whole to the general path.
+- **Sums in the order of the rows.** The values are computed in parallel, then added by one thread,
+  in the order of each cell's rows: a sum of doubles has the bits the evaluation row by row gives,
+  on any number of threads. Every cell of a grouping, or of the filters a visual's cells differ by,
+  is computed in one pass and kept with the grouped scans; filters on several codes of a column
+  (a period) restrict the pass instead, since adding cells together is another order.
+- **Where the order was another, it stays.** A body of few combinations of values is still evaluated
+  once for each and weighed by its rows; its values come by blocks from 4,096 combinations on.
+- **Not taken**: a text or a boolean as the value, tables and measures in the body, other functions
+  over several columns than `IF`, `SWITCH`, `DIVIDE`, `COALESCE`, `ISBLANK`, `AND`, `OR`, `NOT`,
+  `ABS`, `INT`, `SIGN`, `ROUND`, `MIN` and `MAX`.
+
+Tests (`preview_eval_blocks_tests.rs`): random row expressions, sources and contexts, whose results
+must be the same bits as with the path off, and as the evaluator's without the storage engine for
+the bodies it adds row after row. Measures:
+[benchmarks.md](benchmarks.md#margins-over-doubles-and-divisions-2026-12-23).
 
 ### Conditions of a `FILTER` (`preview_eval_once.rs`, 2026-12-22, G235)
 
@@ -559,9 +606,20 @@ evaluated `MAX('Date'[Date])` for every date of every cell, although it has one 
   only on the filter context the condition runs in, which no row changes (a row context filters
   nothing until a context transition). A part is evaluated when a row first reaches it and kept
   until the filter ends, so a part behind an `&&`, `||` or `IF` no row passes is never evaluated
-  and its error stays unseen; a part that fails is not kept. A measure, `CALCULATE`, `EARLIER`,
-  `RELATED`, `ALLSELECTED`, `NOW` and `TODAY`, a column outside an aggregation and a nested `VAR`
-  are evaluated for each row, as before.
+  and its error stays unseen; a part that fails is not kept. A column of an outer row (`FILTER(ALL(
+  'Date'), 'Date'[Date] <= Store[Closed])` inside an iterator over the stores), which the rows
+  filtered do not hold, is such a part too (2026-12-23). A measure, another `CALCULATE`, `NOW`
+  and `TODAY` are evaluated for each row, as before.
+- **Variables of the condition** (2026-12-23). `VAR d = MAX('Date'[Date]) RETURN 'Date'[Date] <= d`:
+  when no variable reads a row, they are evaluated first and the condition is the `RETURN`
+  expression, which then takes the paths below. When one fails, the condition is evaluated row by
+  row, which reports the error if there is a row. A variable that is a column of the row
+  (`VAR d = 'Date'[Date]`), no text, used under operators and pure functions only, is written as
+  that column.
+- **`CALCULATE(…, ALLSELECTED('Date'))`** (2026-12-23), with `ALL`, `ALLSELECTED` and
+  `REMOVEFILTERS` as its only filter arguments, is a part too when they remove every filter a row
+  makes. It is evaluated with the context the rows of the `FILTER` give `ALLSELECTED`, in place and in a
+  variable alike (`Engine::for_rows`).
 - **The paths by distinct value take such conditions**: `FILTER` over a table's rows evaluates the
   condition once per combination of the columns it reads (`filter_by_codes`), and over one
   column's values it is compiled (`preview_eval_pred.rs`), the part's value a constant of both. A
@@ -594,14 +652,30 @@ hash, then a scan of the cell's own.
 - **Anything else reads the masks**, made when first asked for and equal to those of the list of
   rows: the values of a dimension, another fact, a filter put or removed over it (`ALL(Product)`
   keeps the rows of the fact), other relationships than those it was made in.
-- **The condition** is evaluated by the evaluator itself: once per distinct value when it reads one
-  column (`RELATED` reads the key), over the combinations it meets when it reads several
-  (`||`, arithmetic), whose rows become one mask kept for the query. A condition of many values is
-  evaluated row by row in the cells until the rows asked for would have paid for all of them.
-- **Where the general path stays**: a measure or `CALCULATE` in the condition; several columns
-  compared with a value of the filter context; a table variable already evaluated; a table at the
-  one side of a relationship (it can have a blank row), or one that reaches a dimension by two ways;
-  a table under 64 rows; an evaluation error, which that path reports or not as before.
+- **A condition on one column** is evaluated once per distinct value (`RELATED` reads the key), by
+  the column's order when it is a comparison, [by blocks](#row-expressions-by-blocks-preview_eval_blocksrs-2026-12-23-g234)
+  when the values are many.
+- **A condition on several columns** (`||`, arithmetic) is evaluated by blocks of rows into one mask,
+  kept for the query. Compared with a value of the filter context (`MAX('Date'[Month])`), it is
+  another condition in each cell. When the columns have at most 4,096 combinations of values, each
+  cell evaluates those and keeps some, and one scan grouped by the columns as well serves every
+  cell (`split_combos`); when they have more, each cell evaluates the rows its other filters leave.
+- **A measure in the condition** (`FILTER(Sales, [Amount] > 1000)`) sees the row alone: the context
+  transition replaces every filter on the expanded table by the row's values. An aggregation of a
+  column of the fact is then the row's own value, and the condition is written so
+  (`preview_eval_rowmeasure.rs`) before the rules above. A row other rows are equal to counts as
+  many times as there are: these rows are found once, by a hash of every column checked on the
+  values, kept with the grouped scans, and evaluated apart. This holds for `SUM`, `AVERAGE`, `MIN`,
+  `MAX` and the counts, alone, in a measure or in `CALCULATE` without filter arguments, and for
+  operators over them.
+- **A table variable** (`VAR f = FILTER(Sales, …)`) holds these filters. Used as a filter in the same
+  relationship state it places them; its rows are listed when something else reads it.
+- **A table at the one side of a relationship** (order headers) takes the path from 8,192 rows on,
+  unless `ALL` would list its blank row. A smaller one is a set of codes of its key already.
+- **Where the general path stays**: a measure with `VAR`, a filter argument, an iterator or another
+  table's column in the condition; a filter that reaches the fact from outside its expanded table
+  when the condition holds a measure; a table that reaches a dimension by two ways; a table under
+  64 rows; an evaluation error, which that path reports or not as before.
 
 Results are those of the general path, sums of doubles in their last digits as the column form's.
 Measures: [benchmarks.md](benchmarks.md#filters-over-the-fact-table-2026-12-23).
@@ -625,7 +699,8 @@ aggregation found its cached scan again.
 - **Anything else** (`MAX('Date'[Date])` in a variable, `SELECTEDVALUE`) is evaluated by the
   evaluator once per context it can see, when each is seen by at least two cells on average.
 - **`RANKX`** over `ALL(T)` or `ALL(columns)` (2026-12-23): the values ranked among are computed
-  once per context the filters on the ranked columns leave, by the evaluator's own `rank_values`,
+  once per context the filters on the ranked columns leave (or once per context, when a filter
+  argument of the ranked `CALCULATE` reads them), by the evaluator's own `rank_values`,
   and each cell finds its place in them by bisection. Cell by cell, every one of 1,000 products
   looked the same sorted list up under a key as long as the expression.
 - **`HASONEVALUE(c)` and `SELECTEDVALUE(c, …)`** of a grouping column (2026-12-23), which guard
@@ -635,7 +710,8 @@ aggregation found its cached scan again.
   every cell, calculation groups, calendars), an evaluation error in any cell, scans past what
   the scan cache holds: the cells are evaluated one by one, which gives the value or the error it
   gave before. Only the time allowed and a cancellation stop the evaluation. Under 64 cells
-  nothing changes, nor over DirectQuery tables: the tree may look for filters in a table the
+  nothing changes but for [tables iterated](#tables-iterated-in-the-cells-preview_eval_overrs-2026-12-23-g238),
+  nor over DirectQuery tables: the tree may look for filters in a table the
   cells never read, and there each table read is a statement sent to the source.
 - **Where it applies.** The columns of `SUMMARIZECOLUMNS` in `dax.evaluate`, and visuals. A visual
   is refused past 20,000 combinations of its grouping columns because each one costs a filter
@@ -644,6 +720,42 @@ aggregation found its cached scan again.
   cannot keeps the limit of 20,000.
 
 Measures: [benchmarks.md](benchmarks.md#composite-measures-and-detail-tables-2026-12-22).
+
+### Tables iterated in the cells (`preview_eval_over.rs`, 2026-12-23, G238)
+
+`AVERAGEX(VALUES(Store[Name]), [Price])` by product, `[Price]` a ratio, evaluated the ratio in a
+filter context per store of every product; `RANKX(ALLSELECTED(Customer[Name]), [Sales])` made the
+list it ranks among again for every customer.
+
+- **A row is a cell of a finer grouping.** The context of a row is the cell's, its filters on the
+  iterated columns replaced by the row's values. The rows of all the cells are combinations of
+  (the cell's codes the expression can see, the row's codes), over which the composite measure is a
+  tree like any other, 524,288 rows at a time.
+- **The table iterated** is the evaluator's own, evaluated once per context it can see and kept once
+  when several give the same rows: `VALUES`, `ALL`, `ALLSELECTED`, `CALCULATETABLE`, a `FILTER`, or
+  a model table with a key and no table on its one side. `ALLSELECTED` directly iterated is the
+  same in every cell. The condition of a `FILTER` is computed over the rows too when it can be.
+- **The end is the evaluator's**: `SUMX`, `AVERAGEX`… receive each cell's values in the order of
+  its rows, so a sum of doubles has the same bits; `RANKX` receives the values it ranks among.
+- **In a row**, a measure, or `CALCULATE` whose filter arguments read no row, turns the row into
+  filters; literals, variables, operators and pure functions around them, and the row's own column
+  when it is no text, are read as they are. A bare aggregation, a nested iterator that is no
+  measure or a filter argument that reads the row leaves the whole to the general path.
+- **A column the rows imply** (the customers of a city, by city) is left out of the grouping when
+  every row's own value is the cell's, unless a measure names that table: city by customer is more
+  groups than a scan holds.
+- **Alone** (`ADDCOLUMNS`, `TOPN`'s order keys, `SUMX` in a query): the same, over the rows of one
+  table. Up to 4,096 rows its scans are grouped by the filters' columns too, so that the next cell,
+  under another filter, finds them.
+- **From two cells on**, where the other composite measures wait for 64.
+- **`SELECTEDVALUE(Customer[City])` by customer**, a column of the table of grouping columns, is
+  read off the visible rows of that table: one value, several, or none. A cell with a blank code
+  asks the evaluator, as unmatched facts may add the blank row to it.
+- **Not taken**: an expression that names a variable of the cell, `ALLSELECTED` inside the rows of a
+  cell in a query (it restores the iteration's own context), columns an iterator added.
+
+Tests: `preview_eval_cells_tests.rs`, and these shapes in the random comparison below.
+Measures: [benchmarks.md](benchmarks.md#tables-iterated-in-the-cells-2026-12-23).
 
 ### First rows of a large table (2026-12-22, G238)
 
@@ -691,6 +803,86 @@ per group, sorted, turned into JSON, then packed.
   DirectQuery source sends.
 
 Measures: [ui-perf.md](ui-perf.md#the-first-window-of-a-large-result-after-g247-2026-12-23).
+
+### Whole numbers (`preview_whole.rs`, 2026-12-23, G286)
+
+A whole-number column holds 64 bits; a double holds every whole number to 2^53 only. The evaluator held
+all numbers as doubles, so identifiers of 17 to 19 digits that share one were one value: two products
+had one total. A value is now one of two:
+
+- `V::Whole(i64)`, a whole number of 9·10^15 or more, plus or minus. Keys, comparisons, sorts, sums and
+  texts read its 64 bits.
+- `V::Num(f64)`, a decimal number, or a whole one below 9·10^15, which a double holds and shows exactly.
+
+**Why not a whole-number case for every whole number.** `V::Num` is matched in about 150 places. With
+that case, one of them forgotten changes the answer of every report; with this one, only that of numbers that
+were wrong before. Ordinary numbers keep their code and their speed. The price: a small number without
+a fraction may be whole or decimal, and its value does not say which.
+
+**Where it matters, the type tells** (`Engine::is_whole`, from `static_type`): only when a result
+passes 9·10^15 or an operand is a `V::Whole`. The rules are those of the implicit conversions of the
+operators ([Data types in Power BI](https://learn.microsoft.com/power-bi/connect-data/desktop-data-types)):
+
+| Operation | Whole and whole | Whole and decimal |
+|---|---|---|
+| `+`, `-`, `*` | whole, exact | decimal: both as doubles |
+| `/`, `DIVIDE` | decimal | decimal |
+| `SUM`, `SUMX` | whole, added in 128 bits | decimal |
+| `AVERAGE`, `AVERAGEX` | the exact sum, divided as doubles | decimal |
+| `=`, `<`… | digit by digit | as doubles |
+
+- `MEDIAN` of whole numbers is one of them, or a decimal number between two
+  ([CONVERT](https://learn.microsoft.com/dax/convert-function-dax) says so of `MEDIAN`).
+- A type that is not known (a variable, an `IF` of two types) counts as whole beside a `V::Whole`, else as
+  decimal, which is what the evaluator did.
+- **Kept as they were, the documentation being silent:** a whole result past 64 bits is the nearest double;
+  a whole number is compared with a decimal one as doubles. Both wait for the reference engine
+  ([G286](gaps-open.md#g286-whole-numbers-past-253-are-doubles-in-queries-2026-12-23)).
+
+**The other paths.** The storage engine already added whole numbers in 128 bits, when the total was sure to fit
+a double: it now takes every whole-number column (`Engine::whole_codes`), and rounds nothing. The
+row-by-row evaluator (`Ir`, `ColView::wholes`) and the rows kept as columns (`Numbers::wholes`) carry them too.
+Row expressions by blocks (`preview_eval_blocks.rs`) are left to the general path as soon as a value, a result or a
+sum may be one that a double does not hold.
+A computed column of whole numbers holds them all as such (`whole::one_kind`), so that it is added as one.
+
+Tests: `preview_eval_whole_tests.rs`, and the random comparison below, whose identifiers are neighbours and
+whose quantities pass 2^53 in some models.
+
+**Speed** (measured on 2026-12-23, Linux, 4 threads, a release build without link-time optimisation; the build before
+and this one run by turns, the best time of each):
+
+| Bench | Before → after |
+|---|---|
+| `storage_micro`, 1 M sales, 37 queries, cold | 0.98 times the time (geometric mean) |
+| the same, warm | 1.00 |
+| the general evaluator alone, 20,000 sales, 10 queries | 1.04; E01 1.10 |
+| `variant_micro` (big dimension), 200,000 sales, 14 queries, cold; warm | 1.00; 0.97 |
+| `whole_micro`, 1 M sales of 19-digit identifiers, 9 queries, cold | 0.79: a sum by name 4.16 → 1.82 ms, ranks 4.49 → 2.03 ms |
+
+Two lines are slower by the clock and not by the work. `COUNTROWS(FILTER(Ventes, …))` (E10) takes 4 to 12 % more, and
+the general evaluator about 4 %; counted by callgrind over the same runs, E10, E01 and Q04 execute 0.2 to
+0.5 % fewer instructions than before, none of the filter's functions more. To measure again on the release
+profile. One step does more: ranking the values of a column compares a key 8 bytes longer (about 7 % more
+instructions in the comparisons, once per column).
+
+### Every fast path against the general evaluator (`preview_eval_same_tests.rs`, 2026-12-23, G285)
+
+Beside the differential tests of each path, one test draws the data that breaks assumptions (a snowflake,
+an inactive and a one-to-one relationship, sometimes many-to-many ones, calculation groups and roles, a second
+fact, unmatched, blank and 19-digit keys, texts
+equal but for case or trailing spaces, dates before 1900, Currency at its limits, empty tables) and
+queries of the shapes above and of their near misses. Each query is answered without the storage engine
+(the reference), with it cold and warm, with the filters over a fact table, the composite measures and
+the grouped iterators turned off one at a time, from the same model saved and opened again (whole and
+by ranges), and with the report's aggregations; the rows of a table, a slicer, a matrix (with its subtotals) or a chart are
+made written, as columns, as first rows alone and by the row-by-row evaluator; a continuous axis' points come from the
+codes, from the evaluated rows and from every row written. With roles, the same session answers with and without
+them. Values, row order and errors must agree. The numbers drawn add up
+exactly in any order, so that a difference is never rounding. A failure prints the seed, the
+query shrunk while it still differs, and the data rows that matter. A way added to the evaluator that walks
+expressions has to look into every form (`inside`, `preview_eval_once.rs`): the queries drawn hold sums of more operands than a
+tree has levels, which are one flat node.
 
 ## Caches between queries
 
@@ -907,12 +1099,26 @@ construction and checked against the reference evaluator:
   others only when none of those answers (`InOrder`). A `TOPN` whose first key is a text compares
   only the rows whose key is not after the last one kept (`first_texts`), when the rows kept are
   few beside the table: each thread holds at most twice as many keys as rows are kept.
+  `MIN` and `MAX` over some rows (a filter; 2026-12-23) find the codes those rows hold, then the
+  best of them the same way (`end_code_among`), without the ranks. What they compared is counted
+  on the column: past twice its number of values the column is ranked, once, and the groups of
+  the filters' columns answer the next ones (`ends_by_comparing`), so a matrix of such measures
+  costs at most about twice its ranks. By group, under a filter that leaves at most a quarter as
+  many rows as the column has values, only the values those rows hold are ranked (`few_ranks`,
+  2026-12-23); without one, `MIN` and `MAX` by group rank the column, once.
 - **A `SUMMARIZE` past its limit** (`groups_past`, G233). The 2,000,000 rows a table may hold were
   checked once every row was read as values and grouped. When the grouping's columns could make
   more, its groups are first counted from the columns' codes (through the relationships for
   related columns), as distinct 64-bit hashes of the values: a hash collision or a column left
-  out only lowers the count, so nothing that fits is refused. The rows are read as before when
-  the count stays within the limit.
+  out only lowers the count, so nothing that fits is refused. Since 2026-12-23 this serves only the
+  groupings the next entry does not read.
+- **A `SUMMARIZE` within its limit** (`preview_eval_groupcodes.rs`, G233, 2026-12-23). The rows of a
+  model table are grouped by the numbers of their values: each column's values are numbered once
+  (one number per stored value), a related column's through its key's values, and a row's group is
+  its numbers combined in 64 bits. Only the first row of each group is read as values, and
+  the rows of each group are listed only for the expressions to evaluate over them. `ROLLUP`'s
+  levels are made the same way. Columns added to the rows (`ADDCOLUMNS`), a column with more than twice
+  as many values as there are rows, and a grouping past 64 bits still read every row as values.
 - **Per query, on a large model** (200 extra tables of 20 columns, 2,000 measures,
   `query_overhead_micro`): the query was validated against a copy of the model holding the
   query's result and variable tables (2.6 ms for the copy alone), then parsed a second time,
@@ -1109,7 +1315,7 @@ For the same reason `STDEV` and `VAR` are not computed from a count, a sum and a
 the storage engine computes them from the histogram in two passes (the mean, then the squared
 deviations), and the one-pass formula rounds differently (it can even differ in the leading
 digits when the mean is large against the spread). `MEDIAN`, `STDEV`, `VAR` of a column of many
-values have no histogram in the scan either (they go to the reference path), and keep none in
+values have no histogram in the scan either (lists of values, above), and keep none in
 the aggregations.
 
 ### Building and keeping
@@ -1218,6 +1424,41 @@ changes in the foreground and by the job) and the real-file trial
 (`BICRAFT_AGG_TRIAL=<project.pbip>`, ignored by default). `BICRAFT_AGG_SYNC=1` (with
 `BICRAFT_AGG_MIN_ROWS=0`) builds them in the foreground on first use, to run the oracles and the
 other tests through them.
+
+## Tables kept between sessions (`crates/engine/src/preview_kept.rs`, 2026-12-23, G270)
+
+A project without `.pbi/cache.abf` and without BIcraft's own data snapshot gets its rows from its Power Query
+queries. The rows a session loads that way are written, by a thread of their own once the visuals have them, to one
+file per table of a cache folder of this user; the next session reads them back when nothing they came
+from has changed.
+
+- **What identifies the rows.** The file's name is a SHA-256 of the table's definition (queries, the queries
+  and parameters they reference, columns, cultures), the evaluation's options (file root, privacy
+  levels, local offset) and this build of BIcraft, version and program file. The file holds a SHA-256 of the **content** of each local file
+  the query read, and for a folder of its entries' names, sizes, times, flags and contents. They are computed again
+  before any row is given: a file rewritten with the same size and the same time is seen.
+- **Never kept.** A query that read a connector (web, databases), the clock or random numbers, or a
+  missing file; one that names a folder's `Date accessed`; a load that failed; a source modified less than
+  two seconds before the load started, or during it; a table also made of a calculated partition;
+  anything in server mode. A query over a database or the web cannot be known unchanged
+  without asking it.
+- **Only what is worth it.** The load took at least 0.5 s and three times what checking its sources and reading the
+  rows back is estimated to (500 MB/s): below that the query runs again, about as fast.
+- **Where.** `BICRAFT_TABLE_CACHE` (`off` or `0`: nothing kept), else `tables` in the user's own cache folder:
+  `%LOCALAPPDATA%\bicraft\tables` on Windows, `~/Library/Caches/BIcraft/tables` on macOS,
+  `$XDG_CACHE_HOME/bicraft/tables` (else `~/.cache/bicraft/tables`) elsewhere. Never the project's
+  folder. Nothing is kept in a portable copy (a removable or shared drive may not keep owner-only permissions) nor when that
+  folder is inside a Git repository, unless the variable names a folder.
+- **Who may read it.** On Linux and macOS the folder is made for its owner only (0700), the files too (0600),
+  and a folder others may write in is not used. On Windows the files take the permissions of
+  `%LOCALAPPDATA%`, the user's own; a folder named by the variable keeps its own permissions.
+- **What it holds.** The rows and the paths of the sources; no query text, parameter or credential.
+- **Size.** 4 GiB (`BICRAFT_TABLE_CACHE_MAX_MB`), the least recently used files going first; a file no session
+  read for 30 days is removed when another is written.
+- **Read as hostile input**: counts checked against the bytes left, codes against their dictionary, a CRC-32 of
+  the whole. A file that does not match is deleted and the query runs.
+
+`model.refresh` is unchanged: it writes the project's data snapshot, which is read first.
 
 ## Column-store techniques (2026-11-19)
 

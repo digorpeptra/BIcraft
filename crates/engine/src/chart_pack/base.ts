@@ -9,18 +9,21 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
-import { Hit, Out, Prim, paneText, textOpts } from "./kit";
+import { Hit, Out, Prim, paneText, textOpts, turn, turnedInput } from "./kit";
 import { contrastOf, contrastPrim } from "./runtime/contrast";
-import { boundRoles, objectValue } from "./runtime/data";
+import { boundRoles, objectValue, rowFormat } from "./runtime/data";
+import { turnRoot } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
+import { LegendScroll } from "./runtime/legend";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
 import { Card, Slice, card, color, dropdown, group, model, number, toggle, withLook } from "./runtime/formatting";
-import { langOf } from "./runtime/strings";
+import { langOf, word } from "./runtime/strings";
 import { Look, lookFlat } from "./runtime/style";
 import { TextShown, textOf, withText } from "./runtime/textsettings";
 import { TooltipItem, tooltipText } from "./runtime/tooltips";
+import { Unchanged } from "./runtime/unchanged";
 
 const SVG = "http://www.w3.org/2000/svg";
 /** Most rows read from the data view (each layout keeps fewer). */
@@ -109,6 +112,23 @@ export function formatsOf(cols: (RoleColumn | null)[]): string[] {
     return cols.map((c) => (c ? c.format : ""));
 }
 
+/**
+ * The rows' own format strings (kit.ts `ownFormat`), in the order of the rows' cells: a list by
+ * row for each column with one, null for the others; undefined when no value has its own.
+ */
+export function ownFormatsOf(cols: (RoleColumn | null)[]): any[] | undefined {
+    const out = cols.map((c) => {
+        const l = c && c.source && Array.isArray(c.source.objects) ? c.values.map((_, i) => rowFormat(c.source, i)) : [];
+        return l.some((f) => f !== null) ? l : null;
+    });
+    return out.some((l) => l !== null) ? out : undefined;
+}
+
+/** The columns' fields' names, in the order of the rows' cells ("" for a missing column): the axis titles. */
+export function namesOfColumns(cols: (RoleColumn | null)[]): string[] {
+    return cols.map((c) => (c ? c.name : ""));
+}
+
 /** The selection id of a row over the given category columns (undefined without them or a host). */
 export function idOf(host: any, cols: (RoleColumn | null)[], row: number): any {
     if (!host || typeof host.createSelectionIdBuilder !== "function" || row < 0) {
@@ -156,7 +176,7 @@ export function tooltipLines(cols: RoleColumn[], row: number, locale: string): T
 
 /** A tooltip line: the column's name and its value at `row` written with its format. */
 export function tipLine(c: RoleColumn | null, row: number, locale: string): TooltipItem[] {
-    return c && row >= 0 && row < c.values.length ? [{ displayName: c.name, value: formatValue(dateOf(c, c.values[row]), c.format, locale) }] : [];
+    return c && row >= 0 && row < c.values.length ? [{ displayName: c.name, value: formatValue(dateOf(c, c.values[row]), rowFormat(c.source, row) || c.format, locale) }] : [];
 }
 
 /**
@@ -177,7 +197,7 @@ function dateOf(c: RoleColumn, v: any): any {
 /** The Style card's options (format object `style`) as the layouts' flat keys. */
 export function styleOptions(dv: any): { [k: string]: any } {
     const out: { [k: string]: any } = {};
-    const keys: [string, string][] = [["preset", "stylePreset"], ["palette", "stylePalette"], ["rounded", "styleRounded"], ["gradient", "styleGradient"], ["shadow", "styleShadow"], ["animation", "styleAnimation"], ["card", "styleCard"], ["pills", "stylePills"]];
+    const keys: [string, string][] = [["preset", "stylePreset"], ["palette", "stylePalette"], ["rounded", "styleRounded"], ["gradient", "styleGradient"], ["shadow", "styleShadow"], ["animation", "styleAnimation"], ["card", "styleCard"], ["pills", "stylePills"], ["direction", "styleDirection"]];
     const objects = dv && dv.metadata ? dv.metadata.objects : undefined;
     const style = objects && typeof objects === "object" ? objects.style : undefined;
     for (const [p, k] of keys) {
@@ -210,11 +230,12 @@ export function lineOptions(dv: any): { [k: string]: any } {
 }
 
 /** The line styles' items (solid, dashed, dotted) in the format pane's language. */
-export function lineStyleItems(fr: boolean): { value: string; displayName: string }[] {
+export function lineStyleItems(locale: string): { value: string; displayName: string }[] {
+    const L = (text: string) => word(locale, text);
     return [
-        { value: "solid", displayName: fr ? "Continu" : "Solid" },
-        { value: "dashed", displayName: fr ? "Tirets" : "Dashed" },
-        { value: "dotted", displayName: fr ? "Pointillés" : "Dotted" },
+        { value: "solid", displayName: L("Solid") },
+        { value: "dashed", displayName: L("Dashed") },
+        { value: "dotted", displayName: L("Dotted") },
     ];
 }
 
@@ -229,8 +250,10 @@ export abstract class PackVisual {
     protected readonly host: any;
     protected readonly locale: string;
     protected readonly interactions: Interactions;
+    private readonly legend: LegendScroll;
     protected dataView: any = null;
-    private w = 0;
+    private readonly unchanged = new Unchanged();
+    protected w = 0;
     private h = 0;
     /** The next drawing plays the entry animation (new data). */
     private fresh = true;
@@ -242,15 +265,20 @@ export abstract class PackVisual {
         this.root.className = "bicraft-pack " + cls;
         options.element.appendChild(this.root);
         this.interactions = new Interactions(this.host, this.root);
+        this.legend = new LegendScroll(this.root, this.locale, () => this.draw());
     }
 
     /** The visual's name (the landing page's title and the points' container label). */
     protected abstract title(): string;
-    /** The roles that must have a field, with their display names in English and French. */
-    protected abstract required(): { role: string; en: string; fr: string }[];
+    /** The roles that must have a field, with their display names in English (the catalogue's keys). */
+    protected abstract required(): { role: string; label: string }[];
     /** The layout's input (`rows`, `options`) from the data view. */
     protected abstract input(dataView: any): any;
     protected abstract layout(input: any, w: number, h: number): Out;
+    /** A finished layout in its input's reading direction. */
+    protected turn(input: any, out: Out): Out {
+        return turn(input, out, this.w);
+    }
     /** A hit's selection id and tooltip, or null when it is no data point (a toggle). */
     protected abstract point(hit: Hit): Point | null;
     /** The role of the measure whose `highlights` the layout reads (null: none). */
@@ -263,6 +291,10 @@ export abstract class PackVisual {
     }
 
     public update(options: VisualUpdateOptions): void {
+        this.unchanged.update(options, this.host, () => this.redraw(options), () => this.interactions.refresh());
+    }
+
+    private redraw(options: VisualUpdateOptions): void {
         this.dataView = options.dataViews ? options.dataViews[0] : null;
         this.w = options.viewport ? options.viewport.width : 0;
         this.h = options.viewport ? options.viewport.height : 0;
@@ -304,64 +336,64 @@ export abstract class PackVisual {
         return s;
     }
 
-    /** The legend's position row (`legend.position`: Top or Bottom). */
-    protected legendPositionRow(): Slice {
-        const fr = this.locale.toLowerCase().startsWith("fr");
-        const v = objectValue(this.dataView, "legend", "position", "Top");
+    /** The legend's position row (`legend.position`: Top or Bottom), `place` when it is not set. */
+    protected legendPositionRow(place: "Top" | "Bottom" = "Top"): Slice {
+        const L = (text: string) => word(this.locale, text);
+        const v = objectValue(this.dataView, "legend", "position", place);
         const items = [
-            { value: "Top", displayName: fr ? "Haut" : "Top" },
-            { value: "Bottom", displayName: fr ? "Bas" : "Bottom" },
+            { value: "Top", displayName: L("Top") },
+            { value: "Bottom", displayName: L("Bottom") },
         ];
-        return dropdown("legend", "position", "Position", v === "Bottom" ? "Bottom" : "Top", items);
+        return dropdown("legend", "position", L("Position"), v === "Bottom" ? "Bottom" : "Top", items);
     }
 
     /** An axis's range rows (`start`, `end` of `object`: empty for automatic, 0 shown). */
     protected rangeRows(object: string): Slice[] {
-        const fr = this.locale.toLowerCase().startsWith("fr");
+        const L = (text: string) => word(this.locale, text);
         return [
-            number(object, "start", fr ? "Début" : "Start", objectValue(this.dataView, object, "start", 0)),
-            number(object, "end", fr ? "Fin" : "End", objectValue(this.dataView, object, "end", 0)),
+            number(object, "start", L("Start"), objectValue(this.dataView, object, "start", 0)),
+            number(object, "end", L("End"), objectValue(this.dataView, object, "end", 0)),
         ];
     }
 
     /** The gridline and axis line rows of the value axis card (`valueAxis`), with the look's inks as defaults. */
     protected gridRows(): Slice[] {
-        const fr = this.locale.toLowerCase().startsWith("fr");
+        const L = (text: string) => word(this.locale, text);
         const dv = this.dataView;
         const k = this.look();
         const style = String(objectValue(dv, "valueAxis", "gridlineStyle", "solid"));
         return [
-            toggle("valueAxis", "gridlineShow", fr ? "Quadrillage" : "Gridlines", objectValue(dv, "valueAxis", "gridlineShow", true)),
-            color("valueAxis", "gridlineColor", fr ? "Couleur du quadrillage" : "Gridline color", objectValue(dv, "valueAxis", "gridlineColor", k.grid)),
-            number("valueAxis", "gridlineThickness", fr ? "Épaisseur du quadrillage" : "Gridline width", objectValue(dv, "valueAxis", "gridlineThickness", 1), 0.5, 10),
-            dropdown("valueAxis", "gridlineStyle", fr ? "Style du quadrillage" : "Gridline style", style, lineStyleItems(fr)),
-            color("valueAxis", "axisColor", fr ? "Couleur de la ligne d'axe" : "Axis line color", objectValue(dv, "valueAxis", "axisColor", k.axis)),
+            toggle("valueAxis", "gridlineShow", L("Gridlines"), objectValue(dv, "valueAxis", "gridlineShow", true)),
+            color("valueAxis", "gridlineColor", L("Gridline color"), objectValue(dv, "valueAxis", "gridlineColor", k.grid)),
+            number("valueAxis", "gridlineThickness", L("Gridline width"), objectValue(dv, "valueAxis", "gridlineThickness", 1), 0.5, 10),
+            dropdown("valueAxis", "gridlineStyle", L("Gridline style"), style, lineStyleItems(this.locale)),
+            color("valueAxis", "axisColor", L("Axis line color"), objectValue(dv, "valueAxis", "axisColor", k.axis)),
         ];
     }
 
     /** The plot area card (`plotArea`: a background colour and its transparency). */
     protected plotAreaCard(): Card {
-        const fr = this.locale.toLowerCase().startsWith("fr");
+        const L = (text: string) => word(this.locale, text);
         const dv = this.dataView;
-        const title = fr ? "Zone de traçage" : "Plot area";
+        const title = L("Plot area");
         return card("plotArea", title, [
             group("plotArea_group", title, [
-                color("plotArea", "color", fr ? "Couleur d'arrière-plan" : "Background color", objectValue(dv, "plotArea", "color", "#FFFFFF")),
-                number("plotArea", "transparency", fr ? "Transparence de l'arrière-plan (%)" : "Background transparency (%)", objectValue(dv, "plotArea", "transparency", 0), 0, 100),
+                color("plotArea", "color", L("Background color"), objectValue(dv, "plotArea", "color", "#FFFFFF")),
+                number("plotArea", "transparency", L("Background transparency (%)"), objectValue(dv, "plotArea", "transparency", 0), 0, 100),
             ]),
         ]);
     }
 
     /** The outline card (`outline`: an edge around each mark, its colour and width). */
     protected outlineCard(): Card {
-        const fr = this.locale.toLowerCase().startsWith("fr");
+        const L = (text: string) => word(this.locale, text);
         const dv = this.dataView;
-        const title = fr ? "Contour" : "Outline";
+        const title = L("Outline");
         return card("outline", title, [
             group("outline_group", title, [
-                toggle("outline", "show", fr ? "Afficher" : "Show", objectValue(dv, "outline", "show", false)),
-                color("outline", "color", fr ? "Couleur" : "Color", objectValue(dv, "outline", "color", this.look().label)),
-                number("outline", "width", fr ? "Largeur" : "Width", objectValue(dv, "outline", "width", 1), 0.5, 10),
+                toggle("outline", "show", L("Show"), objectValue(dv, "outline", "show", false)),
+                color("outline", "color", L("Color"), objectValue(dv, "outline", "color", this.look().label)),
+                number("outline", "width", L("Width"), objectValue(dv, "outline", "width", 1), 0.5, 10),
             ]),
         ]);
     }
@@ -370,7 +402,7 @@ export abstract class PackVisual {
     protected pane(cards: Card[], tail?: Card[]): any {
         const k = this.look();
         const all = withText(cards, this.locale, this.textShown(this.text(), k)).concat(tail || []);
-        return model(withLook(all, this.locale, k, this.paletteOption()));
+        return model(withLook(all, this.locale, k, this.paletteOption(), objectValue(this.dataView, "style", "direction", "")));
     }
 
     /** Called with each update before drawing. */
@@ -385,12 +417,13 @@ export abstract class PackVisual {
         this.root.style.setProperty("--bicraft-fg", contrast ? contrast.foreground : "");
         this.root.style.setProperty("--bicraft-focus", contrast ? contrast.selected : "");
         clear(this.root);
-        const fr = langOf(this.locale) === "fr";
+        const rtl = turnedInput({ options: styleOptions(this.dataView), locale: this.locale });
+        turnRoot(this.root, rtl);
         const bound = boundRoles(this.dataView);
         const missing = this.required().filter((r) => bound.indexOf(r.role) < 0);
-        const names = missing.map((r) => (fr ? r.fr : r.en));
+        const names = missing.map((r) => word(this.locale, r.label));
         if (bound.length === 0) {
-            showLanding(this.root, this.title(), landingText(this.locale, this.required().map((r) => (fr ? r.fr : r.en))));
+            showLanding(this.root, this.title(), landingText(this.locale, this.required().map((r) => word(this.locale, r.label))));
             return;
         }
         if (missing.length > 0) {
@@ -398,10 +431,12 @@ export abstract class PackVisual {
             return;
         }
         const input = this.input(this.dataView);
-        input.lang = fr ? "fr" : "en";
+        input.lang = langOf(this.locale);
+        input.locale = this.locale;
         input.options = Object.assign({}, input.options, styleOptions(this.dataView));
         input.theme = hostTheme(this.host);
         input.text = this.text();
+        input.legendFirst = this.legend.first;
         // another visual's selection highlighting this one: the measure's highlighted parts
         const role = this.measureRole();
         const measure = role ? roleColumn(this.dataView, role) : null;
@@ -409,20 +444,29 @@ export abstract class PackVisual {
         if (hl) {
             input.highlights = hl.slice(0, MAX_ROWS).map(cellOf);
         }
-        const out = this.layout(input, this.w, this.h);
+        const out = this.turn(input, this.layout(input, this.w, this.h));
         const svg = document.createElementNS(SVG, "svg");
         svg.setAttribute("width", String(this.w));
         svg.setAttribute("height", String(this.h));
-        lookSvg(svg, this.fresh && motionAllowed(lookFlat(input.options, input.theme).motion, contrast !== null));
+        lookSvg(svg, this.fresh && motionAllowed(lookFlat(input.options, input.theme).motion, contrast !== null), rtl);
         this.fresh = false;
         const drawn: (Element | null)[] = [];
         const hitPrims: { [k: number]: boolean } = {};
         for (const hit of out.hits) {
             hitPrims[hit.prim] = true;
         }
+        // high contrast tells what stands for a value (filled) from what does not (an outline)
+        const hollow: { [k: number]: boolean } = {};
+        const solid: { [k: number]: boolean } = {};
+        for (const i of (contrast && out.hollow) || []) {
+            hollow[i] = true;
+        }
+        for (const i of (contrast && out.solid) || []) {
+            solid[i] = true;
+        }
         const prims = out.prims.slice(0, MAX_PRIMS);
         for (let i = 0; i < prims.length; i++) {
-            const q = contrast ? contrastPrim(prims[i], contrast) : prims[i];
+            const q = contrast ? contrastPrim(prims[i], contrast, hollow[i] ? "hollow" : solid[i] ? "solid" : undefined) : prims[i];
             const el = decorate(svg, q, element(q));
             if (el && prims[i].t === "text" && !hitPrims[i]) {
                 // labels let the pointer through to the mark below
@@ -454,7 +498,9 @@ export abstract class PackVisual {
             tooltip: (t) => (t >= 0 && t < tips.length ? tips[t] : []),
             label: (t) => tooltipText(t >= 0 && t < tips.length ? tips[t] : []),
             contrast,
+            rtl,
         });
+        this.legend.show(svg, out.legend, contrast ? contrast.foreground : undefined);
         this.wired(svg, out, drawn);
     }
 }

@@ -126,6 +126,60 @@ fn search_pick_a_theme_colour_and_insert_an_icon() {
 }
 
 #[test]
+fn change_icon_opens_the_gallery_on_the_selected_icon() {
+    let mut app = App::new(
+        "en-US",
+        engine_shell(Caps::DESKTOP, || {
+            let mut s = session();
+            let page = s.report.as_ref().unwrap().pages[0].name.clone();
+            s.execute(
+                "icon.add",
+                &json!({"page": page, "icon": "house", "theme_color": 2, "stroke_width": 1.5}),
+            )
+            .unwrap();
+            s
+        }),
+    )
+    .with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1400.0, 1000.0));
+    steps(&mut h, 8);
+    // with nothing selected, it says so
+    crate::ribbon::invoke(h.state_mut(), "icon.set", json!({}));
+    steps(&mut h, 2);
+    assert!(h.state().cmd.icons.is_none());
+    let page = h.state().loaded.as_ref().unwrap().snap["report"]["pages"][0].clone();
+    let sel = crate::ribbon::VisualSel {
+        page: page["name"].as_str().unwrap().into(),
+        visual: page["visuals"][0]["name"].as_str().unwrap().into(),
+    };
+    h.state_mut().cmd.visual = Some(sel.clone());
+    crate::ribbon::invoke(h.state_mut(), "icon.set", json!({}));
+    steps(&mut h, 3);
+    let g = h.state().cmd.icons.clone().expect("the gallery opens");
+    assert_eq!(g.picked.as_deref(), Some("house"));
+    assert_eq!(g.paint, crate::icon_gallery::Paint::Theme(2));
+    assert_eq!(g.stroke, 1.5);
+    // its size is the visual's
+    assert!(h.query_by_label("Size (px)").is_none());
+    type_into(&mut h, "Search icons", "store");
+    h.get_by_label("store").click();
+    steps(&mut h, 2);
+    h.get_by_label("Apply").click_accesskit();
+    steps(&mut h, 8);
+    let p = last_sent(&h, "icon.set").expect("icon.set was not sent");
+    assert_eq!((&p["icon"], &p["theme_color"]), (&json!("store"), &json!(2)));
+    assert!(h.state().cmd.icons.is_none(), "the gallery closes");
+    assert!(
+        h.state().status.contains("Icon changed: store"),
+        "{}",
+        h.state().status
+    );
+    let shown = crate::icon_gallery::icon_on(h.state(), &sel).expect("still an icon");
+    assert_eq!(shown["name"], "store");
+}
+
+#[test]
 fn the_gallery_in_french_and_from_the_palette() {
     let mut h = app("fr-FR");
     h.get_by_label("Icônes").click();

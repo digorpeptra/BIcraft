@@ -25,7 +25,7 @@ use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::icons::Icon;
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The commands the pane runs (the coverage test reads it).
 pub const COMMANDS: &[&str] = &[
@@ -390,6 +390,7 @@ fn pane(app: &mut App, ui: &mut Ui) {
                 can(app, "perf.stop"),
                 false,
             )
+            .why_state(l, &crate::ribbon::state(app, "perf.stop"))
             .clicked()
             {
                 run = Some("perf.stop");
@@ -401,6 +402,7 @@ fn pane(app: &mut App, ui: &mut Ui) {
             can(app, "perf.start"),
             false,
         )
+        .why_state(l, &crate::ribbon::state(app, "perf.start"))
         .clicked()
         {
             run = Some("perf.start");
@@ -413,7 +415,7 @@ fn pane(app: &mut App, ui: &mut Ui) {
             false,
         );
         let r = if recording {
-            r
+            r.why_state(l, &crate::ribbon::state(app, "perf.refresh"))
         } else {
             r.on_hover_text(l.t("Start a recording first", "Démarrez d'abord un enregistrement"))
         };
@@ -427,6 +429,7 @@ fn pane(app: &mut App, ui: &mut Ui) {
             can(app, "perf.clear"),
             false,
         )
+        .why_state(l, &crate::ribbon::state(app, "perf.clear"))
         .clicked()
         {
             run = Some("perf.clear");
@@ -438,6 +441,7 @@ fn pane(app: &mut App, ui: &mut Ui) {
             can(app, "perf.export"),
             false,
         )
+        .why_state(l, &crate::ribbon::state(app, "perf.export"))
         .clicked()
         {
             run = Some("perf.export");

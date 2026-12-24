@@ -243,3 +243,52 @@ impl Session {
         crate::query_steps::query_list(self, &json!({})).unwrap()
     }
 }
+
+/// A binary column of a query is left out of the model (Microsoft Learn: a Power BI model holds
+/// none), said by the load; the schema refresh does not add it, the editor's preview shows it. A
+/// project that declares one all the same (written elsewhere) refreshes, the column blank, said; a
+/// PBIX cannot be saved with one.
+#[test]
+fn a_binary_column_is_left_out_and_a_declared_one_is_blank() {
+    let m = "#table(type table [Id = Int64.Type, Pic = binary], {{1, #binary({1, 2})}, {2, null}})";
+    for ext in ["pbix", "pbip"] {
+        let dir = TempDir::new(&format!("engine-refresh-binary-{ext}"));
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Shop"}));
+        let out = run(&mut s, "table.import", json!({"name": "Files", "m": m}));
+        assert!(out["warnings"].to_string().contains("Pic"), "{ext}: {out}");
+        assert_eq!(column_names(&s, "Files"), ["Id"], "{ext}");
+        let preview = run(&mut s, "query.preview", json!({"expression": m}));
+        assert!(
+            preview["rows"].to_string().contains("[Binary]"),
+            "{ext}: {preview}"
+        );
+
+        let path = dir.join(format!("Shop.{ext}"));
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let out = run(&mut s, "model.refresh", json!({"schema": true}));
+        assert_eq!(column_names(&s, "Files"), ["Id"], "{ext}: {out}");
+        assert!(!out["warnings"].to_string().contains("Pic"), "{ext}: {out}");
+
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Files", "name": "Pic", "data_type": "binary"}),
+        );
+        if ext == "pbix" {
+            // its storage takes no such column
+            let to = json!({"path": dir.join("Two.pbix")});
+            assert!(s.execute("file.save_as", &to).unwrap_err().contains("Pic"));
+            continue;
+        }
+        run(
+            &mut s,
+            "file.save_as",
+            json!({"path": dir.join(format!("Two.{ext}"))}),
+        );
+        let out = run(&mut s, "model.refresh", json!({}));
+        assert!(out["warnings"].to_string().contains("Pic"), "{ext}: {out}");
+        assert_eq!(count(&mut s, "Files"), 2, "{ext}");
+        assert!(column_names(&s, "Files").contains(&"Pic".to_string()), "{ext}");
+    }
+}

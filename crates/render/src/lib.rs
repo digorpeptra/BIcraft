@@ -27,17 +27,25 @@ pub mod chart_pack;
 mod charts;
 mod data;
 pub mod decomp;
+pub mod direction;
+mod error_text;
 pub mod face_server;
 pub mod fallback;
 mod fmt;
 mod fonts;
+pub mod forecast;
 pub mod further;
 pub mod gantt;
 pub mod geo;
 pub mod hits;
+pub mod hover;
 mod icc;
 mod imgs;
+pub mod inks;
 mod keyinf;
+pub mod legends;
+pub mod limits;
+pub mod lines;
 pub mod look;
 mod maps;
 pub mod own_hits;
@@ -46,6 +54,8 @@ mod pdf;
 pub mod pdf_read;
 pub mod phone;
 mod pie_labels;
+pub mod places;
+pub mod regions;
 mod ribbon;
 mod sampling;
 mod shapes;
@@ -56,6 +66,7 @@ pub mod states;
 mod tables;
 mod timeaxis;
 mod ttf_subset;
+pub mod visual_words;
 pub mod words;
 
 use std::collections::HashMap;
@@ -70,13 +81,15 @@ pub use crate::canvas::TextRun;
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text};
 /// The steps of each category of a waterfall with a breakdown, from which the engine cuts a
 /// window of them (`visual.rows`, #35).
+pub use crate::chart_pack::gauge::scale_commas;
 pub use crate::charts::waterfall_steps;
 use crate::charts::{BarOpts, Bx, LineOpts};
+/// The date labels of BIcraft's custom visuals (twin of their TypeScript `dateLabel`); a value's
+/// text as a cell or a slicer's item shows it.
+pub use crate::data::mark_texts;
 use crate::data::{
     Ctx, Fmt, PT, arr, auto_title, clampf, cmp_raw, fit_of, get, img_of, key_of, nk, opacity_of, sk,
 };
-/// The date labels of BIcraft's custom visuals (twin of their TypeScript `dateLabel`); a value's
-/// text as a cell or a slicer's item shows it.
 pub use crate::fmt::{date_label, value_text, visual_date_format};
 pub use crate::fonts::{
     BUNDLED_FALLBACKS, CARLITO_BOLD, CARLITO_BOLD_ITALIC, CARLITO_ITALIC, CARLITO_REGULAR, Font, FontBook,
@@ -198,9 +211,12 @@ pub struct RenderOptions {
     /// The reader's scroll position in each visual of the page whose items overflow it, by
     /// visual name: the first item shown (a table's or matrix's body row, a multi-row card's
     /// card, a chart's category or a waterfall's step), clamped so that the last item given
-    /// ends the view; a grid's first column shown under [`hits::across_key`]. The app's view
-    /// state, never written to a file (#35). Empty: every visual from its first item.
+    /// ends the view; a grid's first column shown under [`hits::across_key`], a legend's first
+    /// entry under [`hits::legend_key`]. The app's view state, never written to a file (#35). Empty: every visual from its first item.
     pub scroll: HashMap<String, usize>,
+    /// Draw every tree of a BIcraft Org Chart whole, its boxes as small as that takes: for a front
+    /// end where the reader cannot move one larger than its visual (the live viewer's page).
+    pub whole_trees: bool,
     /// The visuals whose rows past those the snapshot gives the app reads as the reader scrolls
     /// (`visual.rows`, #35), by visual name: a table's scroll range then spans its whole result
     /// (`data.total_rows`), and the rows not given yet are left blank until they come
@@ -216,6 +232,9 @@ pub struct RenderOptions {
     /// The author's grid (the app's View › Gridlines): dots over the page background and image,
     /// under the visuals; `None` for files and exports, never written to a file.
     pub grid: Option<GridDots>,
+    /// The picture is not drawn again as the reader scrolls (BIcraft's visuals in the HTML viewer): with
+    /// `hits`, a legend out of room then has its "+7" but no scroll bar.
+    pub still: bool,
 }
 
 /// The dots of the author's grid ([`RenderOptions::grid`]), in report pixels.
@@ -249,12 +268,24 @@ impl Default for RenderOptions {
             pointer: None,
             gantt: HashMap::new(),
             scroll: HashMap::new(),
+            whole_trees: false,
             read_further: std::collections::HashSet::new(),
             windows: HashMap::new(),
             today: None,
             grid: None,
+            still: false,
         }
     }
+}
+
+/// The note of a visual some of whose values are left without their dynamic format string
+/// (`data.formats_reason`), with the filters left out when there are some.
+fn no_format_note(reason: &str, ds: &data::Dataset) -> String {
+    let filters = ds.note.as_ref().map(|n| format!("; filters ignored: {n}"));
+    format!(
+        "dynamic format strings: not applied: {reason}{}",
+        filters.unwrap_or_default()
+    )
 }
 
 /// What happened to one visual.
@@ -268,11 +299,17 @@ pub struct VisualNote {
     /// `drawn`: see [`VisualNote::data`].
     pub status: &'static str,
     pub note: Option<String>,
+    /// The series of a bar, column or combo chart whose labels lie inside their bars with a
+    /// contrast under 4.5:1, with their lowest ratio.
+    pub faint_labels: Vec<(String, f32)>,
     /// What the evaluated dataset holds, independent of what was drawn ([`data_state`]).
     pub data: DataState,
     /// How long drawing it took, in milliseconds (a monotonic clock, the browser's too; `None` for a
     /// visual not drawn): the app's Performance analyzer reports it as BIcraft's render time.
     pub render_ms: Option<f64>,
+    /// The runs of [`PageImage::texts`] this visual drew (empty without
+    /// [`RenderOptions::text_dump`]).
+    pub texts: std::ops::Range<usize>,
 }
 
 /// The monotonic clock of [`VisualNote::render_ms`]: `std::time::Instant`, and in the browser
@@ -306,12 +343,28 @@ pub struct PageImage {
     pub texts: Vec<TextRun>,
     /// The hit map, when [`RenderOptions::hits`] is set (back to front).
     pub hits: Vec<hits::Hit>,
+    /// The line charts' plot areas, with their categories' tooltips ([`hover`]).
+    pub plots: Vec<hover::Plot>,
+    /// Where the hits are, for a lookup at each move of the pointer ([`PageImage::hover`]).
+    pub index: hover::Index,
     /// The tables' and matrices' body rows, drawn or scrolled out, when [`RenderOptions::hits`]
     /// is set ([`hits::GridRows`]).
     pub grids: Vec<hits::GridRows>,
     /// Premultiplied RGBA pixels (`width` × `height`), when [`RenderOptions::raw`] is set; `png` is
     /// then empty.
     pub rgba: Vec<u8>,
+}
+
+impl PageImage {
+    /// The topmost hit under a point of the page (report pixels): what a click acts on.
+    pub fn hit_at(&self, x: f32, y: f32) -> Option<&hits::Hit> {
+        self.index.hit_at(&self.hits, x, y)
+    }
+
+    /// What the pointer reads there: more than what is right under it ([`hover::Index::hover`]).
+    pub fn hover(&self, x: f32, y: f32) -> Option<hover::Hover<'_>> {
+        self.index.hover(&self.hits, &self.plots, x, y)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -680,6 +733,21 @@ const CHARTS: [&str; 25] = [
     "scatter",
     "waterfall",
 ];
+/// Kinds whose body keeps its left and right in a visual that reads from right to left: a map's
+/// places, a picture, a shape or button with its own direction, a time line the app pans by its x.
+/// Their container (title, subtitle, padding) is turned all the same, and a text box aligns its
+/// paragraphs from the other side (docs/right-to-left.md).
+const UNTURNED: [&str; 9] = [
+    "mapBubble",
+    "mapFilled",
+    "mapAzure",
+    "mapShape",
+    "image",
+    "shape",
+    "button",
+    "text",
+    "gantt",
+];
 const SM_KINDS: [&str; 12] = [
     "col", "colS", "colP", "bar", "barS", "barP", "line", "area", "areaS", "areaP", "combo", "comboS",
 ];
@@ -810,7 +878,9 @@ fn render_inner(
         } else {
             Vec::new()
         },
+        index: hover::Index::new(&cv.hits, cv.w, cv.h),
         hits: std::mem::take(&mut cv.hits),
+        plots: std::mem::take(&mut cv.plots),
         grids,
         rgba,
     })
@@ -895,7 +965,9 @@ fn draw_page(
     ctx.pointer = opts.pointer.clone();
     ctx.gantt = opts.gantt.clone();
     ctx.scroll = opts.scroll.clone();
+    ctx.whole_trees = opts.whole_trees;
     ctx.read_further = opts.read_further.clone();
+    ctx.still = opts.still;
     ctx.today = opts.today.filter(|t| t.is_finite());
     let ctx = ctx;
     ctx.ix.scope.borrow_mut().on = opts.hits;
@@ -1047,10 +1119,12 @@ fn draw_page(
             .find(|t| !t.trim().is_empty())
             .filter(|_| !textual);
         // the reading order: the visuals' tab order (the keyboard's), else top to bottom
-        // and left to right
+        // and left to right (right to left on a page that reads so)
+        let across = nk(v, "x", 0.0) as f32;
+        let across = if reads_rtl(page) { -across } else { across };
         let order = match get(v, "tab_order").as_f64() {
             Some(t) => (0.0, t as f32, 0.0),
-            None => (1.0, nk(v, "y", 0.0) as f32, nk(v, "x", 0.0) as f32),
+            None => (1.0, nk(v, "y", 0.0) as f32, across),
         };
         cv.begin_part(canvas::Part::Visual {
             title: title.to_string(),
@@ -1058,11 +1132,14 @@ fn draw_page(
             label: label.map(str::to_string),
             order,
         });
+        let first_text = cv.texts.len();
         let mut note = draw_visual(&mut cv, v, &ctx, &mut images, opts, sk(page, "name"), opacity);
         cv.end_part();
+        note.texts = first_text..cv.texts.len();
         note.render_ms = Some(clock::elapsed_ms(start));
         notes.push(note);
     }
+    hover::set_guides(&mut cv, &ctx);
     Ok(Drawn {
         cv,
         page: sk(page, "name").to_string(),
@@ -1071,6 +1148,12 @@ fn draw_page(
         notes,
         grids: ctx.ix.take_grids(),
     })
+}
+
+/// Whether the snapshot's page or visual `o` reads from right to left (its `rtl`: the direction
+/// the engine resolved, `crates/engine/src/direction.rs`).
+pub(crate) fn reads_rtl(o: &Value) -> bool {
+    get(o, "rtl") == &Value::Bool(true)
 }
 
 fn font_from(spec: &data::FontSpec, ctx: &Ctx<'_>, size: f32, default_weight: u16) -> Font {
@@ -1150,8 +1233,10 @@ fn draw_visual(
         visual_type: typ.clone(),
         status: "drawn",
         note: None,
+        faint_labels: Vec::new(),
         data: data_state(v),
         render_ms: None,
+        texts: 0..0,
     };
     let (pw, ph) = (page.w, page.h);
     let w = clampf(nk(v, "width", 1.0) as f32, 1.0, (pw * 4.0).max(1.0));
@@ -1167,7 +1252,11 @@ fn draw_visual(
         note.note = Some("too large".into());
         return note;
     };
-    ctx.ix.enter(page_name, v);
+    let rtl = reads_rtl(v);
+    cv.set_mirrored(rtl);
+    // high contrast: this visual's data colours, told apart by hatching, shape and dash
+    let _marks = inks::MarkScope::new();
+    ctx.ix.enter(page_name, v, ctx.identity);
     background_hit(&mut cv, ctx, v, w, h);
     let kind = render_kind(&typ);
     let kname = kind.unwrap_or("other");
@@ -1306,8 +1395,9 @@ fn draw_visual(
         } else {
             f.sub.text.clone()
         };
-        if !text.is_empty() {
-            let sh = (f.sub.size * 1.4 + 2.0).round();
+        // a visual too low for the subtitle's line leaves it out rather than cut it
+        let sh = (f.sub.size * 1.4 + 2.0).round();
+        if !text.is_empty() && hy + sh <= h {
             let sub = f.sub.clone();
             draw_header_line(
                 &mut cv,
@@ -1387,6 +1477,10 @@ fn draw_visual(
         && lh >= 1.0
         && let Some(mut body) = cv.layer(pl, ly, b.w, lh)
     {
+        // BIcraft's own visuals turn their layout themselves, their Style card's way or their page's
+        if UNTURNED.contains(&kname) || own {
+            body.set_mirrored(false);
+        }
         match kind {
             // a visual whose query fails as a whole (a visual calculation with an error in a
             // cell, a legend with a second value, a calculation group over whole sparklines): its
@@ -1458,7 +1552,7 @@ fn draw_visual(
                 custom_visual_placeholder(&mut body, v, cvis, icon.as_deref(), b, ctx);
                 note.status = "placeholder";
                 note.note = Some(format!(
-                    "custom visual `{typ}`: BIcraft never runs its code; drawn as its icon and name"
+                    "custom visual `{typ}`: BIcraft never runs its code; drawn as its icon, its name and the fields it holds"
                 ));
             }
             None => {
@@ -1479,7 +1573,7 @@ fn draw_visual(
                 };
                 bodies::button_body(&mut body, v, b, ctx, imgs);
                 // its shadow and glow, under the visual on the page: they reach past its box
-                bodies::button_effects(page, v, x + pl, y + by, b, ctx);
+                bodies::button_effects(page, v, x + if rtl { pr } else { pl }, y + by, b, ctx);
             }
             Some("button") => button_fallback(&mut body, v, b, ctx),
             Some("image") => match img_of(get(v, "image")).and_then(|r| images.get(&r.id).map(|i| (r, i))) {
@@ -1512,6 +1606,10 @@ fn draw_visual(
                         note.status = "preview";
                         note.note = ds.reason.clone();
                         body_alpha = 0.5;
+                    } else if let Some(r) = &ds.unformatted_values {
+                        // a dynamic format string the engine could not evaluate
+                        note.status = "preview";
+                        note.note = Some(no_format_note(r, &ds));
                     } else if ds.note.is_some() {
                         note.note = ds.note.clone().map(|n| format!("filters ignored: {n}"));
                     }
@@ -1537,7 +1635,7 @@ fn draw_visual(
                 let out = if k == "mapShape" {
                     maps::shape_map(&mut body, v, &ds, b, &f, ctx)
                 } else {
-                    maps::bubble_map(&mut body, &ds, b, &f, ctx, k)
+                    maps::bubble_map(&mut body, v, &ds, b, &f, ctx, k)
                 };
                 note.status = out.status;
                 note.note = out.note;
@@ -1569,13 +1667,23 @@ fn draw_visual(
                         // conditional formatting reading a measure the engine could not compute
                         note.status = "preview";
                         note.note = Some(format!("conditional formatting not applied: {u}"));
+                    } else if let Some(r) = &ds.unformatted_values {
+                        // a dynamic format string the engine could not evaluate
+                        note.status = "preview";
+                        note.note = Some(no_format_note(r, &ds));
                     } else if ds.note.is_some() {
                         note.note = ds.note.clone().map(|n| format!("filters ignored: {n}"));
-                    } else if k == "line" && f.lines.iter().any(|l| sk(l, "kind") == "anomaly_detection") {
-                        note.note = Some(
-                            "anomalies and their expected range are BIcraft's own estimate, not Power BI's result"
-                                .into(),
-                        );
+                    } else {
+                        note.note = analytics_note(&ds, &f, k);
+                    }
+                    // a part of a whole is not negative: how many values that leaves out
+                    let mut b = b;
+                    if !ds.fake && matches!(k, "pie" | "donut" | "funnel" | "treemap") {
+                        let n = parts::negatives(&ds, &f, ctx);
+                        b = parts::negatives_line(&mut body, ctx, b, n);
+                        if n > 0 && note.note.is_none() {
+                            note.note = Some(format!("negative values not drawn: {n}"));
+                        }
                     }
                     match f.sm {
                         Some(_) if !ds.fake && SM_KINDS.contains(&k) => {
@@ -1658,6 +1766,7 @@ fn draw_visual(
         }
     }
     page.draw(&cv, x, y, opacity);
+    note.faint_labels = std::mem::take(&mut cv.faint);
     note
 }
 
@@ -1687,6 +1796,7 @@ fn background_hit(cv: &mut Canvas, ctx: &Ctx<'_>, v: &Value, w: f32, h: f32) {
         item: None,
         check: None,
         cell: None,
+        stop: None,
     }));
 }
 
@@ -1736,7 +1846,8 @@ fn draw_body(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>,
 
 /// A custom visual (the snapshot's `custom_visual`): BIcraft never runs a visual's JavaScript,
 /// so it draws the labelled box of [`bodies::placeholder`] with the package's icon above its
-/// display name (docs/render.md, "Custom visuals").
+/// display name, then a line per data role with the fields it holds (docs/render.md, "Custom
+/// visuals").
 fn custom_visual_placeholder(
     cv: &mut Canvas,
     v: &Value,
@@ -1749,15 +1860,28 @@ fn custom_visual_placeholder(
         "" => sk(cvis, "name"),
         d => d,
     };
-    let lines = [name.to_string(), sk(v, "title").to_string()];
+    let mut lines = vec![name.to_string(), sk(v, "title").to_string()];
     bodies::placeholder_frame(cv, b, ctx);
     // the icon at most 32 px, when the box has room for it above the lines
     let k = (b.w.min(b.h) * 0.3).min(32.0);
-    let text_h = ctx.px * 3.2;
+    let mut text_h = ctx.px * 3.2;
     let icon = icon.filter(|img| {
         let (iw, ih) = img.size();
         iw > 0.0 && ih > 0.0 && k >= 8.0 && b.h >= k + text_h + 4.0
     });
+    // the fields under them, as many lines as the box has room for
+    let above = if icon.is_some() { k } else { 0.0 };
+    let line_h = ctx.px * bodies::PLACEHOLDER_LINE;
+    let room = ((b.h - above - text_h - 4.0) / line_h).floor().clamp(0.0, 64.0) as usize;
+    let mut held = held_fields(v);
+    if held.len() > room {
+        held.truncate(room);
+        if let Some(last) = held.last_mut() {
+            *last = "…".into();
+        }
+    }
+    text_h += held.len() as f32 * line_h;
+    lines.extend(held);
     let Some(img) = icon else {
         bodies::placeholder_lines(cv, &lines, b, ctx);
         return;
@@ -1785,6 +1909,38 @@ fn custom_visual_placeholder(
         bodies::placeholder_lines(&mut rest, &lines, rb, ctx);
         cv.draw(&rest, 0.0, top + k, 1.0);
     }
+}
+
+/// The fields visual `v` holds, a line per data role that holds some, in the roles' order: the
+/// role's name and its fields' (`Category: Region, Year`).
+fn held_fields(v: &Value) -> Vec<String> {
+    let mut lines: Vec<(String, String, Vec<String>)> = Vec::new();
+    for r in get(v, "roles").as_array().into_iter().flatten().take(64) {
+        let caption = match sk(r, "display_name") {
+            "" => sk(r, "name"),
+            d => d,
+        };
+        lines.push((sk(r, "name").to_string(), caption.to_string(), Vec::new()));
+    }
+    for f in get(v, "fields").as_array().into_iter().flatten().take(200) {
+        let role = sk(f, "role");
+        let Some(field) = ["label", "name", "text"]
+            .iter()
+            .map(|k| sk(f, k))
+            .find(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        match lines.iter_mut().find(|l| l.0.eq_ignore_ascii_case(role)) {
+            Some(l) => l.2.push(field.to_string()),
+            None => lines.push((role.to_string(), role.to_string(), vec![field.to_string()])),
+        }
+    }
+    lines
+        .into_iter()
+        .filter(|(_, _, fields)| !fields.is_empty())
+        .map(|(_, caption, fields)| format!("{caption}: {}", fields.join(", ")))
+        .collect()
 }
 
 /// Image visuals: `normal` keeps the aspect ratio inside the box (Desktop's "Fit"), `fit`
@@ -1892,8 +2048,129 @@ pub fn multiple_ranks<'a>(
     (ranks, firsts.len())
 }
 
-/// Small multiples: one panel per value of the split column, each drawn by the chart's renderer.
+/// Column `c` of a visual in its small-multiple panels, whose data leaves out split column `ci`.
+fn panel_col(ci: usize, c: usize) -> usize {
+    if c > ci { c - 1 } else { c }
+}
+
+/// A panel's format: the visual's, its settings by data column moved with the columns.
+fn panel_format(f: &Fmt, ci: usize) -> Fmt {
+    let shift = |c: usize| panel_col(ci, c);
+    let mut sub = f.clone();
+    sub.sm = None;
+    sub.legend_show = Some(false);
+    sub.colors.by_col = f
+        .colors
+        .by_col
+        .iter()
+        .filter(|(c, _)| **c != ci)
+        .map(|(c, x)| (shift(*c), *x))
+        .collect();
+    sub.col_styles = f
+        .col_styles
+        .iter()
+        .filter(|(c, _)| **c != ci)
+        .map(|(c, x)| (shift(*c), *x))
+        .collect();
+    sub.lines = f
+        .lines
+        .iter()
+        .map(|l| {
+            let mut l = l.clone();
+            if let Some(c) = l.get("column").and_then(Value::as_u64)
+                && let Some(o) = l.as_object_mut()
+            {
+                o.insert("column".into(), Value::from(shift(c as usize) as u64));
+            }
+            l
+        })
+        .collect();
+    // per-series label and line settings follow their data column too (the split one dropped)
+    for key in ["series_labels", "series_lines"] {
+        if let Some(list) = sub.raw.get_mut(key).and_then(Value::as_array_mut) {
+            list.retain(|e| e.get("column").and_then(Value::as_u64) != Some(ci as u64));
+            for e in list.iter_mut() {
+                if let Some(c) = e.get("column").and_then(Value::as_u64)
+                    && let Some(o) = e.as_object_mut()
+                {
+                    o.insert("column".into(), Value::from(shift(c as usize) as u64));
+                }
+            }
+        }
+    }
+    sub
+}
+
+/// Small multiples with their one legend, for all the panels.
 fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, k: &str) {
+    let split = f.sm.map(|s| s.0).filter(|ci| *ci < ds.cols.len());
+    let Some(ci) = split else {
+        return multiples_grid(cv, ds, b, f, ctx, k);
+    };
+    // the visual without its split column: the series of every panel
+    let whole = data::Dataset {
+        cols: without(&ds.cols, ci),
+        rows: ds.rows.iter().map(|r| without(r, ci)).collect(),
+        ..data::Dataset::default()
+    };
+    let cd = data::chart_data(
+        &whole,
+        ctx,
+        Some(&panel_format(f, ci)),
+        false,
+        charts::MAX_SCROLLED_CATEGORIES,
+    );
+    let mut ds = ds.clone();
+    if !cd.legend_name.is_empty() {
+        ds.legend = cd
+            .series
+            .iter()
+            .filter(|s| !s.y2)
+            .map(|s| s.raw.clone())
+            .collect();
+    }
+    let ds = &ds;
+    if !charts::want_legend(f, &cd) {
+        return multiples_grid(cv, ds, b, f, ctx, k);
+    }
+    let items = charts::items(&cd.series);
+    if charts::side_legend(cv, ctx, f, &items, &cd.legend_name, b, false, |cv, b, f| {
+        multiples_grid(cv, ds, b, f, ctx, k)
+    }) {
+        return;
+    }
+    let (lt, lb) = charts::place_legend(cv, ctx, f, &items, &cd.legend_name, b);
+    let rest = Bx {
+        w: b.w,
+        h: (b.h - lt - lb).max(1.0),
+    };
+    if let Some(mut layer) = cv.layer(0.0, lt, rest.w, rest.h) {
+        multiples_grid(&mut layer, ds, rest, f, ctx, k);
+        cv.draw(&layer, 0.0, lt, 1.0);
+    }
+}
+
+/// The analysis lines of the small multiple of `value`, their columns without the split one
+/// (`ci`).
+fn panel_lines(all: &[lines::Lines], value: &Value, ci: usize) -> Vec<lines::Lines> {
+    let key = data::key_of(value);
+    all.iter()
+        .filter(|l| l.column != ci && l.panel.as_ref().is_some_and(|p| data::key_of(p) == key))
+        .map(|l| l.clone().at_column(panel_col(ci, l.column)))
+        .collect()
+}
+
+/// `row` without its cell `ci`.
+fn without<T: Clone>(row: &[T], ci: usize) -> Vec<T> {
+    row.iter()
+        .enumerate()
+        .filter(|(i, _)| *i != ci)
+        .map(|(_, c)| c.clone())
+        .collect()
+}
+
+/// One panel per value of the split column, each drawn by the chart's renderer.
+fn multiples_grid(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, k: &str) {
     let Some((ci, sm_rows, sm_cols)) = f.sm else {
         return;
     };
@@ -1987,66 +2264,37 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
         .filter_map(|(i, g)| Some((i, groups.get(g.checked_sub(base)?)?)))
         .collect();
     let th = px * 1.5;
-    let cols2: Vec<data::Col> = ds
-        .cols
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != ci)
-        .map(|(_, c)| c.clone())
-        .collect();
-    let shift = |c: usize| if c > ci { c - 1 } else { c };
-    let mut sub = f.clone();
-    sub.sm = None;
-    sub.legend_show = Some(false);
-    sub.colors.by_col = f
-        .colors
-        .by_col
-        .iter()
-        .filter(|(c, _)| **c != ci)
-        .map(|(c, x)| (shift(*c), *x))
-        .collect();
-    sub.col_styles = f
-        .col_styles
-        .iter()
-        .filter(|(c, _)| **c != ci)
-        .map(|(c, x)| (shift(*c), *x))
-        .collect();
-    sub.lines = f
-        .lines
-        .iter()
-        .map(|l| {
-            let mut l = l.clone();
-            if let Some(c) = l.get("column").and_then(Value::as_u64)
-                && let Some(o) = l.as_object_mut()
-            {
-                o.insert("column".into(), Value::from(shift(c as usize) as u64));
-            }
-            l
-        })
-        .collect();
-    // per-series label and line settings follow their data column too (the split one dropped)
-    for key in ["series_labels", "series_lines"] {
-        if let Some(list) = sub.raw.get_mut(key).and_then(Value::as_array_mut) {
-            list.retain(|e| e.get("column").and_then(Value::as_u64) != Some(ci as u64));
-            for e in list.iter_mut() {
-                if let Some(c) = e.get("column").and_then(Value::as_u64)
-                    && let Some(o) = e.as_object_mut()
-                {
-                    o.insert("column".into(), Value::from(shift(c as usize) as u64));
-                }
-            }
-        }
-    }
+    let cols2 = without(&ds.cols, ci);
+    let shift = |c: usize| panel_col(ci, c);
+    let mut sub = panel_format(f, ci);
     // the panels share one value scale and draw its labels once: beside each row's first panel,
     // or under the last row for bars (Power BI Desktop 2.161.732.0, docs/render.md "Desktop
     // capture of the render test report")
     let n_shown = end.saturating_sub(first);
+    // a panel's error bars: the bounds of its own rows; none on a stacked chart, whose panels
+    // would lose their one scale (`limits`: `error_multiples`)
+    let panel_errs = |at_rows: &[usize]| -> Vec<data::ErrRows> {
+        if !ds.analytics.draws("error_bars") || matches!(k, "colS" | "barS" | "colP" | "barP") {
+            return Vec::new();
+        }
+        let of = |a: &[Option<f64>]| at_rows.iter().map(|r| a.get(*r).copied().flatten()).collect();
+        ds.errs
+            .iter()
+            .filter(|e| e.column != ci)
+            .map(|e| data::ErrRows {
+                column: shift(e.column),
+                upper: of(&e.upper),
+                lower: of(&e.lower),
+            })
+            .collect()
+    };
     sub.y.shared = view
         .iter()
-        .filter_map(|(_, (_, rows, _))| {
+        .filter_map(|(_, (_, rows, at_rows))| {
             let pds = data::Dataset {
                 cols: cols2.clone(),
                 rows: rows.clone(),
+                errs: panel_errs(at_rows),
                 ..data::Dataset::default()
             };
             charts::panel_range(&pds, &sub, ctx, k)
@@ -2054,7 +2302,14 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
         .reduce(|a, z| (a.0.min(z.0), a.1.max(z.1)));
     // Fluent 2 column panels turn their category labels upright, all alike (Desktop 2.161.732.0)
     sub.x.upright = fluent2 && matches!(k, "col" | "colS" | "colP" | "combo" | "comboS");
-    let one_axis = sub.y.shared.is_some() || matches!(k, "colP" | "barP" | "areaP");
+    // 100 % panels end alike, unless a negative share stretches one of them under zero
+    let negative = || {
+        ds.rows
+            .iter()
+            .flatten()
+            .any(|x| data::fin(x).is_some_and(|x| x < 0.0))
+    };
+    let one_axis = sub.y.shared.is_some() || (matches!(k, "colP" | "barP" | "areaP") && !negative());
     let horiz = matches!(k, "bar" | "barS" | "barP");
     let ccol = ds.cols.get(ci).map(|c| c.cf());
     for (i, (value, rows, at_rows)) in view.iter().copied() {
@@ -2129,11 +2384,19 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
                 .collect()
         });
         let pds = data::Dataset {
+            errs: panel_errs(at_rows),
+            analytics: data::Analytics {
+                limits: ds.analytics.limits.clone(),
+                lines: panel_lines(&ds.analytics.lines, value, ci),
+                ..data::Analytics::default()
+            },
             cols: cols2.clone(),
             rows: rows.clone(),
             truncated: ds.truncated,
             styles,
+            fmts: ds.fmts.moved(|c| (c != ci).then(|| shift(c))).of_rows(at_rows),
             hl,
+            legend: ds.legend.clone(),
             ..data::Dataset::default()
         };
         let mut psub = sub.clone();
@@ -2164,14 +2427,43 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
     }
 }
 
+/// What the note of a drawn chart says of its analytics: what is BIcraft's own estimate, then what
+/// is not drawn, and why ([`limits`]).
+fn analytics_note(ds: &data::Dataset, f: &Fmt, k: &str) -> Option<String> {
+    let mut said: Vec<&str> = Vec::new();
+    let on =
+        |kind: &str| k == "line" && f.lines.iter().any(|l| sk(l, "kind") == kind) && ds.analytics.draws(kind);
+    if on("anomaly_detection") {
+        said.push("anomalies and their expected range are BIcraft's own estimate, not Power BI's result.");
+    }
+    if on("forecast") && ds.analytics.forecast.is_some() {
+        said.push("the forecast and its interval are BIcraft's own estimate, not Power BI's result.");
+    }
+    for l in &ds.analytics.limits {
+        // one sentence can be about several kinds of lines
+        if !said.contains(&l.text(false)) {
+            said.push(l.text(false));
+        }
+    }
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
 #[cfg(test)]
 mod analytics_tests;
 #[cfg(test)]
+mod bar_label_tests;
+#[cfg(test)]
 mod maps_tests;
+#[cfg(test)]
+mod mirror_tests;
 #[cfg(test)]
 mod numaxis_tests;
 #[cfg(test)]
 mod pdf_tests;
+#[cfg(test)]
+mod plot_room_tests;
+#[cfg(test)]
+mod short_tests;
 #[cfg(test)]
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;

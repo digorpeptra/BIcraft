@@ -127,6 +127,9 @@ const NATIVE: &str = "SELECT 42 AS N, 'é' AS T FROM SYSIBM.SYSDUMMY1";
 const MANY: &str = "SELECT N FROM MANY";
 const MANY_ROWS: usize = 3000;
 
+/// A view with a large object.
+const RECENT: &str = "\"SHOP\".\"RECENT\"";
+
 /// The answers of the fake `SAMPLE` database.
 fn answer(q: &str) -> Reply {
     let all = names();
@@ -165,6 +168,16 @@ fn answer(q: &str) -> Reply {
                 .map(|i| vec![Some(format!("row {i:0>60}"))])
                 .collect(),
         },
+        s if s == sql::columns(RECENT) => Reply::rows(
+            &[
+                Col::new("ID", sqltype::INTEGER).not_null(),
+                Col::new("DOC", sqltype::BLOB),
+            ],
+            &[],
+        ),
+        "SELECT \"ID\" FROM \"SHOP\".\"RECENT\"" => {
+            Reply::rows(&[Col::new("ID", sqltype::INTEGER).not_null()], &[&[Some("7")]])
+        }
         "SELECT LOB" => Reply::rows(&[Col::new("DOC", sqltype::BLOB)], &[]),
         "SELECT BAD" => Reply::error(-104, "42601", "BAD;SELECT;<select_list>"),
         _ => Reply::error(-204, "42704", "SHOP.NOTHERE"),
@@ -989,4 +1002,17 @@ fn odbc_connection_strings_of_the_informix_driver_run_through_the_connector() {
         assert!(e.contains(says) && !e.contains("Hunter2"), "{bad}: {e}");
     }
     assert_eq!(srv.seen().queries.len(), before);
+}
+
+/// A table with a large object of bytes loads without it, said.
+#[test]
+fn a_table_with_a_large_object_loads_its_other_columns() {
+    let srv = start();
+    let m = format!(
+        "DB2.Database(\"{}\", \"sample\"){{[Schema=\"SHOP\",Item=\"RECENT\"]}}[Data]",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&connector(USER, PASSWORD))).unwrap();
+    assert_eq!(col(&t, "ID"), [CellValue::Int(7)]);
+    assert_eq!(t.left_out(), ["DOC"]);
 }

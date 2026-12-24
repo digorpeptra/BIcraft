@@ -5,11 +5,11 @@
 //! - Map, filled map and Azure Maps: a Web Mercator base map (sea, parallels and meridians,
 //!   every country's land and borders in theme colours; for a region, the 1:50m countries, lakes,
 //!   admin-1 boundaries and city names) fitted to the data, marked "Made with Natural Earth".
-//!   Bubbles at Latitude and Longitude, at the label point of the country a location names
-//!   (English or French name, ISO alpha-2 or alpha-3 code) or at the city it names (Natural
-//!   Earth's populated places), sized by Size, coloured by Legend. A filled map whose locations
-//!   are countries fills them (Legend colours). Other place names need geocoding by Bing or
-//!   Azure Maps: a placeholder that says so.
+//!   Bubbles at Latitude and Longitude, or at the country, region or city a location names
+//!   ([`crate::places`]: the column's data category, the levels above it and the legend settle
+//!   homonyms), sized by Size, coloured by Legend. A filled map fills the countries and regions
+//!   its locations name (Legend colours). The locations placed nowhere, and those that could be
+//!   elsewhere, are counted on the map and listed in the count's tooltip.
 //! - Shape map with a custom TopoJSON or GeoJSON map (the snapshot's `shape_map`): its areas,
 //!   projected (Mercator, equirectangular, orthographic, Albers USA; maps in other coordinates
 //!   are drawn as they are), coloured by Legend (Color saturation alone does not shade them, as
@@ -19,13 +19,18 @@
 //! Every bubble and area is a hit: a click selects its location (cross-filtering the page),
 //! the tooltip lists its fields.
 
+use std::collections::{BTreeSet, HashMap};
+
 use serde_json::Value;
 
 use crate::canvas::{Anchor, Canvas, Rgb};
 use crate::charts::{Bx, blank_visual, place_legend, tw, tx};
 use crate::data::{Col, Ctx, Dataset, Fmt, Rc, arr, clip, fin, get, key_of, sk};
-use crate::geo;
-use crate::hits::{self, HitShape, Point};
+use crate::geo::{self, Bounds};
+use crate::hits::{self, HitAction, HitShape, Point};
+use crate::inks::{Kind, tell_apart};
+use crate::places::{self, Answer, Beside, Meaning, Miss, Place};
+use crate::regions::regions;
 
 /// Map visual kinds (`render_kind`).
 pub(crate) const MAP_KINDS: &[&str] = &["mapBubble", "mapFilled", "mapAzure", "mapShape"];
@@ -90,7 +95,7 @@ fn tip(ds: &Dataset, r: &[Value], skip: &[usize], ctx: &Ctx<'_>) -> Vec<(String,
             let t = if x.is_null() {
                 ctx.blank()
             } else {
-                hits::cell(x, c, ctx)
+                hits::cell_as(x, &ds.cf_in(r, i).unwrap_or_default(), ctx)
             };
             (c.name.clone(), clip(&t, 200))
         })
@@ -127,8 +132,7 @@ fn legend(ds: &Dataset, li: Option<usize>, ctx: &Ctx<'_>) -> (Vec<(String, Rgb)>
     }
     vals.sort_by(|a, b| crate::data::cmp_raw(ctx.order, a, b));
     vals.truncate(12);
-    let at: std::collections::HashMap<String, usize> =
-        vals.iter().enumerate().map(|(i, v)| (key_of(v), i)).collect();
+    let at: HashMap<String, usize> = vals.iter().enumerate().map(|(i, v)| (key_of(v), i)).collect();
     let col = ds.cols.get(li);
     let items = vals
         .iter()
@@ -273,6 +277,16 @@ fn poly_rings(
     out
 }
 
+/// The pixel rings of region `i` in `view` (none out of view).
+fn region_rings(i: usize, view: &View) -> Vec<Vec<(f32, f32)>> {
+    let rings = regions().rings(i);
+    let bounds = rings.iter().filter(|r| !r.is_empty()).map(|r| geo::bounds_of(r));
+    match bounds.reduce(|a, b| union(Some(a), b)) {
+        Some(b) => poly_rings(&[rings], &[b], view),
+        None => Vec::new(),
+    }
+}
+
 fn rings_path(rings: &[Vec<(f32, f32)>]) -> Option<tiny_skia::Path> {
     let mut pb = tiny_skia::PathBuilder::new();
     for r in rings.iter().filter(|r| r.len() >= 3) {
@@ -300,15 +314,22 @@ fn hit_rings(rings: &[Vec<(f32, f32)>]) -> Vec<Vec<(f32, f32)>> {
         .collect()
 }
 
+/// The countries and regions of a map with a fill of their own (colour, opacity).
+#[derive(Default)]
+struct Fills {
+    /// By index of [`geo::countries`].
+    outlines: HashMap<usize, (Rgb, f32)>,
+    /// By index of [`geo::basemap`]'s countries.
+    areas: HashMap<usize, (Rgb, f32)>,
+    /// By index of the regions.
+    regions: Vec<(usize, (Rgb, f32))>,
+    /// The countries and levels whose regions are outlined.
+    split: BTreeSet<(usize, u8)>,
+}
+
 /// The offline base map in `view`: the sea, parallels and meridians, then every country's land
-/// and borders; `fills` gives a country (its [`geo::countries`] index) another fill and opacity.
-fn base_map(
-    cv: &mut Canvas,
-    ctx: &Ctx<'_>,
-    view: &View,
-    fills: &std::collections::HashMap<usize, (Rgb, f32)>,
-    avoid: &[(f32, f32, f32)],
-) {
+/// and borders with the `fills`.
+fn base_map(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, fills: &Fills, avoid: &[(f32, f32, f32)]) {
     let (sea, land, border) = base_colors(ctx);
     let (w, h) = (view.w as f32, view.h as f32);
     cv.rect(0.0, 0.0, w, h, sea, 1.0);
@@ -347,7 +368,14 @@ fn base_map(
         lat += step;
     }
     let bw = if view.k > 2000.0 { 0.8 } else { 0.6 };
-    let m = geo::basemap();
+    // the browser app fetches the detailed layers when they are first read: not for a view of the
+    // world that has no use for them
+    let detailed = span_deg < DETAIL_DEG || !fills.areas.is_empty();
+    let m = if detailed {
+        geo::basemap()
+    } else {
+        &geo::NO_BASEMAP
+    };
     if span_deg >= DETAIL_DEG || m.countries.is_empty() {
         // the world: the 1:110m countries
         for (i, c) in geo::countries().iter().enumerate() {
@@ -356,10 +384,20 @@ fn base_map(
                 continue;
             };
             cv.fill_path(&path, land, 1.0);
-            if let Some(&(fill, alpha)) = fills.get(&i) {
+            if let Some(&(fill, alpha)) = fills.outlines.get(&i) {
                 cv.fill_path(&path, fill, alpha);
             }
             cv.stroke(&path, border, 1.0, bw, None);
+        }
+        // the filled countries too small for this scale (Singapore, Malta)
+        for (i, (fill, alpha)) in &fills.areas {
+            if geo::area_country(*i).is_none()
+                && let Some(a) = m.countries.get(*i)
+                && let Some(path) = rings_path(&poly_rings(&a.polygons, &a.bounds, view))
+            {
+                cv.fill_path(&path, *fill, *alpha);
+                cv.stroke(&path, border, 1.0, bw, None);
+            }
         }
     } else {
         // a region: the 1:50m countries, lakes and admin-1 boundaries
@@ -369,7 +407,7 @@ fn base_map(
                 continue;
             };
             cv.fill_path(&path, land, 1.0);
-            if let Some(&(fill, alpha)) = geo::area_country(i).and_then(|c| fills.get(&c)) {
+            if let Some(&(fill, alpha)) = fills.areas.get(&i) {
                 cv.fill_path(&path, fill, alpha);
             }
             cv.stroke(&path, border, 1.0, bw, None);
@@ -381,12 +419,25 @@ fn base_map(
                 cv.stroke(&path, border, 0.6, bw * 0.8, None);
             }
         }
-        if span_deg < ADMIN1_DEG {
+        if span_deg < ADMIN1_DEG && fills.split.is_empty() {
             let c = border.mix(land, 0.4);
             for (pts, b) in &m.lines {
                 if let Some(path) = line_path(pts, *b, view) {
                     cv.stroke(&path, c, 1.0, 0.5, Some((3.0, 2.0)));
                 }
+            }
+        }
+    }
+    for (i, (fill, alpha)) in &fills.regions {
+        if let Some(path) = rings_path(&region_rings(*i, view)) {
+            cv.fill_path(&path, land, 1.0);
+            cv.fill_path(&path, *fill, *alpha);
+        }
+    }
+    for (nation, level) in &fills.split {
+        for i in regions().siblings(*nation, *level) {
+            if let Some(path) = rings_path(&region_rings(i, view)) {
+                cv.stroke(&path, border, 1.0, bw * 0.8, None);
             }
         }
     }
@@ -485,25 +536,276 @@ fn cities(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, land: Rgb, avoid: &[(f32,
     }
 }
 
-/// The note of locations the offline map could not place.
-fn unplaced_note(n: usize) -> Option<String> {
-    (n > 0).then(|| {
-        format!(
-            "{n} location(s) are not country names, ISO codes or major cities: placing them needs geocoding \
-             by the online map service (Bing or Azure Maps)"
-        )
-    })
+/// The locations a map could not place, and those it placed where a namesake could be meant.
+#[derive(Default)]
+struct Doubts {
+    /// Each location (once) and why.
+    missed: Vec<(String, Miss)>,
+    /// Each location (once) and the place it was read as.
+    guessed: Vec<(String, String)>,
 }
 
-/// A map of bubbles at their latitude and longitude, or at the country a location names; a
-/// filled map's countries filled.
-pub(crate) fn bubble_map(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, kind: &str) -> MapOut {
+/// Most locations named in the count's tooltip and in the note, of each kind.
+const MAX_NAMED: usize = 10;
+
+impl Doubts {
+    fn of(texts: &[(Option<&str>, Beside)], answers: &[Option<Answer>], fr: bool) -> Doubts {
+        let mut out = Doubts::default();
+        let mut seen = std::collections::HashSet::new();
+        for ((text, by), answer) in texts.iter().zip(answers) {
+            let (Some(text), Some(a)) = (text, answer) else {
+                continue;
+            };
+            if !seen.insert((*text, *by)) {
+                continue;
+            }
+            match a.place {
+                Err(m) => out.missed.push((clip(text, 200), m)),
+                Ok(p) if a.guessed => out.guessed.push((clip(text, 200), p.full_name(fr))),
+                Ok(_) => {}
+            }
+        }
+        out
+    }
+
+    /// The visual's note: how many locations, their names and why.
+    fn note(&self) -> Option<String> {
+        let mut out = Vec::new();
+        let names = |l: &mut dyn Iterator<Item = String>, n: usize| {
+            let l: Vec<String> = l.take(MAX_NAMED).collect();
+            let more = if n > l.len() {
+                format!(", and {} more", n - l.len())
+            } else {
+                String::new()
+            };
+            format!("{}{more}", l.join(", "))
+        };
+        for (miss, why) in [
+            (
+                Miss::Unknown,
+                "not found among the bundled countries, regions and major cities",
+            ),
+            (
+                Miss::Several,
+                "the name of several places: add the country or state",
+            ),
+            (
+                Miss::NoArea,
+                "on no area of the map (its areas' id or property values)",
+            ),
+            (
+                Miss::Address,
+                "addresses or postal codes, which need geocoding by an online map service",
+            ),
+        ] {
+            let mut of = self
+                .missed
+                .iter()
+                .filter(|(_, m)| *m == miss)
+                .map(|(t, _)| t.clone());
+            let n = of.clone().count();
+            if n > 0 {
+                out.push(format!("{n} location(s) {why}: {}", names(&mut of, n)));
+            }
+        }
+        if !self.guessed.is_empty() {
+            let mut of = self.guessed.iter().map(|(t, p)| format!("{t} \u{2192} {p}"));
+            out.push(format!(
+                "{} location(s) could be elsewhere: {}",
+                self.guessed.len(),
+                names(&mut of, self.guessed.len())
+            ));
+        }
+        (!out.is_empty()).then(|| out.join("; "))
+    }
+
+    /// The counts at the bottom left of a map, their tooltip naming the locations.
+    fn mark(&self, cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx) {
+        let fr = fr(ctx);
+        let (n, g) = (self.missed.len(), self.guessed.len());
+        let mut text = Vec::new();
+        if n > 0 {
+            text.push(match (fr, n) {
+                (false, 1) => "1 place not found".to_string(),
+                (false, _) => format!("{n} places not found"),
+                (true, 1) => "1 lieu introuvable".to_string(),
+                (true, _) => format!("{n} lieux introuvables"),
+            });
+        }
+        if g > 0 {
+            text.push(if fr {
+                format!("{g} à vérifier")
+            } else {
+                format!("{g} to check")
+            });
+        }
+        if text.is_empty() {
+            return;
+        }
+        let text = text.join(", ");
+        let px = (ctx.chart_px * 0.85).max(6.0);
+        let (w, h) = (tw(ctx, &text, px) + 8.0, px * 1.6);
+        if w > b.w || b.h < px * 3.0 {
+            return;
+        }
+        cv.rect(0.0, b.h - h, w, h, ctx.bg, 0.9);
+        tx(cv, ctx, 4.0, b.h - h / 2.0, &text, px, ctx.fg, Anchor::Start);
+        if !ctx.ix.on() {
+            return;
+        }
+        let why = |m: Miss| match (m, fr) {
+            (Miss::Unknown, false) => "not found",
+            (Miss::Unknown, true) => "introuvable",
+            (Miss::NoArea, false) => "on no area of the map",
+            (Miss::NoArea, true) => "sur aucune zone de la carte",
+            (Miss::Several, false) => "several places: add the country",
+            (Miss::Several, true) => "plusieurs lieux : ajoutez le pays",
+            (Miss::Address, false) => "needs an online map service",
+            (Miss::Address, true) => "nécessite un service de cartes en ligne",
+        };
+        let more = |n: usize| {
+            (n > MAX_NAMED).then(|| {
+                let left = n - MAX_NAMED;
+                let t = if fr {
+                    format!("et {left} de plus")
+                } else {
+                    format!("and {left} more")
+                };
+                ("\u{2026}".to_string(), t)
+            })
+        };
+        let mut tip: Vec<(String, String)> = Vec::new();
+        tip.extend(
+            self.missed
+                .iter()
+                .take(MAX_NAMED)
+                .map(|(t, m)| (t.clone(), why(*m).to_string())),
+        );
+        tip.extend(more(n));
+        tip.extend(self.guessed.iter().take(MAX_NAMED).cloned());
+        tip.extend(more(g));
+        cv.hit(ctx.ix.hit(
+            HitShape::Rect {
+                x: 0.0,
+                y: b.h - h,
+                w,
+                h,
+            },
+            HitAction::None,
+            tip,
+        ));
+    }
+}
+
+/// The columns of a map's locations.
+struct Location {
+    /// The locations' column: the lowest level of a hierarchy.
+    at: Option<usize>,
+    /// The columns that say where they are, from the widest: the levels above, the legend.
+    beside: Vec<usize>,
+    /// Latitude and longitude: the wells, else the columns of these data categories.
+    latlon: Option<(usize, usize)>,
+}
+
+impl Location {
+    fn of(ds: &Dataset) -> Location {
+        let cols = &ds.cols;
+        let by_place = |m: Meaning| cols.iter().position(|c| c.place == m);
+        let latlon = col_at(cols, "Y")
+            .zip(col_at(cols, "X"))
+            .or_else(|| by_place(Meaning::Latitude).zip(by_place(Meaning::Longitude)));
+        let levels: Vec<usize> = (0..cols.len())
+            .filter(|i| {
+                cols.get(*i).is_some_and(|c| {
+                    c.rc == Rc::Cat && !matches!(c.place, Meaning::Latitude | Meaning::Longitude)
+                })
+            })
+            .collect();
+        let mut beside: Vec<usize> = levels.clone();
+        let at = beside.pop();
+        // a legend of countries or of states
+        if let Some(l) = col_at(cols, "Series") {
+            let says = match cols.get(l).map(|c| c.place) {
+                Some(Meaning::Country | Meaning::Region) => true,
+                Some(Meaning::Any) => {
+                    places::all_countries(rows(ds).iter().filter_map(|r| r.get(l).and_then(Value::as_str)))
+                }
+                _ => false,
+            };
+            if says {
+                beside.push(l);
+            }
+        }
+        // countries before states, whatever the wells' order
+        beside.sort_by_key(|i| cols.get(*i).is_none_or(|c| c.place != Meaning::Country));
+        Location { at, beside, latlon }
+    }
+
+    /// Each row's location, with what stands beside it: `above`, the members drilled into, and
+    /// its other columns.
+    fn texts<'a>(&self, ds: &'a Dataset, above: &[&'a str]) -> Vec<(Option<&'a str>, Beside)> {
+        let mut read: HashMap<Vec<&str>, Beside> = HashMap::new();
+        rows(ds)
+            .iter()
+            .map(|r| {
+                let cell = |i: usize| r.get(i).and_then(Value::as_str);
+                let others: Vec<&str> = self.beside.iter().map(|i| cell(*i).unwrap_or("")).collect();
+                let by = *read.entry(others).or_insert_with_key(|others| {
+                    let meaning = |i: &usize| ds.cols.get(*i).map_or(Meaning::Any, |c| c.place);
+                    places::beside(
+                        above
+                            .iter()
+                            .map(|t| (*t, Meaning::Any))
+                            .chain(others.iter().copied().zip(self.beside.iter().map(meaning))),
+                    )
+                });
+                (self.at.and_then(cell), by)
+            })
+            .collect()
+    }
+}
+
+/// Why the detailed maps are not here: the browser app is still waiting for them, or its server
+/// could not give them.
+fn details_missing(fr: bool) -> Option<&'static str> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let states = [bicraft_parts::BASEMAP, bicraft_parts::REGIONS].map(bicraft_parts::asked);
+        if states.contains(&Some(bicraft_parts::State::Failed)) {
+            return Some(if fr {
+                "Le serveur n'a pas pu donner la carte détaillée : rechargez la page"
+            } else {
+                "The server could not give the detailed map: reload the page"
+            });
+        }
+        if states.contains(&Some(bicraft_parts::State::Loading)) {
+            return Some(if fr {
+                "Chargement de la carte\u{2026}"
+            } else {
+                "Loading the map\u{2026}"
+            });
+        }
+    }
+    let _ = fr;
+    None
+}
+
+/// A map of bubbles at their latitude and longitude, or at the place a location names; a filled
+/// map's countries and regions filled.
+pub(crate) fn bubble_map(
+    cv: &mut Canvas,
+    v: &Value,
+    ds: &Dataset,
+    b: Bx,
+    f: &Fmt,
+    ctx: &Ctx<'_>,
+    kind: &str,
+) -> MapOut {
     let cols = &ds.cols;
-    let (yi, xi) = (col_at(cols, "Y"), col_at(cols, "X"));
-    let ci = cols.iter().position(|c| c.rc == Rc::Cat);
+    let loc = Location::of(ds);
+    let (ci, latlon) = (loc.at, loc.latlon);
     let li = col_at(cols, "Series");
     let si = col_at(cols, "Size");
-    let latlon = yi.zip(xi);
     if latlon.is_none() && ci.is_none() {
         blank_visual(cv, ctx, b, ICON_MAP);
         return MapOut {
@@ -511,59 +813,63 @@ pub(crate) fn bubble_map(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ct
             note: None,
         };
     }
-    // the country each row's location names
-    let country: Vec<Option<usize>> = rows(ds)
+    // the place each row's location names; with latitude and longitude, only a filled map's
+    let above: Vec<&str> = arr(get(get(v, "drill"), "path"))
         .iter()
-        .map(|r| {
-            ci.and_then(|c| r.get(c))
-                .and_then(Value::as_str)
-                .and_then(geo::find)
-        })
+        .filter_map(|p| get(p, "value").as_str())
         .collect();
-    let any_country = country.iter().any(Option::is_some);
-    // the city each other row's location names (without latitude and longitude)
-    let city: Vec<Option<usize>> = rows(ds)
-        .iter()
-        .zip(&country)
-        .map(|(r, c)| {
-            if latlon.is_some() || c.is_some() {
-                return None;
-            }
-            ci.and_then(|c| r.get(c))
-                .and_then(Value::as_str)
-                .and_then(geo::find_city)
-        })
-        .collect();
-    let any_city = city.iter().any(Option::is_some);
-    let filled = kind == "mapFilled" && any_country;
-    if latlon.is_none() && !any_country && !any_city && !rows(ds).is_empty() {
-        let lines = if fr(ctx) {
+    let texts = loc.texts(ds, &above);
+    let meaning = ci.and_then(|c| cols.get(c)).map_or(Meaning::Any, |c| c.place);
+    let answers = if latlon.is_some() && kind != "mapFilled" {
+        vec![None; texts.len()]
+    } else {
+        places::place_all(&texts, meaning)
+    };
+    let place = |i: usize| answers.get(i).copied().flatten().and_then(|a| a.place.ok());
+    let has_area = |p: Place| !matches!(p, Place::City(_));
+    let any_area = (0..answers.len()).filter_map(place).any(has_area);
+    let filled = kind == "mapFilled" && any_area;
+    let doubts = if latlon.is_some() && !filled {
+        Doubts::default()
+    } else {
+        Doubts::of(&texts, &answers, fr(ctx))
+    };
+    if latlon.is_none() && !(0..answers.len()).any(|i| place(i).is_some()) && !rows(ds).is_empty() {
+        let mut lines = if fr(ctx) {
             vec![
                 "Carte".to_string(),
-                "Hors ligne, seuls les pays et les grandes villes sont placés ;".to_string(),
-                "les autres lieux nécessitent le service de cartes en ligne".to_string(),
-                "(Bing ou Azure Maps) : ajoutez Latitude et Longitude".to_string(),
+                "Hors ligne, seuls les pays, les régions et les grandes villes".to_string(),
+                "sont placés ; pour les autres lieux, ajoutez".to_string(),
+                "Latitude et Longitude".to_string(),
             ]
         } else {
             vec![
                 "Map".to_string(),
-                "Offline, only countries and major cities are placed;".to_string(),
-                "other places need geocoding by the online map service".to_string(),
-                "(Bing or Azure Maps): add Latitude and Longitude".to_string(),
+                "Offline, only countries, regions and major cities are placed;".to_string(),
+                "for other places, add Latitude and Longitude".to_string(),
             ]
         };
-        return placeholder(
+        if let Some(why) = details_missing(fr(ctx)) {
+            lines = vec![lines.swap_remove(0), why.to_string()];
+        }
+        let out = placeholder(
             cv,
             b,
             ctx,
             &lines,
-            "place names other than countries and major cities need geocoding by the online map service \
-             (Bing or Azure Maps): not drawn offline; country names, ISO codes and Natural Earth's populated \
-             places are placed offline, and Latitude and Longitude draw bubbles"
-                .into(),
+            format!(
+                "nothing drawn: {}; Latitude and Longitude draw bubbles anywhere",
+                doubts.note().unwrap_or_else(|| "no location".into())
+            ),
         );
+        doubts.mark(cv, ctx, b);
+        return out;
     }
     let (items, leg_idx) = legend(ds, li, ctx);
+    tell_apart(
+        items.iter().map(|x| x.1),
+        if filled { Kind::Fill } else { Kind::Point },
+    );
     let (lt, lb) = if !items.is_empty() && f.legend_show != Some(false) {
         let title = li.and_then(|l| cols.get(l)).map_or("", |c| c.name.as_str());
         place_legend(cv, ctx, f, &items, title, b)
@@ -573,16 +879,11 @@ pub(crate) fn bubble_map(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ct
     let (top, h) = (lt, (b.h - lt - lb).max(1.0));
     // points: (row, projected x, y, size)
     let mut pts: Vec<(usize, f64, f64, Option<f64>)> = Vec::new();
-    let mut extent: Option<(f64, f64, f64, f64)> = None;
-    let mut cities_extent: Option<(f64, f64, f64, f64)> = None;
-    let mut unplaced = 0usize;
+    let mut extent: Option<Bounds> = None;
+    let mut cities_extent: Option<Bounds> = None;
+    let mut bounds_of: HashMap<Place, Option<Bounds>> = HashMap::new();
     for (i, r) in rows(ds).iter().enumerate().take(MAX_MARKS) {
         let size = si.and_then(|s| r.get(s)).and_then(fin);
-        let c = country
-            .get(i)
-            .copied()
-            .flatten()
-            .and_then(|c| geo::countries().get(c));
         if let Some((yi, xi)) = latlon.filter(|_| !filled) {
             let (Some(lat), Some(lon)) = (r.get(yi).and_then(fin), r.get(xi).and_then(fin)) else {
                 continue;
@@ -592,25 +893,23 @@ pub(crate) fn bubble_map(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ct
             }
             let (x, y) = mercator(lon, lat);
             pts.push((i, x, y, size));
-        } else if let Some(c) = c {
-            if let Some(mb) = c.main_bounds() {
-                extent = Some(union(extent, merc_bounds(mb)));
-            }
-            if !filled {
-                let (x, y) = mercator(c.label.0, c.label.1);
-                pts.push((i, x, y, size));
-            }
-        } else if let Some(t) = city
-            .get(i)
-            .copied()
-            .flatten()
-            .and_then(|t| geo::basemap().cities.get(t))
-        {
-            let (x, y) = mercator(t.lon, t.lat);
-            cities_extent = Some(union(cities_extent, (x, y, x, y)));
-            pts.push((i, x, y, size));
+            continue;
+        }
+        let Some(p) = place(i) else { continue };
+        let Some((lon, lat)) = p.point() else { continue };
+        let (x, y) = mercator(lon, lat);
+        if has_area(p) {
+            let around = *bounds_of.entry(p).or_insert_with(|| match p {
+                Place::Country(n) => regions().nations.get(n).and_then(|n| n.bounds()),
+                Place::Region(r) => regions().bounds(r),
+                Place::City(_) => None,
+            });
+            extent = Some(union(extent, around.map_or((x, y, x, y), merc_bounds)));
         } else {
-            unplaced += 1;
+            cities_extent = Some(union(cities_extent, (x, y, x, y)));
+        }
+        if !(filled && has_area(p)) {
+            pts.push((i, x, y, size));
         }
     }
     // the attribution Natural Earth suggests (its data is public domain)
@@ -620,7 +919,7 @@ pub(crate) fn bubble_map(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ct
         "Made with Natural Earth"
     };
     // the view: 15 % around the bubbles at latitude and longitude or at cities (at least 6°
-    // across, so that a lone bubble shows its surroundings), 5 % around the countries
+    // across, so that a lone bubble shows its surroundings), 5 % around the countries and regions
     let view = if latlon.is_some() && !filled && !pts.is_empty() {
         let mut r = None;
         for p in &pts {
@@ -649,16 +948,40 @@ pub(crate) fn bubble_map(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ct
     let Some(mut layer) = cv.layer(0.0, top, b.w, h) else {
         return drawn(None);
     };
-    let groups = [ci, li];
-    let mut fills = std::collections::HashMap::new();
-    if filled {
-        for (i, r) in rows(ds).iter().enumerate().take(MAX_MARKS) {
-            if let Some(c) = country.get(i).copied().flatten()
-                && !fills.contains_key(&c)
-            {
-                let col = row_fill(ds, i).unwrap_or_else(|| ctx.color(leg_idx.get(i).copied().unwrap_or(0)));
-                fills.insert(c, (col, 0.9 * ctx.ix.alpha(&point(r, &groups))));
+    // a point is its row's place: every level of the location, and the legend
+    let mut groups: Vec<Option<usize>> = (0..cols.len())
+        .filter(|i| cols.get(*i).is_some_and(|c| c.rc == Rc::Cat))
+        .map(Some)
+        .collect();
+    groups.push(li);
+    let mut fills = Fills::default();
+    // the first row of each place filled
+    let mut firsts: Vec<(Place, usize)> = Vec::new();
+    for (i, r) in rows(ds).iter().enumerate().take(MAX_MARKS) {
+        let Some(p) = place(i).filter(|_| latlon.is_none() || filled) else {
+            continue;
+        };
+        if let Place::Region(n) = p
+            && let Some(x) = regions().regions.get(n)
+        {
+            fills.split.insert((x.nation, x.level));
+        }
+        if !filled || !has_area(p) || firsts.iter().any(|(q, _)| *q == p) {
+            continue;
+        }
+        firsts.push((p, i));
+        let col = row_fill(ds, i).unwrap_or_else(|| ctx.color(leg_idx.get(i).copied().unwrap_or(0)));
+        let look = (col, 0.9 * ctx.ix.alpha(&point(r, &groups)));
+        match p {
+            Place::Country(n) => {
+                let Some(n) = regions().nations.get(n) else {
+                    continue;
+                };
+                fills.outlines.extend(n.outline().map(|o| (o, look)));
+                fills.areas.extend(n.area().map(|a| (a, look)));
             }
+            Place::Region(n) => fills.regions.push((n, look)),
+            Place::City(_) => {}
         }
     }
     let zmax = pts.iter().map(|p| p.3.unwrap_or(0.0).abs()).fold(0.0, f64::max);
@@ -673,28 +996,33 @@ pub(crate) fn bubble_map(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ct
         .map(|p| (view.px(p.1), view.py(p.2), radius(p.3)))
         .collect();
     base_map(&mut layer, ctx, &view, &fills, &avoid);
-    if filled && ctx.ix.on() {
-        let mut done = std::collections::HashSet::new();
-        for (i, r) in rows(ds).iter().enumerate().take(MAX_MARKS) {
-            let Some(c) = country.get(i).copied().flatten() else {
-                continue;
+    if ctx.ix.on() {
+        for (p, i) in &firsts {
+            let Some(r) = rows(ds).get(*i) else { continue };
+            let rings = match p {
+                Place::Country(n) => {
+                    let n = regions().nations.get(*n);
+                    let outline = n.and_then(|n| n.outline()).and_then(|o| geo::countries().get(o));
+                    let area = n
+                        .and_then(|n| n.area())
+                        .and_then(|a| geo::basemap().countries.get(a));
+                    match (outline, area) {
+                        (Some(c), _) => country_rings(c, &view),
+                        (None, Some(a)) => poly_rings(&a.polygons, &a.bounds, &view),
+                        (None, None) => Vec::new(),
+                    }
+                }
+                Place::Region(n) => region_rings(*n, &view),
+                Place::City(_) => Vec::new(),
             };
-            let Some(cc) = geo::countries().get(c) else {
-                continue;
-            };
-            if !done.insert(c) {
-                continue;
-            }
-            let rings = country_rings(cc, &view);
             if rings.is_empty() {
                 continue;
             }
-            let pt = point(r, &groups);
             layer.hit(ctx.ix.hit(
                 HitShape::Polygon {
                     rings: hit_rings(&rings),
                 },
-                ctx.ix.select(&pt),
+                ctx.ix.select(&point(r, &groups)),
                 tip(ds, r, &[], ctx),
             ));
         }
@@ -730,29 +1058,31 @@ pub(crate) fn bubble_map(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ct
         }
     }
     cv.draw(&layer, 0.0, top, 1.0);
-    offline_mark(cv, ctx, Bx { w: b.w, h: top + h }, off);
+    let whole = Bx { w: b.w, h: top + h };
+    offline_mark(cv, ctx, whole, details_missing(fr(ctx)).unwrap_or(off));
+    doubts.mark(cv, ctx, whole);
     if !placed {
-        return drawn(Some(unplaced_note(unplaced).unwrap_or_else(|| {
+        return drawn(Some(doubts.note().unwrap_or_else(|| {
             "no location with a valid latitude and longitude".into()
         })));
     }
     let mut note = if filled {
-        "filled map drawn offline: the countries its locations name, filled on Natural Earth outlines, no map \
-         tiles"
+        "filled map drawn offline: the countries and regions its locations name, filled on Natural Earth \
+         outlines, no map tiles"
             .to_string()
     } else if kind == "mapFilled" {
-        "filled map drawn offline: its locations are not countries, so they are drawn as bubbles on Natural \
-         Earth outlines, no map tiles"
+        "filled map drawn offline: its locations are not countries or regions, so they are drawn as bubbles \
+         on Natural Earth outlines, no map tiles"
             .to_string()
     } else if latlon.is_some() {
         "drawn offline: bubbles at their latitude and longitude on the Natural Earth basemap, no map tiles"
             .to_string()
     } else {
-        "drawn offline: bubbles at the countries and cities their locations name, on the Natural Earth \
-         basemap, no map tiles"
+        "drawn offline: bubbles at the countries, regions and cities their locations name, on the Natural \
+         Earth basemap, no map tiles"
             .to_string()
     };
-    if let Some(u) = unplaced_note(unplaced) {
+    if let Some(u) = doubts.note() {
         note = format!("{note}; {u}");
     }
     drawn(Some(note))
@@ -778,18 +1108,28 @@ fn project(kind: &str, lon: f64, lat: f64, center: (f64, f64)) -> Option<(f64, f
             })
         }
         "albersusa" => {
-            // Albers equal-area conic on the lower 48 states' parallels (no Alaska and Hawaii insets)
-            let (p1, p2, p0, l0) = (
-                29.5f64.to_radians(),
-                45.5f64.to_radians(),
-                37.5f64.to_radians(),
-                (-96.0f64).to_radians(),
-            );
+            // Albers' equal-area conic: standard parallels, the centre, the scale and the place
+            // of each part (Alaska at a third of its size and Hawaii in insets below California)
+            let alaska = lat > 50.0 && !(-129.0..=170.0).contains(&lon);
+            let hawaii = (15.0..30.0).contains(&lat) && (-180.0..-150.0).contains(&lon);
+            let (p1, p2, lat0, lon0, scale, at) = if alaska {
+                (55.0f64, 65.0f64, 62.0f64, -153.0f64, 0.35, (-0.31, -0.22))
+            } else if hawaii {
+                (8.0, 18.0, 20.5, -157.5, 1.0, (-0.17, -0.22))
+            } else {
+                (29.5, 45.5, 37.5, -96.0, 1.0, (0.0, 0.0))
+            };
+            // the Aleutians past the antimeridian stay west of Alaska
+            let lon = if alaska && lon > 0.0 { lon - 360.0 } else { lon };
+            let (p1, p2, p0) = (p1.to_radians(), p2.to_radians(), lat0.to_radians());
             let n = (p1.sin() + p2.sin()) / 2.0;
             let c = p1.cos().powi(2) + 2.0 * n * p1.sin();
             let rho = |q: f64| (c - 2.0 * n * q.sin()).max(0.0).sqrt() / n;
-            let th = n * (l - l0);
-            Some((rho(p) * th.sin(), rho(p0) - rho(p) * th.cos()))
+            let th = n * (lon - lon0).to_radians();
+            Some((
+                scale * rho(p) * th.sin() + at.0,
+                scale * (rho(p0) - rho(p) * th.cos()) + at.1,
+            ))
         }
         _ => Some(mercator(lon, lat)),
     }
@@ -850,7 +1190,7 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
     let ci = cols.iter().position(|c| c.rc == Rc::Cat);
     let li = col_at(cols, "Series");
     // the rows by location key
-    let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut by_key: HashMap<String, usize> = HashMap::new();
     if let Some(ci) = ci {
         for (i, r) in rows(ds).iter().enumerate() {
             if let Some(x) = r.get(ci) {
@@ -864,6 +1204,7 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
         }
     }
     let (items, leg_idx) = legend(ds, li, ctx);
+    tell_apart(items.iter().map(|x| x.1), Kind::Fill);
     // Color saturation alone does not shade the areas: Desktop 2.159.1231.0 fills every matched
     // area with the one location colour (docs/formats/maps.md, "Checked in Desktop")
     let (lt, lb) = if !items.is_empty() && f.legend_show != Some(false) {
@@ -1030,8 +1371,36 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
         }
     }
     cv.draw(&layer, 0.0, top, 1.0);
+    // the locations that are on no area
+    let keys: std::collections::HashSet<String> = shapes
+        .iter()
+        .take(MAX_MARKS)
+        .flat_map(|s| arr(get(s, "keys")))
+        .filter_map(Value::as_str)
+        .map(|k| k.trim().to_lowercase())
+        .collect();
+    let mut lost: Vec<(usize, &String)> = by_key
+        .iter()
+        .filter(|(k, _)| !keys.contains(*k))
+        .map(|(k, i)| (*i, k))
+        .collect();
+    lost.sort_unstable();
+    let doubts = Doubts {
+        missed: lost
+            .iter()
+            .map(|(i, k)| {
+                let cell = ci.and_then(|c| rows(ds).get(*i).and_then(|r| r.get(c)));
+                let text = cell.and_then(Value::as_str).unwrap_or(k.as_str());
+                (clip(text, 200), Miss::NoArea)
+            })
+            .collect(),
+        guessed: Vec::new(),
+    };
+    doubts.mark(cv, ctx, Bx { w: b.w, h: top + h });
     let note = if ci.is_some() && !rows(ds).is_empty() && matched == 0 {
         Some("no location matches the custom map's keys (its shapes' id or property values)".into())
+    } else if let Some(n) = doubts.note() {
+        Some(n)
     } else if get(sm, "simplified") == &Value::Bool(true) {
         Some("the custom map's outlines are thinned to 40,000 points".into())
     } else {

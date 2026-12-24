@@ -7,6 +7,7 @@
 //! This module turns their offsets into the protocol's positions.
 //! Role: complete dax-expression m-expression tmdl (cli)
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use bicraft_dax::deps::ObjectRef;
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::bim;
 use crate::embedded::{self, Code, Embedded};
+use crate::functions;
 use crate::position::{self, Pos, range};
 use crate::project::{Kind, Place, Project};
 
@@ -53,7 +55,7 @@ pub struct Doc<'a> {
 }
 
 /// The DAX functions and keywords of `dax.functions`, for completion, hover and signature help.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Functions {
     pub funcs: Vec<dax::Func>,
     pub keywords: Vec<String>,
@@ -112,6 +114,19 @@ impl Functions {
             .filter_map(|k| k.as_str().map(str::to_string))
             .collect();
         Functions { funcs, keywords }
+    }
+
+    /// These functions with the ones `doc` can call beside them first: its query's, the model's.
+    fn with_user(&self, doc: &Doc, model: Option<&SemanticModel>) -> Cow<'_, Functions> {
+        let mut funcs = functions::callable(doc, model);
+        if funcs.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        funcs.extend(self.funcs.iter().cloned());
+        Cow::Owned(Functions {
+            funcs,
+            keywords: self.keywords.clone(),
+        })
     }
 
     fn get(&self, name: &str) -> Option<&dax::Func> {
@@ -531,6 +546,7 @@ pub fn completion(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos, home: Opt
                 .collect()
         }
         Code::Dax => {
+            let funcs = &*funcs.with_user(doc, s.model.as_ref());
             let Some(ctx) = dax::context(slice.text, cur, true) else {
                 return Vec::new();
             };
@@ -686,6 +702,7 @@ pub fn hover(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos, home: Option<&
         }));
     }
     let model = s.model.as_ref();
+    let funcs = &*funcs.with_user(doc, model);
     let (target, r) = target_at(slice.text, cur, funcs, model)?;
     let md = match target {
         Target::Function(name) => {
@@ -809,6 +826,7 @@ pub fn signature_help(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos) -> Op
         )
     } else {
         let (name, arg) = dax::call_at(slice.text, cur)?;
+        let funcs = &*funcs.with_user(doc, s.model.as_ref());
         let f = funcs.get(&name)?;
         (
             f.signature.clone(),
@@ -842,9 +860,10 @@ pub fn definition<'p>(
         return None;
     }
     let model = project.session.model.as_ref();
+    let funcs = &*funcs.with_user(doc, model);
     let (target, _) = target_at(slice.text, cur, funcs, model)?;
     match target {
-        Target::Function(_) => None,
+        Target::Function(name) => project.find(Kind::Function, None, &name),
         Target::Table(name) => project.find(Kind::Table, None, &name),
         Target::Member { table, name } => {
             let (kind, t) = member(model?, table.as_deref(), &name, slice.table.or(home))?;
@@ -853,29 +872,50 @@ pub fn definition<'p>(
     }
 }
 
-/// The table, column or measure of the model the cursor names: a name in DAX, or, in a TMDL file,
-/// the declaration on the cursor's line. Named as the model names it.
+/// The function a `.dax` query defines that the cursor names, at a call or its declaration.
+pub fn query_function_at(doc: &Doc, pos: Pos) -> Option<String> {
+    if doc.lang != Lang::Dax {
+        return None;
+    }
+    let at = position::offset(doc.text, pos);
+    // the cursor stands in the name or just after it
+    let before = || doc.text.get(..at)?.char_indices().next_back().map(|(i, _)| i);
+    let (_, name) = dax::function_at(doc.text, at).or_else(|| dax::function_at(doc.text, before()?))?;
+    (!functions::declared_in_query(doc.text, name).is_empty()).then(|| name.to_string())
+}
+
+/// What the cursor names in the model.
+pub enum Named {
+    Object(ObjectRef),
+    /// A user-defined function.
+    Function(String),
+}
+
+/// The table, column, measure or user-defined function of the model the cursor names: a name in
+/// DAX, or, in a TMDL file, the declaration on the cursor's line. Named as the model names it.
 pub fn object_at(
     doc: &Doc,
     project: &Project,
     funcs: &Functions,
     pos: Pos,
     home: Option<&str>,
-) -> Option<ObjectRef> {
+) -> Option<Named> {
     let model = project.session.model.as_ref()?;
+    let funcs = &*funcs.with_user(doc, Some(model));
     let exprs = expressions(doc);
     let (slice, cur) = Slice::of(doc, &exprs, pos);
+    let function = |name: &str| bicraft_dax::udf::model_function(model, name).map(|f| Named::Function(f.0));
     let named = if slice.code == Code::Dax {
         target_at(slice.text, cur, funcs, Some(model)).and_then(|(target, _)| match target {
-            Target::Function(_) => None,
+            Target::Function(name) => function(&name),
             Target::Table(name) => model
                 .tables
                 .iter()
                 .find(|t| t.name.eq_ignore_ascii_case(&name))
-                .map(|t| ObjectRef::Table { name: t.name.clone() }),
+                .map(|t| Named::Object(ObjectRef::Table { name: t.name.clone() })),
             Target::Member { table, name } => {
                 let (kind, t) = member(model, table.as_deref(), &name, slice.table.or(home))?;
-                member_ref(kind, t, &name)
+                member_ref(kind, t, &name).map(Named::Object)
             }
         })
     } else {
@@ -886,6 +926,9 @@ pub fn object_at(
         let file = doc.file?;
         let line = pos.line.saturating_add(1);
         let p = project.places.iter().find(|p| p.file == file && p.line == line)?;
+        if p.kind == Kind::Function {
+            return function(&p.name);
+        }
         let t = model
             .tables
             .iter()
@@ -894,6 +937,7 @@ pub fn object_at(
             Kind::Table => Some(ObjectRef::Table { name: t.name.clone() }),
             kind => member_ref(kind, t, &p.name),
         }
+        .map(Named::Object)
     })
 }
 
@@ -917,7 +961,7 @@ fn member_ref(kind: Kind, t: &bicraft_model::Table, name: &str) -> Option<Object
                 table,
                 name: x.name.clone(),
             }),
-        Kind::Table => None,
+        Kind::Table | Kind::Function => None,
     }
 }
 

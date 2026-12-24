@@ -8,20 +8,18 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import { Unit, optColor, optFlag, textAt } from "./common";
 import { paneText } from "./spec";
 import { Look, color as colorOf, lookOf } from "./runtime/style";
-import { colorsOf, layout } from "./dumbbell";
-import { BVisual, Def, axisCard, rowTooltip } from "./host";
-import { card, color, colorRule, group, toggle } from "./runtime/formatting";
-import { pick } from "./runtime/strings";
-
-const L = (locale: string, en: string, fr: string) => pick(locale, { en, fr });
+import { colorsOf, layout, legendBelow } from "./dumbbell";
+import { BVisual, Def, axisCard, plotCard, rowTooltip, titlePane } from "./host";
+import { card, color, colorRule, dropdown, group, toggle } from "./runtime/formatting";
+import { word } from "./runtime/strings";
 
 const DEF: Def = {
     title: "BIcraft Dumbbell",
     roles: [
-        { name: "category", en: "Category", fr: "Catégorie" },
-        { name: "start", en: "Start", fr: "Début" },
-        { name: "end", en: "End", fr: "Fin" },
-        { name: "tooltips", en: "Tooltips", fr: "Info-bulles" },
+        { name: "category", label: "Category" },
+        { name: "start", label: "Start" },
+        { name: "end", label: "End" },
+        { name: "tooltips", label: "Tooltips" },
     ],
     required: ["category", "start", "end"],
     idRole: "category",
@@ -33,26 +31,32 @@ const DEF: Def = {
             labels: paneText(textAt(o, "labels", optFlag(o, "style", "slope", false) ? k.tick : k.value, k.label), optFlag(o, "labels", "show", true), false),
             x: paneText(textAt(o, "x", k.name, k.label), true, false),
             y: paneText(textAt(o, "y", k.tick, k.text), true, false),
+            xTitle: titlePane(o, "xTitle", "x", k, false),
+            yTitle: titlePane(o, "yTitle", "y", k, false),
             legend: paneText(textAt(o, "legend", k.name, k.text), true, false),
         };
     },
     cards(o: any, locale: string) {
         return [
-            card("style", L(locale, "Style", "Style"), [
-                group("style_group", L(locale, "Style", "Style"), [toggle("style", "slope", L(locale, "Slope chart", "Graphique de pente"), optFlag(o, "style", "slope", false))]),
+            card("style", word(locale, "Style"), [
+                group("style_group", word(locale, "Style"), [toggle("style", "slope", word(locale, "Slope chart"), optFlag(o, "style", "slope", false))]),
             ]),
-            card("colors", L(locale, "Colors", "Couleurs"), [
-                group("colors_group", L(locale, "Colors", "Couleurs"), [
-                    colorRule("colors", "start", L(locale, "Start", "Début"), colorsOf(o, lookOf(o.style, o.$theme)).start),
-                    colorRule("colors", "end", L(locale, "End", "Fin"), colorsOf(o, lookOf(o.style, o.$theme)).end),
-                    color("colors", "line", L(locale, "Line", "Ligne"), colorsOf(o, lookOf(o.style, o.$theme)).line),
-                    color("colors", "grid", L(locale, "Gridlines", "Quadrillage"), colorsOf(o, lookOf(o.style, o.$theme)).grid),
+            card("colors", word(locale, "Colors"), [
+                group("colors_group", word(locale, "Colors"), [
+                    colorRule("colors", "start", word(locale, "Start"), colorsOf(o, lookOf(o.style, o.$theme)).start),
+                    colorRule("colors", "end", word(locale, "End"), colorsOf(o, lookOf(o.style, o.$theme)).end),
+                    color("colors", "line", word(locale, "Line"), colorsOf(o, lookOf(o.style, o.$theme)).line),
+                    color("colors", "grid", word(locale, "Gridlines"), colorsOf(o, lookOf(o.style, o.$theme)).grid),
                 ]),
             ]),
-            card("labels", L(locale, "Data labels", "Étiquettes de données"), [
-                group("labels_group", L(locale, "Data labels", "Étiquettes de données"), [toggle("labels", "show", L(locale, "Show", "Afficher"), optFlag(o, "labels", "show", true))]),
+            card("labels", word(locale, "Data labels"), [
+                group("labels_group", word(locale, "Data labels"), [toggle("labels", "show", word(locale, "Show"), optFlag(o, "labels", "show", true))]),
             ]),
-            axisCard(o, locale, false),
+            axisCard(o, locale),
+            plotCard(o, locale),
+            card("legend", word(locale, "Legend"), [
+                group("legend_group", word(locale, "Legend"), [dropdown("legend", "position", word(locale, "Position"), legendBelow(o) ? "Bottom" : "Top", [{ value: "Top", displayName: word(locale, "Top") }, { value: "Bottom", displayName: word(locale, "Bottom") }])]),
+            ]),
         ];
     },
 };

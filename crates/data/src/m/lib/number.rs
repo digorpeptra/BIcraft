@@ -2,11 +2,13 @@
 //!
 //! Role: evaluate number
 
-use super::{Builtin, arg, b, conv_err, culture_arg, number, opt_num, opt_number, opt_text};
+use super::{
+    Builtin, arg, b, conv_err, culture_arg, decimal_precision, number, opt_num, opt_number, opt_text,
+};
 use crate::m::convert::{self, apply_facet};
 use crate::m::decimal::Dec;
 use crate::m::eval::Interp;
-use crate::m::value::{Facet, Kind, MType, Num, Res, Value, expr_err, unsupported};
+use crate::m::value::{Facet, Kind, MType, Num, Res, Value, expr_err};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Number.From", 1, 2, from),
@@ -37,8 +39,6 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Number.IsEven", 1, 1, is_even),
     b("Number.IsOdd", 1, 1, is_odd),
     b("Number.IsNaN", 1, 1, is_nan),
-    b("Number.Random", 0, 0, random),
-    b("Number.RandomBetween", 2, 2, random),
     b("Int64.From", 1, 3, int64_from),
     b("Int32.From", 1, 3, int32_from),
     b("Int16.From", 1, 3, int16_from),
@@ -261,13 +261,16 @@ fn ln(_: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn log(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let base = opt_number(arg(a, 1))?.unwrap_or(std::f64::consts::E);
-    map(a, |n| n.log(base))
+    // base 10 has its own function, whose last digit is the page's (0.3010299956639812 for 2)
+    map(a, |n| if base == 10.0 { n.log10() } else { n.log(base) })
 }
 
 fn log10(_: &mut Interp, a: &[Value]) -> Res<Value> {
     map(a, f64::log10)
 }
 
+/// `Number.Mod(number, divisor, precision)`: the remainder, with the number's sign; with
+/// `Precision.Decimal`, of the two numbers as decimals.
 fn modulo(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let (Some(n), Some(d)) = (opt_number(arg(a, 0))?, opt_number(arg(a, 1))?) else {
         return Ok(Value::Null);
@@ -275,7 +278,24 @@ fn modulo(_: &mut Interp, a: &[Value]) -> Res<Value> {
     if d == 0.0 {
         return expr_err("Division by zero.");
     }
+    if let Some((x, y)) = decimals(a)? {
+        return Ok(x.div_rem(y).map_or(Value::num(f64::NAN), |(_, r)| Value::dec(r)));
+    }
     Ok(Value::num(n % d))
+}
+
+/// The two numbers as decimals when the third argument is `Precision.Decimal`.
+fn decimals(a: &[Value]) -> Res<Option<(Dec, Dec)>> {
+    if !decimal_precision(arg(a, 2))? {
+        return Ok(None);
+    }
+    match (arg(a, 0), arg(a, 1)) {
+        (Value::Number(x), Value::Number(y)) => match (x.dec(), y.dec()) {
+            (Some(x), Some(y)) => Ok(Some((x, y))),
+            _ => expr_err("The number is out of the range of a decimal."),
+        },
+        _ => Ok(None),
+    }
 }
 
 fn integer_divide(_: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -284,6 +304,12 @@ fn integer_divide(_: &mut Interp, a: &[Value]) -> Res<Value> {
     };
     if d == 0.0 {
         return expr_err("Division by zero.");
+    }
+    if let Some((x, y)) = decimals(a)? {
+        return match x.div_rem(y) {
+            Some((Some(q), _)) => Ok(Value::dec(q)),
+            _ => expr_err("The number is out of the range of a decimal."),
+        };
     }
     Ok(Value::num((n / d).trunc()))
 }
@@ -341,10 +367,6 @@ fn is_odd(_: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn is_nan(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::Logical(number(arg(a, 0))?.is_nan()))
-}
-
-fn random(_: &mut Interp, _: &[Value]) -> Res<Value> {
-    unsupported("`Number.Random` (non-deterministic)")
 }
 
 fn typed_from(interp: &mut Interp, a: &[Value], facet: Facet) -> Res<Value> {

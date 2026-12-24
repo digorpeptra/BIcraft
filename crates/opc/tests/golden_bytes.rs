@@ -4,6 +4,9 @@
 //! so a reader or writer change that alters what Desktop gets shows up as a red test. The parallel
 //! reader of large stored parts and parts left in the file (deferred) take the same check.
 
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+
 use bicraft_opc::{Package, ReadLimits, WriteOptions};
 
 /// A package shaped like Desktop's: UTF-16 `Version`, XML and JSON parts deflated, the `DataModel`
@@ -69,8 +72,7 @@ const GOLDEN: [(u32, usize); 2] = [(0x34aa_cb3e, 9_443_074), (0x5b6c_51ae, 9_443
 #[test]
 fn written_bytes_are_pinned_and_survive_a_read() {
     let pkg = package();
-    let dir = std::env::temp_dir().join(format!("bicraft-opc-golden-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempdir::TempDir::new("opc-golden");
     for (i, opts) in [
         WriteOptions::default(),
         WriteOptions {
@@ -102,5 +104,4 @@ fn written_bytes_are_pinned_and_survive_a_read() {
         assert!(deferred.get("DataModel").unwrap().is_deferred());
         assert_eq!(deferred.to_bytes_with(opts).unwrap(), bytes);
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }

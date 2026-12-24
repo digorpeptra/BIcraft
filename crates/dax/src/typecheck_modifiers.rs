@@ -479,6 +479,11 @@ fn collect_table_values<'e>(
             collect_table_values(lhs, vars, out, next);
             collect_table_values(rhs, vars, out, next);
         }
+        Expr::Chain { operands, .. } => {
+            for x in operands {
+                collect_table_values(x, vars, out, next);
+            }
+        }
         Expr::Unary { op, operand, .. } if op == "-" || op == "+" => {
             collect_table_values(operand, vars, out, next);
         }

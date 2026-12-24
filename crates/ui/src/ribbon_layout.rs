@@ -83,6 +83,9 @@ pub struct Group {
     pub name: &'static str,
     pub items: &'static [Item],
     pub when: When,
+    /// In a window too narrow for the tab, the group becomes one button with this icon, which
+    /// shows its items below ([`crate::ribbon::show`]). For groups whose items open no menu.
+    pub fold: Option<Icon>,
 }
 
 const fn g(name: &'static str, items: &'static [Item]) -> Group {
@@ -90,11 +93,24 @@ const fn g(name: &'static str, items: &'static [Item]) -> Group {
         name,
         items,
         when: When::Always,
+        fold: None,
     }
 }
 
 const fn when(name: &'static str, when: When, items: &'static [Item]) -> Group {
-    Group { name, items, when }
+    Group {
+        name,
+        items,
+        when,
+        fold: None,
+    }
+}
+
+impl Group {
+    const fn folds(mut self, icon: Icon) -> Group {
+        self.fold = Some(icon);
+        self
+    }
 }
 
 /// The commands of Transform data's menu.
@@ -112,7 +128,8 @@ const HOME: &[Group] = &[
             Item::Big("visual.paste"),
             Item::Small(&["visual.cut", "visual.copy", "visual.copy_format"]),
         ],
-    ),
+    )
+    .folds(Icon::Paste),
     g(
         "Data",
         &[
@@ -127,11 +144,12 @@ const HOME: &[Group] = &[
             Item::Split("model.refresh", &["model.refresh", "model.refresh_schema"]),
         ],
     ),
-    g("Insert", &[Item::Big("visual.add"), Item::Big("textbox.add")]),
+    g("Insert", &[Item::Big("visual.add"), Item::Big("textbox.add")]).folds(Icon::Chart),
     g(
         "Calculations",
         &[Item::Big("measure.add"), Item::Big("measure.quick")],
-    ),
+    )
+    .folds(Icon::Measure),
     g("Share", &[Item::Big("file.open_in_desktop")]),
 ];
 
@@ -201,7 +219,8 @@ const MODELING: &[Group] = &[
             Item::Own(Own::MarkDateTable, &["table.set"]),
             Item::Big("model.add_date_table"),
         ],
-    ),
+    )
+    .folds(Icon::Calendar),
     g(
         "Parameters",
         &[Item::Menu(&MenuButton {
@@ -215,7 +234,8 @@ const MODELING: &[Group] = &[
     g(
         "Security",
         &[Item::Big("role.set_permission"), Item::Own(Own::ViewAs, &[])],
-    ),
+    )
+    .folds(Icon::Lock),
     when(
         "Report measures",
         When::NoModel,
@@ -224,7 +244,8 @@ const MODELING: &[Group] = &[
             "report_measure.set",
             "report_measure.remove",
         ])],
-    ),
+    )
+    .folds(Icon::Measure),
     g(
         "Translations",
         &[Item::Menu(&MenuButton {
@@ -294,14 +315,15 @@ const ANALYZE: &[Group] = &[
 
 const VIEW: &[Group] = &[
     g("Page view", &[Item::Big("page.set_display_option")]),
-    g("Mobile layout", &[Item::Own(Own::Mobile, &[])]),
+    g("Mobile layout", &[Item::Own(Own::Mobile, &[])]).folds(Icon::Mobile),
     when(
         "Phone page",
         When::Mobile,
         &[Item::Small(&["visual.mobile_auto", "visual.mobile_remove_all"])],
-    ),
-    g("Page options", &[Item::Own(Own::PageOptions, &[])]),
-    g("Show panes", &[Item::Own(Own::ShowPanes, &[])]),
+    )
+    .folds(Icon::Mobile),
+    g("Page options", &[Item::Own(Own::PageOptions, &[])]).folds(Icon::Page),
+    g("Show panes", &[Item::Own(Own::ShowPanes, &[])]).folds(Icon::Layers),
     g("Display", &[Item::Own(Own::Contrast, &[])]),
     g("Reading", &[Item::Own(Own::Reading, &[])]),
     g(
@@ -390,11 +412,17 @@ const VISUAL: &[Group] = &[
 ];
 
 const TABLE: &[Group] = &[
-    g("Properties", &[Item::Big("table.set"), Item::Big("column.set")]),
+    g("Properties", &[Item::Big("table.set"), Item::Big("column.set")]).folds(Icon::Table),
     g("Calculations", &[NEW_MEASURE, Item::Big("column.add")]),
-    g("Groups", &[Item::Big("column.group")]),
-    g("Value styles", &[Item::Big("column.set_value_styles")]),
-    g("Columns", &[Item::Big("column.remove_variation")]),
+    g(
+        "Columns",
+        &[Item::Small(&[
+            "column.group",
+            "column.set_value_styles",
+            "column.remove_variation",
+        ])],
+    )
+    .folds(Icon::Column),
 ];
 
 const MEASURE: &[Group] = &[
@@ -441,7 +469,8 @@ impl Group {
 }
 
 /// The buttons of `tab` that have a key tip, in order: (a command's id or a menu's key, its
-/// text), each once.
+/// text), each once; then the groups that can fold (their English names), so that a letter is
+/// the same whether its group is folded or not.
 pub fn tipped(tab: Tab, l: Lang) -> Vec<(&'static str, &'static str)> {
     let mut out: Vec<(&'static str, &'static str)> = Vec::new();
     let mut add = |id: &'static str, text: Option<&'static str>| {
@@ -457,6 +486,27 @@ pub fn tipped(tab: Tab, l: Lang) -> Vec<(&'static str, &'static str)> {
             Item::Big(id) | Item::Split(id, _) => add(id, text(id)),
             Item::Small(ids) => ids.iter().for_each(|id| add(id, text(id))),
             Item::Menu(m) => add(m.key, Some(m.text(l))),
+            Item::Own(..) => {}
+        }
+    }
+    for g in groups(tab).iter().filter(|g| g.fold.is_some()) {
+        add(g.name, Some(registry::group_text(g.name, l)));
+    }
+    out
+}
+
+/// The buttons of `tab`'s group `group` (its English name) that have a key tip.
+pub fn group_tipped(tab: Tab, group: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for item in groups(tab)
+        .iter()
+        .filter(|g| g.name == group)
+        .flat_map(|g| g.items)
+    {
+        match item {
+            Item::Big(id) | Item::Split(id, _) => out.push(*id),
+            Item::Small(ids) => out.extend_from_slice(ids),
+            Item::Menu(m) => out.push(m.key),
             Item::Own(..) => {}
         }
     }

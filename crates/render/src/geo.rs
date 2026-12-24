@@ -8,8 +8,9 @@
 //!
 //! [`basemap`] decodes the detailed layers of the open basemap, `geo/ne_50m_basemap.bin`
 //! (Natural Earth 1:50m countries, lakes, admin-1 boundary lines and populated places, public
-//! domain; `cargo xtask geo-bundle --basemap`, provenance in geo/SOURCE-50m.txt); [`find_city`]
-//! places a city by name. A damaged asset yields empty layers.
+//! domain; `cargo xtask geo-bundle --basemap`, provenance in geo/SOURCE-50m.txt);
+//! [`cities_named`] finds the cities of a name ([`crate::places`] settles which one is meant). A
+//! damaged asset yields empty layers.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -65,34 +66,41 @@ impl Country {
     }
 }
 
-struct Reader<'a> {
+/// The bounds (lon0, lat0, lon1, lat1) of an area.
+pub type Bounds = (f64, f64, f64, f64);
+
+/// Bounded reads of a bundled map file.
+pub(crate) struct Reader<'a> {
     b: &'a [u8],
     at: usize,
 }
 
-impl Reader<'_> {
-    fn bytes(&mut self, n: usize) -> Option<&[u8]> {
+impl<'a> Reader<'a> {
+    pub(crate) fn new(b: &'a [u8]) -> Reader<'a> {
+        Reader { b, at: 0 }
+    }
+    pub(crate) fn bytes(&mut self, n: usize) -> Option<&[u8]> {
         let end = self.at.checked_add(n)?;
         let s = self.b.get(self.at..end)?;
         self.at = end;
         Some(s)
     }
-    fn u8(&mut self) -> Option<u8> {
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         self.bytes(1)?.first().copied()
     }
-    fn u16(&mut self) -> Option<usize> {
+    pub(crate) fn u16(&mut self) -> Option<usize> {
         let s = self.bytes(2)?;
         Some(usize::from(u16::from_le_bytes([*s.first()?, *s.get(1)?])))
     }
-    fn i16(&mut self) -> Option<f64> {
+    pub(crate) fn i16(&mut self) -> Option<f64> {
         let s = self.bytes(2)?;
         Some(f64::from(i16::from_le_bytes([*s.first()?, *s.get(1)?])) / 100.0)
     }
-    fn str(&mut self) -> Option<String> {
+    pub(crate) fn str(&mut self) -> Option<String> {
         let n = usize::from(self.u8()?);
         String::from_utf8(self.bytes(n)?.to_vec()).ok()
     }
-    fn var(&mut self) -> Option<i32> {
+    pub(crate) fn var(&mut self) -> Option<i32> {
         let mut z: u32 = 0;
         for shift in (0..35).step_by(7) {
             let b = self.u8()?;
@@ -103,7 +111,7 @@ impl Reader<'_> {
         }
         None
     }
-    fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         let s = self.bytes(4)?;
         Some(u32::from_le_bytes([
             *s.first()?,
@@ -113,7 +121,7 @@ impl Reader<'_> {
         ]))
     }
     /// A u16 count of points, then their deltas (1/100 °) from the previous one.
-    fn points(&mut self) -> Option<Vec<(f64, f64)>> {
+    pub(crate) fn points(&mut self) -> Option<Vec<(f64, f64)>> {
         let np = self.u16()?;
         let mut ring = Vec::with_capacity(np);
         let (mut x, mut y) = (0i32, 0i32);
@@ -136,7 +144,7 @@ impl Reader<'_> {
 }
 
 /// The bounds (lon0, lat0, lon1, lat1) of some points.
-fn bounds_of(pts: &[(f64, f64)]) -> (f64, f64, f64, f64) {
+pub(crate) fn bounds_of(pts: &[(f64, f64)]) -> (f64, f64, f64, f64) {
     let (mut a0, mut b0, mut a1, mut b1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for &(x, y) in pts {
         a0 = a0.min(x);
@@ -148,7 +156,7 @@ fn bounds_of(pts: &[(f64, f64)]) -> (f64, f64, f64, f64) {
 }
 
 fn decode(b: &[u8]) -> Option<Vec<Country>> {
-    let mut r = Reader { b, at: 0 };
+    let mut r = Reader::new(b);
     if r.bytes(8)? != b"BCGEO\x01\0\0" {
         return None;
     }
@@ -250,8 +258,6 @@ pub fn find(key: &str) -> Option<usize> {
 // The detailed layers of the open basemap (1:50m)
 // ---------------------------------------------------------------------------------------------
 
-static BASEMAP: &[u8] = include_bytes!("../geo/ne_50m_basemap.bin");
-
 /// An area of the detailed layers: a 1:50m country (its ISO alpha-3 code and name) or a lake.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Area {
@@ -310,7 +316,7 @@ fn area(r: &mut Reader<'_>, iso3: String, admin: String, polys: usize) -> Option
 }
 
 fn decode_basemap(b: &[u8]) -> Option<Basemap> {
-    let mut r = Reader { b, at: 0 };
+    let mut r = Reader::new(b);
     if r.bytes(8)? != b"BCMAP\x01\0\0" {
         return None;
     }
@@ -349,16 +355,37 @@ fn decode_basemap(b: &[u8]) -> Option<Basemap> {
     Some(m)
 }
 
-/// The bundled 1:50m layers (empty if the asset cannot be read).
+/// The layers of a map without details.
+pub static NO_BASEMAP: Basemap = Basemap {
+    countries: Vec::new(),
+    lakes: Vec::new(),
+    lines: Vec::new(),
+    cities: Vec::new(),
+};
+
+/// The bundled 1:50m layers (empty if the asset cannot be read, and in the browser until its
+/// server has given them: `bicraft_parts::BASEMAP`).
 pub fn basemap() -> &'static Basemap {
     static M: OnceLock<Basemap> = OnceLock::new();
-    M.get_or_init(|| decode_basemap(BASEMAP).unwrap_or_default())
+    if let Some(m) = M.get() {
+        return m;
+    }
+    match bicraft_parts::embedded!(
+        bicraft_parts::BASEMAP,
+        include_bytes!("../geo/ne_50m_basemap.bin").as_slice()
+    ) {
+        Some(b) => M.get_or_init(|| decode_basemap(b).unwrap_or_default()),
+        None => &NO_BASEMAP,
+    }
 }
 
 /// The [`countries`] index of each 1:50m country of [`basemap`] (by ISO alpha-3 code, else by
 /// name), so a filled country is filled at both scales.
 pub fn area_country(i: usize) -> Option<usize> {
     static IDX: OnceLock<Vec<Option<usize>>> = OnceLock::new();
+    if basemap().countries.is_empty() {
+        return None;
+    }
     IDX.get_or_init(|| {
         basemap()
             .countries
@@ -371,13 +398,14 @@ pub fn area_country(i: usize) -> Option<usize> {
     .flatten()
 }
 
-/// The index in [`basemap`]'s cities of the place `key` names: a city's name or ASCII name,
-/// optionally followed by `, ` and its country (name or ISO code) or its state or province
-/// (`Paris, France`, `Portland, Oregon`). Among cities of one name the most populous wins.
-pub fn find_city(key: &str) -> Option<usize> {
+/// The [`basemap`]'s cities whose name or ASCII name is `key`, the most populous first.
+pub fn cities_named(key: &str) -> &'static [usize] {
     static IDX: OnceLock<HashMap<String, Vec<usize>>> = OnceLock::new();
+    let cities = &basemap().cities;
+    if cities.is_empty() {
+        return &[];
+    }
     let idx = IDX.get_or_init(|| {
-        let cities = &basemap().cities;
         let mut m: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, c) in cities.iter().enumerate() {
             for k in [&c.name, &c.ascii] {
@@ -395,30 +423,14 @@ pub fn find_city(key: &str) -> Option<usize> {
         }
         m
     });
-    let k = fold(key);
-    if k.is_empty() {
-        return None;
-    }
-    if let Some(v) = idx.get(&k) {
-        return v.first().copied();
-    }
-    // "city, country" or "city, state"
-    let (city, qual) = k.split_once(',')?;
-    let (city, qual) = (city.trim(), qual.trim());
-    let iso3 = find(qual)
-        .and_then(|c| countries().get(c))
-        .map(|c| c.iso3.as_str());
-    idx.get(city)?.iter().copied().find(|&i| {
-        basemap()
-            .cities
-            .get(i)
-            .is_some_and(|c| fold(&c.adm1) == qual || iso3.is_some_and(|s| !s.is_empty() && s == c.adm0))
-    })
+    idx.get(&fold(key)).map_or(&[], Vec::as_slice)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static BASEMAP: &[u8] = include_bytes!("../geo/ne_50m_basemap.bin");
 
     #[test]
     fn the_asset_decodes_with_its_countries_and_codes() {
@@ -455,21 +467,13 @@ mod tests {
         // every 110m country with a code has its 1:50m outline
         let fr = find("France").unwrap();
         assert!((0..m.countries.len()).any(|i| area_country(i) == Some(fr)));
-        let city = |k: &str| find_city(k).map(|i| &m.cities[i]);
-        let paris = city("Paris").unwrap();
+        // (which city a text means: crate::places)
+        let paris = &m.cities[cities_named("Paris")[0]];
         assert_eq!(paris.adm0, "FRA");
         assert!((paris.lon - 2.35).abs() < 0.1 && (paris.lat - 48.86).abs() < 0.1);
-        assert_eq!(city("  sao   paulo").unwrap().adm0, "BRA");
-        assert_eq!(city("São Paulo"), city("sao paulo"));
-        // the most populous of one name, unless the country or state says otherwise
-        assert_eq!(city("Portland").unwrap().adm0, "USA");
-        assert_eq!(city("Portland, Victoria").unwrap().adm0, "AUS");
-        assert_eq!(city("Portland, Australia").unwrap().adm0, "AUS");
-        assert_eq!(city("Córdoba, Espagne").unwrap().adm0, "ESP");
-        assert_eq!(city("Córdoba").unwrap().adm0, "ARG");
-        assert_eq!(city("Paris, Japan"), None);
-        assert_eq!(city("North"), None);
-        assert_eq!(city(""), None);
+        assert_eq!(cities_named("São Paulo"), cities_named("  sao   paulo"));
+        assert_eq!(m.cities[cities_named("Portland")[0]].adm1, "Oregon");
+        assert!(cities_named("North").is_empty() && cities_named("").is_empty());
     }
 
     #[test]

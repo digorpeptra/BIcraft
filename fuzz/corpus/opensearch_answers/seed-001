@@ -1,0 +1,1 @@
+{"error":{"reason":"Invalid SQL query","details":"no such index [x]","type":"IndexNotFoundException"},"status":404}

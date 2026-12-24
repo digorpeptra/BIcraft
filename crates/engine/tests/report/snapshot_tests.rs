@@ -888,6 +888,56 @@ fn a_custom_theme_without_base_sets_the_axis_label_sizes() {
     assert_eq!(own["x_axis"]["font_size"], 10, "{own}");
 }
 
+/// Power BI Desktop 2.161 on a custom theme over Fluent2-CY26SU11 (G334): the theme's `*` axis
+/// sizes count, a visual type's own entry first, and its `*` valueAxis gridlineShow does not bring
+/// gridlines to a visual whose own value axis is off; the visual's own gridlineShow does.
+#[test]
+fn a_custom_theme_over_fluent2_sets_axis_sizes_and_no_gridlines_without_the_axis() {
+    let mut s = model_session();
+    run(&mut s, "report.new", json!({}));
+    run(
+        &mut s,
+        "theme.customize",
+        json!({"name": "Probe", "styles": [
+            {"visual_type": "*", "object": "categoryAxis", "property": "fontSize", "value": 10.5},
+            {"visual_type": "lineChart", "object": "categoryAxis", "property": "fontSize", "value": 13},
+            {"visual_type": "*", "object": "valueAxis", "property": "gridlineShow", "value": true}]}),
+    );
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let mut format = |ty: &str, axis: &[(&str, bool)]| {
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": ty, "x": 0, "y": 0, "width": 300, "height": 200,
+                   "fields": [{"role": "Category", "field": "Product[Product]"}, {"role": "Y", "field": "[Total]"}]}),
+        );
+        for (property, value) in axis {
+            run(
+                &mut s,
+                "visual.format",
+                json!({"page": page, "visual": v["visual"],
+                       "objects": [{"object": "valueAxis", "property": property, "value": value}]}),
+            );
+        }
+        let snap = s.snapshot();
+        snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == v["visual"])
+            .unwrap()["format"]
+            .clone()
+    };
+    let shown = format("clusteredColumnChart", &[]);
+    assert_eq!(shown["x_axis"]["font_size"], 10.5, "{shown}");
+    assert_eq!(shown["y_axis"]["gridlines"], true, "{shown}");
+    assert_eq!(format("lineChart", &[])["x_axis"]["font_size"], 13);
+    let off = format("clusteredColumnChart", &[("show", false)]);
+    assert_eq!(off["y_axis"]["gridlines"], Value::Null, "{off}");
+    let own = format("clusteredColumnChart", &[("show", false), ("gridlineShow", true)]);
+    assert_eq!(own["y_axis"]["gridlines"], true, "{own}");
+}
+
 /// A report naming Desktop's Fluent 2 base theme without its file (as `report.new` writes it)
 /// takes the look Power BI Desktop 2.160.1233.0 drew for it (tests/desktop/fluent2_drawn.json):
 /// frames, title and subtitle, axis and legend colours, card, table and slicer text, page

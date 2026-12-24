@@ -44,6 +44,11 @@ pub(crate) struct Loaded {
 }
 
 pub(crate) fn parse<'t>(text: &'t str, backup: &Backup<'_>, what: &str) -> Result<Document<'t>, Error> {
+    if !bicraft_opc::xml_fits(text) {
+        return Err(Error::Metadata(format!(
+            "{what}: too many attributes or namespaces"
+        )));
+    }
     let options = ParsingOptions {
         allow_dtd: false,
         nodes_limit: backup.limits.max_xml_nodes,

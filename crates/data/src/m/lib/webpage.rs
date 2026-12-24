@@ -5,6 +5,7 @@
 
 use std::rc::Rc;
 
+use super::misc::binary;
 use super::source::source_text;
 use super::table::{col, make};
 use super::{Builtin, arg, conv_err, items, record, text};
@@ -42,13 +43,40 @@ fn failed<T>(e: html::Error) -> Res<T> {
     }
 }
 
+/// The code page of a page's bytes, when they are not UTF-8: the one a `<meta>` element near the
+/// start names (`charset=…`, the HTML standard's first 1024 bytes), else Windows-1252, the
+/// standard's fallback for most languages. A byte order mark wins over it ([`source_text`]).
+fn charset(bytes: &[u8]) -> Option<f64> {
+    let head = bytes.get(..bytes.len().min(1024)).unwrap_or(bytes);
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let named = head.split("<meta").skip(1).find_map(|tag| {
+        let tag = tag.split('>').next().unwrap_or(tag);
+        let (_, v) = tag.split_once("charset")?;
+        let v = v.trim_start().strip_prefix('=')?.trim_start();
+        let v = v.trim_start_matches(['"', '\'']);
+        let end = v
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')))
+            .unwrap_or(v.len());
+        crate::codepage::of_charset(v.get(..end)?)
+    });
+    match named {
+        Some(65001) => None,
+        Some(page) => Some(page as f64),
+        None => std::str::from_utf8(bytes).is_err().then_some(1252.0),
+    }
+}
+
 /// Parses the page and runs `read` with a work budget, charged to the evaluation afterwards.
 fn with_page(
     interp: &mut Interp,
     source: &Value,
     read: impl FnOnce(&mut Interp, &Document, &html::Limits, &mut u64) -> Res<Value>,
 ) -> Res<Value> {
-    let page = source_text(interp, source, None)?;
+    let encoding = match source {
+        Value::Binary(_) => charset(&binary(source)?),
+        _ => None,
+    };
+    let page = source_text(interp, source, encoding)?;
     interp.tick((page.len() / 16) as u64)?;
     let lim = limits(interp);
     let doc = match html::parse(&page, &lim) {

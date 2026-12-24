@@ -15,7 +15,9 @@ pipeline-check requests:
 - **Report rules.**
   - `report.validate` findings: fields that do not exist, broken bookmarks, filters, structure,
     schemas.
-  - Declarative rules: visuals per page, alt text, page size, theme, navigation to hidden pages.
+  - Declarative rules: visuals per page, alt text, page size, theme, navigation to hidden pages,
+    contrast of the colours, composition of the pages (grid, gutters, cards of one height, sorts,
+    slicers per page).
 - **Usage rules.** "No unused measures", once `model.unused` is available (see below).
 
 Everything runs on Windows and Linux and needs no Power BI installation.
@@ -152,6 +154,28 @@ report:
       forbid_hardcoded_colors: true
     - kind: no_hidden_page_navigation
       pages: ["Overview*"]       # any report rule: only these pages (name or display name)
+    - kind: contrast             # colours on their background, WCAG 2.1's minimums by default
+      min_text: 4.5
+      min_large_text: 3
+      min_shapes: 3
+      min_series: 3
+      theme: false               # true: the report's theme too, colours no page shows included
+    - kind: grid
+      step: 8                    # edges on multiples of 8 px; 0 for none
+      columns: 12                # left and right edges on 12 columns instead (default: none)
+      gutter: 16                 # between two columns (default 0)
+      margin: 12                 # free along the page's edges (default 0)
+      tolerance: 1
+    - kind: gutters
+      size: 16                   # default: the median of the page's own gutters
+      within: 48                 # farther apart, two visuals are no neighbours
+      tolerance: 4
+    - kind: equal_heights
+      types: [card, cardVisual, multiRowCard, kpi]   # the default
+      tolerance: 1
+    - kind: explicit_sort        # types: the charts judged (default: bars, columns, pies, funnels)
+    - kind: max_slicers_per_page
+      max: 4
 
 usage:
   no_unused_measures: warning    # true (warning), or a severity
@@ -268,6 +292,51 @@ The declarative rules:
   whose formatting holds literal colors (`solid.color` literals) instead of theme colors.
 - `no_hidden_page_navigation` flags visible page-navigation buttons whose target page is hidden
   or missing.
+- `contrast`, and the composition rules: below.
+
+#### Contrast
+
+`contrast` draws each page as `report.render` does (bundled fonts, no slicer or selection of the
+viewer's) and compares colours by [WCAG 2.1](https://www.w3.org/TR/WCAG21/)'s contrast ratio
+(criteria 1.4.3 and 1.4.11). A colour counts wherever it comes from: the visual, the theme or a
+default. `report.contrast` gives the same pairs outside a test file; both list every pair in
+`pairs` (the test in its `details`), and `notes` says what was not judged.
+
+| Check | What | On | Minimum |
+|---|---|---|---|
+| `text` | each text drawn: titles, labels, tables, cards, buttons, slicers, text boxes | the colour that fills most of its box | `min_text`, 4.5 |
+| `large_text` | the same from 18 pt, or 14 pt in bold | the same | `min_large_text`, 3 |
+| `shapes` | a shape's fill or outline, the better of the two | what surrounds the shape | `min_shapes`, 3 |
+| `series` | the data colours a chart shows | the colour that fills most of the rest of it | `min_series`, 3 |
+
+- `theme: true` adds the theme alone: its foregrounds and text classes as text, its data, accent,
+  sentiment and divergent colours as series, on its background. It is off by default because a
+  theme can hold colours no page shows.
+- Not judged: a shape other visuals lie on (a panel), text another visual covers, visuals BIcraft
+  does not draw or that have no field, and the axis texts of scatter charts and funnels that BIcraft
+  draws in a grey of its own.
+- A chart without data shows neither its labels nor its series: `notes` names it.
+- A series is found by its exact colour: one drawn half transparent (a bubble), as a gradient, or by
+  a colour scale is not judged on a page.
+
+#### Composition rules
+
+They run only when a test file lists them. Hidden visuals and those of hidden groups are left out;
+`grid`, `gutters` and `equal_heights` also leave out tooltip pages unless `include_tooltips`.
+
+- `grid`: the four edges of each visual on multiples of `step`. With `columns`, a visual starts where
+  a column starts and ends where one ends; its top and bottom stay on `step`. With `margin`, nothing
+  comes nearer to the page's edge. Shapes and images may cross columns and margins (bands, logos), not
+  `step`. `exclude_types` leaves visual types out.
+- `gutters`: the space between neighbours, across and down apart, is `size`, or the median of the
+  page's own. Neighbours face each other over half the smaller one's side, `within` pixels apart.
+  `exclude_types` is by default the decorative types `alt_text` leaves out. A visual 3 px off is
+  within the tolerance: that is `grid`'s to say.
+- `equal_heights`: cards in a row have the height most of them have. A row's cards share half the
+  taller one's height, so two short cards stacked beside a tall one are no row.
+- `explicit_sort`: a chart with a category names its own sort (`visual.set_sort`) instead of keeping
+  the default one. Line and area charts are left out, time being their usual order.
+- `max_slicers_per_page`: at most `max` slicers of any kind; hidden ones count with `count_hidden`.
 
 ### Usage rules
 

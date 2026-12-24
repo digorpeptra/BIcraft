@@ -185,6 +185,18 @@ fn cds_entities_folds_a_label_to_its_field_and_honours_its_options() {
     assert_eq!(sent.query("$select").as_deref(), Some("name,statuscode"));
     assert_eq!(sent.query("$filter").as_deref(), Some("statuscode eq 1"));
 
+    // a label is an annotation: the service cannot compare it, even with null
+    let srv = fake::start_dynamics().unwrap();
+    bearer(&store, &srv.url("/"), fake::DV_TOKEN);
+    let m = format!(
+        "Table.SelectRows({}, each [statuscode_display] <> null)",
+        accounts(&srv, "null")
+    );
+    assert_eq!(load(&store, &srv, &m).unwrap().row_count(), 3);
+    let asked = srv.seen();
+    let mut rows = asked.iter().filter(|r| r.path() == "/api/data/v9.2/accounts");
+    assert!(rows.all(|r| r.query("$filter").is_none()));
+
     // without labels and in the metadata's order: no attribute definitions read
     let srv = fake::start_dynamics().unwrap();
     bearer(&store, &srv.url("/"), fake::DV_TOKEN);

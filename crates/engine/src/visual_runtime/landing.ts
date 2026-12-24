@@ -3,11 +3,11 @@
 // `supportsEmptyDataView`, so the host updates it without data), and short messages.
 "use strict";
 
-import { joinNames, t } from "./strings";
+import { joinNames, word } from "./strings";
 
 /** The landing page's text: which roles to fill, in the locale's language. */
 export function landingText(locale: string | undefined | null, roleNames: string[]): string {
-    return t(locale, "landingAdd", joinNames(locale, roleNames));
+    return word(locale, "Add fields to {0} to draw this visual.", joinNames(locale, roleNames));
 }
 
 /** Replaces the content of `root` with a landing page: a title and a line of text. */

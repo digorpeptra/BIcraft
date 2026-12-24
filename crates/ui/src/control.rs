@@ -1009,8 +1009,17 @@ fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, String> {
                 crate::format_pane::open_format(app);
                 app.panes.format.tab = crate::format_pane::Tab::Analytics;
             }
+            Some("theme") => {
+                if app.access.as_deref() == Some("reader") {
+                    return Err("a reader has no Theme tab".into());
+                }
+                crate::format_pane::open_format(app);
+                app.panes.format.tab = crate::format_pane::Tab::Theme;
+            }
             _ => {
-                return Err("`buildTab` is build, format or analytics (the Build pane's sub-tab)".into());
+                return Err(
+                    "`buildTab` is build, format, analytics or theme (the Build pane's sub-tab)".into(),
+                );
             }
         }
     }

@@ -1,6 +1,9 @@
 //! Scripts run by a real interpreter: Python with pandas when the machine has them (each test
 //! prints a note and passes without them, so CI machines without Python pass). No test runs R.
 
+#[path = "../../../../testsupport/tempdir.rs"]
+mod tempdir;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -178,11 +181,11 @@ fn a_looping_script_is_stopped() {
 /// The home directory set is the one used: a folder without an interpreter is refused.
 #[test]
 fn a_home_without_an_interpreter_is_refused() {
-    let home = std::env::temp_dir();
+    let home = tempdir::TempDir::new("scripts-home");
     let c = ScriptConnector::new(
         Language::R,
         Settings {
-            home: Some(home),
+            home: Some(home.to_path_buf()),
             ..Settings::default()
         },
     );

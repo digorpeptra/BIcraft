@@ -271,6 +271,103 @@ fn stacked_bars_pile_up_in_one_slot() {
     assert!(r[0].0 == r[2].0 && r[4].0 > r[0].0 + r[0].2 - 0.02, "{r:?}");
 }
 
+/// The polygons of a layout, each as its points.
+fn polys(p: &[Prim]) -> Vec<Vec<(f64, f64)>> {
+    p.iter()
+        .filter_map(|x| match x {
+            Prim::Poly { points, .. } => Some(points.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A layer's upper and lower ends at `x` (a layer lists its ends one way, then its bases back).
+fn ends_at(poly: &[(f64, f64)], x: f64) -> (f64, f64) {
+    let ys = || poly.iter().filter(|p| (p.0 - x).abs() < 0.02).map(|p| p.1);
+    (
+        ys().fold(f64::INFINITY, f64::min),
+        ys().fold(f64::NEG_INFINITY, f64::max),
+    )
+}
+
+/// G105: a stacked area stands on the ones before it, positive and negative values apart, and
+/// the stacked line of the same measure runs along its edge.
+#[test]
+fn stacked_areas_pile_up_and_their_lines_follow_the_edges() {
+    let d = SpecData::from_json(
+        &json!({"categories": ["a", "b", "c"], "values": [[10, 20, 15], [30, 10, 25], [-5, 8, -10]]}),
+    );
+    let s = parse(&json!({"marks": [
+        {"type": "area", "y": "value", "stack": true},
+        {"type": "area", "y": "value.1", "stack": true},
+        {"type": "area", "y": "value.2", "stack": true},
+        {"type": "line", "y": "value", "stack": true},
+        {"type": "line", "y": "value.1", "stack": true}
+    ]}))
+    .unwrap();
+    let p = layout(&s, &d, 300.0, 200.0);
+    let a = polys(&p);
+    // the third measure changes side twice: its rise, then its falls, flat at b between them
+    assert_eq!(a.len(), 4, "{a:?}");
+    let xs: Vec<f64> = a[0].iter().take(3).map(|q| q.0).collect();
+    let zero = ends_at(&a[0], xs[0]).1;
+    for x in &xs {
+        assert!(
+            (ends_at(&a[1], *x).1 - ends_at(&a[0], *x).0).abs() < 0.02,
+            "{a:?}"
+        );
+    }
+    // the rise stands on the second layer; the falls hang from zero
+    assert!((ends_at(&a[2], xs[1]).1 - ends_at(&a[1], xs[1]).0).abs() < 0.02);
+    assert!(a[3].iter().all(|q| q.1 >= zero - 0.02), "{a:?}");
+    let low = |i: usize| ends_at(&a[3], xs[i]).1;
+    assert!(
+        low(1) < zero + 0.02 && low(0) > zero + 1.0 && low(2) > low(0),
+        "{a:?}"
+    );
+    let lines: Vec<Vec<(f64, f64)>> = p
+        .iter()
+        .filter_map(|q| match q {
+            Prim::Path { points, .. } => Some(points.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines[0], a[0][..3]);
+    assert_eq!(lines[1], a[1][..3]);
+}
+
+/// G105: a missing value breaks its own layer and adds nothing to the ones above it; a point
+/// alone between missing ones is still drawn.
+#[test]
+fn a_missing_value_breaks_its_layer_only() {
+    let d = SpecData::from_json(
+        &json!({"categories": ["a", "b", "c", "d"], "values": [[10, 20, null, 15], [5, 5, 5, 5]]}),
+    );
+    let s = parse(&json!({"marks": [
+        {"type": "area", "y": "value", "stack": true},
+        {"type": "area", "y": "value.1", "stack": true}
+    ]}))
+    .unwrap();
+    let (p, hits) = layout_hits(&s, &d, 300.0, 200.0, &crate::look::theme_json(&[]));
+    let a = polys(&p);
+    assert_eq!((a.len(), a[0].len(), a[1].len()), (2, 4, 8), "{a:?}");
+    // the layer above comes down to zero at c
+    let (zero, x) = (ends_at(&a[0], a[0][0].0).1, a[1][2].0);
+    assert!((ends_at(&a[1], x).1 - zero).abs() < 0.02, "{a:?}");
+    // d, alone, is an upright stroke from zero up to where the layer above starts
+    let up = p
+        .iter()
+        .find_map(|q| match q {
+            Prim::Line { x1, y1, x2, y2, .. } if x1 == x2 => Some((*x1, *y1, *y2)),
+            _ => None,
+        })
+        .expect("a stroke");
+    assert!((up.1 - zero).abs() < 0.02 && (up.2 - ends_at(&a[1], up.0).1).abs() < 0.02);
+    // every value has its data point, the missing one has none
+    assert_eq!(hits.iter().filter(|h| h.row == 2).count(), 1);
+    assert_eq!(hits.len(), 7);
+}
+
 /// G105: a sorted band scale lays its rows out in the sort's order (a row without the value
 /// last), and the data points it draws keep their data row.
 #[test]
@@ -312,16 +409,20 @@ fn a_sorted_band_scale_orders_its_rows_and_keeps_their_points() {
 fn stacking_and_sorting_are_checked() {
     for (sp, want) in [
         (
-            json!({"marks": [{"type": "line", "stack": true}]}),
-            "marks[0].stack: only bars stack",
+            json!({"marks": [{"type": "point", "stack": true}]}),
+            "marks[0].stack: only bars, areas and lines stack",
+        ),
+        (
+            json!({"marks": [{"type": "area", "x": {"value": "a"}, "stack": true}]}),
+            "marks[0].x: a stacked area or line takes",
         ),
         (
             json!({"marks": [{"type": "bar", "y2": 5, "stack": true}]}),
-            "marks[0]: a stacked bar takes",
+            "marks[0]: a stacked mark takes",
         ),
         (
             json!({"marks": [{"type": "bar", "y": {"value": 5}, "stack": true}]}),
-            "marks[0]: a stacked bar takes",
+            "marks[0]: a stacked mark takes",
         ),
         (json!({"marks": [{"type": "bar", "stack": 1}]}), "marks[0].stack"),
         (
@@ -453,6 +554,51 @@ fn a_percent_stack_fills_every_row_alike() {
     );
 }
 
+/// G105: the layers of a stack are drawn before the lines and labels of any of them, so an
+/// opaque layer (high contrast) hides none.
+#[test]
+fn stacked_areas_are_drawn_under_every_line_and_label() {
+    let d = SpecData::from_json(&json!({"categories": ["a", "b"], "values": [[10, 20], [5, 5]]}));
+    let s = parse(&json!({"x": {"axis": false}, "y": {"axis": false}, "marks": [
+        {"type": "area", "stack": true, "label": "value"}, {"type": "line", "stack": true}]}))
+    .unwrap();
+    let p = layout(&s, &d, 300.0, 200.0);
+    let last = p.iter().rposition(|q| matches!(q, Prim::Poly { .. }));
+    let over = p
+        .iter()
+        .position(|q| matches!(q, Prim::Path { .. } | Prim::Text { .. }));
+    assert_eq!(polys(&p).len(), 2);
+    assert!(last < over, "{p:?}");
+}
+
+/// G105: areas and lines of a 100 % stack fill every row; a sort by the stack counts an area
+/// and the line on its edge once.
+#[test]
+fn percent_areas_fill_every_row_and_sort_by_their_total() {
+    let d =
+        SpecData::from_json(&json!({"categories": ["a", "b", "c"], "values": [[10, 300, 7], [30, 100, 1]]}));
+    let s = parse(&json!({"marks": [
+        {"type": "area", "y": "value", "stack": "percent"},
+        {"type": "area", "y": "value.1", "stack": "percent"}
+    ]}))
+    .unwrap();
+    let a = polys(&layout(&s, &d, 300.0, 200.0));
+    let tops: Vec<f64> = a[1].iter().take(3).map(|q| q.1).collect();
+    assert!(tops.iter().all(|y| (y - tops[0]).abs() < 0.02), "{tops:?}");
+    // b's total is 1 + 10; counting the line's measure twice would put a's 6 + 2 first
+    let d = SpecData::from_json(&json!({"categories": ["a", "b"], "values": [[6, 1], [2, 10]]}));
+    let s = parse(
+        &json!({"x": {"sort": {"field": "stack", "order": "descending"}}, "marks": [
+            {"type": "area", "y": "value", "stack": true},
+            {"type": "area", "y": "value.1", "stack": true},
+            {"type": "line", "y": "value", "stack": true}
+        ]}),
+    )
+    .unwrap();
+    let (_, hits) = layout_hits(&s, &d, 300.0, 200.0, &crate::look::theme_json(&[]));
+    assert_eq!(hits.first().map(|h| h.row), Some(1));
+}
+
 /// G105: `x.sort {field: "stack"}` orders the rows by their stacked bars' total.
 #[test]
 fn sorting_by_the_stack_orders_rows_by_their_total() {
@@ -506,11 +652,11 @@ fn small_multiples_axes_and_percent_stacks_are_checked() {
         ),
         (
             json!({"marks": [{"type": "bar", "stack": true, "y": {"field": "value", "axis": "right"}}]}),
-            "marks[0].y.axis: stacked bars use the left axis",
+            "marks[0].y.axis: stacked marks use the left axis",
         ),
         (
             json!({"marks": [{"type": "bar", "stack": true}, {"type": "bar", "y": "value.1", "stack": "percent"}]}),
-            "marks[1].stack: every stacked bar",
+            "marks[1].stack: every stacked mark",
         ),
         (
             json!({"marks": [{"type": "bar", "stack": "percent"}, {"type": "point", "y": "value.1"}]}),

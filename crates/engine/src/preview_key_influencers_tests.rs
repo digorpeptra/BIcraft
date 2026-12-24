@@ -297,6 +297,15 @@ fn planted_class_influencer_ranks_first() {
         (Some(2), Some("Web")),
         "{e}"
     );
+    // the saved class by another spelling is the same class (G369)
+    let mut other = session(
+        "T[Churn]",
+        &["T[Color]", "T[Channel]", "T[Age]"],
+        Some(json!([{"object": "keyDrivers", "property": "targetValue", "value": "YES"}])),
+    );
+    let o = estimate(&mut other);
+    assert_eq!(o["estimate"]["class"], "Yes", "{o}");
+    assert_eq!(o["estimate"]["influencers"], e["influencers"]);
     // P(Yes | Web) ≈ 0.64 against ≈ 0.10: about 6 times as likely
     let ratio = inf[0]["effect"].as_f64().unwrap();
     assert!(ratio > 4.0 && ratio < 9.0, "{ratio}");
@@ -599,4 +608,75 @@ fn the_reader_drills_into_an_influencer() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn a_measure_is_read_per_row_of_a_table_with_a_key() {
+    // no Expand by: Learn, "Interpret measures and aggregates as key influencers", evaluates the
+    // measure at the level of the analysed column's table, which needs a unique identifier
+    let explained = |target: &str, objects: Value, key: bool| {
+        let mut s = session(target, &["T[Color]"], Some(objects));
+        let page = s.report.as_ref().unwrap().pages[0].display_name.clone();
+        let v = s.report.as_ref().unwrap().pages[0].visuals[0].name.clone();
+        if key {
+            s.execute("table.set", &json!({"name": "T", "key_column": "Id"}))
+                .unwrap();
+        }
+        for (id, p) in [
+            (
+                "measure.add",
+                json!({"table": "T", "name": "Web M", "expression": "IF(SELECTEDVALUE(T[Channel]) = \"Web\", 100, 0) + SUM(T[Age])"}),
+            ),
+            (
+                "visual.bind",
+                json!({"page": page, "visual": v, "role": "ExplainBy", "field": "[Web M]", "force": true}),
+            ),
+        ] {
+            s.execute(id, &p).unwrap();
+        }
+        estimate(&mut s)["estimate"].clone()
+    };
+    let yes = json!([{"object": "keyDrivers", "property": "targetValue", "value": "Yes"}]);
+    let without = explained("T[Churn]", yes.clone(), false);
+    assert!(without["notes"].to_string().contains("key column"), "{without}");
+    let e = explained("T[Churn]", yes, true);
+    assert_eq!(e["status"], "ok", "{e}");
+    assert_eq!(e["rows"], 1200, "{e}");
+    let first = &e["influencers"][0];
+    assert_eq!(first["field"], 2, "the measure is analysed: {e}");
+    assert!(first["from"].as_f64().unwrap() >= 100.0, "{first}");
+}
+
+#[test]
+fn counts_give_each_influencer_its_share_and_can_sort_them() {
+    let on = |sort: &str| {
+        json!([{"object": "keyDrivers", "property": "allowKeyDriversCounting", "value": true},
+               {"object": "keyDrivers", "property": "countType", "value": "relative"},
+               {"object": "keyDrivers", "property": "selectedSort", "value": sort}])
+    };
+    let mut s = session("Sum(T[Score])", &["T[Region]", "T[Age]"], None);
+    let k = estimate(&mut s);
+    assert_eq!((&k["counts"], &k["sort"]), (&json!(false), &json!("impact")));
+    let mut s = session("Sum(T[Score])", &["T[Region]", "T[Age]"], Some(on("impact")));
+    let impact = estimate(&mut s);
+    assert_eq!(
+        (&impact["counts"], &impact["count_type"]),
+        (&json!(true), &json!("relative"))
+    );
+    let mut s = session("Sum(T[Score])", &["T[Region]", "T[Age]"], Some(on("count")));
+    let count = estimate(&mut s);
+    let list = |k: &Value| k["estimate"]["influencers"].as_array().unwrap().clone();
+    for i in list(&impact) {
+        // the share by hand: the influencer's rows over the 1,200 of the table
+        let want = i["count"].as_f64().unwrap() / 1200.0;
+        assert!((i["share"].as_f64().unwrap() - want).abs() < 1e-9, "{i}");
+    }
+    // North has the largest effect, Age every row
+    assert_eq!(list(&impact)[0]["value"], "North");
+    assert_eq!(list(&count)[0]["field"], 2, "{count}");
+    let counts: Vec<f64> = list(&count)
+        .iter()
+        .map(|i| i["count"].as_f64().unwrap())
+        .collect();
+    assert!(counts.windows(2).all(|w| w[0] >= w[1]), "{counts:?}");
 }

@@ -32,8 +32,8 @@ use bicraft_locale::{Locale, vb};
 use super::super::Fail;
 use super::text::MAX_TEXT;
 use super::{
-    Engine, Scope, V, arg, currency, dax_error, days_in_month, keyword, need, num, serial, text_of, truth,
-    unsupported, ymd,
+    Engine, Scope, V, arg, big_whole, currency, dax_error, days_in_month, keyword, need, num, serial,
+    text_of, truth, unsupported, ymd,
 };
 
 /// Functions this module evaluates.
@@ -366,6 +366,23 @@ fn multiple(up: &str, x: f64, m: f64) -> Result<f64, Fail> {
     })
 }
 
+/// [`multiple`] of whole numbers, whose signs it took; `None`: `m` is 0.
+fn whole_multiple(up: &str, x: i128, m: i128) -> Option<i128> {
+    let m = if up == "ISO.CEILING" { m.checked_abs()? } else { m };
+    // x = q m + rest, `rest` of the sign of `m`: q m is towards minus infinity for a positive `m`
+    let (mut q, mut rest) = (x.checked_div(m)?, x.checked_rem(m)?);
+    if rest != 0 && (rest < 0) != (m < 0) {
+        (q, rest) = (q.checked_sub(1)?, rest.checked_add(m)?);
+    }
+    let next = match up {
+        "CEILING" | "ISO.CEILING" => rest != 0,
+        // (both of one sign: half away from zero is half away from the smaller quotient)
+        "MROUND" => rest.checked_mul(2)?.checked_abs()? >= m.checked_abs()?,
+        _ => false,
+    };
+    q.checked_add(i128::from(next))?.checked_mul(m)
+}
+
 /// Weekend days (0 = Sunday … 6 = Saturday) of a `NETWORKDAYS` weekend code.
 fn weekend_days(code: i64) -> Option<[bool; 7]> {
     let mut w = [false; 7];
@@ -402,7 +419,11 @@ impl Engine<'_, '_> {
 
     /// A whole-number argument (rounded half away from zero), in the i64 range.
     fn whole_arg(&mut self, e: &Expr, s: &Scope, f: &str) -> Result<i64, Fail> {
-        let x = round_half_away(self.num_arg(e, s)?);
+        let v = self.scalar(e, s)?;
+        if let V::Whole(n) = v {
+            return Ok(n);
+        }
+        let x = round_half_away(num(&v)?.unwrap_or(0.0));
         if !x.is_finite() || x.abs() > 9.0e18 {
             return dax_error(format!("{f}(): a number is too large"));
         }
@@ -511,22 +532,29 @@ impl Engine<'_, '_> {
                 finite(up, combinations(n, k))
             }
             "GCD" | "LCM" => {
-                let a = round_half_away(one(self)?);
-                let b = round_half_away(self.num_arg(need(args, 1, up)?, s)?);
-                if a < 0.0 || b < 0.0 || a >= 9.0e15 || b >= 9.0e15 {
+                let a = self.whole_arg(need(args, 0, up)?, s, up)?;
+                let b = self.whole_arg(need(args, 1, up)?, s, up)?;
+                let (Ok(x), Ok(y)) = (u64::try_from(a), u64::try_from(b)) else {
                     return dax_error(format!("{up}(): the numbers must be positive"));
-                }
-                let (x, y) = (a as u64, b as u64);
+                };
                 let g = gcd(x, y);
-                Ok(V::Num(if up == "GCD" {
-                    g as f64
+                Ok(V::whole_result(if up == "GCD" {
+                    i128::from(g)
                 } else {
-                    x.checked_div(g).map_or(0.0, |q| q as f64 * y as f64)
+                    // (two numbers below 2^63: within 128 bits)
+                    let q = x.checked_div(g).unwrap_or(0);
+                    i128::from(q).saturating_mul(i128::from(y))
                 }))
             }
             "EVEN" | "ODD" => {
                 let blank = first_blank(self)?;
-                let x = one(self)?;
+                let v = self.scalar(need(args, 0, up)?, s)?;
+                if let V::Whole(n) = v {
+                    let odd = n % 2 != 0;
+                    let more = i128::from(odd != (up == "ODD")) * i128::from(n.signum());
+                    return Ok(V::whole_result(i128::from(n) + more));
+                }
+                let x = num(&v)?.unwrap_or(0.0);
                 let a = x.abs().ceil();
                 let r = if up == "EVEN" {
                     if a % 2.0 == 0.0 { a } else { a + 1.0 }
@@ -540,13 +568,23 @@ impl Engine<'_, '_> {
             }
             "QUOTIENT" => {
                 let blank = first_blank(self)?;
-                let a = one(self)?;
-                let b = self.num_arg(need(args, 1, up)?, s)?;
+                let av = self.scalar(need(args, 0, up)?, s)?;
+                let bv = self.scalar(need(args, 1, up)?, s)?;
+                let (a, b) = (num(&av)?.unwrap_or(0.0), num(&bv)?.unwrap_or(0.0));
                 if b == 0.0 {
                     return dax_error("QUOTIENT(): division by zero");
                 }
+                if let Some((x, y)) = self.whole_args(&av, &bv, args, s)
+                    && let Some(q) = i128::from(x).checked_div(i128::from(y))
+                {
+                    return Ok(V::whole_result(q));
+                }
                 let r = (a / b).trunc();
-                if blank { Ok(of_blank(r)) } else { finite(up, r) }
+                if blank {
+                    Ok(of_blank(r))
+                } else {
+                    finite(up, r).map(|_| V::whole_of(r))
+                }
             }
             "CEILING" | "FLOOR" | "ISO.CEILING" | "MROUND" => {
                 let xv = self.scalar(need(args, 0, up)?, s)?;
@@ -557,6 +595,11 @@ impl Engine<'_, '_> {
                 let (x, m) = (num(&xv)?.unwrap_or(0.0), num(&mv)?.unwrap_or(0.0));
                 let cur = matches!(xv, V::Cur(_)) || matches!(mv, V::Cur(_));
                 let r = multiple(up, x, m)?;
+                if let Some((x, m)) = self.whole_args(&xv, &mv, args, s)
+                    && let Some(r) = whole_multiple(up, x.into(), m.into())
+                {
+                    return Ok(V::whole_result(r));
+                }
                 if xv.is_blank() {
                     return Ok(of_blank(r));
                 }
@@ -572,7 +615,7 @@ impl Engine<'_, '_> {
             "BITAND" | "BITOR" | "BITXOR" | "BITLSHIFT" | "BITRSHIFT" => {
                 let a = self.whole_arg(need(args, 0, up)?, s, up)?;
                 let b = self.whole_arg(need(args, 1, up)?, s, up)?;
-                Ok(V::Num(match up {
+                Ok(V::whole(match up {
                     "BITAND" => a & b,
                     "BITOR" => a | b,
                     "BITXOR" => a ^ b,
@@ -585,17 +628,20 @@ impl Engine<'_, '_> {
                             a >> k
                         }
                     }
-                } as f64))
+                }))
             }
             "ISEVEN" | "ISODD" => {
-                let n = round_half_away(one(self)?);
-                let even = n % 2.0 == 0.0;
+                let v = self.scalar(need(args, 0, up)?, s)?;
+                let even = match v {
+                    V::Whole(n) => n % 2 == 0,
+                    v => round_half_away(num(&v)?.unwrap_or(0.0)) % 2.0 == 0.0,
+                };
                 Ok(V::Bool(even == (up == "ISEVEN")))
             }
             "ISNUMBER" | "ISTEXT" | "ISNONTEXT" | "ISLOGICAL" => {
                 let v = self.scalar(need(args, 0, up)?, s)?;
                 Ok(V::Bool(match up {
-                    "ISNUMBER" => matches!(v, V::Num(_) | V::Cur(_) | V::Date(_)),
+                    "ISNUMBER" => matches!(v, V::Num(_) | V::Whole(_) | V::Cur(_) | V::Date(_)),
                     "ISTEXT" => matches!(v, V::Text(_)),
                     "ISNONTEXT" => !matches!(v, V::Text(_)),
                     _ => matches!(v, V::Bool(_)),
@@ -616,11 +662,14 @@ impl Engine<'_, '_> {
                 }
                 match ty.as_str() {
                     "INTEGER" => {
+                        if let Some(n) = big_whole(&v) {
+                            return Ok(V::whole(n));
+                        }
                         let x = round_half_away(num(&v)?.unwrap_or(0.0));
                         if !x.is_finite() || x.abs() > 9.2e18 {
                             return dax_error("CONVERT(): the number is too large for an integer");
                         }
-                        Ok(V::Num(x))
+                        Ok(V::whole_of(x))
                     }
                     "DOUBLE" => Ok(V::Num(num(&v)?.unwrap_or(0.0))),
                     "CURRENCY" => match v {
@@ -748,8 +797,11 @@ impl Engine<'_, '_> {
                             },
                         };
                         if integer {
+                            if let Some(n) = big_whole(&V::Text((*item).to_string())) {
+                                return Ok(V::whole(n));
+                            }
                             match item.trim().parse::<f64>() {
-                                Ok(x) => Ok(V::Num(x.trunc())),
+                                Ok(x) => Ok(V::whole_of(x.trunc())),
                                 Err(_) => dax_error(format!(
                                     "cannot convert value '{item}' of type Text to type Integer"
                                 )),

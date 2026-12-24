@@ -101,6 +101,7 @@ pub struct DataHeader {
     pub num_values: i32,
     pub encoding: i32,
     pub def_encoding: i32,
+    pub rep_encoding: i32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -342,6 +343,7 @@ pub fn page_header(buf: &[u8]) -> Result<(PageHeader, usize)> {
                         1 => d.num_values = r.int_field(t)?,
                         2 => d.encoding = r.int_field(t)?,
                         3 => d.def_encoding = r.int_field(t)?,
+                        4 => d.rep_encoding = r.int_field(t)?,
                         _ => r.skip(t)?,
                     }
                     Ok(())

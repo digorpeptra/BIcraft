@@ -15,7 +15,7 @@ use serde_json::Value;
 use super::store::ColData;
 use super::{
     Ctx, Eval, Fail, Field, GROUP_BLOCK, Kind, LeafRows, MAX_FALLBACK_GROUPS, Out, Ranked, cell_json,
-    each_once, eval, num_json, order_spec, rank_classes, rank_keys, sort, unsupported,
+    each_once, eval, num_json, order_spec, rank_classes, rank_keys, sort, unsupported, whole,
 };
 
 /// Whether the evaluation running keeps its rows as columns.
@@ -56,6 +56,8 @@ pub(super) enum Cells {
 pub(super) struct Numbers {
     numbers: Vec<f64>,
     blank: Vec<bool>,
+    /// The whole numbers a double may not hold, by row.
+    wholes: Vec<(usize, i64)>,
 }
 
 impl Numbers {
@@ -63,12 +65,49 @@ impl Numbers {
         Numbers {
             numbers: Vec::with_capacity(n),
             blank: Vec::with_capacity(n),
+            wholes: Vec::new(),
         }
     }
 
     pub(super) fn push(&mut self, x: Option<f64>) {
         self.numbers.push(x.unwrap_or(0.0));
         self.blank.push(x.is_none());
+    }
+
+    pub(super) fn push_whole(&mut self, n: i64) {
+        self.wholes.push((self.numbers.len(), n));
+        self.push(Some(n as f64));
+    }
+
+    /// The whole number of `row`, when a double may not hold it.
+    fn whole(&self, row: usize) -> Option<i64> {
+        let i = self.wholes.binary_search_by_key(&row, |(r, _)| *r).ok()?;
+        self.wholes.get(i).map(|(_, n)| *n)
+    }
+
+    /// The values of a place ([`Numbers::place`]).
+    fn span(&self) -> u128 {
+        if self.wholes.is_empty() {
+            NUMBERS
+        } else {
+            NUMBERS * NEAR
+        }
+    }
+
+    /// The place of `row`'s value among blanks and numbers, whole numbers that share a double each
+    /// at its own; `None` for a NaN.
+    fn place(&self, row: usize) -> Option<u128> {
+        let x = self.get(row);
+        let p = place(x)?;
+        if self.wholes.is_empty() {
+            return Some(p);
+        }
+        let from = match (self.whole(row), x) {
+            (Some(n), Some(x)) => i128::from(n).checked_sub(x as i128)?,
+            _ => 0,
+        };
+        let from = u128::try_from(from.checked_add(NEAR.checked_div(2)?.try_into().ok()?)?).ok()?;
+        p.checked_mul(NEAR)?.checked_add(from)
     }
 
     fn get(&self, row: usize) -> Option<f64> {
@@ -79,6 +118,9 @@ impl Numbers {
 
 /// Values of a number's place in an order: a blank, then the numbers.
 const NUMBERS: u128 = 1 << 65;
+
+/// Whole numbers of 64 bits that may share a double: no more than 1,025, 512 on each side.
+const NEAR: u128 = 1 << 11;
 
 /// The place of `x` among blanks and numbers, as [`super::compare`] orders them; `None` for a NaN,
 /// which has none.
@@ -146,7 +188,7 @@ impl ColumnRows {
         };
         let spans = by.iter().map(|b| match b {
             SortBy::Ranks(_, (ranks, _)) => ranks.0.len().max(1) as u128,
-            SortBy::Numbers(..) => NUMBERS,
+            SortBy::Numbers(f, _) => numbers(*f).map_or(NUMBERS, Numbers::span),
         });
         spans.clone().try_fold(1u128, |a, b| a.checked_mul(b))?;
         let spans: Vec<u128> = spans.collect();
@@ -168,9 +210,9 @@ impl ColumnRows {
                         u128::from(*ranks.0.get(code as usize)?)
                     }
                     SortBy::Numbers(f, desc) => {
-                        let p = place(numbers(*f)?.get(r))?;
+                        let p = numbers(*f)?.place(r)?;
                         if *desc {
-                            NUMBERS.checked_sub(1)?.checked_sub(p)?
+                            span.checked_sub(1)?.checked_sub(p)?
                         } else {
                             p
                         }
@@ -204,7 +246,9 @@ impl ColumnRows {
     /// The bytes held in memory, without the values of the columns, which are the model's.
     pub(crate) fn size(&self) -> usize {
         let numbers = self.fields.iter().map(|f| match f {
-            Cells::Numbers(n) => size_of_val(n.numbers.as_slice()).saturating_add(n.blank.len()),
+            Cells::Numbers(n) => size_of_val(n.numbers.as_slice())
+                .saturating_add(n.blank.len())
+                .saturating_add(size_of_val(n.wholes.as_slice())),
             Cells::Group(..) => 0,
         });
         numbers.fold(
@@ -220,7 +264,11 @@ impl ColumnRows {
                 .and_then(|r| self.codes.get(r.checked_add(*at)?))
                 .and_then(|code| data.values.get(*code as usize))
                 .map_or(Value::Null, self.write),
-            Cells::Numbers(n) => n.get(row).map_or(Value::Null, num_json),
+            Cells::Numbers(n) => match n.get(row) {
+                None => Value::Null,
+                Some(x) if whole::is_past(x) => n.whole(row).map_or_else(|| num_json(x), Value::from),
+                Some(x) => num_json(x),
+            },
         }
     }
 
@@ -367,6 +415,10 @@ impl Eval<'_, '_> {
                         kept.push(match eval(ir, rows.of(r), kinds) {
                             Out::Blank => None,
                             Out::Num(x) => Some(x),
+                            Out::Cell(CellValue::Int(n)) => {
+                                kept.push_whole(n);
+                                continue;
+                            }
                             Out::Cell(_) => return None,
                         });
                     }

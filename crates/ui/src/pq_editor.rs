@@ -31,6 +31,7 @@
 
 use std::collections::BTreeSet;
 
+use bicraft_locale::collation::TextOrder;
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
 
@@ -42,7 +43,7 @@ use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::m_box::{self, MAssist};
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const LIST: &str = "query.list";
 pub const STEPS: &str = "query.steps";
@@ -1029,6 +1030,7 @@ fn step_rows(v: &Value) -> Vec<StepRow> {
 
 /// The answer of one of the window's commands.
 pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
+    let lang = crate::data_view::text_order(app);
     let Some(e) = app.cmd.pq.as_mut() else { return };
     match step {
         Step::List(g) if g == e.generation => {
@@ -1218,7 +1220,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     let literal =
                         f.ty != "dateTime" || matches!(f.date_kind.as_deref(), Some("date" | "datetime"));
                     f.values = Some(Ok(if literal {
-                        let read = distinct(&p, &column);
+                        let read = distinct(lang, &p, &column);
                         match &settings {
                             Some(s) => ticked_as(read, s, f.date_kind.as_deref()),
                             None => read.into_iter().map(|x| (x, true)).collect(),
@@ -2197,9 +2199,9 @@ pub fn view_native(app: &mut App, step: &str) {
     );
 }
 
-/// The distinct values of column `name` in a preview, in their order (null first), at most
-/// [`VALUE_ROWS`].
-fn distinct(p: &Preview, name: &str) -> Vec<Value> {
+/// The distinct values of column `name` in a preview, in their order (null first, texts in the
+/// model's language), at most [`VALUE_ROWS`].
+fn distinct(lang: TextOrder, p: &Preview, name: &str) -> Vec<Value> {
     let Some(at) = p.columns.iter().position(|(n, _)| n == name) else {
         return Vec::new();
     };
@@ -2213,17 +2215,7 @@ fn distinct(p: &Preview, name: &str) -> Vec<Value> {
             break;
         }
     }
-    out.sort_by(|a, b| match (a, b) {
-        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-        (Value::Null, _) => std::cmp::Ordering::Less,
-        (_, Value::Null) => std::cmp::Ordering::Greater,
-        (Value::Number(x), Value::Number(y)) => x
-            .as_f64()
-            .partial_cmp(&y.as_f64())
-            .unwrap_or(std::cmp::Ordering::Equal),
-        (Value::String(x), Value::String(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
-        _ => a.to_string().cmp(&b.to_string()),
-    });
+    out.sort_by(|a, b| crate::data_view::cmp_cells(lang, a, b));
     out
 }
 
@@ -3698,7 +3690,7 @@ fn confirm_ui(ui: &mut Ui, e: &mut Editor, c: &Confirm, l: Lang, t: &Tokens, act
                         ))
                         .color(t.text),
                     );
-                    if widgets::primary(ui, l.t("Apply changes", "Appliquer les modifications"), !e.busy, "")
+                    if widgets::primary(ui, l.t("Apply changes", "Appliquer les modifications"), !e.busy, busy_text(l))
                         .clicked()
                         && !e.busy
                     {
@@ -3757,7 +3749,7 @@ fn props_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Act
             let r = ui.label(l.t("Name", "Nom"));
             let name = ui
                 .add(
-                    egui::TextEdit::singleline(&mut p.name)
+                    crate::text_box::TextEdit::singleline(&mut p.name)
                         .char_limit(256)
                         .desired_width(320.0),
                 )
@@ -3774,7 +3766,7 @@ fn props_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Act
                     !parameter,
                     egui::Checkbox::new(&mut load, l.t("Enable load", "Activer le chargement")),
                 )
-                .on_disabled_hover_text(l.t("A parameter is not loaded", "Un paramètre n'est pas chargé"))
+                .why_disabled(l.t("A parameter is not loaded", "Un paramètre n'est pas chargé"))
                 .changed()
             {
                 p.load = load;
@@ -3791,7 +3783,7 @@ fn props_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Act
                         ),
                     ),
                 )
-                .on_disabled_hover_text(l.t(
+                .why_disabled(l.t(
                     "A query that is not loaded takes no part in a refresh",
                     "Une requête non chargée ne participe pas à l'actualisation",
                 ))
@@ -3911,6 +3903,7 @@ fn advanced_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
     let footer = widgets::dialog_footer(ui, Some(done), l.t("Cancel", "Annuler"), |ui| {
         if ui
             .add_enabled(can_format, egui::Button::new(l.t("Format", "Mettre en forme")))
+            .why(can_format, if busy { busy_text(l) } else { empty_text(l) })
             .on_hover_text(l.t(
                 "Lay the M out: one step per line, even spacing; comments are kept",
                 "Mettre le M en forme : une étape par ligne, espacement régulier ; les commentaires restent",
@@ -3961,6 +3954,7 @@ fn filter_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Ac
                 );
                 if ui
                     .add_enabled(!busy, egui::Button::new(l.t("Sort ascending", "Tri croissant")))
+                    .why(!busy, busy_text(l))
                     .clicked()
                 {
                     acts.push(Act::Run(
@@ -3969,6 +3963,7 @@ fn filter_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Ac
                 }
                 if ui
                     .add_enabled(!busy, egui::Button::new(l.t("Sort descending", "Tri décroissant")))
+                    .why(!busy, busy_text(l))
                     .clicked()
                 {
                     acts.push(Act::Run(
@@ -4018,7 +4013,7 @@ fn filter_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Ac
                 Some(Ok(values)) => {
                     let r = ui.label(l.t("Search", "Rechercher"));
                     ui.add(
-                        egui::TextEdit::singleline(&mut f.search)
+                        crate::text_box::TextEdit::singleline(&mut f.search)
                             .char_limit(256)
                             .desired_width(200.0),
                     )
@@ -4115,10 +4110,6 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
     let ready = !e.busy && e.step.is_some();
     let cols = e.columns.len();
     let first = e.columns.first().cloned().unwrap_or_default();
-    let pick1 = l.t(
-        "Click a column header first.",
-        "Cliquez d'abord sur un en-tête de colonne.",
-    );
     let other_queries: Vec<String> = e
         .queries
         .iter()
@@ -4129,11 +4120,21 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
     let changed = e.has_changes();
     let ready = ready && e.advanced.is_none();
     let col_ok = ready && cols > 0;
+    let not = not_ready(e, l);
+    let pick1 = if ready {
+        l.t(
+            "Click a column header first.",
+            "Cliquez d'abord sur un en-tête de colonne.",
+        )
+    } else {
+        not
+    };
     let one_other = other_queries.first().cloned().unwrap_or_default();
     let no_other = l.t(
         "The model has no other query.",
         "Le modèle n'a pas d'autre requête.",
     );
+    let no_other = if ready { no_other } else { not };
     ui.horizontal(|ui| {
         // Close & Apply, Discard changes, Advanced editor
         widgets::group(ui, l, crate::registry::group_text("Query", l), |ui| {
@@ -4142,7 +4143,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
             } else {
                 l.t("Close", "Fermer")
             };
-            if tbutton(ui, (Icon::Check, BIG), apply, "", !e.busy, "") {
+            if tbutton(ui, (Icon::Check, BIG), apply, "", !e.busy, busy_text(l)) {
                 acts.push(Act::CloseApply);
             }
             widgets::rows(ui, |ui| {
@@ -4257,7 +4258,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                 l.t("Use first row\nas headers", "Première ligne\nen en-têtes"),
                 "",
                 ready,
-                "",
+                not,
             ) {
                 acts.push(Act::Run(json!({"kind": "promote_headers"})));
             }
@@ -4314,7 +4315,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                         "Sur les colonnes choisies, sinon les lignes entières",
                     ),
                     ready,
-                    "",
+                    not,
                 ) {
                     acts.push(Act::Run(
                         json!({"kind": "remove_duplicates", "columns": e.columns}),
@@ -4351,7 +4352,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                     "Regroupe selon les colonnes choisies",
                 ),
                 ready,
-                "",
+                not,
             ) {
                 acts.push(Act::Form(Form::Group {
                     name: l.t("Count", "Nombre").into(),
@@ -4366,7 +4367,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                     l.t("Merge queries", "Fusionner des requêtes"),
                     "",
                     col_ok && !other_queries.is_empty(),
-                    if cols == 0 { pick1 } else { no_other },
+                    if col_ok { no_other } else { pick1 },
                 ) {
                     acts.push(Act::Form(Form::Merge {
                         other: one_other.clone(),
@@ -4459,7 +4460,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                 l.t("Custom\ncolumn", "Colonne\npersonnalisée"),
                 "",
                 ready,
-                "",
+                not,
             ) {
                 acts.push(Act::Form(Form::Custom {
                     name: l.t("Custom", "Personnalisée").into(),
@@ -4530,7 +4531,7 @@ fn view_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                 ] {
                     let mut v = on;
                     let r = ui.add_enabled(ready, egui::Checkbox::new(&mut v, label));
-                    let r = r.on_hover_text(tip).on_disabled_hover_text(why);
+                    let r = r.on_hover_text(tip).why_disabled(why);
                     if r.clicked() && ready {
                         acts.push(Act::Toggle(which));
                     }
@@ -4544,7 +4545,7 @@ fn view_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                 let mut v = e.full;
                 let r = ui
                     .add_enabled(ready, egui::Checkbox::new(&mut v, label))
-                    .on_disabled_hover_text(why)
+                    .why_disabled(why)
                     .on_hover_text(if ready {
                         l.t(
                             "Off: the top 1000 rows are profiled",
@@ -4567,7 +4568,7 @@ fn view_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                         ready,
                         egui::Checkbox::new(&mut v, l.t("Step changes", "Changements de l'étape")),
                     )
-                    .on_disabled_hover_text(why)
+                    .why_disabled(why)
                     .on_hover_text(l.t(
                         "The step shown against the step before it: rows removed and added, columns changed, values changed in place",
                         "L'étape affichée comparée à l'étape précédente : lignes supprimées et ajoutées, colonnes modifiées, valeurs modifiées sur place",
@@ -4588,7 +4589,11 @@ fn view_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                     "Un diagramme des requêtes, de leurs sources et des tables du modèle qu'elles chargent",
                 ),
                 !e.busy && e.deps.is_none() && e.advanced.is_none(),
-                "",
+                if e.busy {
+                    busy_text(l)
+                } else {
+                    l.t("Close what is open first.", "Fermez d'abord ce qui est ouvert.")
+                },
             ) {
                 acts.push(Act::Dependencies);
             }
@@ -4712,7 +4717,8 @@ fn formula_bar(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
                             enabled,
                             false,
                             l,
-                        );
+                        )
+                        .why(enabled, not_ready(e, l));
                     });
             });
         let (icon, tip) = if e.formula_open {
@@ -4741,6 +4747,14 @@ fn formula_bar(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
                 ok,
                 egui::Button::new(l.t("Apply formula", "Appliquer la formule")),
             )
+            .why(
+                ok,
+                if has && !e.busy {
+                    l.t("The formula has not changed.", "La formule n'a pas changé.")
+                } else {
+                    not_ready(e, l)
+                },
+            )
             .clicked()
         {
             acts.push(Act::Formula);
@@ -4748,6 +4762,14 @@ fn formula_bar(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
         let can_format = has && !e.busy && !e.formula.trim().is_empty();
         if ui
             .add_enabled(can_format, egui::Button::new(l.t("Format", "Mettre en forme")))
+            .why(
+                can_format,
+                if has && !e.busy {
+                    empty_text(l)
+                } else {
+                    not_ready(e, l)
+                },
+            )
             .clicked()
         {
             acts.push(Act::Format(false));
@@ -4790,7 +4812,7 @@ fn names_combo(ui: &mut Ui, id: &str, label: &str, names: &[String], at: &mut St
 fn field(ui: &mut Ui, label: &str, value: &mut String, width: f32) {
     let r = ui.label(label);
     ui.add(
-        egui::TextEdit::singleline(value)
+        crate::text_box::TextEdit::singleline(value)
             .char_limit(4096)
             .desired_width(width),
     )
@@ -5095,8 +5117,10 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                         );
                         let r = ui.label(l.t("Formula (M, each row)", "Formule (M, pour chaque ligne)"));
                         ui.add(
-                            egui::TextEdit::singleline(formula)
+                            crate::text_box::TextEdit::singleline(formula)
                                 .code_editor()
+                                .code(crate::bidi_code::Code::M)
+                                .lock_focus(false)
                                 .char_limit(1 << 16)
                                 .desired_width(320.0)
                                 .hint_text("[Qty] * 2"),
@@ -5209,13 +5233,37 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
         });
 }
 
+/// Why a control waits for the window's work.
+pub(crate) fn busy_text(l: Lang) -> &'static str {
+    l.t("The window is busy", "La fenêtre est occupée")
+}
+
+fn empty_text(l: Lang) -> &'static str {
+    l.t("Nothing is written.", "Rien n'est écrit.")
+}
+
+/// Why the commands on the step shown are greyed: the window's work, or no step.
+pub(crate) fn not_ready(e: &Editor, l: Lang) -> &'static str {
+    if e.busy {
+        busy_text(l)
+    } else {
+        l.t("Select a query first.", "Sélectionnez d'abord une requête.")
+    }
+}
+
 /// New query, Duplicate, Reference, Rename and Delete of the queries list (and of a query's
 /// context menu).
 fn query_tools(ui: &mut Ui, e: &Editor, i: Option<usize>, l: Lang, acts: &mut Vec<Act>, menu: bool) {
     let free = !e.busy;
     let picked = free && i.is_some();
+    let why = if free {
+        l.t("Select a query first.", "Sélectionnez d'abord une requête.")
+    } else {
+        busy_text(l)
+    };
     let mut item = |ui: &mut Ui, icon: Icon, label: &str, ok: bool, act: Act| {
-        if widgets::small_button(ui, icon, label, ok, false).clicked() && ok {
+        let r = widgets::small_button(ui, icon, label, ok, false).why(ok, why);
+        if r.clicked() && ok {
             if let (Some(i), false) = (i, e.selected == i) {
                 acts.push(Act::Query(i));
             }
@@ -5284,6 +5332,7 @@ fn queries_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, h: f32, acts: 
                 !e.busy,
                 false,
             )
+            .why(!e.busy, busy_text(l))
             .clicked()
                 && !e.busy
             {
@@ -5294,7 +5343,7 @@ fn queries_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, h: f32, acts: 
         if let Some(new_name) = e.renaming.as_mut() {
             let r = ui.label(l.t("New query name", "Nouveau nom de la requête"));
             ui.add(
-                egui::TextEdit::singleline(new_name)
+                crate::text_box::TextEdit::singleline(new_name)
                     .char_limit(256)
                     .desired_width(180.0),
             )
@@ -5306,6 +5355,14 @@ fn queries_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, h: f32, acts: 
                 let ok = !busy && !name.is_empty() && current.as_deref() != Some(name.as_str());
                 if ui
                     .add_enabled(ok, egui::Button::new(l.t("Rename", "Renommer")))
+                    .why(
+                        ok,
+                        if busy {
+                            busy_text(l)
+                        } else {
+                            l.t("Type another name first.", "Saisissez d'abord un autre nom.")
+                        },
+                    )
                     .clicked()
                     && ok
                 {
@@ -5402,7 +5459,7 @@ fn group_field(ui: &mut Ui, what: &GroupEdit, text: &mut String, busy: bool, l: 
     let r = ui.label(caption);
     let edit = ui
         .add(
-            egui::TextEdit::singleline(text)
+            crate::text_box::TextEdit::singleline(text)
                 .char_limit(256)
                 .desired_width(180.0),
         )
@@ -5410,7 +5467,17 @@ fn group_field(ui: &mut Ui, what: &GroupEdit, text: &mut String, busy: bool, l: 
     let ok = !busy && !text.trim().is_empty();
     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     ui.horizontal(|ui| {
-        let clicked = ui.add_enabled(ok, egui::Button::new(l.t("OK", "OK"))).clicked();
+        let clicked = ui
+            .add_enabled(ok, egui::Button::new(l.t("OK", "OK")))
+            .why(
+                ok,
+                if busy {
+                    busy_text(l)
+                } else {
+                    l.t("Type a name.", "Saisissez un nom.")
+                },
+            )
+            .clicked();
         if (clicked || enter) && ok {
             acts.push(Act::GroupDone);
         }
@@ -5480,6 +5547,14 @@ fn group_header(
                 free && at > 0,
                 false,
             )
+            .why(
+                free && at > 0,
+                if free {
+                    l.t("Already the first group.", "Déjà le premier groupe.")
+                } else {
+                    busy_text(l)
+                },
+            )
             .on_hover_text(l.t(
                 "Before the group above it (Alt+Shift+↑)",
                 "Avant le groupe au-dessus (Alt+Maj+↑)",
@@ -5497,6 +5572,14 @@ fn group_header(
                 l.t("Move down", "Descendre"),
                 free && at < last,
                 false,
+            )
+            .why(
+                free && at < last,
+                if free {
+                    l.t("Already the last group.", "Déjà le dernier groupe.")
+                } else {
+                    busy_text(l)
+                },
             )
             .on_hover_text(l.t(
                 "After the group below it (Alt+Shift+↓)",
@@ -5516,6 +5599,7 @@ fn group_header(
                 free,
                 false,
             )
+            .why(free, busy_text(l))
             .clicked()
                 && free
             {
@@ -5529,6 +5613,7 @@ fn group_header(
                 free,
                 false,
             )
+            .why(free, busy_text(l))
             .on_hover_text(l.t(
                 "Its queries move up a level; none is deleted",
                 "Ses requêtes remontent d'un niveau ; aucune n'est supprimée",
@@ -5695,7 +5780,7 @@ fn query_convert(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>
             ui.close();
         }
     };
-    let busy = l.t("The window is busy", "La fenêtre est occupée");
+    let busy = busy_text(l);
     item(
         ui,
         l.t("Create function", "Créer une fonction"),
@@ -5742,7 +5827,7 @@ fn query_convert(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>
 fn query_paste(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
     let ok = !e.busy && e.clipboard;
     let why = if e.busy {
-        l.t("The window is busy", "La fenêtre est occupée")
+        busy_text(l)
     } else {
         l.t(
             "This window cannot read the clipboard from a menu: select a query in the list and press Ctrl+V.",
@@ -5754,7 +5839,7 @@ fn query_paste(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
             "A new query of the text copied (Ctrl+V in the list)",
             "Une nouvelle requête du texte copié (Ctrl+V dans la liste)",
         ))
-        .on_disabled_hover_text(why);
+        .why(ok, why);
     if r.clicked() && ok {
         acts.push(Act::PasteMenu);
         ui.close();
@@ -5783,11 +5868,7 @@ fn query_order_items(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<
     ] {
         let there = query_neighbour(e, i, up).is_some();
         let ok = !e.busy && there;
-        let why = if e.busy {
-            l.t("The window is busy", "La fenêtre est occupée")
-        } else {
-            end
-        };
+        let why = if e.busy { busy_text(l) } else { end };
         if menu_item(ui, label, ok, why) && ok {
             acts.push(Act::MoveQuery(i, up));
             ui.close();
@@ -5800,7 +5881,7 @@ fn query_props_item(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<A
     let ok = !e.busy;
     let label = l.t("Properties…", "Propriétés…");
     if widgets::small_button(ui, Icon::Settings, label, ok, false)
-        .on_disabled_hover_text(l.t("The window is busy", "La fenêtre est occupée"))
+        .why(ok, busy_text(l))
         .clicked()
         && ok
     {
@@ -5824,7 +5905,8 @@ fn query_copy(ui: &mut Ui, q: &Query, l: Lang) {
 fn query_advanced(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
     let ok = !e.busy;
     let label = l.t("Advanced editor", "Éditeur avancé");
-    if widgets::small_button(ui, Icon::Edit, label, ok, false).clicked() && ok {
+    let r = widgets::small_button(ui, Icon::Edit, label, ok, false).why(ok, busy_text(l));
+    if r.clicked() && ok {
         if e.selected != Some(i) {
             acts.push(Act::Query(i));
         }
@@ -5838,13 +5920,17 @@ fn query_advanced(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act
 fn group_menu(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
     let Some(q) = e.queries.get(i) else { return };
     let in_model = !e.busy;
-    let why = l.t("The window is busy", "La fenêtre est occupée");
+    let why = busy_text(l);
     let _ = ui
         .add_enabled_ui(in_model, |ui| {
             ui.menu_button(l.t("Move to group", "Déplacer vers le groupe"), |ui| {
                 for g in &e.groups {
                     let here = in_group(q, g);
-                    if widgets::small_button(ui, Icon::Folder, &clip(g, 60), !here, here).clicked() && !here {
+                    let r = widgets::small_button(ui, Icon::Folder, &clip(g, 60), !here, here).why(
+                        !here,
+                        l.t("The query is in this group.", "La requête est dans ce groupe."),
+                    );
+                    if r.clicked() && !here {
                         acts.push(Act::MoveTo(i, Some(g.clone())));
                         ui.close();
                     }
@@ -5871,7 +5957,7 @@ fn group_menu(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
             });
         })
         .response
-        .on_disabled_hover_text(why);
+        .why_disabled(why);
     let can_load = in_model && !q.parameter;
     let mut load = q.load;
     let r = ui
@@ -5883,7 +5969,7 @@ fn group_menu(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
             "On: the query loads into the model as a table. Off: it stays a query other queries can use",
             "Activé : la requête est chargée dans le modèle comme table. Désactivé : elle reste une requête que d'autres requêtes peuvent utiliser",
         ))
-        .on_disabled_hover_text(if q.parameter {
+        .why_disabled(if q.parameter {
             l.t("A parameter is not loaded", "Un paramètre n'est pas chargé")
         } else {
             why
@@ -5907,7 +5993,7 @@ fn group_menu(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
             "On: Refresh refreshes this query's table. Off: Refresh leaves it as it is; refreshing the table by name still does",
             "Activé : Actualiser actualise la table de cette requête. Désactivé : Actualiser la laisse telle quelle ; actualiser la table par son nom le fait toujours",
         ))
-        .on_disabled_hover_text(if q.load {
+        .why_disabled(if q.load {
             why
         } else {
             l.t(
@@ -6019,7 +6105,7 @@ fn step_tools_ui(
         Some(new_name) => {
             let r = ui.label(l.t("New step name", "Nouveau nom d'étape"));
             ui.add(
-                egui::TextEdit::singleline(new_name)
+                crate::text_box::TextEdit::singleline(new_name)
                     .char_limit(256)
                     .desired_width(200.0),
             )
@@ -6029,6 +6115,14 @@ fn step_tools_ui(
                 let ok = !busy && !name.trim().is_empty() && name != step;
                 if ui
                     .add_enabled(ok, egui::Button::new(l.t("Rename", "Renommer")))
+                    .why(
+                        ok,
+                        if busy {
+                            busy_text(l)
+                        } else {
+                            l.t("Type another name first.", "Saisissez d'abord un autre nom.")
+                        },
+                    )
                     .clicked()
                 {
                     acts.push(Act::Rename(name.trim().to_string()));
@@ -6046,6 +6140,7 @@ fn step_tools_ui(
                 !busy,
                 false,
             )
+            .why(!busy, busy_text(l))
             .clicked()
                 && !busy
             {
@@ -6062,7 +6157,7 @@ fn step_tools_ui(
         false,
     );
     let del = if many {
-        del
+        del.why(!busy, busy_text(l))
     } else {
         del.on_hover_text(l.t(
             "A query keeps at least one step.",
@@ -6090,6 +6185,8 @@ fn step_tools_ui(
             "Change the values this step was written with",
             "Modifier les valeurs avec lesquelles cette étape a été écrite",
         )
+    } else if busy {
+        busy_text(l)
     } else {
         l.t(
             "This step has no settings: change its formula.",
@@ -6108,6 +6205,7 @@ fn step_tools_ui(
         !busy,
         false,
     )
+    .why(!busy, busy_text(l))
     .clicked()
         && !busy
     {
@@ -6132,7 +6230,7 @@ fn step_props_ui(ui: &mut Ui, e: &mut Editor, busy: bool, l: Lang, acts: &mut Ve
     let r = ui.label(l.t("Name", "Nom"));
     let name = ui
         .add(
-            egui::TextEdit::singleline(&mut p.name)
+            crate::text_box::TextEdit::singleline(&mut p.name)
                 .char_limit(256)
                 .desired_width(200.0),
         )
@@ -6166,7 +6264,7 @@ fn description_field(ui: &mut Ui, text: &mut String, w: f32, label: egui::Id) {
         .min_scrolled_height(h)
         .show(ui, |ui| {
             ui.add(
-                egui::TextEdit::multiline(text)
+                crate::text_box::TextEdit::multiline(text)
                     .char_limit(10_000)
                     .desired_rows(3)
                     .desired_width(w),
@@ -6223,7 +6321,7 @@ fn step_edit_menu(
             ui.close();
         }
     };
-    let why_busy = l.t("The window is busy", "La fenêtre est occupée");
+    let why_busy = busy_text(l);
     item(
         ui,
         l.t("Edit settings", "Modifier les paramètres"),
@@ -6335,7 +6433,7 @@ fn step_edit_menu(
 /// Why Extract previous is greyed: the window busy, else the first step.
 fn first_extract(busy: bool, l: Lang) -> &'static str {
     if busy {
-        l.t("The window is busy", "La fenêtre est occupée")
+        busy_text(l)
     } else {
         l.t(
             "No step comes before the first step.",
@@ -6348,7 +6446,25 @@ fn first_extract(busy: bool, l: Lang) -> &'static str {
 fn step_menu(ui: &mut Ui, step: &str, fold: Option<&Fold>, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     let ok = fold.is_some_and(|f| f.native);
     let label = l.t("View native query", "Afficher la requête native");
-    let b = ui.add_enabled(ok, egui::Button::new(label));
+    let why = match fold {
+        None => l.t(
+            "The folding indicators are being read.",
+            "Les indicateurs de pliage sont en cours de lecture.",
+        ),
+        Some(f) if f.folding == "folded" => l.t(
+            "This step is a navigation table: no query is sent yet.",
+            "Cette étape est une table de navigation : aucune requête n'est encore envoyée.",
+        ),
+        Some(f) if f.folding == "unknown" => l.t(
+            "The folding of this step is unknown.",
+            "Le pliage de cette étape est inconnu.",
+        ),
+        Some(_) => l.t(
+            "This step does not fold: BIcraft runs it, not the source.",
+            "Cette étape n'est pas pliée : BIcraft l'exécute, pas la source.",
+        ),
+    };
+    let b = ui.add_enabled(ok, egui::Button::new(label)).why(ok, why);
     if b.clicked() {
         acts.push(Act::Native(step.to_string()));
         ui.close();
@@ -6358,24 +6474,6 @@ fn step_menu(ui: &mut Ui, step: &str, fold: Option<&Fold>, l: Lang, t: &Tokens, 
         ui.close();
     }
     if !ok {
-        let why = match fold {
-            None => l.t(
-                "The folding indicators are being read.",
-                "Les indicateurs de pliage sont en cours de lecture.",
-            ),
-            Some(f) if f.folding == "folded" => l.t(
-                "This step is a navigation table: no query is sent yet.",
-                "Cette étape est une table de navigation : aucune requête n'est encore envoyée.",
-            ),
-            Some(f) if f.folding == "unknown" => l.t(
-                "The folding of this step is unknown.",
-                "Le pliage de cette étape est inconnu.",
-            ),
-            Some(_) => l.t(
-                "This step does not fold: BIcraft runs it, not the source.",
-                "Cette étape n'est pas pliée : BIcraft l'exécute, pas la source.",
-            ),
-        };
         ui.label(RichText::new(why).font(theme::font(11.0)).color(t.text_dim));
     }
 }
@@ -6415,8 +6513,9 @@ fn native_ui(ui: &mut Ui, n: &NativeView, l: Lang, t: &Tokens, acts: &mut Vec<Ac
                     .max_height(160.0)
                     .show(ui, |ui| {
                         ui.add(
-                            egui::TextEdit::multiline(&mut shown)
+                            crate::text_box::TextEdit::multiline(&mut shown)
                                 .font(egui::TextStyle::Monospace)
+                                .code(crate::bidi_code::Code::Dax)
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(3),
                         )
@@ -6601,7 +6700,7 @@ fn type_badge(ty: &str) -> &'static str {
 /// when it is clicked.
 fn menu_item(ui: &mut Ui, label: &str, ok: bool, why: &str) -> bool {
     let r = ui.add_enabled(ok, egui::Button::new(label));
-    let r = if ok { r } else { r.on_disabled_hover_text(why) };
+    let r = if ok { r } else { r.why_disabled(why) };
     let hit = r.clicked() && ok;
     if hit {
         ui.close();
@@ -6616,7 +6715,7 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
     let ready = !e.busy && e.step.is_some() && e.advanced.is_none() && !cols.is_empty();
     let one = ready && cols.len() == 1;
     let first = cols.first().cloned().unwrap_or_default();
-    let busy = l.t("The window is busy.", "La fenêtre est occupée.");
+    let busy = busy_text(l);
     let why_one = if ready {
         l.t(
             "Works on one column: pick only one.",
@@ -6674,7 +6773,7 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
         })
     });
     if !ready {
-        r.inner.response.on_disabled_hover_text(busy);
+        r.inner.response.why_disabled(busy);
     }
     if menu_item(ui, l.t("Replace values…", "Remplacer les valeurs…"), ready, busy) {
         acts.push(Act::Form(Form::Replace {
@@ -6739,7 +6838,7 @@ fn value_text(v: &Value) -> String {
 /// date/time as the value list writes it), or open Replace values with it.
 fn cell_menu(ui: &mut Ui, e: &Editor, (column, ty): (&str, &str), v: &Value, l: Lang, acts: &mut Vec<Act>) {
     let ready = !e.busy && e.step.is_some() && e.advanced.is_none();
-    let busy = l.t("The window is busy.", "La fenêtre est occupée.");
+    let busy = busy_text(l);
     let text = value_text(v);
     if ui.button(l.t("Copy", "Copier")).clicked() {
         ui.ctx().copy_text(text.clone());
@@ -6808,7 +6907,7 @@ fn cell_menu(ui: &mut Ui, e: &Editor, (column, ty): (&str, &str), v: &Value, l: 
         })
     });
     if !filters {
-        r.inner.response.on_disabled_hover_text(why);
+        r.inner.response.why_disabled(why);
     }
     if menu_item(ui, l.t("Replace values…", "Remplacer les valeurs…"), ready, busy) {
         acts.push(Act::Form(Form::Replace {
@@ -6941,6 +7040,7 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                                                         &label,
                                                     )
                                                 });
+                                            r.response.why(!busy, busy_text(l));
                                             let r = ui
                                                 .selectable_label(
                                                     on,
@@ -6973,6 +7073,7 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                                             let open = filtering.as_deref() == Some(n.as_str());
                                             let r =
                                                 widgets::small_button(ui, Icon::ChevronDown, "", !busy, open)
+                                                    .why(!busy, busy_text(l))
                                                     .on_hover_text(&label);
                                             r.widget_info(|| {
                                                 egui::WidgetInfo::labeled(egui::Role::Button, !busy, &label)
@@ -7229,6 +7330,7 @@ fn profiling_status(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens, acts: &mut Vec
                 !e.busy,
                 egui::Button::new(RichText::new(text).small()).frame(false),
             )
+            .why(!e.busy, busy_text(l))
             .on_hover_text(l.t(
                 "Click to switch between the top 1000 rows and the entire data set",
                 "Cliquez pour basculer entre les 1000 premières lignes et l'ensemble du jeu de données",

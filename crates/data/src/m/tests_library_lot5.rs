@@ -139,8 +139,8 @@ fn well_known_text_reads_and_writes_shapes() {
     eq("Geography.FromWellKnownText(null)", "null");
     // writing gives text that reads back to the same record
     for wkt in [
-        "POINT (1 2)",
-        "POINT (1.5 -2 3 4)",
+        "POINT(1 2)",
+        "POINT(1.5 -2 3 4)",
         "POINT M (1 2 9)",
         "LINESTRING (0 0, 1 1)",
         "LINESTRING M (0 0 5, 1 1 6)",
@@ -148,7 +148,7 @@ fn well_known_text_reads_and_writes_shapes() {
         "MULTIPOINT ((1 2), (3 4))",
         "MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))",
         "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((5 5, 6 5, 6 6, 5 5)))",
-        "GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (0 0, 1 1))",
+        "GEOMETRYCOLLECTION (POINT(1 2), LINESTRING (0 0, 1 1))",
         "MULTIPOINT EMPTY",
         "POINT EMPTY",
     ] {
@@ -159,16 +159,16 @@ fn well_known_text_reads_and_writes_shapes() {
     }
     eq(
         "Geography.ToWellKnownText(GeographyPoint.From(-122.3, 47.6))",
-        "\"POINT (-122.3 47.6)\"",
+        "\"POINT(-122.3 47.6)\"",
     );
     // the SRID prefix is written unless omitted
     eq(
         "Geography.ToWellKnownText(GeographyPoint.From(1, 2, null, null, 4326))",
-        "\"SRID=4326;POINT (1 2)\"",
+        "\"SRID=4326;POINT(1 2)\"",
     );
     eq(
         "Geography.ToWellKnownText(GeographyPoint.From(1, 2, null, null, 4326), true)",
-        "\"POINT (1 2)\"",
+        "\"POINT(1 2)\"",
     );
     eq(
         "GeometryPoint.From(1, 2, 3)",

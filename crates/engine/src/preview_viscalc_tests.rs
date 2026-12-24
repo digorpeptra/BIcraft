@@ -1612,7 +1612,7 @@ fn window_functions_walk_a_hundred_thousand_rows() {
         })
         .collect();
     m.add((1, 0, 0), leaves);
-    let (results, _) = super::evaluate(&mut m, &sp);
+    let (results, _) = super::evaluate(&mut m, &sp.calcs);
     // the reference, computed straightforwardly along N
     let v: Vec<f64> = (1..=N).map(v_of).collect();
     let mut running = Vec::with_capacity(N);

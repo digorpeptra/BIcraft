@@ -841,6 +841,18 @@ fn report_usages(g: &mut Graph, label: &str, r: &Report, renamer: &Renamer<'_>) 
     }));
 }
 
+/// The measures `r` uses itself (visuals, titles and other formatting, filters, bookmarks,
+/// report-level measures), as lower-cased (table, measure) names.
+pub(crate) fn measures_used_by_report(m: &SemanticModel, r: &Report) -> HashSet<(String, String)> {
+    let g = build(m, &[(String::new(), r)]);
+    g.nodes
+        .iter()
+        .zip(&g.usages)
+        .filter(|(n, u)| n.kind == Kind::Measure && u.iter().any(is_report_usage))
+        .map(|(n, _)| (n.table.to_lowercase(), n.name.to_lowercase()))
+        .collect()
+}
+
 /// Sorts and deduplicates, builds the reverse edges.
 fn finish(g: &mut Graph) {
     for u in &mut g.usages {
@@ -1109,7 +1121,7 @@ fn read_report(s: &Session, path: &std::path::Path) -> Result<Report, String> {
                 &[bicraft_pbix::DATA_MODEL],
             )
             .map_err(|e| e.to_string())?;
-            bicraft_pbix::read_report(&package).map_err(|e| e.to_string())
+            crate::turn::read_package(&package).map_err(|e| e.to_string())
         }
         _ if path.is_dir() || ext.as_deref() == Some("pbip") => {
             let project = bicraft_pbip::locate(path).map_err(|e| e.to_string())?;
@@ -1119,7 +1131,7 @@ fn read_report(s: &Session, path: &std::path::Path) -> Result<Report, String> {
             if project.report.is_none() {
                 return Err("no report found (expected a <Name>.Report folder)".into());
             }
-            bicraft_pbip::read_report(&project).map_err(|e| e.to_string())
+            crate::turn::read_project(&project).map_err(|e| e.to_string())
         }
         _ => Err("expected a .pbix, .pbit, .pbip, project folder or <Name>.Report folder".into()),
     }
@@ -1372,9 +1384,10 @@ pub(crate) fn model_usage(s: &Session, p: &Value) -> Result<Value, String> {
 pub(crate) type DirectUsages = (Vec<(Value, Vec<Value>)>, Vec<String>);
 
 /// Every object of the open model and report with its direct usages (what `model.usage` lists
-/// as `used_by`, not capped), and the analysis's warnings: `model.document`'s "Used by".
-pub(crate) fn direct_usages(s: &Session) -> Result<DirectUsages, String> {
-    let g = graph_of(s, &Value::Null)?;
+/// as `used_by`, not capped), and the analysis's warnings: `model.document`'s "Used by". `p` gives
+/// the `reports` read besides the open one.
+pub(crate) fn direct_usages(s: &Session, p: &Value) -> Result<DirectUsages, String> {
+    let g = graph_of(s, p)?;
     let all = (0..g.nodes.len())
         .map(|i| (g.object(i), direct_of(&g, i)))
         .collect();

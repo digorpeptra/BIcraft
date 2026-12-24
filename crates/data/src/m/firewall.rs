@@ -24,7 +24,13 @@ use crate::Error;
 use crate::privacy::{Level, Privacy, followed, may_send};
 
 /// Most protected sources one evaluation follows.
-const MAX_TRACKED: usize = 64;
+const MAX_TRACKED: usize = 63;
+
+/// The bit of the public sources a step read itself. One step may read two sources only when
+/// data may go both ways between them (Learn, *Behind the scenes of the Data Privacy Firewall*:
+/// both public or both organizational), whichever is read first; what a referenced step or query
+/// read from a public source goes anywhere, so the bit never passes to another step.
+const OPEN: u64 = 1 << 63;
 
 /// A data source a request goes to, with its level.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +120,7 @@ impl Firewall {
         let Some(done) = self.stack.pop() else {
             return 0;
         };
-        let t = done.own | done.inherited;
+        let t = (done.own & !OPEN) | done.inherited;
         let back_at_root = self.stack.len() == 1;
         if let Some(m) = self.stack.last_mut() {
             m.inherited |= t;
@@ -130,7 +136,7 @@ impl Firewall {
     /// The current step uses a value that carries `t`.
     pub fn inherit(&mut self, t: u64) {
         if let Some(m) = self.stack.last_mut() {
-            m.inherited |= t;
+            m.inherited |= t & !OPEN;
         }
     }
 
@@ -144,6 +150,9 @@ impl Firewall {
         let Some(m) = self.stack.last() else {
             return Ok(());
         };
+        if carried & OPEN != 0 && matches!(to.level, Some(Level::Organizational | Level::Private)) {
+            return Err(together(m));
+        }
         for (i, from) in self.tracked.iter().enumerate() {
             let bit = 1u64 << i;
             if carried & bit == 0 || (from.kind == to.kind && from.key == to.key) {
@@ -153,11 +162,10 @@ impl Firewall {
                 if from.level.is_none() {
                     return Err(no_level(m, from, to));
                 }
-                let why = if m.own & bit != 0 {
-                    "is accessing data sources that have privacy levels which cannot be used together."
-                } else {
-                    "references other queries or steps, so it may not directly access a data source."
-                };
+                if m.own & bit != 0 {
+                    return Err(together(m));
+                }
+                let why = "references other queries or steps, so it may not directly access a data source.";
                 return Err(Error::Evaluation {
                     reason: "Formula.Firewall".into(),
                     message: format!(
@@ -173,6 +181,11 @@ impl Firewall {
     /// The current step read data of `from`.
     pub fn read(&mut self, from: &Rc<Target>) -> Result<(), Error> {
         if !followed(from.level) {
+            if from.level == Some(Level::Public)
+                && let Some(m) = self.stack.last_mut()
+            {
+                m.own |= OPEN;
+            }
             return Ok(());
         }
         let bit = self.track(from)?;
@@ -210,6 +223,18 @@ impl Firewall {
     }
 }
 
+/// The refusal of a step that reads sources whose data may not go both ways.
+fn together(m: &Mark) -> Error {
+    Error::Evaluation {
+        reason: "Formula.Firewall".into(),
+        message: format!(
+            "Query '{}' (step '{}') is accessing data sources that have privacy levels which cannot be \
+             used together. Please rebuild this data combination.",
+            m.query, m.step
+        ),
+    }
+}
+
 /// The refusal of a request to `to` carrying the data of `from`, a source without a level.
 fn no_level(m: &Mark, from: &Target, to: &Target) -> Error {
     let name = |t: &Target| format!("{} {}", t.kind, t.key);
@@ -238,6 +263,15 @@ impl Interp {
     /// What the current step's data may carry (0 without a firewall).
     pub(crate) fn fw_carried(&self) -> u64 {
         self.firewall.as_ref().map_or(0, |f| f.carried())
+    }
+
+    /// A request to `to` carrying `carried` that comes before the one counted as the step's:
+    /// checked only.
+    pub(crate) fn fw_check(&self, to: Option<&Rc<Target>>, carried: u64) -> Res<()> {
+        match (self.firewall.as_ref(), to) {
+            (Some(f), Some(to)) => f.send(to, carried).or_else(fatal),
+            _ => Ok(()),
+        }
     }
 
     /// A request to `to` carrying `carried`: checked, then `to` counts as read by the step.

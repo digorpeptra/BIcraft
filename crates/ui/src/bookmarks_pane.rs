@@ -16,7 +16,7 @@ use crate::icons::Icon;
 use crate::panes::exec;
 use crate::ribbon;
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// Most rows the pane lists (a report holds at most 1000 bookmarks).
 const MAX_ROWS: usize = 1000;
@@ -192,8 +192,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .color(t.text_dim),
         );
     }
-    let can_capture = ribbon::state(app, "bookmark.capture").is_ok();
-    let can_edit = ribbon::state(app, "bookmark.set").is_ok();
+    let capture = ribbon::state(app, "bookmark.capture");
+    let can_capture = capture.is_ok();
+    let edit = ribbon::state(app, "bookmark.set");
+    let can_edit = edit.is_ok();
+    // why an action on the row selected is greyed
+    let pick = l.t("select a bookmark", "sélectionnez un signet");
+    let pick_group = l.t("select a bookmark group", "sélectionnez un groupe de signets");
     let primary_row = primary(app, &rows);
     let is_group = primary_row.is_some_and(|r| r.group);
     let is_entry = primary_row.is_some_and(|r| !r.group);
@@ -216,7 +221,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 if reading {
                     let one = primary_row.filter(|r| !r.group);
                     let label = l.t("View bookmark", "Afficher le signet");
-                    if widgets::small_button(ui, Icon::Play, label, one.is_some(), false).clicked()
+                    let can = crate::panes::need(Ok(()), one.is_some(), pick);
+                    if widgets::small_button(ui, Icon::Play, label, can.is_ok(), false)
+                        .why_state(l, &can)
+                        .clicked()
                         && let Some(row) = one
                     {
                         view = Some(row.name.clone());
@@ -230,53 +238,59 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     can_capture,
                     false,
                 )
+                .why_state(l, &capture)
                 .clicked()
                 {
                     let name = default_name(app, l.t("Bookmark", "Signet"));
                     act = Some(("bookmark.capture", json!({"display_name": name})));
                 }
                 let one = primary_row.filter(|r| !r.group);
+                let need = crate::panes::need;
+                let can = need(ribbon::state(app, "bookmark.apply"), one.is_some(), pick);
                 if widgets::small_button(
                     ui,
                     Icon::Play,
                     l.t("View bookmark", "Afficher le signet"),
-                    one.is_some() && ribbon::state(app, "bookmark.apply").is_ok(),
+                    can.is_ok(),
                     false,
                 )
+                .why_state(l, &can)
                 .clicked()
                     && let Some(row) = one
                 {
                     act = Some(("bookmark.apply", json!({"bookmark": row.name})));
                 }
+                let can = need(ribbon::state(app, "bookmark.update"), one.is_some(), pick);
                 if widgets::small_button(
                     ui,
                     Icon::Reload,
                     l.t("Update bookmark", "Mettre à jour le signet"),
-                    one.is_some() && ribbon::state(app, "bookmark.update").is_ok(),
+                    can.is_ok(),
                     false,
                 )
+                .why_state(l, &can)
                 .clicked()
                     && let Some(row) = one
                 {
                     act = Some(("bookmark.update", json!({"bookmark": row.name})));
                 }
-                let rename_ok =
-                    is_entry && can_edit || is_group && ribbon::state(app, "bookmark.rename_group").is_ok();
-                if widgets::small_button(ui, Icon::Edit, l.t("Rename", "Renommer"), rename_ok, false)
+                let can = if is_group {
+                    ribbon::state(app, "bookmark.rename_group")
+                } else {
+                    need(edit.clone(), is_entry, pick)
+                };
+                if widgets::small_button(ui, Icon::Edit, l.t("Rename", "Renommer"), can.is_ok(), false)
+                    .why_state(l, &can)
                     .clicked()
                     && let Some(row) = primary_row
                 {
                     app.bookmarks.renaming = Some((row.name.clone(), row.label.clone()));
                     app.bookmarks.focus = true;
                 }
-                if widgets::small_button(
-                    ui,
-                    Icon::Delete,
-                    l.t("Delete", "Supprimer"),
-                    primary_row.is_some() && can_edit,
-                    false,
-                )
-                .clicked()
+                let can = need(edit.clone(), primary_row.is_some(), pick);
+                if widgets::small_button(ui, Icon::Delete, l.t("Delete", "Supprimer"), can.is_ok(), false)
+                    .why_state(l, &can)
+                    .clicked()
                     && let Some(row) = primary_row
                 {
                     act = Some(("bookmark.remove", json!({"bookmark": row.name})));
@@ -291,14 +305,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     .filter(|n| !rows.iter().any(|r| &r.name == *n && r.group))
                     .cloned()
                     .collect();
-                if widgets::small_button(
-                    ui,
-                    Icon::Group,
-                    l.t("Group", "Grouper"),
-                    !listed.is_empty() && can_capture,
-                    false,
-                )
-                .clicked()
+                let can = crate::panes::need(capture.clone(), !listed.is_empty(), pick);
+                if widgets::small_button(ui, Icon::Group, l.t("Group", "Grouper"), can.is_ok(), false)
+                    .why_state(l, &can)
+                    .clicked()
                 {
                     let name = default_name(app, l.t("Bookmark group", "Groupe de signets"));
                     act = Some((
@@ -306,14 +316,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         json!({"bookmarks": listed, "display_name": name}),
                     ));
                 }
-                if widgets::small_button(
-                    ui,
-                    Icon::Ungroup,
-                    l.t("Ungroup", "Dissocier"),
-                    is_group && can_edit,
-                    false,
-                )
-                .clicked()
+                let can = crate::panes::need(edit.clone(), is_group, pick_group);
+                if widgets::small_button(ui, Icon::Ungroup, l.t("Ungroup", "Dissocier"), can.is_ok(), false)
+                    .why_state(l, &can)
+                    .clicked()
                     && let Some(row) = primary_row
                 {
                     act = Some(("bookmark.ungroup", json!({"group": row.name})));
@@ -347,6 +353,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         can_edit,
                         false,
                     )
+                    .why_state(l, &edit)
                     .clicked()
                     {
                         act = Some(("bookmark.set", json!({"bookmark": row.name, "index": target})));
@@ -429,7 +436,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     if editing {
                         let mut text = renaming.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
                         let edit = ui.add(
-                            egui::TextEdit::singleline(&mut text)
+                            crate::text_box::TextEdit::singleline(&mut text)
                                 .desired_width((ui.available_width() - 34.0).max(60.0)),
                         );
                         let edit_label =
@@ -688,7 +695,7 @@ fn option_items(
         let mut now = on;
         let r = ui.add_enabled(st.is_ok(), egui::Checkbox::new(&mut now, text));
         if let Err(why) = &st {
-            r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
+            r.why_disabled(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
         } else if r.clicked() {
             picked = Some(Pick::Run("bookmark.set", json!({"bookmark": row.name, key: !on})));
         }
@@ -700,7 +707,7 @@ fn option_items(
         egui::RadioButton::new(all, l.t("All visuals", "Tous les visuels")),
     );
     if let Err(why) = &st {
-        r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
+        r.why_disabled(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
     } else if r.clicked() && !all {
         picked = Some(Pick::Run(
             "bookmark.set",
@@ -721,7 +728,7 @@ fn option_items(
         egui::RadioButton::new(!all, l.t("Selected visuals", "Visuels sélectionnés")),
     );
     if let Err(why) = &some {
-        r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
+        r.why_disabled(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
     } else if r.clicked() && row.targets != m.visuals {
         picked = Some(Pick::Run(
             "bookmark.set",

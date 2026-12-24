@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::app::{Popup, clip};
 use crate::i18n::Lang;
+use crate::widgets::Why;
 
 /// What the reader did in the list this frame.
 #[derive(Default)]
@@ -52,7 +53,7 @@ pub fn list(
 ) -> Done {
     let mut done = Done::default();
     let single = p.spec.get("single").and_then(Value::as_bool).unwrap_or(false);
-    let edit = egui::TextEdit::singleline(&mut p.search)
+    let edit = crate::text_box::TextEdit::singleline(&mut p.search)
         .char_limit(200)
         .hint_text(l.t("Search", "Rechercher"))
         .desired_width(240.0);
@@ -155,7 +156,10 @@ pub fn list(
                         Row::Item(it) => it,
                         // not read yet: a blank row at its place
                         Row::Blank => {
-                            ui.add_enabled(false, egui::Checkbox::without_text(&mut false));
+                            let reading = l.t("Loading…", "Chargement…");
+                            ui.add_enabled(false, egui::Checkbox::without_text(&mut false))
+                                .accessible_name(l.t("Value", "Valeur"))
+                                .why(false, reading);
                             continue;
                         }
                     };

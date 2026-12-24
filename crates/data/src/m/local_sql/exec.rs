@@ -6,14 +6,19 @@
 //! Role: evaluate sql query
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::ast::{BinOp, Expr, FrameBound, Item, OrderItem, Query, Select, TableRef, Window};
+use super::ast::{
+    AggMods, BinOp, Expr, FrameBound, IntervalUnit, Item, OrderItem, Query, Select, SetOp, TableRef, Window,
+};
+use super::collate::{Coll, explicit};
+use super::funcs::Calendar;
 use super::val::{self, Fold, IntTy, Key, Op, VRes, Val, int64};
 use super::{Dialect, funcs, parse_view, refused};
 use crate::m::decimal::Dec;
-use crate::m::eval::{Interp, MS_PER_DAY};
+use crate::m::eval::{Interp, TICKS_PER_DAY};
+use crate::m::lib::duckdb::TICKS_PER_US;
 use crate::m::lib::parquet::{UNIX_DAY, ranged};
 use crate::m::lib::table::{col, make};
 use crate::m::value::{Facet, Kind, MType, Num, Res, Table, Value, err, unsupported};
@@ -40,6 +45,11 @@ pub(crate) struct ColMeta {
     /// A DuckDB expression without `AS` whose name BIcraft does not reproduce: the construct
     /// that keeps it from it (`Odbc.Query` refuses it; a view names it).
     pub unnamed: Option<Rc<str>>,
+    /// The collation SQLite compares its text by: a table column's own, or the one an
+    /// expression's `COLLATE` gives it; `None` for an expression without one.
+    pub coll: Option<Coll>,
+    /// The right side's copy of a `USING` column: named only with its table, and left out of `*`.
+    pub merged: bool,
 }
 
 /// Rows and their columns.
@@ -73,9 +83,9 @@ pub(crate) enum Found {
 /// The tables and views of one database file.
 pub(crate) trait Catalog {
     fn dialect(&self) -> Dialect;
-    /// The table or view `name`, in `schema` when named, else as an unqualified name seen from
-    /// `scope` (the schema of the view being expanded, `None` at the top).
-    fn find(&self, schema: Option<&str>, name: &str, scope: Option<&str>) -> Res<Found>;
+    /// The table or view `t` names, in its schema when it names one, else as an unqualified name
+    /// seen from `scope` (the schema of the view being expanded, `None` at the top).
+    fn find(&self, t: &TableRef, scope: Option<&str>) -> Res<Found>;
     /// A table's rows (within the row cap) and columns.
     fn read(&self, interp: &mut Interp, key: &TableKey) -> Res<Rel>;
 }
@@ -99,6 +109,7 @@ pub(crate) enum Fam {
     Ts,
     TsTz,
     Blob,
+    Interval,
     Other,
 }
 
@@ -124,6 +135,7 @@ impl Fam {
             Fam::Ts => "TIMESTAMP",
             Fam::TsTz => "TIMESTAMP WITH TIME ZONE",
             Fam::Blob => "BLOB",
+            Fam::Interval => "INTERVAL",
             Fam::Other => "nested or other",
         }
     }
@@ -197,7 +209,10 @@ pub(crate) fn to_table(interp: &mut Interp, rel: Rel) -> Res<Rc<Table>> {
 
 /// A value as M.
 pub(crate) fn m_value(v: Val) -> Res<Value> {
-    let ms = |us: i64| us.div_euclid(1000).checked_add(UNIX_DAY * MS_PER_DAY);
+    let ticks = |us: i64| {
+        us.checked_mul(TICKS_PER_US)?
+            .checked_add(UNIX_DAY * TICKS_PER_DAY)
+    };
     Ok(match v {
         Val::Null => Value::Null,
         Val::Int(i, ..) => Value::Number(Num::int(i)),
@@ -211,16 +226,23 @@ pub(crate) fn m_value(v: Val) -> Res<Value> {
         Val::Blob(b) => Value::bytes(b.to_vec()),
         Val::Bool(b) => Value::Logical(b),
         Val::Date(d) => ranged(Value::Date(i64::from(d) + UNIX_DAY))?,
-        Val::Time(us) if (0..MS_PER_DAY * 1000).contains(&us) => Value::Time(us / 1000),
-        Val::Ts(us) => match ms(us) {
-            Some(ms) => ranged(Value::DateTime(ms))?,
+        Val::Time(us) if (0..TICKS_PER_DAY / TICKS_PER_US).contains(&us) => Value::Time(us * TICKS_PER_US),
+        Val::Ts(us) => match ticks(us) {
+            Some(t) => ranged(Value::DateTime(t))?,
             None => Value::Null,
         },
-        Val::TsTz(us) => match ms(us) {
-            Some(ms) => ranged(Value::DateTimeZone(ms, 0))?,
+        Val::TsTz(us) => match ticks(us) {
+            Some(t) => ranged(Value::DateTimeZone(t, 0))?,
             None => Value::Null,
         },
         Val::Time(_) => Value::Null,
+        // an interval's length, a month counted as 30 days, as a column of them loads
+        Val::Interval([months, days, micros]) => match (i32::try_from(months), i32::try_from(days)) {
+            (Ok(months), Ok(days)) => {
+                crate::m::lib::duckdb::m_value(bicraft_duckdb::Value::Interval { months, days, micros })?
+            }
+            _ => Value::Null,
+        },
         Val::Other(v, _) => v,
     })
 }
@@ -251,6 +273,7 @@ fn infer_type(rows: &[Vec<Val>], i: usize, d: Dialect) -> MType {
             Some(Val::Time(_)) => MType::prim(Kind::Time),
             Some(Val::Ts(_)) => MType::prim(Kind::DateTime),
             Some(Val::TsTz(_)) => MType::prim(Kind::DateTimeZone),
+            Some(Val::Interval(_)) => MType::prim(Kind::Duration),
             Some(Val::Other(..)) => return MType::any(),
         };
         match &ty {
@@ -297,6 +320,8 @@ enum B {
     Like(Box<B>, Box<B>, Fold, bool),
     Case(Option<Box<B>>, Vec<(B, B, Coerce)>, Option<Box<B>>, Fam),
     Cast(Box<B>, String, Vec<u32>),
+    /// A text as its collation compares it (sorting and grouping).
+    Fold(Box<B>, Coll),
     Func(Func, Vec<B>, Fam),
     /// An aggregate's value in the current group.
     Agg(usize),
@@ -304,11 +329,10 @@ enum B {
     Key(usize),
     /// A subquery as a value, after `IN` or in `EXISTS`.
     Sub(Rc<SubPlan>),
-    /// DuckDB's DATE or TIMESTAMP plus (or minus, `true`) an amount times an interval of
-    /// months, days and microseconds.
-    Shift(Box<B>, Box<B>, [i64; 3], bool),
-    /// DuckDB's DATE minus DATE, in days.
-    DateDiff(Box<B>, Box<B>),
+    /// DuckDB's arithmetic on dates, timestamps and intervals.
+    Calendar(Calendar, Box<B>, Box<B>),
+    /// DuckDB's `INTERVAL amount unit`.
+    Interval(Box<B>, IntervalUnit),
 }
 
 /// What a subquery gives its expression.
@@ -372,6 +396,10 @@ struct WinSpec {
     order: Vec<(B, bool, Option<bool>)>,
     frame: (bool, FrameBound, FrameBound),
     fam: Fam,
+    /// The rows an aggregate's `FILTER` keeps.
+    filter: Option<B>,
+    /// The collation `MIN` and `MAX` compare by.
+    coll: Coll,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,11 +415,12 @@ enum WinFn {
     Agg(AggFn),
 }
 
-/// SQLite's affinity to apply to each side of a comparison (datatype3 §4.2).
+/// SQLite's affinity to apply to each side of a comparison (datatype3 §4.2), then the collation
+/// it compares text by (§7.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Coerce(char, char);
+struct Coerce(char, char, Coll);
 
-const NO_COERCE: Coerce = Coerce(' ', ' ');
+const NO_COERCE: Coerce = Coerce(' ', ' ', Coll::Binary);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Func {
@@ -402,7 +431,7 @@ enum Func {
     Abs,
     Round,
     Coalesce,
-    NullIf,
+    NullIf(Coll),
     /// `TRIM` (both ends), `LTRIM` (the start) or `RTRIM` (the end).
     Trim(bool, bool),
     Replace,
@@ -414,7 +443,7 @@ enum Func {
     /// SQLite's `MAX`/`MIN` of several values, DuckDB's `GREATEST`/`LEAST` (`true` for the
     /// largest).
     /// … with the declared type of its DuckDB integer column arguments.
-    Extreme(bool, Option<IntTy>),
+    Extreme(bool, Option<IntTy>, Coll),
     TypeOf,
     /// SQLite's `date`, `time` and `datetime` (their output format), or `strftime` (`None`: the
     /// format is the first argument).
@@ -433,12 +462,31 @@ enum AggFn {
     Avg,
     Min,
     Max,
+    /// `GROUP_CONCAT`, `STRING_AGG`: the texts of its values, a separator before each but the
+    /// first.
+    Concat,
 }
 
 #[derive(Debug, Clone)]
 struct AggSpec {
     f: AggFn,
     arg: Option<B>,
+    /// `STRING_AGG`'s separator.
+    sep: Option<B>,
+    distinct: bool,
+    order: Vec<(B, bool, Option<bool>)>,
+    filter: Option<B>,
+    /// The collation its values are compared and told apart by.
+    coll: Coll,
+}
+
+/// A function's call as written.
+#[derive(Clone, Copy)]
+struct Call<'e> {
+    name: &'e str,
+    args: &'e [Expr],
+    star: bool,
+    mods: Option<&'e AggMods>,
 }
 
 /// A bound expression with its DuckDB family and SQLite affinity.
@@ -448,6 +496,50 @@ struct Bound {
     aff: char,
     /// A DuckDB integer column's declared type.
     int: Option<IntTy>,
+    /// The collation it gives a comparison, and whether by a `COLLATE` of the statement, which
+    /// comes before a column's own.
+    coll: Option<(Coll, bool)>,
+}
+
+impl Bound {
+    /// A column read as an expression.
+    fn column(b: B, c: &ColMeta) -> Bound {
+        Bound {
+            b,
+            fam: c.fam,
+            aff: c.aff,
+            int: c.int,
+            coll: Some((c.coll.unwrap_or(Coll::Binary), false)),
+        }
+    }
+
+    fn collation(&self) -> Option<Coll> {
+        self.coll.map(|(c, _)| c)
+    }
+}
+
+/// The collation as one BIcraft compares by: `BINARY` when there is none.
+fn known(c: Option<Coll>) -> Res<Coll> {
+    match c.unwrap_or(Coll::Binary) {
+        Coll::Unknown => refuse(
+            "comparing, sorting or grouping by a column with a collation of its own that BIcraft does not follow \
+             (it follows SQLite's BINARY, NOCASE and RTRIM)",
+        ),
+        c => Ok(c),
+    }
+}
+
+/// The first collation among a function's arguments, which `MIN`, `MAX` and `NULLIF` compare by.
+fn first_collation(args: &[Bound]) -> Res<Coll> {
+    known(args.iter().find_map(Bound::collation))
+}
+
+/// An expression to sort or group by, as its collation compares it.
+fn folded(b: Bound) -> Res<B> {
+    Ok(match known(b.collation())? {
+        Coll::Binary => b.b,
+        c => B::Fold(Box::new(b.b), c),
+    })
 }
 
 /// The columns an expression may name: each relation of FROM with its qualifier, at its offset
@@ -472,7 +564,7 @@ fn find_col<'c, C: AsRef<[ColMeta]> + 'c>(
             continue;
         }
         for (i, c) in cols.as_ref().iter().enumerate() {
-            if c.name.eq_ignore_ascii_case(name) {
+            if c.name.eq_ignore_ascii_case(name) && !(c.merged && qualifier.is_none()) {
                 if found.is_some() {
                     return fail(format!("The column name `{name}` is ambiguous."));
                 }
@@ -538,6 +630,8 @@ enum Mode<'g> {
     Items {
         wins: &'g RefCell<Vec<WinSpec>>,
         width: usize,
+        /// What `QUALIFY` may name besides the columns: the result columns' expressions.
+        aliases: &'g [(Rc<str>, &'g Expr)],
     },
     /// Per group: GROUP BY expressions and aggregates, nothing else from the rows.
     Group {
@@ -574,6 +668,7 @@ fn is_aggregate(name: &str) -> Option<AggFn> {
         "avg" => AggFn::Avg,
         "min" => AggFn::Min,
         "max" => AggFn::Max,
+        "group_concat" | "string_agg" | "listagg" => AggFn::Concat,
         _ => return None,
     })
 }
@@ -590,7 +685,9 @@ fn has_aggregate(e: &Expr) -> bool {
                 })
         }
         Expr::InQuery { expr, .. } => has_aggregate(expr),
-        Expr::Neg(x) | Expr::Pos(x) | Expr::Not(x) | Expr::Cast(x, _) => has_aggregate(x),
+        Expr::Neg(x) | Expr::Pos(x) | Expr::Not(x) | Expr::Cast(x, _) | Expr::Collate(x, _) => {
+            has_aggregate(x)
+        }
         Expr::IsNull { expr, .. } | Expr::Interval { amount: expr, .. } => has_aggregate(expr),
         Expr::Binary(_, a, b) => has_aggregate(a) || has_aggregate(b),
         Expr::InList { expr, list, .. } => has_aggregate(expr) || list.iter().any(has_aggregate),
@@ -692,58 +789,49 @@ impl Cx<'_> {
 
     fn query_body(&self, q: &Query, view: Option<&str>, depth: usize, probe: bool) -> Res<Rel> {
         let single = q.parts.len() == 1;
+        // SQLite's set operators run from left to right; DuckDB's INTERSECT goes before the others
+        let mut done: Option<(Rel, SetOp, bool)> = None;
+        let mut term: Option<(Rel, SetOp, bool)> = None;
         let mut out: Option<Rel> = None;
-        for part in &q.parts {
+        for (i, part) in q.parts.iter().enumerate() {
             let order = if single { q.order.as_slice() } else { &[] };
-            let rel = self.select(part, view, depth, order, probe)?;
-            out = Some(match out {
-                None => rel,
-                Some(mut acc) => {
-                    if acc.cols.len() != rel.cols.len() {
-                        return fail("The parts of a UNION ALL have different numbers of columns.".into());
-                    }
-                    for (a, b) in acc.cols.iter_mut().zip(&rel.cols) {
-                        if self.d == Dialect::Duckdb {
-                            a.fam = match common_fam(&[a.fam, b.fam]) {
-                                Some(f) => f,
-                                None => {
-                                    return refuse(format!(
-                                        "UNION ALL of {} and {} columns in DuckDB",
-                                        a.fam.name(),
-                                        b.fam.name()
-                                    ));
-                                }
-                            };
-                        }
-                        if !(a.typed && b.typed && format!("{:?}", a.ty) == format!("{:?}", b.ty)) {
-                            a.typed = false;
-                        }
-                        if a.aff != b.aff {
-                            a.aff = ' ';
-                        }
-                    }
-                    let n = acc.rows.len().saturating_add(rel.rows.len());
-                    self.check_rows(n)?;
-                    acc.rows.extend(rel.rows);
-                    acc
+            let mut rel = self.select(part, view, depth, order, probe)?;
+            if let Some((left, op, all)) = term.take() {
+                rel = self.set_op(left, op, all, rel)?;
+            }
+            match q.ops.get(i) {
+                Some((op, all)) if self.d == Dialect::Sqlite || *op == SetOp::Intersect => {
+                    term = Some((rel, *op, *all));
                 }
-            });
+                next => {
+                    if let Some((left, op, all)) = done.take() {
+                        rel = self.set_op(left, op, all, rel)?;
+                    }
+                    match next {
+                        Some((op, all)) => done = Some((rel, *op, *all)),
+                        None => out = Some(rel),
+                    }
+                }
+            }
         }
         let Some(mut rel) = out else {
             return refuse("an empty query");
         };
         if !single {
-            if self.d == Dialect::Duckdb {
-                for (i, c) in rel.cols.iter().enumerate() {
-                    if c.fam.numeric() {
-                        let fam = c.fam;
-                        for r in &mut rel.rows {
-                            if let Some(x) = r.get_mut(i) {
-                                *x = widen(std::mem::replace(x, Val::Null), fam);
-                            }
-                        }
-                    }
+            match self.d {
+                Dialect::Duckdb => one_int_type(&mut rel),
+                // SQLite sorts the rows by every column to run any of its operators but UNION ALL
+                Dialect::Sqlite if q.ops.iter().any(|op| *op != (SetOp::Union, true)) => {
+                    let keys = rel
+                        .cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| Ok((i, known(c.coll)?)))
+                        .collect::<Res<Vec<_>>>()?;
+                    let dirs = vec![(false, None); keys.len()];
+                    self.sort_columns(&mut rel, &keys, &dirs)?;
                 }
+                Dialect::Sqlite => {}
             }
             for i in 0..rel.cols.len() {
                 if rel.cols.get(i).is_some_and(|c| !c.typed) {
@@ -753,43 +841,7 @@ impl Cx<'_> {
                     }
                 }
             }
-            if !q.order.is_empty() {
-                let mut keys = Vec::new();
-                for o in &q.order {
-                    let pos = match &o.expr {
-                        Expr::Column {
-                            qualifier: None,
-                            name,
-                        } => rel.cols.iter().position(|c| c.name.eq_ignore_ascii_case(name)),
-                        e => literal_int(e)
-                            .and_then(|k| usize::try_from(k).ok())
-                            .filter(|&k| k >= 1 && k <= rel.cols.len())
-                            .map(|k| k - 1),
-                    };
-                    match pos {
-                        Some(p) => keys.push((p, o.desc, o.nulls_first)),
-                        None => {
-                            return refuse(
-                                "ORDER BY an expression after UNION ALL (order by a result column)",
-                            );
-                        }
-                    }
-                }
-                let mut rows: Vec<(Vec<Val>, Vec<Val>)> = rel
-                    .rows
-                    .into_iter()
-                    .map(|r| {
-                        let k = keys
-                            .iter()
-                            .map(|(p, ..)| r.get(*p).cloned().unwrap_or(Val::Null))
-                            .collect();
-                        (r, k)
-                    })
-                    .collect();
-                let dirs: Vec<(bool, Option<bool>)> = keys.iter().map(|(_, d, n)| (*d, *n)).collect();
-                self.sort(&mut rows, &dirs)?;
-                rel.rows = rows.into_iter().map(|(r, _)| r).collect();
-            }
+            self.order_whole(&mut rel, &q.order)?;
         }
         if self.d == Dialect::Duckdb {
             align_decimals(&mut rel);
@@ -814,6 +866,157 @@ impl Cx<'_> {
                 .collect();
         }
         Ok(rel)
+    }
+
+    /// Sorts the rows of a query of several parts, by its result columns.
+    fn order_whole(&self, rel: &mut Rel, order: &[OrderItem]) -> Res<()> {
+        if order.is_empty() {
+            return Ok(());
+        }
+        let mut keys = Vec::new();
+        let mut dirs = Vec::new();
+        for o in order {
+            let (term, given) = match &o.expr {
+                Expr::Collate(x, c) => (&**x, Some(*c)),
+                e => (e, None),
+            };
+            let at = match term {
+                _ if o.all => 0..rel.cols.len(),
+                Expr::Column {
+                    qualifier: None,
+                    name,
+                } => match rel.cols.iter().position(|c| c.name.eq_ignore_ascii_case(name)) {
+                    Some(p) => p..p + 1,
+                    None => 0..0,
+                },
+                e => match literal_int(e).and_then(|k| usize::try_from(k).ok()) {
+                    Some(k) if k >= 1 && k <= rel.cols.len() => k - 1..k,
+                    _ => 0..0,
+                },
+            };
+            if at.is_empty() {
+                return refuse("ORDER BY an expression after a set operator (order by a result column)");
+            }
+            for p in at {
+                keys.push((p, known(given.or(rel.cols.get(p).and_then(|c| c.coll)))?));
+                dirs.push((o.desc, o.nulls_first));
+            }
+        }
+        self.sort_columns(rel, &keys, &dirs)
+    }
+
+    fn sort_columns(&self, rel: &mut Rel, keys: &[(usize, Coll)], dirs: &[(bool, Option<bool>)]) -> Res<()> {
+        let mut rows: Vec<(Vec<Val>, Vec<Val>)> = std::mem::take(&mut rel.rows)
+            .into_iter()
+            .map(|r| {
+                let k = keys
+                    .iter()
+                    .map(|(p, c)| c.fold(r.get(*p).cloned().unwrap_or(Val::Null)))
+                    .collect();
+                (r, k)
+            })
+            .collect();
+        self.sort(&mut rows, dirs)?;
+        rel.rows = rows.into_iter().map(|(r, _)| r).collect();
+        Ok(())
+    }
+
+    /// `a op b`: the rows of both (`UNION`), of `a` that `b` has (`INTERSECT`) or has not
+    /// (`EXCEPT`), each row once, or with `all` as many times as the counts of the two leave.
+    fn set_op(&self, mut a: Rel, op: SetOp, all: bool, mut b: Rel) -> Res<Rel> {
+        let shown = format!("{}{}", op.word(), if all { " ALL" } else { "" });
+        if a.cols.len() != b.cols.len() {
+            return fail(format!("The parts of {shown} have different numbers of columns."));
+        }
+        for (i, (x, y)) in a.cols.iter_mut().zip(&b.cols).enumerate() {
+            if self.d == Dialect::Duckdb {
+                let Some(fam) = common_fam(&[x.fam, y.fam]) else {
+                    return refuse(format!(
+                        "{shown} of {} and {} columns in DuckDB",
+                        x.fam.name(),
+                        y.fam.name()
+                    ));
+                };
+                for (rows, was) in [(&mut a.rows, x.fam), (&mut b.rows, y.fam)] {
+                    if fam.numeric() && was != fam {
+                        for cell in rows.iter_mut().filter_map(|r| r.get_mut(i)) {
+                            *cell = widen(std::mem::replace(cell, Val::Null), fam);
+                        }
+                    }
+                }
+                x.fam = fam;
+                x.int = x.int.zip(y.int).map(|(s, t)| IntTy::combine(s, t));
+            }
+            if !(x.typed && y.typed && format!("{:?}", x.ty) == format!("{:?}", y.ty)) {
+                x.typed = false;
+            }
+            // two numeric affinities compare alike
+            let numeric = |aff: char| matches!(aff, 'i' | 'r' | 'n');
+            if x.aff != y.aff && !(numeric(x.aff) && numeric(y.aff)) {
+                x.aff = ' ';
+            }
+            // the first part's that has one; in DuckDB one BIcraft does not follow is refused either way
+            x.coll = match y.coll {
+                Some(Coll::Unknown) if self.d == Dialect::Duckdb => y.coll,
+                _ => x.coll.or(y.coll),
+            };
+        }
+        if op == SetOp::Union && all {
+            self.check_rows(a.rows.len().saturating_add(b.rows.len()))?;
+            a.rows.extend(b.rows);
+            return Ok(a);
+        }
+        let colls = a.cols.iter().map(|c| known(c.coll)).collect::<Res<Vec<_>>>()?;
+        self.tick(a.rows.len().saturating_add(b.rows.len()) as u64)?;
+        if self.d == Dialect::Duckdb {
+            // DuckDB casts both sides to one type before it compares them
+            let left = a.rows.len();
+            a.rows.append(&mut b.rows);
+            one_int_type(&mut a);
+            align_decimals(&mut a);
+            b.rows = a.rows.split_off(left);
+        }
+        if op == SetOp::Union {
+            // of equal rows SQLite gives the right side's first (`1 UNION 1.0` is 1.0)
+            if self.d == Dialect::Sqlite {
+                std::mem::swap(&mut a.rows, &mut b.rows);
+            }
+            a.rows.extend(b.rows);
+            let mut seen = HashSet::new();
+            let mut kept = Vec::new();
+            for r in a.rows {
+                if seen.insert(self.keys(&r, &colls)?) {
+                    kept.push(r);
+                }
+            }
+            a.rows = kept;
+            self.check_rows(a.rows.len())?;
+        } else {
+            // how many times the right side has each row, and which the left side has given
+            let mut right: HashMap<Vec<Key>, u64> = HashMap::new();
+            for r in &b.rows {
+                let n = right.entry(self.keys(r, &colls)?).or_default();
+                *n = n.saturating_add(1);
+            }
+            let mut given = HashSet::new();
+            let mut kept = Vec::new();
+            for r in a.rows {
+                let k = self.keys(&r, &colls)?;
+                let shared = match right.get_mut(&k) {
+                    Some(n) if all => {
+                        let left = *n > 0;
+                        *n = n.saturating_sub(1);
+                        left
+                    }
+                    n => n.is_some(),
+                };
+                if shared == (op == SetOp::Intersect) && (all || given.insert(k)) {
+                    kept.push(r);
+                }
+            }
+            a.rows = kept;
+        }
+        Ok(a)
     }
 
     /// A view's rows, run once per statement; a view sees neither the `WITH` queries nor the
@@ -843,7 +1046,8 @@ impl Cx<'_> {
             self.query(&q, Some(view.schema.as_str()), depth + 1, false)
         });
         let mut rel = rel?;
-        let names = if !listed.is_empty() {
+        // DuckDB lets a view name its first columns only; the names it recorded hold them all
+        let names = if !listed.is_empty() && (self.d == Dialect::Sqlite || view.columns.is_empty()) {
             &listed
         } else {
             &view.columns
@@ -921,7 +1125,7 @@ impl Cx<'_> {
                 e = c.parent.clone();
             }
         }
-        match self.cat.find(t.schema.as_deref(), &t.name, view)? {
+        match self.cat.find(t, view)? {
             Found::Table(key) => {
                 if let Some(r) = self.cache.try_borrow().ok().and_then(|m| m.get(&key).cloned()) {
                     return Ok(r);
@@ -977,14 +1181,21 @@ impl Cx<'_> {
     ) -> Res<Rel> {
         self.tick(1)?;
         // FROM and its joins: the relations, each ON bound against the ones up to its own
-        let mut rels: Vec<(String, Rc<Rel>)> = Vec::new();
+        let mut rels: Vec<Source> = Vec::new();
         let mut ons = Vec::new();
         if let Some(from) = &s.from {
             let first = self.source(&from.first, view, depth, probe)?;
-            rels.push((qualifier(&from.first), first));
+            rels.push(Source::new(&from.first, first));
             for j in &from.joins {
                 let right = self.source(&j.table, view, depth, probe)?;
-                rels.push((qualifier(&j.table), right));
+                let mut right = Source::new(&j.table, right);
+                if !j.using.is_empty() {
+                    let on = self.using(&j.using, &rels, &mut right, view, depth)?;
+                    rels.push(right);
+                    ons.push((j.left, on));
+                    continue;
+                }
+                rels.push(right);
                 let sc = scope_of(&rels, view, depth);
                 let on = self.bind(&j.on, &sc, &mut Vec::new(), &Mode::Row("ON"))?;
                 self.condition_fam(on.fam, "ON")?;
@@ -992,14 +1203,14 @@ impl Cx<'_> {
             }
         }
         let mut rows: Vec<Vec<Val>> = if probe { Vec::new() } else { vec![Vec::new()] };
-        if !probe && let Some((_, first)) = rels.first() {
-            rows = first.rows.clone();
-            for ((left, on), (_, right)) in ons.iter().zip(rels.iter().skip(1)) {
+        if !probe && let Some(first) = rels.first() {
+            rows = first.rel.rows.clone();
+            for ((left, on), right) in ons.iter().zip(rels.iter().skip(1)) {
                 let width = right.cols.len();
                 let mut out = Vec::new();
                 for l in &rows {
                     let mut matched = false;
-                    for r in &right.rows {
+                    for r in &right.rel.rows {
                         self.tick(1)?;
                         let mut row = Vec::with_capacity(l.len() + width);
                         row.extend(l.iter().cloned());
@@ -1037,16 +1248,33 @@ impl Cx<'_> {
         let mut items: Vec<(Option<&Expr>, ColMeta, Option<usize>)> = Vec::new();
         for it in &s.items {
             match it {
-                Item::Star(q) => {
+                Item::Star { table: q, exclude } => {
                     let mut any = false;
+                    let before = items.len();
+                    let mut absent: Vec<&String> = exclude.iter().collect();
                     for (name, cols, off) in &sc.rels {
                         if q.as_deref().is_some_and(|q| !q.eq_ignore_ascii_case(name)) {
                             continue;
                         }
                         any = true;
                         for (i, c) in cols.iter().enumerate() {
-                            items.push((None, c.clone(), Some(off + i)));
+                            if c.merged && q.is_none() {
+                                continue;
+                            }
+                            if exclude.iter().any(|x| x.eq_ignore_ascii_case(&c.name)) {
+                                absent.retain(|x| !x.eq_ignore_ascii_case(&c.name));
+                                continue;
+                            }
+                            let mut c = c.clone();
+                            c.merged = false;
+                            items.push((None, c, Some(off + i)));
                         }
+                    }
+                    if let Some(x) = absent.first().filter(|_| any) {
+                        return fail(format!("There is no column `{x}` to EXCLUDE."));
+                    }
+                    if any && !exclude.is_empty() && items.len() == before {
+                        return fail("EXCLUDE leaves no column of the *.".into());
                     }
                     if !any {
                         return match q {
@@ -1084,6 +1312,8 @@ impl Cx<'_> {
                             fam: Fam::Any,
                             int: None,
                             unnamed,
+                            coll: None,
+                            merged: false,
                         },
                         None,
                     ));
@@ -1091,6 +1321,7 @@ impl Cx<'_> {
             }
         }
         let aggregate = !s.group.is_empty()
+            || s.group_all
             || s.having.is_some()
             || s.items
                 .iter()
@@ -1098,6 +1329,14 @@ impl Cx<'_> {
             || order.iter().any(|o| has_aggregate(&o.expr));
         // GROUP BY terms: a position or an alias names a result column
         let mut group_ast = Vec::new();
+        // GROUP BY ALL: by every result expression that holds no aggregate
+        for (e, ..) in items.iter().filter(|_| s.group_all) {
+            match e {
+                Some(e) if has_aggregate(e) => {}
+                Some(e) => group_ast.push((*e).clone()),
+                None => return refuse("GROUP BY ALL with * among the results"),
+            }
+        }
         for g in &s.group {
             let e = if let Some(k) = literal_int(g) {
                 match usize::try_from(k)
@@ -1139,6 +1378,7 @@ impl Cx<'_> {
             Mode::Items {
                 wins: &wins,
                 width: sc.width(),
+                aliases: &[],
             }
         };
         // bind the result expressions
@@ -1165,6 +1405,7 @@ impl Cx<'_> {
                     let b = self.bind(e, &sc, &mut specs, &mode)?;
                     meta.fam = b.fam;
                     meta.aff = b.aff;
+                    meta.coll = b.collation();
                     if let Expr::Column { qualifier, name } = e {
                         let c = match self.resolve(&sc, qualifier.as_deref(), name)? {
                             Resolved::Local(_, c) => c.clone(),
@@ -1184,29 +1425,52 @@ impl Cx<'_> {
             Expr(B),
         }
         let mut keys = Vec::new();
-        let mut dirs: Vec<(bool, Option<bool>)> = order.iter().map(|o| (o.desc, o.nulls_first)).collect();
+        let mut dirs: Vec<(bool, Option<bool>)> = Vec::new();
+        let collation = |k: usize| items.get(k).and_then(|(_, c, _)| c.coll);
         for o in order {
-            let by_name = match &o.expr {
+            if o.all {
+                for k in 0..items.len() {
+                    keys.push((OrderKey::Out(k), known(collation(k))?));
+                    dirs.push((o.desc, o.nulls_first));
+                }
+                continue;
+            }
+            dirs.push((o.desc, o.nulls_first));
+            // `ORDER BY 1 COLLATE NOCASE`, `ORDER BY name COLLATE NOCASE`: the result column still
+            let (term, given) = match &o.expr {
+                Expr::Collate(x, c) => (&**x, Some(*c)),
+                e => (e, None),
+            };
+            let by_name = match term {
                 Expr::Column {
                     qualifier: None,
                     name,
-                } => items
-                    .iter()
-                    .position(|(_, c, _)| c.name.eq_ignore_ascii_case(name)),
+                } => {
+                    let named = |c: &ColMeta| c.name.eq_ignore_ascii_case(name);
+                    // in SQLite a column of `*` or an `AS` name before a column written as it is
+                    let given = |item: &(Option<&Expr>, ColMeta, Option<usize>)| {
+                        named(&item.1)
+                            && !matches!(item.0, Some(Expr::Column { name: n, .. }) if n.eq_ignore_ascii_case(name))
+                    };
+                    let first = items.iter().position(given).filter(|_| self.d == Dialect::Sqlite);
+                    first.or_else(|| items.iter().position(|(_, c, _)| named(c)))
+                }
                 _ => None,
             };
-            let k = if let Some(k) = literal_int(&o.expr) {
+            let k = if let Some(k) = literal_int(term) {
                 match usize::try_from(k).ok().filter(|&k| k >= 1 && k <= items.len()) {
-                    Some(k) => OrderKey::Out(k - 1),
+                    Some(k) => (OrderKey::Out(k - 1), known(given.or(collation(k - 1)))?),
                     None => return fail(format!("ORDER BY {k} names no result column.")),
                 }
             } else if let Some(k) = by_name {
-                OrderKey::Out(k)
+                (OrderKey::Out(k), known(given.or(collation(k)))?)
             } else {
                 if s.distinct {
                     return refuse("ORDER BY an expression that is not a result column of SELECT DISTINCT");
                 }
-                OrderKey::Expr(self.bind(&o.expr, &sc, &mut specs, &mode)?.b)
+                let b = self.bind(&o.expr, &sc, &mut specs, &mode)?;
+                let c = known(b.collation())?;
+                (OrderKey::Expr(b.b), c)
             };
             keys.push(k);
         }
@@ -1218,17 +1482,38 @@ impl Cx<'_> {
             }
             None => None,
         };
+        let qualify = match &s.qualify {
+            Some(_) if aggregate => return refuse("QUALIFY in an aggregate query"),
+            Some(q) => {
+                let aliases: Vec<(Rc<str>, &Expr)> = items
+                    .iter()
+                    .filter_map(|(e, c, _)| e.map(|e| (Rc::clone(&c.name), e)))
+                    .collect();
+                let mode = Mode::Items {
+                    wins: &wins,
+                    width: sc.width(),
+                    aliases: &aliases,
+                };
+                let b = self.bind(q, &sc, &mut specs, &mode)?;
+                self.condition_fam(b.fam, "QUALIFY")?;
+                Some(b.b)
+            }
+            None => None,
+        };
         let wins = wins.into_inner();
+        if qualify.is_some() && wins.is_empty() {
+            return fail("QUALIFY needs a window function in it or among the results.".into());
+        }
         // without ORDER BY, rows come sorted by the first window's partition and order
         if order.is_empty()
             && let Some(w) = wins.first()
         {
             for p in &w.partition {
-                keys.push(OrderKey::Expr(p.clone()));
+                keys.push((OrderKey::Expr(p.clone()), Coll::Binary));
                 dirs.push((false, None));
             }
             for (b, desc, nf) in &w.order {
-                keys.push(OrderKey::Expr(b.clone()));
+                keys.push((OrderKey::Expr(b.clone()), Coll::Binary));
                 dirs.push((*desc, *nf));
             }
         }
@@ -1248,42 +1533,56 @@ impl Cx<'_> {
         // rows or groups
         let mut result: Vec<(Vec<Val>, Vec<Val>)> = Vec::new();
         let mut emit = |cx: &Self, row: &[Val], g: Option<(&[Val], &[Val])>| -> Res<()> {
-            if let Some(h) = &having
-                && cx.truth(&cx.eval(h, row, g)?)? != Some(true)
-            {
-                return Ok(());
+            for condition in having.iter().chain(&qualify) {
+                if cx.truth(&cx.eval(condition, row, g)?)? != Some(true) {
+                    return Ok(());
+                }
             }
             let mut out = Vec::with_capacity(out_b.len());
             for b in &out_b {
                 out.push(cx.eval(b, row, g)?);
             }
             let mut k = Vec::with_capacity(keys.len());
-            for key in &keys {
-                k.push(match key {
+            for (key, coll) in &keys {
+                k.push(coll.fold(match key {
                     OrderKey::Out(i) => out.get(*i).cloned().unwrap_or(Val::Null),
                     OrderKey::Expr(b) => cx.eval(b, row, g)?,
-                });
+                }));
             }
             result.push((out, k));
             Ok(())
         };
         if aggregate {
+            let colls = group
+                .iter()
+                .map(|g| known(g.collation()))
+                .collect::<Res<Vec<_>>>()?;
+            let picks =
+                self.d == Dialect::Sqlite && specs.iter().any(|s| matches!(s.f, AggFn::Min | AggFn::Max));
             let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
-            let mut groups: Vec<(Vec<Val>, Vec<Acc>)> = Vec::new();
+            let mut groups: Vec<(Vec<Val>, Vec<Gather>)> = Vec::new();
             for r in &rows {
                 self.tick(1)?;
                 let mut kv = Vec::with_capacity(group.len());
                 for g in &group {
                     kv.push(self.eval(&g.b, r, None)?);
                 }
-                let k = kv
-                    .iter()
-                    .map(|x| v(val::key(x, self.d)))
-                    .collect::<Res<Vec<_>>>()?;
+                let k = self.keys(&kv, &colls)?;
                 let gi = match index.get(&k) {
-                    Some(&gi) => gi,
+                    Some(&gi) => {
+                        // SQLite then takes the group's columns from the row of the MIN or MAX
+                        if picks
+                            && let Some((first, _)) = groups.get(gi)
+                            && first.iter().zip(&kv).any(|(a, b)| !same_value(a, b))
+                        {
+                            return refuse(
+                                "MIN() or MAX() beside a GROUP BY whose equal values are written differently",
+                            );
+                        }
+                        gi
+                    }
                     None => {
-                        groups.push((kv, specs.iter().map(|s| Acc::new(s.f)).collect()));
+                        groups.push((kv, specs.iter().map(Gather::new).collect()));
                         self.check_rows(groups.len())?;
                         index.insert(k, groups.len() - 1);
                         groups.len() - 1
@@ -1293,20 +1592,30 @@ impl Cx<'_> {
                     continue;
                 };
                 for (acc, spec) in accs.iter_mut().zip(&specs) {
-                    let x = match &spec.arg {
-                        Some(a) => Some(self.eval(a, r, None)?),
-                        None => None,
-                    };
-                    v(acc.step(x, self.d))?;
+                    self.gather(acc, spec, r)?;
                 }
             }
             if groups.is_empty() && group.is_empty() {
-                groups.push((Vec::new(), specs.iter().map(|s| Acc::new(s.f)).collect()));
+                groups.push((Vec::new(), specs.iter().map(Gather::new).collect()));
+            }
+            // SQLite sorts the rows by the GROUP BY to group them
+            if self.d == Dialect::Sqlite {
+                let dirs = vec![(false, None); group.len()];
+                let mut sorted: Vec<_> = groups
+                    .into_iter()
+                    .map(|(kv, accs)| {
+                        let k = kv.iter().zip(&colls).map(|(x, c)| c.fold(x.clone())).collect();
+                        ((kv, accs), k)
+                    })
+                    .collect();
+                self.sort(&mut sorted, &dirs)?;
+                groups = sorted.into_iter().map(|(g, _)| g).collect();
             }
             for (kv, accs) in groups {
                 let aggs = accs
                     .into_iter()
-                    .map(|a| v(a.finish(self.d)))
+                    .zip(&specs)
+                    .map(|(a, spec)| self.gathered(a, spec))
                     .collect::<Res<Vec<_>>>()?;
                 emit(self, &[], Some((&kv, &aggs)))?;
             }
@@ -1317,14 +1626,14 @@ impl Cx<'_> {
             }
         }
         if s.distinct {
-            let mut seen = std::collections::HashSet::new();
+            let colls = items
+                .iter()
+                .map(|(_, c, _)| known(c.coll))
+                .collect::<Res<Vec<_>>>()?;
+            let mut seen = HashSet::new();
             let mut kept = Vec::with_capacity(result.len());
             for (r, k) in result {
-                let key = r
-                    .iter()
-                    .map(|x| v(val::key(x, self.d)))
-                    .collect::<Res<Vec<_>>>()?;
-                if seen.insert(key) {
+                if seen.insert(self.keys(&r, &colls)?) {
                     kept.push((r, k));
                 }
             }
@@ -1522,6 +1831,11 @@ impl Cx<'_> {
                         let fr = frame(p);
                         let step = |acc: &mut Acc, q: usize| -> Res<()> {
                             self.tick(1)?;
+                            if let Some(keep) = &w.filter
+                                && self.truth(&self.eval(keep, row(q), None)?)? != Some(true)
+                            {
+                                return Ok(());
+                            }
                             let x = if f == AggFn::CountStar {
                                 None
                             } else {
@@ -1539,11 +1853,15 @@ impl Cx<'_> {
                                     if f == AggFn::Sum { "SUM" } else { "AVG" }
                                 ));
                             }
-                            v(acc.step(x, d))
+                            let sep = match f {
+                                AggFn::Concat if w.args.len() > 1 => Some(arg(1, q)?),
+                                _ => None,
+                            };
+                            v(acc.step(x, sep, d))
                         };
                         let acc = if grows {
                             // frames from the partition's start only grow: add what each gains
-                            let (acc, upto) = running.get_or_insert_with(|| (Acc::new(f), 0));
+                            let (acc, upto) = running.get_or_insert_with(|| (Acc::new(f, w.coll), 0));
                             if let Some((_, e)) = fr {
                                 for q in *upto..=e {
                                     step(acc, q)?;
@@ -1552,7 +1870,7 @@ impl Cx<'_> {
                             }
                             acc.clone()
                         } else {
-                            let mut acc = Acc::new(f);
+                            let mut acc = Acc::new(f, w.coll);
                             if let Some((s, e)) = fr {
                                 for q in s..=e {
                                     step(&mut acc, q)?;
@@ -1560,7 +1878,12 @@ impl Cx<'_> {
                             }
                             acc
                         };
-                        v(acc.finish(d))?
+                        let x = v(acc.finish(d))?;
+                        // each row holds its own text: a running one grows with the partition
+                        if let (AggFn::Concat, Val::Text(t)) = (f, &x) {
+                            self.tick(t.len() as u64)?;
+                        }
+                        x
                     }
                 };
                 if let Some(slot) = sorted.get(p).and_then(|(i, _)| out.get_mut(*i)) {
@@ -1674,7 +1997,111 @@ impl Cx<'_> {
             fam,
             aff,
             int: None,
+            coll: None,
         }
+    }
+
+    /// A row's values as keys equal where the values are, each by its column's collation.
+    fn keys(&self, row: &[Val], colls: &[Coll]) -> Res<Vec<Key>> {
+        row.iter()
+            .enumerate()
+            .map(|(i, x)| match colls.get(i) {
+                None | Some(Coll::Binary) => v(val::key(x, self.d)),
+                Some(c) => v(val::key(&c.fold(x.clone()), self.d)),
+            })
+            .collect()
+    }
+
+    /// The condition of `JOIN right USING (names)`: each name's column on the left equal to the
+    /// one on the right, whose copy is then named only with its table.
+    fn using(
+        &self,
+        names: &[String],
+        left: &[Source],
+        right: &mut Source,
+        view: Option<&str>,
+        depth: usize,
+    ) -> Res<B> {
+        let sc = scope_of(left, view, depth);
+        let mut on: Option<B> = None;
+        for name in names {
+            let missing = || format!("USING ({name}) needs a column `{name}` on both sides of the JOIN.");
+            let same = |c: &ColMeta| c.name.eq_ignore_ascii_case(name);
+            // SQLite takes the first table that has it; in DuckDB two are ambiguous
+            let l = match self.d {
+                Dialect::Sqlite => sc.rels.iter().find_map(|(_, cols, off)| {
+                    cols.iter()
+                        .position(same)
+                        .and_then(|i| Some((off + i, cols.get(i)?)))
+                }),
+                Dialect::Duckdb => sc.find(None, name)?,
+            };
+            let (Some((lp, lc)), Some(ri)) = (l, right.cols.iter().position(same)) else {
+                return fail(missing());
+            };
+            let Some(rc) = right.cols.get_mut(ri) else {
+                return fail(missing());
+            };
+            let mut a = Bound::column(B::Col(lp), lc);
+            let mut b = Bound::column(B::Col(sc.width() + ri), rc);
+            rc.merged = true;
+            let co = self.coerce(&mut a, &mut b, "USING")?;
+            let equal = B::Cmp(BinOp::Eq, Box::new(a.b), Box::new(b.b), co);
+            on = Some(match on {
+                Some(on) => B::And(Box::new(on), Box::new(equal)),
+                None => equal,
+            });
+        }
+        match on {
+            Some(on) => Ok(on),
+            None => refuse("USING without a column"),
+        }
+    }
+
+    /// One row's value taken into an aggregate, unless its `FILTER` leaves the row out or its
+    /// `DISTINCT` has met the value.
+    fn gather(&self, g: &mut Gather, spec: &AggSpec, row: &[Val]) -> Res<()> {
+        if let Some(keep) = &spec.filter
+            && self.truth(&self.eval(keep, row, None)?)? != Some(true)
+        {
+            return Ok(());
+        }
+        let x = match &spec.arg {
+            Some(a) => Some(self.eval(a, row, None)?),
+            None => None,
+        };
+        if spec.distinct
+            && let Some(x) = &x
+            && (x.is_null() || !g.seen.insert(v(val::key(&spec.coll.fold(x.clone()), self.d))?))
+        {
+            return Ok(());
+        }
+        let sep = match &spec.sep {
+            Some(b) => Some(self.eval(b, row, None)?),
+            None => None,
+        };
+        if spec.order.is_empty() {
+            return v(g.acc.step(x, sep, self.d));
+        }
+        let keys = spec
+            .order
+            .iter()
+            .map(|(b, ..)| self.eval(b, row, None))
+            .collect::<Res<Vec<_>>>()?;
+        g.waiting.push(((x, sep), keys));
+        Ok(())
+    }
+
+    /// An aggregate's value once every row is in, those of an `ORDER BY` in its order.
+    fn gathered(&self, mut g: Gather, spec: &AggSpec) -> Res<Val> {
+        if !spec.order.is_empty() {
+            let dirs: Vec<(bool, Option<bool>)> = spec.order.iter().map(|(_, d, n)| (*d, *n)).collect();
+            self.sort(&mut g.waiting, &dirs)?;
+            for ((x, sep), _) in g.waiting {
+                v(g.acc.step(x, sep, self.d))?;
+            }
+        }
+        v(g.acc.finish(self.d))
     }
 
     /// SQLite's affinities for a comparison of `a` and `b`; DuckDB's check that the two can be
@@ -1684,19 +2111,25 @@ impl Cx<'_> {
             Dialect::Sqlite => {
                 let num = |c: char| matches!(c, 'i' | 'r' | 'n');
                 let (l, r) = (a.aff, b.aff);
-                Ok(if num(l) && matches!(r, 't' | 'b' | ' ') {
-                    Coerce(' ', 'n')
+                let (l, r) = if num(l) && matches!(r, 't' | 'b' | ' ') {
+                    (' ', 'n')
                 } else if num(r) && matches!(l, 't' | 'b' | ' ') {
-                    Coerce('n', ' ')
+                    ('n', ' ')
                 } else if l == 't' && r == ' ' {
-                    Coerce(' ', 't')
+                    (' ', 't')
                 } else if r == 't' && l == ' ' {
-                    Coerce('t', ' ')
+                    ('t', ' ')
                 } else {
-                    NO_COERCE
-                })
+                    (' ', ' ')
+                };
+                // a COLLATE of the statement first, then a column's own, the left side's before
+                let stated = |x: &Bound| x.coll.filter(|(_, stated)| *stated);
+                let coll = stated(a).or_else(|| stated(b)).or(a.coll).or(b.coll);
+                Ok(Coerce(l, r, known(coll.map(|(c, _)| c))?))
             }
             Dialect::Duckdb => {
+                known(a.collation())?;
+                known(b.collation())?;
                 let (fa, fb) = (a.fam, b.fam);
                 let ok = fa == fb
                     || fa == Fam::Null
@@ -1723,6 +2156,14 @@ impl Cx<'_> {
     }
 
     fn bind(&self, e: &Expr, sc: &Scope<'_>, specs: &mut Vec<AggSpec>, mode: &Mode<'_>) -> Res<Bound> {
+        let mut b = self.bind_expr(e, sc, specs, mode)?;
+        if self.d == Dialect::Sqlite && b.coll.is_none() {
+            b.coll = explicit(e).map(|c| (c, true));
+        }
+        Ok(b)
+    }
+
+    fn bind_expr(&self, e: &Expr, sc: &Scope<'_>, specs: &mut Vec<AggSpec>, mode: &Mode<'_>) -> Res<Bound> {
         if let Mode::Group { group_ast, group } = mode {
             if let Some(k) = group_ast.iter().position(|g| g == e) {
                 let g = group.get(k);
@@ -1731,18 +2172,14 @@ impl Cx<'_> {
                     fam: g.map_or(Fam::Any, |g| g.fam),
                     aff: g.map_or(' ', |g| g.aff),
                     int: g.and_then(|g| g.int),
+                    coll: g.and_then(|g| g.coll),
                 });
             }
             if let Expr::Column { qualifier, name } = e
                 && let Some((p, c)) = sc.find(qualifier.as_deref(), name)?
             {
                 if let Some(k) = group.iter().position(|g| matches!(g.b, B::Col(q) if q == p)) {
-                    return Ok(Bound {
-                        b: B::Key(k),
-                        fam: c.fam,
-                        aff: c.aff,
-                        int: c.int,
-                    });
+                    return Ok(Bound::column(B::Key(k), c));
                 }
                 return refuse(format!(
                     "the column `{name}` in an aggregate query without grouping it"
@@ -1762,46 +2199,66 @@ impl Cx<'_> {
                 self.bound(B::Lit(x), fam, ' ')
             }
             Expr::Str(s) => self.bound(B::Lit(Val::Text(Rc::from(s.as_str()))), Fam::StrLit, ' '),
-            Expr::Column { qualifier, name } => match self.resolve(sc, qualifier.as_deref(), name)? {
-                Resolved::Local(p, c) => Bound {
-                    b: B::Col(p),
-                    fam: c.fam,
-                    aff: c.aff,
-                    int: c.int,
-                },
-                // a column of an enclosing query: its value in the row the subquery runs for
-                Resolved::Outer(x, c) => Bound {
-                    b: B::Lit(x),
-                    fam: c.fam,
-                    aff: c.aff,
-                    int: c.int,
-                },
-            },
+            Expr::Column { qualifier, name } => {
+                if let Mode::Items { wins, width, aliases } = mode
+                    && qualifier.is_none()
+                    && let Some((_, aliased)) = aliases.iter().find(|(a, _)| a.eq_ignore_ascii_case(name))
+                    && sc.find(None, name)?.is_none()
+                {
+                    let mode = Mode::Items {
+                        wins,
+                        width: *width,
+                        aliases: &[],
+                    };
+                    return self.bind(aliased, sc, specs, &mode);
+                }
+                match self.resolve(sc, qualifier.as_deref(), name)? {
+                    Resolved::Local(p, c) => Bound::column(B::Col(p), c),
+                    // a column of an enclosing query: its value in the row the subquery runs for
+                    Resolved::Outer(x, c) => Bound::column(B::Lit(x), &c),
+                }
+            }
+            Expr::Collate(x, c) => {
+                let mut x = self.bind(x, sc, specs, mode)?;
+                x.coll = Some((*c, true));
+                x
+            }
             Expr::Neg(x) => {
                 let x = self.bind(x, sc, specs, mode)?;
-                if (d == Dialect::Duckdb && !(x.fam.numeric() || x.fam == Fam::Null)) || x.fam == Fam::Float {
+                if (d == Dialect::Duckdb && !(x.fam.numeric() || matches!(x.fam, Fam::Null | Fam::Interval)))
+                    || x.fam == Fam::Float
+                {
                     return refuse(format!("negating {} values in DuckDB", x.fam.name()));
                 }
                 self.bound(B::Neg(bx(x.b)), x.fam, ' ')
             }
             Expr::Pos(x) => {
                 let x = self.bind(x, sc, specs, mode)?;
-                self.bound(x.b, x.fam, ' ')
+                let coll = x.coll;
+                Bound {
+                    coll,
+                    ..self.bound(x.b, x.fam, ' ')
+                }
             }
             Expr::Not(x) => {
                 let x = self.bind(x, sc, specs, mode)?;
                 self.condition_fam(x.fam, "NOT")?;
                 self.bound(B::Not(bx(x.b)), Fam::Bool, ' ')
             }
-            Expr::Binary(op @ (BinOp::Add | BinOp::Sub), a, b)
-                if d == Dialect::Duckdb
-                    && (matches!(**a, Expr::Interval { .. }) || matches!(**b, Expr::Interval { .. })) =>
-            {
-                self.bind_shift(*op, a, b, sc, specs, mode)?
-            }
-            Expr::Interval { .. } => {
-                return refuse("an INTERVAL value outside `+` or `-` with a DATE or a TIMESTAMP");
-            }
+            Expr::Interval { amount, unit } => match (unit, &**amount) {
+                (None, Expr::Str(text)) => match funcs::interval_text(text) {
+                    Some(x) => self.bound(B::Lit(Val::Interval(x)), Fam::Interval, ' '),
+                    None => return refuse(format!("the INTERVAL '{text}'")),
+                },
+                (None, _) => return refuse("an INTERVAL without its unit"),
+                (Some(unit), amount) => {
+                    let n = self.bind(amount, sc, specs, mode)?;
+                    if !matches!(n.fam, Fam::Int | Fam::Dec | Fam::Double | Fam::Null | Fam::StrLit) {
+                        return refuse(format!("an INTERVAL amount of {} values", n.fam.name()));
+                    }
+                    self.bound(B::Interval(bx(n.b), *unit), Fam::Interval, ' ')
+                }
+            },
             Expr::Binary(op, a, b) => {
                 let mut a = self.bind(a, sc, specs, mode)?;
                 let mut b = self.bind(b, sc, specs, mode)?;
@@ -1828,6 +2285,9 @@ impl Cx<'_> {
                                         | Fam::Bool
                                         | Fam::Null
                                         | Fam::Date
+                                        | Fam::Time
+                                        | Fam::Ts
+                                        | Fam::Interval
                                         | Fam::Double
                                 ) {
                                     return refuse(format!("`||` with {} values in DuckDB", f.name()));
@@ -1849,9 +2309,9 @@ impl Cx<'_> {
                             BinOp::IntDiv => Op::IntDiv,
                             _ => Op::Mod,
                         };
-                        // DuckDB's DATE minus DATE: the days between them, as BIGINT
-                        if d == Dialect::Duckdb && o == Op::Sub && a.fam == Fam::Date && b.fam == Fam::Date {
-                            return Ok(self.bound(B::DateDiff(bx(a.b), bx(b.b)), Fam::Int, ' '));
+                        if let Some((op, swap, fam)) = calendar(o, a.fam, b.fam)? {
+                            let (a, b) = if swap { (b, a) } else { (a, b) };
+                            return Ok(self.bound(B::Calendar(op, bx(a.b), bx(b.b)), fam, ' '));
                         }
                         let fam = self.arith_fam(o, a.fam, b.fam)?;
                         self.bound(B::Arith(o, bx(a.b), bx(b.b)), fam, ' ')
@@ -1864,11 +2324,18 @@ impl Cx<'_> {
             }
             Expr::InList { expr, list, not } => {
                 let mut x = self.bind(expr, sc, specs, mode)?;
+                // the collation is the left side's alone
+                let coll = known(x.collation())?;
                 let mut items = Vec::with_capacity(list.len());
                 for i in list {
                     let mut b = self.bind(i, sc, specs, mode)?;
-                    let c = self.coerce(&mut x, &mut b, "IN")?;
-                    items.push((b.b, c));
+                    if self.d == Dialect::Sqlite {
+                        // the values of the list have no affinity, a column's or a cast's neither
+                        // (sqlite.org, datatype3 §4.2)
+                        b.aff = ' ';
+                    }
+                    let Coerce(l, r, _) = self.coerce(&mut x, &mut b, "IN")?;
+                    items.push((b.b, Coerce(l, r, coll)));
                 }
                 self.bound(B::In(bx(x.b), items, *not), Fam::Bool, ' ')
             }
@@ -1952,6 +2419,9 @@ impl Cx<'_> {
                         Some(val::DuckTy::Bool) => (Fam::Bool, ' '),
                         Some(val::DuckTy::Dec(..)) => (Fam::Dec, ' '),
                         Some(val::DuckTy::Date) => (Fam::Date, ' '),
+                        Some(val::DuckTy::Time) => (Fam::Time, ' '),
+                        Some(val::DuckTy::Ts) => (Fam::Ts, ' '),
+                        Some(val::DuckTy::Interval) => (Fam::Interval, ' '),
                         None => return refuse(format!("CAST to {} in DuckDB", ty.name)),
                     },
                 };
@@ -1960,20 +2430,27 @@ impl Cx<'_> {
                     fam,
                     aff,
                     int: None,
+                    coll: x.coll,
                 }
             }
             Expr::Func {
                 name,
                 args,
                 star,
-                over: Some(w),
-            } => self.bind_window(name, args, *star, w, sc, mode)?,
-            Expr::Func {
-                name,
-                args,
-                star,
-                over: None,
-            } => self.bind_func(name, args, *star, sc, specs, mode)?,
+                over,
+                mods,
+            } => {
+                let call = Call {
+                    name,
+                    args,
+                    star: *star,
+                    mods: mods.as_deref(),
+                };
+                match over {
+                    Some(w) => self.bind_window(call, w, sc, mode)?,
+                    None => self.bind_func(call, sc, specs, mode)?,
+                }
+            }
             Expr::Subquery(q) => self.bind_sub(q, SubKind::Scalar, sc, mode, None)?,
             Expr::Exists(q) => self.bind_sub(q, SubKind::Exists, sc, mode, None)?,
             Expr::InQuery { expr, query, not } => {
@@ -2023,10 +2500,12 @@ impl Cx<'_> {
         let (kind, fam, aff) = match (kind, within, col) {
             (SubKind::Scalar, Some((mut x, not)), Some(c)) => {
                 let mut y = Bound {
-                    b: B::Lit(Val::Null),
-                    fam: c.fam,
-                    aff: c.aff,
-                    int: c.int,
+                    coll: match q.parts.first().map(|s| s.items.as_slice()) {
+                        Some([Item::Expr { expr, .. }]) => explicit(expr).map(|c| (c, true)),
+                        _ => None,
+                    }
+                    .or(c.coll.map(|c| (c, false))),
+                    ..Bound::column(B::Lit(Val::Null), &c)
                 };
                 let co = self.coerce(&mut x, &mut y, "IN")?;
                 (SubKind::In(x.b, co, not), Fam::Bool, ' ')
@@ -2048,18 +2527,16 @@ impl Cx<'_> {
 
     /// A window function: its arguments, partition and order bound row by row, its values
     /// given a place after the row's columns.
-    fn bind_window(
-        &self,
-        name: &str,
-        args: &[Expr],
-        star: bool,
-        w: &Window,
-        sc: &Scope<'_>,
-        mode: &Mode<'_>,
-    ) -> Res<Bound> {
+    fn bind_window(&self, call: Call<'_>, w: &Window, sc: &Scope<'_>, mode: &Mode<'_>) -> Res<Bound> {
+        let Call {
+            name,
+            args,
+            star,
+            mods,
+        } = call;
         let upper = name.to_ascii_uppercase();
         let (wins, width) = match mode {
-            Mode::Items { wins, width } => (*wins, *width),
+            Mode::Items { wins, width, .. } => (*wins, *width),
             Mode::Row(clause) => return refuse(format!("the window function {upper}() in {clause}")),
             Mode::Group { .. } => {
                 return refuse(format!("the window function {upper}() in an aggregate query"));
@@ -2123,9 +2600,14 @@ impl Cx<'_> {
             }
             _ => match (is_aggregate(name), star, args.len()) {
                 (Some(AggFn::Count), true, 0) => (WinFn::Agg(AggFn::CountStar), Fam::Int),
+                (Some(AggFn::Concat), false, n) => {
+                    self.concat_args(name, &fams, bound.get(1).map(|b| &b.b), n)?;
+                    (WinFn::Agg(AggFn::Concat), Fam::Text)
+                }
                 (Some(f), false, 1) => {
                     let fam = match f {
                         AggFn::Count | AggFn::CountStar => Fam::Int,
+                        AggFn::Concat => Fam::Text,
                         AggFn::Sum | AggFn::Avg => {
                             if d == Dialect::Duckdb && !matches!(first, Fam::Int | Fam::Dec | Fam::Null) {
                                 // DuckDB adds a window's doubles in a tree of partial sums
@@ -2147,12 +2629,12 @@ impl Cx<'_> {
         };
         let mut partition = Vec::with_capacity(w.partition.len());
         for p in &w.partition {
-            partition.push(self.bind(p, sc, &mut Vec::new(), &row)?.b);
+            partition.push(folded(self.bind(p, sc, &mut Vec::new(), &row)?)?);
         }
         let mut order = Vec::with_capacity(w.order.len());
         for o in &w.order {
             order.push((
-                self.bind(&o.expr, sc, &mut Vec::new(), &row)?.b,
+                folded(self.bind(&o.expr, sc, &mut Vec::new(), &row)?)?,
                 o.desc,
                 o.nulls_first,
             ));
@@ -2161,8 +2643,25 @@ impl Cx<'_> {
             Some(f) => (f.rows, f.start, f.end),
             None => (false, FrameBound::UnboundedPreceding, FrameBound::CurrentRow),
         };
+        let filter = match mods {
+            None => None,
+            Some(m) if m.distinct => return refuse(format!("{upper}(DISTINCT …) over a window")),
+            Some(m) if !m.order.is_empty() => {
+                return refuse(format!("ORDER BY inside {upper}() over a window"));
+            }
+            Some(_) if !matches!(f, WinFn::Agg(_)) => {
+                return refuse(format!("FILTER after {upper}(), which is not an aggregate"));
+            }
+            Some(m) => self.filter(m, sc)?,
+        };
+        let coll = match f {
+            WinFn::Agg(AggFn::Min | AggFn::Max) => first_collation(&bound)?,
+            _ => Coll::Binary,
+        };
         let spec = WinSpec {
             f,
+            filter,
+            coll,
             args: bound.into_iter().map(|b| b.b).collect(),
             partition,
             order,
@@ -2177,15 +2676,64 @@ impl Cx<'_> {
         Ok(self.bound(B::Col(slot), fam, ' '))
     }
 
+    /// The condition of an aggregate's `FILTER`, bound row by row.
+    fn filter(&self, mods: &AggMods, sc: &Scope<'_>) -> Res<Option<B>> {
+        let Some(e) = &mods.filter else { return Ok(None) };
+        let b = self.bind(e, sc, &mut Vec::new(), &Mode::Row("FILTER"))?;
+        self.condition_fam(b.fam, "FILTER")?;
+        Ok(Some(b.b))
+    }
+
+    /// Checks the arguments of `GROUP_CONCAT` or `STRING_AGG`: the values' text and the separator,
+    /// a comma when left out (SQLite's `STRING_AGG` needs one; DuckDB's is a constant).
+    fn concat_args(&self, name: &str, fams: &[Fam], sep: Option<&B>, n: usize) -> Res<()> {
+        let upper = name.to_ascii_uppercase();
+        if self.d == Dialect::Sqlite {
+            return match (name, n) {
+                ("listagg", _) => refuse("the function LISTAGG()"),
+                ("group_concat", 1 | 2) | (_, 2) => Ok(()),
+                _ => refuse(format!("{upper}() with {n} arguments")),
+            };
+        }
+        if !matches!(n, 1 | 2) {
+            return refuse(format!("{upper}() with {n} arguments"));
+        }
+        if !matches!(sep, None | Some(B::Lit(Val::Text(_)))) {
+            return refuse(format!("{upper}() with a separator that is not a text in quotes"));
+        }
+        match fams.first() {
+            Some(
+                Fam::Text
+                | Fam::StrLit
+                | Fam::Int
+                | Fam::Dec
+                | Fam::Bool
+                | Fam::Date
+                | Fam::Time
+                | Fam::Ts
+                | Fam::Interval
+                | Fam::Null,
+            ) => Ok(()),
+            f => refuse(format!(
+                "{upper}() of {} values in DuckDB",
+                f.map_or("no", |f| f.name())
+            )),
+        }
+    }
+
     fn bind_func(
         &self,
-        name: &str,
-        args: &[Expr],
-        star: bool,
+        call: Call<'_>,
         sc: &Scope<'_>,
         specs: &mut Vec<AggSpec>,
         mode: &Mode<'_>,
     ) -> Res<Bound> {
+        let Call {
+            name,
+            args,
+            star,
+            mods,
+        } = call;
         let d = self.d;
         let upper = name.to_ascii_uppercase();
         let scalar_minmax = matches!(name, "min" | "max") && args.len() > 1;
@@ -2196,16 +2744,30 @@ impl Cx<'_> {
                 };
                 return refuse(format!("the aggregate {upper}() in {clause}"));
             };
+            let row = Mode::Row("an aggregate's argument");
+            let mut sep = None;
             let (f, arg) = match (f, star, args) {
                 (AggFn::Count, true, []) => (AggFn::CountStar, None),
+                (AggFn::Concat, false, [x, rest @ ..]) => {
+                    let x = self.bind(x, sc, &mut Vec::new(), &row)?;
+                    if let [s] = rest {
+                        sep = Some(self.bind(s, sc, &mut Vec::new(), &row)?.b);
+                    }
+                    self.concat_args(name, &[x.fam], sep.as_ref(), args.len())?;
+                    if mods.is_some_and(|m| m.distinct) && d == Dialect::Sqlite && sep.is_some() {
+                        return refuse(format!("{upper}(DISTINCT …) with a separator in SQLite"));
+                    }
+                    (f, Some(x))
+                }
                 (_, false, [a]) => {
-                    let a = self.bind(a, sc, &mut Vec::new(), &Mode::Row("an aggregate's argument"))?;
+                    let a = self.bind(a, sc, &mut Vec::new(), &row)?;
                     (f, Some(a))
                 }
                 _ => return refuse(format!("{upper}() with these arguments")),
             };
             let fam = match (f, arg.as_ref().map(|a| a.fam)) {
                 (AggFn::CountStar | AggFn::Count, _) => Fam::Int,
+                (AggFn::Concat, _) => Fam::Text,
                 (_, None) => Fam::Any,
                 (AggFn::Avg, Some(a)) => {
                     if d == Dialect::Duckdb && !(a.numeric() || a == Fam::Null) {
@@ -2222,12 +2784,37 @@ impl Cx<'_> {
                 (_, Some(Fam::StrLit)) => Fam::Text,
                 (_, Some(a)) => a,
             };
+            let mut order = Vec::new();
+            for o in mods.iter().flat_map(|m| &m.order) {
+                if mods.is_some_and(|m| m.distinct) && !args.contains(&o.expr) {
+                    return refuse(format!(
+                        "{upper}(DISTINCT … ORDER BY …) ordered by anything but its argument"
+                    ));
+                }
+                let b = folded(self.bind(&o.expr, sc, &mut Vec::new(), &row)?)?;
+                order.push((b, o.desc, o.nulls_first));
+            }
+            let distinct = mods.is_some_and(|m| m.distinct);
+            let compares = distinct || matches!(f, AggFn::Min | AggFn::Max);
             specs.push(AggSpec {
                 f,
+                sep,
+                distinct,
+                order,
+                filter: match mods {
+                    Some(m) => self.filter(m, sc)?,
+                    None => None,
+                },
+                coll: known(arg.as_ref().filter(|_| compares).and_then(Bound::collation))?,
                 arg: arg.map(|a| a.b),
             });
             let (b, fam) = (B::Agg(specs.len() - 1), fam);
             return Ok(self.bound(b, fam, ' '));
+        }
+        if mods.is_some() {
+            return refuse(format!(
+                "DISTINCT, ORDER BY or FILTER in {upper}(), which is not an aggregate"
+            ));
         }
         if star {
             return refuse(format!("{upper}(*)"));
@@ -2310,7 +2897,10 @@ impl Cx<'_> {
                 if let (Some(a), Some(b)) = (it.next(), it.next()) {
                     self.coerce(a, b, "NULLIF")?;
                 }
-                (Func::NullIf, fams.first().copied().unwrap_or(Fam::Null))
+                (
+                    Func::NullIf(first_collation(&bound)?),
+                    fams.first().copied().unwrap_or(Fam::Null),
+                )
             }
             "trim" | "ltrim" | "rtrim" => {
                 arity(args.len() == 1 || args.len() == 2)?;
@@ -2343,7 +2933,16 @@ impl Cx<'_> {
                     && let Some(f) = fams.iter().find(|f| {
                         !matches!(
                             f,
-                            Fam::Text | Fam::StrLit | Fam::Null | Fam::Int | Fam::Dec | Fam::Bool | Fam::Date
+                            Fam::Text
+                                | Fam::StrLit
+                                | Fam::Null
+                                | Fam::Int
+                                | Fam::Dec
+                                | Fam::Bool
+                                | Fam::Date
+                                | Fam::Time
+                                | Fam::Ts
+                                | Fam::Interval
                         )
                     })
                 {
@@ -2371,15 +2970,16 @@ impl Cx<'_> {
                     _ => (Func::FloorCeil(name != "floor"), fam),
                 }
             }
-            "min" | "max" if scalar_minmax && d == Dialect::Sqlite => {
-                (Func::Extreme(name == "max", None), Fam::Any)
-            }
+            "min" | "max" if scalar_minmax && d == Dialect::Sqlite => (
+                Func::Extreme(name == "max", None, first_collation(&bound)?),
+                Fam::Any,
+            ),
             "greatest" | "least" if d == Dialect::Duckdb => {
                 arity(!args.is_empty())?;
                 // DuckDB types the result from its columns' declared types, on every row
                 let declared = bound.iter().filter_map(|b| b.int).reduce(IntTy::combine);
                 (
-                    Func::Extreme(name == "greatest", declared),
+                    Func::Extreme(name == "greatest", declared, Coll::Binary),
                     self.common(&fams, &upper)?,
                 )
             }
@@ -2442,58 +3042,6 @@ impl Cx<'_> {
     }
 
     /// DuckDB's type of `op` on two families.
-    /// DuckDB's `x + INTERVAL …`, `INTERVAL … + x` or `x - INTERVAL …` for a DATE or TIMESTAMP
-    /// `x`: a TIMESTAMP. The amount is a whole number: a column, a literal or a string of one.
-    fn bind_shift(
-        &self,
-        op: BinOp,
-        a: &Expr,
-        b: &Expr,
-        sc: &Scope<'_>,
-        specs: &mut Vec<AggSpec>,
-        mode: &Mode<'_>,
-    ) -> Res<Bound> {
-        let (base, amount, unit) = match (a, b) {
-            (Expr::Interval { .. }, Expr::Interval { .. }) => {
-                return refuse("arithmetic on two INTERVAL values");
-            }
-            (Expr::Interval { amount, unit }, base) if op == BinOp::Add => (base, amount, unit),
-            (Expr::Interval { .. }, _) => return refuse("subtracting a value from an INTERVAL"),
-            (base, Expr::Interval { amount, unit }) => (base, amount, unit),
-            _ => return refuse("an INTERVAL value outside `+` or `-` with a DATE or a TIMESTAMP"),
-        };
-        let x = self.bind(base, sc, specs, mode)?;
-        if !matches!(x.fam, Fam::Date | Fam::Ts | Fam::Null) {
-            return refuse(format!(
-                "INTERVAL arithmetic on {} values in DuckDB",
-                x.fam.name()
-            ));
-        }
-        let (n, per) = match (unit, &**amount) {
-            (None, Expr::Str(text)) => match funcs::interval_text(text) {
-                Some(per) => (B::Lit(int64(1)), per),
-                None => return refuse(format!("the INTERVAL '{text}'")),
-            },
-            (None, _) => return refuse("an INTERVAL without its unit"),
-            (Some(u), Expr::Str(text)) => match text.trim().parse::<i64>() {
-                Ok(n) => (B::Lit(int64(n)), u.span()),
-                Err(_) => return refuse(format!("an INTERVAL amount '{text}' that is not a whole number")),
-            },
-            (Some(u), e) => {
-                let n = self.bind(e, sc, specs, mode)?;
-                if !matches!(n.fam, Fam::Int | Fam::Null) {
-                    return refuse(format!("an INTERVAL amount of {} values", n.fam.name()));
-                }
-                (n.b, u.span())
-            }
-        };
-        Ok(self.bound(
-            B::Shift(Box::new(x.b), Box::new(n), per, op == BinOp::Sub),
-            Fam::Ts,
-            ' ',
-        ))
-    }
-
     fn arith_fam(&self, op: Op, a: Fam, b: Fam) -> Res<Fam> {
         if self.d == Dialect::Sqlite {
             return Ok(Fam::Any);
@@ -2672,19 +3220,15 @@ impl Cx<'_> {
                     None => Val::Null,
                 }
             }
+            B::Fold(x, c) => c.fold(self.eval(x, row, g)?),
             B::Cast(x, name, args) => v(val::cast(&self.eval(x, row, g)?, name, args, d))?,
             B::Func(f, args, fam) => self.func(*f, args, *fam, row, g)?,
             B::Sub(p) => self.sub(p, row, g)?,
-            B::Shift(x, n, per, sub) => match (self.eval(x, row, g)?, self.eval(n, row, g)?) {
-                (Val::Null, _) | (_, Val::Null) => Val::Null,
-                (x, Val::Int(n, ..)) => v(funcs::duck_shift(&x, n, *per, *sub))?,
-                _ => return refuse("an INTERVAL amount that is not a whole number"),
-            },
-            B::DateDiff(a, b) => match (self.eval(a, row, g)?, self.eval(b, row, g)?) {
-                (Val::Date(a), Val::Date(b)) => Val::Int(i128::from(a) - i128::from(b), IntTy::I64, false),
-                (Val::Null, _) | (_, Val::Null) => Val::Null,
-                _ => return refuse("subtracting an infinite DATE"),
-            },
+            B::Calendar(op, a, c) => {
+                let (a, c) = (self.eval(a, row, g)?, self.eval(c, row, g)?);
+                v(funcs::duck_calendar(*op, &a, &c))?
+            }
+            B::Interval(n, unit) => v(funcs::duck_interval(&self.eval(n, row, g)?, *unit))?,
         })
     }
 
@@ -2768,7 +3312,7 @@ impl Cx<'_> {
                 _ => Ok(x),
             }
         };
-        let (a, b) = (apply(a, co.0)?, apply(b, co.1)?);
+        let (a, b) = (co.2.fold(apply(a, co.0)?), co.2.fold(apply(b, co.1)?));
         v(val::compare(&a, &b, self.d)).map(Some)
     }
 
@@ -2863,9 +3407,9 @@ impl Cx<'_> {
                 }
                 Val::Null
             }
-            Func::NullIf => {
+            Func::NullIf(coll) => {
                 let (a, b) = (arg(0)?, arg(1)?);
-                match self.cmp(a.clone(), b, NO_COERCE)? {
+                match self.cmp(a.clone(), b, Coerce(' ', ' ', coll))? {
                     Some(o) if o.is_eq() => Val::Null,
                     _ => a,
                 }
@@ -2903,7 +3447,7 @@ impl Cx<'_> {
             }
             Func::Sign => v(funcs::sign(&arg(0)?, d == Dialect::Duckdb))?,
             Func::FloorCeil(up) => v(funcs::floor_ceil(&arg(0)?, up))?,
-            Func::Extreme(max, declared) => {
+            Func::Extreme(max, declared, coll) => {
                 let mut vals = Vec::with_capacity(args.len());
                 for i in 0..args.len() {
                     let x = arg(i)?;
@@ -2924,7 +3468,7 @@ impl Cx<'_> {
                         None => x,
                         Some(b) => {
                             // of equal values, MAX keeps the first and MIN takes the later
-                            let o = v(val::compare(&x, &b, d))?;
+                            let o = v(val::compare(&coll.fold(x.clone()), &coll.fold(b.clone()), d))?;
                             if (max && o.is_gt()) || (!max && o.is_le()) {
                                 x
                             } else {
@@ -2967,15 +3511,28 @@ impl Cx<'_> {
     }
 }
 
-fn qualifier(t: &TableRef) -> String {
-    t.alias.clone().unwrap_or_else(|| t.name.clone())
+/// A table of `FROM`: the name it goes by, its columns as this query sees them, its rows.
+struct Source {
+    name: String,
+    cols: Vec<ColMeta>,
+    rel: Rc<Rel>,
 }
 
-fn scope_of<'a>(rels: &'a [(String, Rc<Rel>)], view: Option<&'a str>, depth: usize) -> Scope<'a> {
+impl Source {
+    fn new(t: &TableRef, rel: Rc<Rel>) -> Source {
+        Source {
+            name: t.alias.clone().unwrap_or_else(|| t.name.clone()),
+            cols: rel.cols.clone(),
+            rel,
+        }
+    }
+}
+
+fn scope_of<'a>(rels: &'a [Source], view: Option<&'a str>, depth: usize) -> Scope<'a> {
     let mut off = 0;
     let mut out = Vec::with_capacity(rels.len());
-    for (q, r) in rels {
-        out.push((q.clone(), r.cols.as_slice(), off));
+    for r in rels {
+        out.push((r.name.clone(), r.cols.as_slice(), off));
         off += r.cols.len();
     }
     Scope {
@@ -3035,6 +3592,8 @@ fn fold_literal(b: &mut Bound, to: Fam) -> Res<()> {
         Fam::Bool => Val::Bool(false),
         Fam::Date => Val::Date(0),
         Fam::Ts => Val::Ts(0),
+        Fam::Time => Val::Time(0),
+        Fam::Interval => Val::Interval([0; 3]),
         Fam::TsTz => Val::TsTz(0),
         other => return refuse(format!("comparing text with {} values in DuckDB", other.name())),
     };
@@ -3106,6 +3665,68 @@ fn align_decimals(rel: &mut Rel) {
     }
 }
 
+/// Whether two SQLite values that compare equal are also written alike (`1` and `1.0` are not,
+/// nor are `a` and `A` by NOCASE).
+fn same_value(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::Text(a), Val::Text(b)) => a == b,
+        (Val::Int(..), Val::Real(_)) | (Val::Real(_), Val::Int(..)) => false,
+        _ => true,
+    }
+}
+
+/// DuckDB gives an integer column of a set operator one type, wide enough for every part's.
+fn one_int_type(rel: &mut Rel) {
+    for (i, c) in rel.cols.iter().enumerate().filter(|(_, c)| c.fam == Fam::Int) {
+        let types = rel.rows.iter().filter_map(|r| match r.get(i) {
+            Some(Val::Int(_, t, _)) => Some(*t),
+            _ => None,
+        });
+        let Some(ty) = types.chain(c.int).reduce(IntTy::combine) else {
+            continue;
+        };
+        for x in rel.rows.iter_mut().filter_map(|r| r.get_mut(i)) {
+            if let Val::Int(n, ..) = *x {
+                *x = Val::Int(n, ty, false);
+            }
+        }
+    }
+}
+
+/// DuckDB's arithmetic on dates, timestamps and intervals: the operation, whether its operands
+/// change places, and the result's family; `None` when neither side is one of them.
+fn calendar(op: Op, a: Fam, b: Fam) -> Res<Option<(Calendar, bool, Fam)>> {
+    let point = |f: Fam| matches!(f, Fam::Date | Fam::Ts | Fam::Null);
+    let sub = op == Op::Sub;
+    let known = match (op, a, b) {
+        (Op::Add | Op::Sub, Fam::Interval, Fam::Interval) => {
+            Some((Calendar::Spans(sub), false, Fam::Interval))
+        }
+        (Op::Add | Op::Sub, a, Fam::Interval) if point(a) => Some((Calendar::Shift(sub), false, Fam::Ts)),
+        (Op::Add, Fam::Interval, b) if point(b) => Some((Calendar::Shift(false), true, Fam::Ts)),
+        (Op::Mul, Fam::Interval, Fam::Int) => Some((Calendar::Times, false, Fam::Interval)),
+        (Op::Mul, Fam::Int, Fam::Interval) => Some((Calendar::Times, true, Fam::Interval)),
+        (Op::Sub, Fam::Date, Fam::Date) => Some((Calendar::Between, false, Fam::Int)),
+        (Op::Sub, Fam::Date | Fam::Ts, Fam::Date | Fam::Ts) => {
+            Some((Calendar::Between, false, Fam::Interval))
+        }
+        (Op::Add | Op::Sub, Fam::Date, Fam::Int) => Some((Calendar::Days(sub), false, Fam::Date)),
+        (Op::Add, Fam::Int, Fam::Date) => Some((Calendar::Days(false), true, Fam::Date)),
+        _ => None,
+    };
+    if known.is_none() && op == Op::Sub && a == Fam::Interval {
+        return refuse("subtracting a value from an INTERVAL");
+    }
+    if known.is_none() && (a == Fam::Interval || b == Fam::Interval) {
+        let other = if a == Fam::Interval { b } else { a };
+        return refuse(format!(
+            "INTERVAL arithmetic on {} values in DuckDB",
+            other.name()
+        ));
+    }
+    Ok(known)
+}
+
 /// DuckDB's integer type of `GREATEST` or `LEAST` over these values: the declared types of its
 /// integer columns (NULL on this row or not) and the types of the other integers that are not
 /// literals together, an integer literal adding its own only when its value does not fit them
@@ -3162,8 +3783,30 @@ enum Acc {
         f: f64,
         kind: u8,
     },
-    Min(Option<Val>),
-    Max(Option<Val>),
+    Min(Option<Val>, Coll),
+    Max(Option<Val>, Coll),
+    Concat(Option<String>),
+}
+
+/// A value an aggregate takes, and its separator.
+type Taken = (Option<Val>, Option<Val>);
+
+/// An aggregate's state over a group: the values `DISTINCT` has met, and those an `ORDER BY`
+/// inside it keeps until the last row.
+struct Gather {
+    acc: Acc,
+    seen: HashSet<Key>,
+    waiting: Vec<(Taken, Vec<Val>)>,
+}
+
+impl Gather {
+    fn new(s: &AggSpec) -> Gather {
+        Gather {
+            acc: Acc::new(s.f, s.coll),
+            seen: HashSet::new(),
+            waiting: Vec::new(),
+        }
+    }
 }
 
 fn kbn_step(sum: &mut f64, err: &mut f64, x: f64) {
@@ -3188,7 +3831,7 @@ fn kbn_split(i: i64) -> (f64, f64) {
 }
 
 impl Acc {
-    fn new(f: AggFn) -> Acc {
+    fn new(f: AggFn, coll: Coll) -> Acc {
         match f {
             AggFn::CountStar | AggFn::Count => Acc::Count(0),
             AggFn::Sum | AggFn::Avg => Acc::SumSqlite {
@@ -3200,13 +3843,14 @@ impl Acc {
                 r: 0.0,
                 e: 0.0,
             },
-            AggFn::Min => Acc::Min(None),
-            AggFn::Max => Acc::Max(None),
+            AggFn::Min => Acc::Min(None, coll),
+            AggFn::Max => Acc::Max(None, coll),
+            AggFn::Concat => Acc::Concat(None),
         }
     }
 
-    fn step(&mut self, x: Option<Val>, d: Dialect) -> VRes<()> {
-        let want = if matches!(self, Acc::Min(_)) {
+    fn step(&mut self, x: Option<Val>, sep: Option<Val>, d: Dialect) -> VRes<()> {
+        let want = if matches!(self, Acc::Min(..)) {
             std::cmp::Ordering::Less
         } else {
             std::cmp::Ordering::Greater
@@ -3240,6 +3884,14 @@ impl Acc {
                     return Ok(());
                 };
                 *n += 1;
+                // a text that is a whole number is summed as one
+                let x = match x {
+                    Val::Text(t) => match val::sqlite_prefix(&t) {
+                        (v @ Val::Int(..), true) => v,
+                        _ => Val::Text(t),
+                    },
+                    x => x,
+                };
                 match x {
                     Val::Int(v, ..) => {
                         let v = i64::try_from(v).unwrap_or_default();
@@ -3304,8 +3956,16 @@ impl Acc {
                     }
                     Val::Dec(v, s) if *kind == 0 || *kind == 2 => {
                         *kind = 2;
-                        *scale = s;
-                        *i = i.checked_add(v).ok_or("Overflow in SUM of DECIMAL values.")?;
+                        // the values of a CASE or a COALESCE may have several scales: the largest
+                        let to = s.max(*scale);
+                        let at = |x: i128, s: u8| {
+                            val::pow10(u32::from(to.saturating_sub(s))).and_then(|k| x.checked_mul(k))
+                        };
+                        *i = at(*i, *scale)
+                            .zip(at(v, s))
+                            .and_then(|(a, b)| a.checked_add(b))
+                            .ok_or("Overflow in SUM of DECIMAL values.")?;
+                        *scale = to;
                     }
                     Val::Real(v) if *kind == 0 || *kind == 3 => {
                         *kind = 3;
@@ -3323,13 +3983,35 @@ impl Acc {
                     }
                 }
             }
-            Acc::Min(best) | Acc::Max(best) => {
+            Acc::Concat(all) => {
+                let text = |x: &Val| match d {
+                    Dialect::Sqlite => val::sqlite_text(x),
+                    Dialect::Duckdb => val::duck_text(x),
+                };
+                let Some(x) = x.as_ref().map(text).transpose()?.flatten() else {
+                    return Ok(());
+                };
+                match all {
+                    None => *all = Some(x.to_string()),
+                    Some(all) => {
+                        match &sep {
+                            Some(sep) => all.push_str(text(sep)?.as_deref().unwrap_or_default()),
+                            None => all.push(','),
+                        }
+                        all.push_str(&x);
+                    }
+                }
+                if all.as_ref().is_some_and(|t| t.len() > funcs::MAX_TEXT_BYTES) {
+                    return funcs::too_long();
+                }
+            }
+            Acc::Min(best, coll) | Acc::Max(best, coll) => {
                 let Some(x) = x.filter(|x| !x.is_null()) else {
                     return Ok(());
                 };
                 let replace = match best {
                     None => true,
-                    Some(b) => val::compare(&x, b, d)? == want,
+                    Some(b) => val::compare(&coll.fold(x.clone()), &coll.fold(b.clone()), d)? == want,
                 };
                 if replace {
                     *best = Some(x);
@@ -3386,10 +4068,11 @@ impl Acc {
                     (_, true) => Val::Real(f / n as f64),
                 }
             }
-            Acc::Min(b) | Acc::Max(b) => {
+            Acc::Min(b, _) | Acc::Max(b, _) => {
                 let _ = d;
                 b.unwrap_or(Val::Null)
             }
+            Acc::Concat(t) => t.map_or(Val::Null, |t| Val::Text(Rc::from(t))),
         })
     }
 }

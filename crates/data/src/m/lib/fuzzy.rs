@@ -264,7 +264,8 @@ fn fuzzy_join(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 /// `Table.FuzzyNestedJoin(table1, key1, table2, key2, newColumnName, joinKind, options)`:
-/// `Table.NestedJoin` (left outer by default) with rows matched by similarity.
+/// `Table.NestedJoin` (left outer by default) with rows matched by similarity;
+/// `SimilarityColumnName` adds each nested row's score.
 fn fuzzy_nested_join(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let left = tbl(arg(a, 0))?.clone();
     let lk = key_cols(&left, arg(a, 1))?;
@@ -273,11 +274,9 @@ fn fuzzy_nested_join(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let name = text(arg(a, 4))?.to_string();
     let kind = join_kind(arg(a, 5))?;
     let o = options(arg(a, 6))?;
-    if o.similarity_column.is_some() {
-        return unsupported("`Table.FuzzyNestedJoin` with SimilarityColumnName");
-    }
-    let (matches, _) = fuzzy_matches(interp, &left, &lk, &right, &rk, &o)?;
-    nested_join_matched(interp, &left, &right, &rk, &name, kind, &matches)
+    let (matches, scores) = fuzzy_matches(interp, &left, &lk, &right, &rk, &o)?;
+    let column = o.similarity_column.as_deref().map(|n| (n, scores.as_slice()));
+    nested_join_matched(interp, &left, &right, &rk, &name, kind, (&matches, column))
 }
 
 /// `Table.FuzzyGroup(table, key, aggregatedColumns, options)`: rows whose keys are similar form

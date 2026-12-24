@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const DEPENDENCIES: &str = "query.dependencies";
 
@@ -177,12 +177,16 @@ pub fn show(ui: &mut Ui, d: &mut Deps, l: Lang, t: &Tokens) -> Option<DepsAct> {
         ui.label(RichText::new(l.t("Query dependencies", "Dépendances de requête")).font(theme::bold(14.0)));
         ui.add_space(12.0);
         let ready = matches!(d.graph, Some(Ok(_)));
-        if widgets::small_button(ui, Icon::ZoomOut, l.t("Zoom out", "Zoom arrière"), ready, false).clicked()
+        if widgets::small_button(ui, Icon::ZoomOut, l.t("Zoom out", "Zoom arrière"), ready, false)
+            .why(ready, l.t("Reading the queries…", "Lecture des requêtes…"))
+            .clicked()
             && ready
         {
             d.zoom_by(1.0 / ZOOM_STEP);
         }
-        if widgets::small_button(ui, Icon::ZoomIn, l.t("Zoom in", "Zoom avant"), ready, false).clicked()
+        if widgets::small_button(ui, Icon::ZoomIn, l.t("Zoom in", "Zoom avant"), ready, false)
+            .why(ready, l.t("Reading the queries…", "Lecture des requêtes…"))
+            .clicked()
             && ready
         {
             d.zoom_by(ZOOM_STEP);
@@ -194,6 +198,7 @@ pub fn show(ui: &mut Ui, d: &mut Deps, l: Lang, t: &Tokens) -> Option<DepsAct> {
             ready,
             false,
         )
+        .why(ready, l.t("Reading the queries…", "Lecture des requêtes…"))
         .clicked()
             && ready
         {
@@ -232,6 +237,10 @@ pub fn show(ui: &mut Ui, d: &mut Deps, l: Lang, t: &Tokens) -> Option<DepsAct> {
     };
     let size = vec2(ui.available_width(), (ui.available_height() - 4.0).max(120.0));
     let (canvas, resp) = ui.allocate_exact_size(size, Sense::drag());
+    resp.widget_info(|| {
+        let name = l.t("Query dependencies", "Dépendances de requête");
+        egui::WidgetInfo::labeled(egui::Role::Group, true, name)
+    });
     if resp.dragged() {
         d.pan += resp.drag_delta();
         d.fit = false;

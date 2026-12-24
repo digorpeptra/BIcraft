@@ -165,7 +165,7 @@ files `/DataModel` is the last zip entry (OBS, PK-ORDER); Desktop opens any orde
 | A package holding both `/DataMashup` and `/UnappliedChanges` was refused (ORA-x02); the control x03 shows the oracle does not isolate the rule (PK-MASHUP). | Observed (not isolated) |
 
 BIcraft never writes either part and keeps them byte-identical, except `file.redact`, which
-rewrites `/DataMashup`'s queries ([import-sources.md](import-sources.md#fileredact)).
+rewrites `/DataMashup`'s queries, permissions and metadata ([import-sources.md](import-sources.md#fileredact)).
 
 The layout BIcraft reads and writes (`crates/pbix/src/mashup.rs`, from [MS-QDEFF]): the version
 (`u32` 0), then four blocks, each a little-endian `u32` length and its bytes: the package parts

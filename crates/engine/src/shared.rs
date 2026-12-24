@@ -49,6 +49,7 @@ static SHARED: &[Entry] = &[
     ("file.merge", crate::merge::file_merge, &[]),
     ("model.summary", crate::commands::model_summary, &[]),
     ("model.get", crate::model_get::model_get, &[]),
+    ("function.references", crate::udf_refs::function_references, &[]),
     ("tmdl.script", crate::tmdl_script::tmdl_script, &[]),
     ("tmdl.format", crate::tmdl_script::tmdl_format, &[]),
     ("tmdl.check", crate::tmdl_script::tmdl_check, &[]),
@@ -140,6 +141,7 @@ static SHARED: &[Entry] = &[
         &[],
     ),
     ("report.validate", crate::report::report_validate, &[]),
+    ("report.contrast", crate::contrast::report_contrast, &[]),
     (
         "report_measure.list",
         crate::report_measures::report_measure_list,

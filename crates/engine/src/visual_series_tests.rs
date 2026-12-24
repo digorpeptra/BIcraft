@@ -847,3 +847,98 @@ fn renames_keep_custom_and_clashing_query_refs() {
         json!([{"target": "[Revenue]", "color": "#118DFF"}, {"target": "[Profit]", "color": "#E66C37"}])
     );
 }
+
+/// The `dataPoint` entries of the visual: (selector value, colour).
+fn fills(v: &Visual) -> Vec<(String, String)> {
+    let Some(list) = v.visual_extra.get("objects").and_then(|o| o.get("dataPoint")) else {
+        return Vec::new();
+    };
+    let text = |e: &Value, p: &str| e.pointer(p).and_then(Value::as_str).unwrap_or("-").to_string();
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                text(e, "/selector/data/0/scopeId/Comparison/Right/Literal/Value"),
+                text(e, "/properties/fill/solid/color/expr/Literal/Value"),
+            )
+        })
+        .collect()
+}
+
+/// G369: a colour the file sets for `NORD` is the colour of the value `Nord`, which the engine
+/// stores as the same: setting or clearing one edits that entry. The language decides what is one
+/// value (`ILIK` and `ilik` are two in Turkish, `École` and `école` two in en-US).
+#[test]
+fn a_colour_is_edited_whatever_the_spelling_of_its_value() {
+    for (culture, stored, same, other) in [
+        ("en-US", "NORD", "Nord", "Nörd"),
+        ("en-US", "École", "école", "Ecole"),
+        ("fr-FR", "École", "école", "Ecole"),
+        ("tr-TR", "ILIK", "ılık", "ilik"),
+    ] {
+        // en-US keeps the case of letters past ASCII apart
+        let one = culture != "en-US" || same.is_ascii();
+        let mut s = session();
+        run(&mut s, "model.set", json!({"culture": culture}));
+        let model = s.model.clone();
+        let mut v = Visual {
+            visual_type: Some("clusteredColumnChart".into()),
+            ..Visual::default()
+        };
+        let set = |v: &mut Visual, value: &str, color: Value| {
+            let t = json!({"field": "Product[Name]", "value": value});
+            apply_props(
+                v,
+                &json!({"series": [{"target": t, "color": color}]}),
+                model.as_ref(),
+            )
+            .unwrap()
+        };
+        let q = |s: &str| format!("'{s}'");
+        let c = |s: &str| q(s);
+        set(&mut v, stored, json!("#111111"));
+        set(&mut v, other, json!("#222222"));
+        set(&mut v, same, json!("#333333"));
+        let mut want = vec![(q(stored), c("#333333")), (q(other), c("#222222"))];
+        if !one {
+            want = vec![
+                (q(stored), c("#111111")),
+                (q(other), c("#222222")),
+                (q(same), c("#333333")),
+            ];
+        }
+        assert_eq!(fills(&v), want, "{culture}: {same} set over {stored}");
+        set(&mut v, same, Value::Null);
+        want.retain(|(x, _)| *x == q(other) || (!one && *x == q(stored)));
+        assert_eq!(fills(&v), want, "{culture}: {same} cleared");
+    }
+}
+
+/// A file with an entry for each spelling: applying what was read changes nothing, and a colour set
+/// for one of them leaves no other entry to be drawn instead.
+#[test]
+fn two_spellings_of_one_value_in_a_file() {
+    let s = session();
+    let model = s.model.as_ref();
+    let mut one = Visual {
+        visual_type: Some("clusteredColumnChart".into()),
+        ..Visual::default()
+    };
+    let mut two = one.clone();
+    let color = |v: &str, c: &str| json!({"series": [{"target": format!("Product[Name]={v}"), "color": c}]});
+    apply_props(&mut one, &color("Nord", "#111111"), model).unwrap();
+    apply_props(&mut two, &color("NORD", "#222222"), model).unwrap();
+    let more = two.visual_extra["objects"]["dataPoint"][0].clone();
+    one.visual_extra.get_mut("objects").unwrap()["dataPoint"]
+        .as_array_mut()
+        .unwrap()
+        .push(more);
+    let before = one.clone();
+    let props = extract_props(&one);
+    assert_eq!(props["series"].as_array().unwrap().len(), 2, "{props}");
+    let changes = apply_props(&mut one, &props, model).unwrap();
+    assert!(changes.is_empty() && one == before, "{changes:?}");
+    apply_props(&mut one, &color("Nord", "#333333"), model).unwrap();
+    assert_eq!(fills(&one), [("'Nord'".to_string(), "'#333333'".to_string())]);
+}

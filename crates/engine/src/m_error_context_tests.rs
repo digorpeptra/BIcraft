@@ -102,8 +102,7 @@ fn a_column_renamed_upstream_names_the_closest_column() {
 
 #[test]
 fn a_missing_file_is_said_with_its_path() {
-    let dir = std::env::temp_dir().join(format!("bicraft-m-error-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("m-error");
     let m = "let\n    Source = Csv.Document(File.Contents(\"gone.csv\")),\n    Promoted = Table.PromoteHeaders(Source)\nin\n    Promoted";
     let mut s = session(&[("Sales", m)]);
     let e = explained(
@@ -118,7 +117,6 @@ fn a_missing_file_is_said_with_its_path() {
         c["suggestion"]["path"].as_str().unwrap().contains("gone.csv"),
         "{e}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

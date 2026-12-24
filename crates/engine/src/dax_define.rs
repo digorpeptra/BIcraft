@@ -26,10 +26,12 @@ struct Defined {
     expression: String,
 }
 
-/// One `DEFINE FUNCTION` of the query: its name and definition (`( params ) => body`).
+/// One `DEFINE FUNCTION` of the query: its name, its definition (`( params ) => body`) and the
+/// `///` comment above it (empty without one).
 struct DefinedFunction {
     name: String,
     expression: String,
+    doc: String,
 }
 
 /// The query's `DEFINE MEASURE` and `DEFINE FUNCTION` entries, in order; an error for a query
@@ -62,6 +64,7 @@ fn defined(query: &str) -> Result<(Vec<Defined>, Vec<DefinedFunction>), String> 
             name,
             name_span,
             body_span,
+            span,
             ..
         } = d
         {
@@ -74,6 +77,7 @@ fn defined(query: &str) -> Result<(Vec<Defined>, Vec<DefinedFunction>), String> 
             functions.push(DefinedFunction {
                 name: name.clone(),
                 expression: text.to_string(),
+                doc: bicraft_daxlang::doc_above(query, span.start),
             });
             continue;
         }
@@ -228,7 +232,7 @@ pub(crate) fn dax_apply_define(s: &mut Session, p: &Value) -> Result<Value, Stri
         changes.push(json!({"table": table, "measure": d.name, "action": action}));
     }
     for f in &functions {
-        let action = crate::udf::put_action(current, &f.name, &f.expression);
+        let action = crate::udf::put_action(current, &f.name, &f.expression, &f.doc);
         changes.push(json!({"function": f.name, "action": action}));
     }
     let count = |a: &str| changes.iter().filter(|c| c["action"] == a).count();
@@ -242,8 +246,8 @@ pub(crate) fn dax_apply_define(s: &mut Session, p: &Value) -> Result<Value, Stri
         let mut e = Edit::new(json!({}));
         // functions first: the measures may call them (all are validated after every change)
         for f in &functions {
-            if crate::udf::put_action(m, &f.name, &f.expression) != "unchanged" {
-                crate::udf::put_function(m, &mut e, &f.name, &f.expression)?;
+            if crate::udf::put_action(m, &f.name, &f.expression, &f.doc) != "unchanged" {
+                crate::udf::put_function(m, &mut e, &f.name, &f.expression, &f.doc)?;
             }
         }
         for d in &picked {

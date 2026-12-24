@@ -119,8 +119,7 @@ mod tests {
 
     #[test]
     fn reads_a_range_on_several_threads_with_its_crc() {
-        let dir = std::env::temp_dir().join(format!("bicraft-opc-par-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new("opc-par");
         let path = dir.join("a.bin");
         let data: Vec<u8> = (0..(40usize << 20)).map(|i| (i * 31 % 251) as u8).collect();
         std::fs::write(&path, &data).unwrap();
@@ -133,15 +132,13 @@ mod tests {
         // past the end of the file: an error, never a short buffer
         let mut long = zeroed(len + 20_000).unwrap();
         assert!(read_at(&path, offset as u64, &mut long).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A large stored part of a package file is read on several threads, byte for byte, and a
     /// corrupted byte in it fails the CRC check instead of being returned.
     #[test]
     fn a_large_stored_part_is_read_and_checked() {
-        let dir = std::env::temp_dir().join(format!("bicraft-opc-par-pkg-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new("opc-par-pkg");
         let path = dir.join("p.pbix");
         let big: Vec<u8> = (0..(PARALLEL_MIN as usize + 3_000_001))
             .map(|i| (i * 7 % 253) as u8)
@@ -166,6 +163,5 @@ mod tests {
         std::fs::write(&path, &bad).unwrap();
         let err = crate::Package::open(&path).unwrap_err().to_string();
         assert!(err.contains("CRC"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

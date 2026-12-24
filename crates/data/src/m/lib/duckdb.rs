@@ -12,26 +12,30 @@
 //! With `HierarchicalNavigation=true` the navigation goes database, schema, then tables and
 //! views; without it, one flat table of every table and view with its schema.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use bicraft_duckdb::{Database, Error as DuckError, TableInfo, Type, ViewInfo};
 
 use super::conv_err;
-use super::files::{companion_contents, file_contents, file_to_stream};
+use super::files::{database_companion, database_contents, file_to_stream};
 use super::misc::binary;
 use super::odbc::{as_data_error, view_error};
 use super::parquet::{UNIX_DAY, ranged};
-use super::table::{col, make};
+use super::table::{col, make, make_rows};
+use crate::m::cols::{Cell, Joined, Rows};
 use crate::m::decimal::Dec;
-use crate::m::eval::{Interp, MS_PER_DAY};
+use crate::m::eval::{Interp, TICKS_PER_DAY};
+use crate::m::local_sql::ast::TableRef;
+use crate::m::local_sql::collate::Coll;
 use crate::m::local_sql::exec::{
     Catalog, ColMeta, Fam, Found, Rel, TableKey, ViewDef, run_query, run_view, to_table,
 };
 use crate::m::local_sql::val::{IntTy, Val};
-use crate::m::local_sql::{Dialect, parse, parse_view};
+use crate::m::local_sql::{Dialect, parse, parse_view, view_path};
 use crate::m::value::{
-    Facet, Flow, Kind, LazyTable, MType, Num, Record, Res, Table, Value, err, unsupported,
+    Facet, Flow, Kind, LazyTable, MType, Num, Record, Res, Stored, Table, Value, err, unsupported,
 };
 
 /// The options `Odbc.DataSource` takes over a DuckDB file, and whether navigation is
@@ -73,7 +77,7 @@ fn open(interp: &mut Interp, path: &str) -> Res<Database> {
     let checkpoint = beside(".wal.checkpoint");
     interp.mark_source(crate::stamp::SourceKind::File, &wal);
     interp.mark_source(crate::stamp::SourceKind::File, &checkpoint);
-    let bytes = binary(&file_contents(interp, &[Value::text(path)])?)?;
+    let bytes = binary(&database_contents(interp, path)?)?;
     if bytes.get(8..12) != Some(b"DUCK") {
         return err("DataFormat.Error", format!("'{path}' is not a DuckDB database."));
     }
@@ -96,9 +100,9 @@ fn open(interp: &mut Interp, path: &str) -> Res<Database> {
     if filled(&wal) {
         // read like the database, under the allowed roots and the byte cap, as part of the
         // database's own source (the privacy firewall sees the database file only)
-        let log = binary(&companion_contents(interp, &format!("{path}.wal"))?)?;
+        let log = binary(&database_companion(interp, &format!("{path}.wal"))?)?;
         let next = if filled(&checkpoint) {
-            binary(&companion_contents(interp, &format!("{path}.wal.checkpoint"))?)?
+            binary(&database_companion(interp, &format!("{path}.wal.checkpoint"))?)?
         } else {
             Rc::new(Vec::new())
         };
@@ -132,7 +136,7 @@ fn open(interp: &mut Interp, path: &str) -> Res<Database> {
 
 /// The M type of a column (docs/formats/duckdb.md, *Types*); `any` for a column BIcraft does not
 /// read, whose cells are errors.
-fn m_type(t: &Type) -> MType {
+pub(in crate::m) fn m_type(t: &Type) -> MType {
     let num = |f| MType::facet(Kind::Number, f);
     match t {
         Type::Boolean => MType::prim(Kind::Logical),
@@ -151,9 +155,10 @@ fn m_type(t: &Type) -> MType {
         // TIME WITH TIME ZONE as the time written, without its offset (M times have none)
         Type::Time | Type::TimeNs | Type::TimeTz => MType::prim(Kind::Time),
         Type::Timestamp | Type::TimestampNs => MType::prim(Kind::DateTime),
-        Type::TimestampTz => MType::prim(Kind::DateTimeZone),
+        Type::TimestampTz | Type::TimestampTzNs => MType::prim(Kind::DateTimeZone),
         Type::Interval => MType::prim(Kind::Duration),
-        Type::Uuid | Type::Enum(_) | Type::Bit => MType::prim(Kind::Text),
+        // GEOMETRY as its well-known text
+        Type::Uuid | Type::Enum(_) | Type::Bit | Type::Geometry => MType::prim(Kind::Text),
         Type::List(_) | Type::Array(..) | Type::Map(..) => MType::prim(Kind::List),
         Type::Struct(_) => MType::prim(Kind::Record),
         // a UNION's members may each have their own type
@@ -175,18 +180,29 @@ fn uuid_text(u: u128) -> String {
     )
 }
 
-/// An INTERVAL as an M duration, to the millisecond: a month counts 30 days, as DuckDB counts
+/// An INTERVAL as an M duration, to the tick: a month counts 30 days, as DuckDB counts
 /// one when it turns an interval into a length of time (`Interval::DAYS_PER_MONTH`).
-fn interval_millis(months: i32, days: i32, micros: i64) -> Option<i64> {
+fn interval_ticks(months: i32, days: i32, micros: i64) -> Option<i64> {
     let days = i128::from(months) * 30 + i128::from(days);
-    let micros = days * i128::from(MS_PER_DAY) * 1000 + i128::from(micros);
-    i64::try_from(micros / 1000).ok()
+    i64::try_from(days * i128::from(TICKS_PER_DAY) + i128::from(micros) * i128::from(TICKS_PER_US)).ok()
 }
 
-/// A DuckDB timestamp (microseconds since 1970) as M milliseconds since 1899-12-30, floored.
-fn m_millis(us: i64) -> Option<i64> {
-    us.div_euclid(1000).checked_add(UNIX_DAY * MS_PER_DAY)
+/// M ticks in a microsecond.
+pub(in crate::m) const TICKS_PER_US: i64 = 10;
+
+/// A DuckDB timestamp (microseconds since 1970) as M ticks since 1899-12-30.
+fn us_ticks(us: i64) -> Option<i64> {
+    us.checked_mul(TICKS_PER_US)?
+        .checked_add(UNIX_DAY * TICKS_PER_DAY)
 }
+
+/// The same of nanoseconds, floored.
+fn ns_ticks(ns: i64) -> Option<i64> {
+    ns.div_euclid(100).checked_add(UNIX_DAY * TICKS_PER_DAY)
+}
+
+/// What DuckDB writes for a TIMESTAMP_NS of -infinity.
+const NEG_INFINITY: i64 = -i64::MAX;
 
 /// A BIGNUM as an M number: exact while it fits 128 bits, as HUGEINT is, else the nearest double;
 /// past a double's range, an error cell.
@@ -209,14 +225,14 @@ fn bignum_value(negative: bool, magnitude: &[u8]) -> Value {
     }
 }
 
-fn cell_error(message: String) -> Value {
+pub(in crate::m) fn cell_error(message: String) -> Value {
     match err::<Value>("DataFormat.Error", message) {
         Err(Flow::Err(e)) => Value::Error(e),
         _ => Value::Null,
     }
 }
 
-fn m_value(v: bicraft_duckdb::Value) -> Res<Value> {
+pub(in crate::m) fn m_value(v: bicraft_duckdb::Value) -> Res<Value> {
     use bicraft_duckdb::Value as D;
     let out_of_range = || cell_error("A DuckDB date or time is outside the range of M values.".into());
     Ok(match v {
@@ -240,30 +256,36 @@ fn m_value(v: bicraft_duckdb::Value) -> Res<Value> {
         D::Text(s) => Value::text(s),
         D::Blob(b) => Value::bytes(b),
         D::Date(d) => ranged(Value::Date(i64::from(d) + UNIX_DAY))?,
-        D::Time(us) if (0..MS_PER_DAY * 1000).contains(&us) => Value::Time(us / 1000),
+        D::Time(us) if (0..TICKS_PER_DAY / TICKS_PER_US).contains(&us) => Value::Time(us * TICKS_PER_US),
         D::Time(_) => out_of_range(),
-        D::TimeNs(ns) if (0..MS_PER_DAY * 1_000_000).contains(&ns) => Value::Time(ns / 1_000_000),
+        D::TimeNs(ns) if (0..TICKS_PER_DAY * 100).contains(&ns) => Value::Time(ns / 100),
         D::TimeNs(_) => out_of_range(),
-        D::TimeTz { micros, .. } if (0..MS_PER_DAY * 1000).contains(&micros) => Value::Time(micros / 1000),
+        D::TimeTz { micros, .. } if (0..TICKS_PER_DAY / TICKS_PER_US).contains(&micros) => {
+            Value::Time(micros * TICKS_PER_US)
+        }
         D::TimeTz { .. } => out_of_range(),
         D::Bit(bits) => Value::text(bits),
         D::BigNum { negative, magnitude } => bignum_value(negative, &magnitude),
-        D::Timestamp(us) => match m_millis(us) {
-            Some(ms) => ranged(Value::DateTime(ms))?,
+        D::Timestamp(us) => match us_ticks(us) {
+            Some(t) => ranged(Value::DateTime(t))?,
             None => out_of_range(),
         },
-        D::TimestampTz(us) => match m_millis(us) {
-            Some(ms) => ranged(Value::DateTimeZone(ms, 0))?,
+        D::TimestampTz(us) => match us_ticks(us) {
+            Some(t) => ranged(Value::DateTimeZone(t, 0))?,
             None => out_of_range(),
         },
         // ±infinity, like any value outside M's years, are error cells
-        D::TimestampNs(ns) if ns == i64::MAX || ns == -i64::MAX => out_of_range(),
-        D::TimestampNs(ns) => match m_millis(ns.div_euclid(1000)) {
-            Some(ms) => ranged(Value::DateTime(ms))?,
+        D::TimestampNs(i64::MAX | NEG_INFINITY) | D::TimestampTzNs(i64::MAX | NEG_INFINITY) => out_of_range(),
+        D::TimestampNs(ns) => match ns_ticks(ns) {
+            Some(t) => ranged(Value::DateTime(t))?,
             None => out_of_range(),
         },
-        D::Interval { months, days, micros } => match interval_millis(months, days, micros) {
-            Some(ms) => Value::Duration(ms),
+        D::TimestampTzNs(ns) => match ns_ticks(ns) {
+            Some(t) => ranged(Value::DateTimeZone(t, 0))?,
+            None => out_of_range(),
+        },
+        D::Interval { months, days, micros } => match interval_ticks(months, days, micros) {
+            Some(t) => Value::Duration(t),
             None => cell_error("A DuckDB interval is outside the range of M durations.".into()),
         },
         D::Uuid(u) => Value::text(uuid_text(u)),
@@ -318,30 +340,36 @@ fn read_table(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rc<Table
         Err(e) => return read_err(&shown, e),
     };
     let width = t.columns.len() as u64;
-    let mut rows = Vec::new();
+    let mut cols: Vec<Joined> = t.columns.iter().map(|_| Joined::default()).collect();
+    let mut rows = 0usize;
     for row in rows_iter {
         let row = match row {
             Ok(r) => r,
             Err(e) => return read_err(&shown, e),
         };
-        interp.check_rows(rows.len().saturating_add(1))?;
+        rows += 1;
+        interp.check_rows(rows)?;
         interp.tick(width.max(1))?;
         let mut cells = row.into_iter();
-        let mut values = Vec::with_capacity(t.columns.len());
-        for e in &errors {
-            values.push(match e {
-                Some(e) => e.clone(),
-                None => m_value(cells.next().unwrap_or_default())?,
-            });
+        for (col, e) in cols.iter_mut().zip(&errors) {
+            if let Some(e) = e {
+                col.push(e);
+                continue;
+            }
+            // a text and a whole number, without making an M value
+            match cells.next().unwrap_or_default() {
+                bicraft_duckdb::Value::Text(t) => col.push_cell(&Cell::Text(Cow::Owned(t))),
+                bicraft_duckdb::Value::Int(i) => col.push_int(i),
+                v => col.push(&m_value(v)?),
+            }
         }
-        rows.push(values);
     }
     let columns = t
         .columns
         .iter()
         .map(|c| col(Rc::from(c.name.as_str()), m_type(&c.ty)))
         .collect();
-    match make(interp, columns, rows)? {
+    match make_rows(interp, columns, Rows::of_joined(rows, cols))? {
         Value::Table(t) => Ok(t),
         other => conv_err(&other, "Table"),
     }
@@ -349,19 +377,25 @@ fn read_table(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rc<Table
 
 fn lazy_table(db: &Rc<Database>, schema: &str, name: &str) -> Value {
     let (db, schema, name) = (Rc::clone(db), schema.to_string(), name.to_string());
-    Value::Lazy(Rc::new(LazyTable::new(Box::new(move |interp| {
+    let stored = Stored::Duckdb {
+        db: Rc::clone(&db),
+        schema: schema.clone(),
+        name: name.clone(),
+    };
+    let make = Box::new(move |interp: &mut Interp| {
         let t = match db.table(&schema, &name) {
             Ok(t) => t,
             Err(e) => return err("DataSource.Error", format!("{e}.")),
         };
         read_table(interp, &db, t)
-    }))))
+    });
+    Value::Lazy(Rc::new(LazyTable::of(stored, make)))
 }
 
 /// A view's `Data`: its query, run with BIcraft's SQL subset the first time it is used, or the
 /// error naming the SQL BIcraft does not run. A view whose SQL DuckDB did not record loads its
 /// table when it is `SELECT * FROM` one table.
-fn view_data(db: &Rc<Database>, v: &ViewInfo) -> Value {
+fn view_data(db: &Rc<Database>, path: &str, v: &ViewInfo) -> Value {
     let shown = format!("{}.{}", v.schema, v.name);
     if v.sql.trim().is_empty() {
         return match db.view_table(v) {
@@ -378,8 +412,9 @@ fn view_data(db: &Rc<Database>, v: &ViewInfo) -> Value {
         sql: v.sql.clone(),
         columns: v.columns.clone(),
     };
-    let cat = DuckCatalog(Rc::clone(db));
+    let (db, path) = (Rc::clone(db), path.to_string());
     Value::Lazy(Rc::new(LazyTable::new(Box::new(move |interp| {
+        let cat = DuckCatalog::new(&db, &path);
         as_data_error(run_view(interp, &cat, &def).and_then(|rel| to_table(interp, rel)))
     }))))
 }
@@ -407,6 +442,7 @@ fn fam(t: &Type) -> Fam {
         Type::Time => Fam::Time,
         Type::Timestamp => Fam::Ts,
         Type::TimestampTz => Fam::TsTz,
+        Type::Interval => Fam::Interval,
         _ => Fam::Other,
     }
 }
@@ -445,6 +481,7 @@ fn sql_value(v: bicraft_duckdb::Value, t: &Type) -> Res<Val> {
         (D::Double(x), _) => Val::Real(x),
         (D::Decimal { value, scale }, _) => Val::Dec(value, scale),
         (D::Text(s), Type::Enum(_)) => other(D::Text(s), "ENUM")?,
+        (D::Text(s), Type::Geometry) => other(D::Text(s), "GEOMETRY")?,
         (D::Text(s), _) => Val::Text(Rc::from(s)),
         (D::Blob(b), _) => Val::Blob(Rc::from(b)),
         // ±infinity stay M values (error cells), not dates to compute with
@@ -459,7 +496,9 @@ fn sql_value(v: bicraft_duckdb::Value, t: &Type) -> Res<Val> {
         (v @ D::TimeTz { .. }, _) => other(v, "TIME WITH TIME ZONE")?,
         (v @ D::Bit(_), _) => other(v, "BIT")?,
         (v @ D::BigNum { .. }, _) => other(v, "BIGNUM")?,
-        (v @ D::Interval { .. }, _) => other(v, "INTERVAL")?,
+        (D::Interval { months, days, micros }, _) => {
+            Val::Interval([i64::from(months), i64::from(days), micros])
+        }
         (v @ D::Uuid(_), _) => other(v, "UUID")?,
         (v, _) => other(v, "nested")?,
     })
@@ -513,6 +552,9 @@ fn read_rel(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rel> {
             },
             int: (c.unsupported.is_none() && fam(&c.ty) == Fam::Int).then(|| int_ty(&c.ty)),
             unnamed: None,
+            // BIcraft follows none of DuckDB's collations: comparing by one is refused
+            coll: c.collation.as_ref().map(|_| Coll::Unknown),
+            merged: false,
         })
         .collect();
     Ok(Rel { cols, rows })
@@ -520,17 +562,46 @@ fn read_rel(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rel> {
 
 /// The tables and views of a DuckDB file, as the SQL evaluator reads them: an unqualified name
 /// is looked up in the schema of the view being expanded, then in `main`.
-struct DuckCatalog(Rc<Database>);
+/// A name with its database is this file's when the database is the file's name, or one its
+/// views were created under (DuckDB records their statements as typed, with the name the file was
+/// attached as); any other names another database, which the file does not hold.
+struct DuckCatalog {
+    db: Rc<Database>,
+    names: Vec<String>,
+}
 
 impl DuckCatalog {
+    fn new(db: &Rc<Database>, path: &str) -> DuckCatalog {
+        let mut names = vec![catalog_name(path)];
+        for v in db.views() {
+            let path = view_path(&v.sql, Dialect::Duckdb);
+            let database = match path.as_slice() {
+                [database, _, _] => database,
+                [database, _] if !database.eq_ignore_ascii_case(&v.schema) => database,
+                _ => continue,
+            };
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(database)) {
+                names.push(database.clone());
+            }
+        }
+        DuckCatalog {
+            db: Rc::clone(db),
+            names,
+        }
+    }
+
+    fn is_this(&self, database: &str) -> bool {
+        self.names.iter().any(|n| n.eq_ignore_ascii_case(database))
+    }
+
     fn find_in(&self, schema: &str, name: &str) -> Option<Found> {
-        if let Ok(t) = self.0.table(schema, name) {
+        if let Ok(t) = self.db.table(schema, name) {
             return Some(Found::Table(TableKey {
                 schema: t.schema.clone(),
                 name: t.name.clone(),
             }));
         }
-        self.0
+        self.db
             .views()
             .iter()
             .find(|v| v.schema.eq_ignore_ascii_case(schema) && v.name.eq_ignore_ascii_case(name))
@@ -550,10 +621,26 @@ impl Catalog for DuckCatalog {
         Dialect::Duckdb
     }
 
-    fn find(&self, schema: Option<&str>, name: &str, scope: Option<&str>) -> Res<Found> {
-        let found = match schema {
-            Some(s) => self.find_in(s, name),
-            None => scope
+    fn find(&self, t: &TableRef, scope: Option<&str>) -> Res<Found> {
+        let (schema, name) = (t.schema.as_deref(), t.name.as_str());
+        let found = match (t.catalog.as_deref(), schema) {
+            // `outer.inner.table` too, a table of a schema inside another
+            (Some(c), Some(s)) => match self.find_in(&format!("{c}.{s}"), name) {
+                None if !self.is_this(c) => {
+                    return err(
+                        "DataSource.Error",
+                        format!(
+                            "`{c}.{s}.{name}` is in another database than the DuckDB file: BIcraft reads one file at a time."
+                        ),
+                    );
+                }
+                None => self.find_in(s, name),
+                found => found,
+            },
+            (_, Some(s)) => self
+                .find_in(s, name)
+                .or_else(|| self.is_this(s).then(|| self.find_in("main", name)).flatten()),
+            (_, None) => scope
                 .and_then(|s| self.find_in(s, name))
                 .or_else(|| self.find_in("main", name)),
         };
@@ -570,8 +657,8 @@ impl Catalog for DuckCatalog {
     }
 
     fn read(&self, interp: &mut Interp, key: &TableKey) -> Res<Rel> {
-        match self.0.table(&key.schema, &key.name) {
-            Ok(t) => read_rel(interp, &self.0, t),
+        match self.db.table(&key.schema, &key.name) {
+            Ok(t) => read_rel(interp, &self.db, t),
             Err(e) => err("DataSource.Error", format!("{e}.")),
         }
     }
@@ -619,7 +706,7 @@ pub(super) fn source(interp: &mut Interp, function: &str, path: &str, opts: &Val
             .views()
             .iter()
             .filter(|v| v.schema == schema)
-            .map(|v| (v.name.as_str(), "View", view_data(&db, v)));
+            .map(|v| (v.name.as_str(), "View", view_data(&db, path, v)));
         tables
             .chain(views)
             .map(|(name, kind, data)| {
@@ -663,7 +750,7 @@ pub(super) fn query(interp: &mut Interp, function: &str, path: &str, sql: &str, 
         Err(e) => return unsupported(format!("`{function}` over a DuckDB file: {e}")),
     };
     let db = Rc::new(open(interp, path)?);
-    let rel = run_query(interp, &DuckCatalog(db), &q)?;
+    let rel = run_query(interp, &DuckCatalog::new(&db, path), &q)?;
     Ok(Value::Table(to_table(interp, rel)?))
 }
 
@@ -676,5 +763,5 @@ pub(crate) fn sql_rel(interp: &mut Interp, path: &str, sql: &str) -> Res<Rel> {
         Err(e) => return unsupported(e.to_string()),
     };
     let db = Rc::new(open(interp, path)?);
-    run_query(interp, &DuckCatalog(db), &q)
+    run_query(interp, &DuckCatalog::new(&db, path), &q)
 }

@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use bicraft_duckdb::{Database, Error, Type, Value};
+use bicraft_duckdb::{ColumnValues, Database, Error, Type, Value};
 
 /// A fixture, gunzipped (`gzip -9 -n` writes a 10-byte header and an 8-byte trailer).
 fn bytes(name: &str) -> Vec<u8> {
@@ -722,7 +722,7 @@ fn a_compression_still_refused_is_named_and_other_columns_still_read() {
 
 #[test]
 fn newer_storage_versions_read_with_dict_fsst_strings_schemas_and_views() {
-    // make.sql: the same tables written in storage versions 65 to 68; from 66 on, every string
+    // make.sql, make-v2.0.1.sql: the same tables written in storage versions 65 to 69; from 66 on, every string
     // column is DictFSST in one of its three modes, NULLs recorded by the strings themselves
     let want: Vec<Vec<Value>> = (0..3000i64)
         .map(|r| {
@@ -743,7 +743,7 @@ fn newer_storage_versions_read_with_dict_fsst_strings_schemas_and_views() {
             ]
         })
         .collect();
-    for (version, serialization) in [(65, 4), (66, 5), (67, 6), (68, 7)] {
+    for (version, serialization) in [(65, 4), (66, 5), (67, 6), (68, 7), (69, 69)] {
         let name = format!("storage{version}");
         let db = open(&name);
         assert_eq!(
@@ -1272,16 +1272,218 @@ fn a_wal_reads_constant_sequence_and_dictionary_vectors() {
     );
 }
 
+/// The file with `version` at the main header's byte `12` or, for DuckDB 2.0's files, in both
+/// database headers, their checksums made right.
+fn with_version(mut b: Vec<u8>, at: &[usize], version: u64) -> Vec<u8> {
+    for &at in at {
+        b[at..at + 8].copy_from_slice(&version.to_le_bytes());
+        let header = at / 4096 * 4096;
+        let sum = checksum(&b[header + 8..header + 4096]);
+        b[header..header + 8].copy_from_slice(&sum.to_le_bytes());
+    }
+    b
+}
+
 #[test]
-fn a_storage_version_past_68_is_refused_by_name() {
-    let mut b = bytes("newer");
-    b[12..20].copy_from_slice(&69u64.to_le_bytes());
-    let sum = checksum(&b[8..4096]);
-    b[..8].copy_from_slice(&sum.to_le_bytes());
-    let Err(Error::Unsupported(why)) = Database::open(b) else {
-        panic!("storage version 69 is refused");
+fn a_storage_version_past_69_is_refused_by_name() {
+    // the main header's own version, then the one DuckDB 2.0 moved to the database headers
+    let in_database_headers = [4096 + 56, 8192 + 56];
+    for b in [
+        with_version(bytes("newer"), &[12], 70),
+        with_version(bytes("storage69"), &in_database_headers, 70),
+    ] {
+        let Err(Error::Unsupported(why)) = Database::open(b) else {
+            panic!("storage version 70 is refused");
+        };
+        assert!(why.contains("storage version 70"), "{why}");
+    }
+    let old = with_version(bytes("storage69"), &in_database_headers, 7);
+    assert!(matches!(Database::open(old), Err(Error::Corrupt(_))));
+}
+
+fn interval(months: i32, days: i32, micros: i64) -> Value {
+    Value::Interval { months, days, micros }
+}
+
+/// v2.duckdb's table k, row `n` computed from `r`.
+fn k_row(n: i64, r: i64) -> Vec<Value> {
+    vec![
+        int(n),
+        interval(14, 3, 4_000_000),
+        null_if(r % 7 == 0, interval((r % 5) as i32, (r % 3) as i32, 0)),
+        Value::TimestampTzNs(r * 1_000_000_007),
+        null_if(
+            r % 3 == 0,
+            record(&[
+                ("a", int(r % 4)),
+                ("b", list([text(&format!("x{r}")), Value::Null])),
+            ]),
+        ),
+    ]
+}
+
+#[test]
+fn storage_version_69_reads_its_intervals_schemas_and_kept_row_ids() {
+    let db = open("v2");
+    assert_eq!(db.schemas(), ["main", "outside", "outside.inside"]);
+    let k = read(&db, "main", "k", &["n", "same", "span", "at", "nested"]).unwrap();
+    assert_eq!(k, (0..2500).map(|r| k_row(r, r)).collect::<Vec<_>>());
+    assert_eq!(
+        read(&db, "outside.inside", "t", &["a"]).unwrap(),
+        vec![vec![int(7)]]
+    );
+    let gap = column(&db, "gap", "i");
+    assert_eq!(
+        gap,
+        (4096..8192).filter(|i| *i != 5000).map(int).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_wal_of_storage_version_69_replays_on_the_ids_rows_kept() {
+    let mut db = open("v2");
+    db.replay_wal(&gunzip("v2.duckdb.wal.gz")).unwrap();
+    assert_eq!(
+        db.schemas(),
+        ["main", "outside", "outside.inside", "outside.later"]
+    );
+    // the file's first row group starts at row id 4096: a change applied by position would hit
+    // another row
+    let mut want: Vec<Vec<Value>> = (4096..8192i64)
+        .filter(|i| ![4097, 5000, 7000].contains(i))
+        .map(|i| {
+            let name = match i {
+                4096 | 8191 => text("changed"),
+                6000 => Value::Null,
+                _ => text(&format!("row {i}")),
+            };
+            vec![int(i), name]
+        })
+        .collect();
+    want.push(vec![int(9000), text("added, changed")]);
+    want.push(vec![int(9001), Value::Null]);
+    assert_eq!(read(&db, "main", "kept", &["i", "name"]).unwrap(), want);
+    // the defaults of the columns added, written as literals
+    let added = vec![
+        int(-5),
+        Value::Decimal { value: 150, scale: 2 },
+        Value::Double(0.1),
+        int(3),
+        text("it's"),
+    ];
+    let rows = read(&db, "main", "kept", &["c", "d", "x", "b", "t"]).unwrap();
+    assert!(rows.iter().all(|r| *r == added));
+    let k = read(&db, "main", "k", &["n", "same", "span", "at", "nested"]).unwrap();
+    assert_eq!(k[2500..], (0..3).map(|r| k_row(2500 + r, r)).collect::<Vec<_>>());
+    assert_eq!(
+        read(&db, "outside.later", "u", &["a", "l", "n"]).unwrap(),
+        vec![
+            vec![
+                text("é"),
+                list([text("a"), Value::Null, text("")]),
+                record(&[("p", Value::Blob(b"z".to_vec()))]),
+            ],
+            vec![Value::Null, Value::Null, Value::Null],
+            vec![text(""), list([]), record(&[("p", Value::Null)])],
+        ]
+    );
+    assert_eq!(
+        read(&db, "outside.inside", "t", &["a"]).unwrap(),
+        vec![vec![int(7)], vec![int(8)]]
+    );
+    // the view's own names come before its query's
+    let [w] = db.views() else {
+        panic!("one view is left: {:?}", db.views());
     };
-    assert!(why.contains("storage version 69"), "{why}");
+    assert_eq!(
+        (w.schema.as_str(), w.columns.join(",")),
+        ("outside.later", "first,one".into())
+    );
+}
+
+/// The value of row `row` of a typed column, as `Rows` gives a cell of type `ty`.
+fn typed_cell(c: &bicraft_duckdb::Column, ty: &Type, row: usize) -> Value {
+    if c.valid.get(row) == Some(&false) {
+        return Value::Null;
+    }
+    match &c.data {
+        ColumnValues::Int(v) if ty.name().starts_with('U') => Value::UInt(v[row] as u64),
+        ColumnValues::Int(v) => Value::Int(v[row]),
+        ColumnValues::Double(v) if *ty == Type::Float => Value::Float(v[row] as f32),
+        ColumnValues::Double(v) => Value::Double(v[row]),
+        ColumnValues::Date(v) => Value::Date(v[row]),
+        ColumnValues::Decimal { values, scale } => Value::Decimal {
+            value: i128::from(values[row]),
+            scale: *scale,
+        },
+        ColumnValues::Text { entries, codes } => {
+            codes[row].map_or(Value::Null, |c| Value::Text(entries[c as usize].clone()))
+        }
+        ColumnValues::Values(v) => v[row].clone(),
+    }
+}
+
+#[test]
+fn row_groups_read_as_typed_columns_hold_the_rows_cells() {
+    // every fixture, its .wal replayed when it has one: deleted, updated and added rows, columns
+    // the log retyped, every compression
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut typed = std::collections::BTreeSet::new();
+    let (mut tables, mut replayed) = (0, 0);
+    for f in std::fs::read_dir(&dir).unwrap() {
+        let file = f.unwrap().file_name().into_string().unwrap();
+        let Some(name) = file.strip_suffix(".duckdb.gz") else {
+            continue;
+        };
+        let mut db = open(name);
+        if dir.join(format!("{name}.duckdb.wal.gz")).exists()
+            && db.replay_wal(&gunzip(&format!("{name}.duckdb.wal.gz"))).is_ok()
+        {
+            replayed += 1;
+        }
+        for t in db.tables() {
+            let columns: Vec<usize> = (0..t.columns.len())
+                .filter(|&i| t.columns[i].unsupported.is_none())
+                .collect();
+            let Ok(rows) = db
+                .rows(t, &columns)
+                .and_then(|r| r.collect::<Result<Vec<_>, _>>())
+            else {
+                continue;
+            };
+            let groups = db.groups(t, &columns).unwrap();
+            let mut got = Vec::new();
+            for g in 0..groups.len() {
+                let read = groups.read(g).unwrap();
+                let n = read.first().map_or(0, bicraft_duckdb::Column::len);
+                for c in &read {
+                    assert_eq!(c.len(), n, "{name}.{}", t.name);
+                    typed.insert(match c.data {
+                        ColumnValues::Int(_) => "int",
+                        ColumnValues::Double(_) => "double",
+                        ColumnValues::Date(_) => "date",
+                        ColumnValues::Decimal { .. } => "decimal",
+                        ColumnValues::Text { .. } => "text",
+                        ColumnValues::Values(_) => "values",
+                    });
+                }
+                got.extend((0..n).map(|row| -> Vec<Value> {
+                    let cells = read.iter().zip(&columns);
+                    cells
+                        .map(|(c, &i)| typed_cell(c, &t.columns[i].ty, row))
+                        .collect()
+                }));
+            }
+            // Debug, since a NaN is not equal to itself
+            assert_eq!(got.len(), rows.len(), "{name}.{}", t.name);
+            for (row, (g, r)) in got.iter().zip(&rows).enumerate() {
+                assert_eq!(format!("{g:?}"), format!("{r:?}"), "{name}.{} row {row}", t.name);
+            }
+            tables += 1;
+        }
+    }
+    assert_eq!(typed.len(), 6, "{typed:?}");
+    assert!(tables > 40 && replayed > 5, "{tables} tables, {replayed} logs");
 }
 
 #[test]
@@ -1549,20 +1751,10 @@ fn time_ns_time_tz_bit_and_bignum_read_as_duckdb_prints_them() {
         assert_eq!(&got, want, "row {k}");
     }
 
-    // a GEOMETRY column is refused by name and the table's other columns still read; a table
-    // holding a VARIANT column is refused whole, by name
-    let t = db.table("main", "geo").unwrap();
-    assert!(
-        t.columns[1]
-            .unsupported
-            .as_deref()
-            .is_some_and(|w| w.contains("GEOMETRY"))
-    );
-    assert_eq!(read(&db, "main", "geo", &["k"]).unwrap().len(), 10);
-    let Err(Error::Unsupported(why)) = read(&db, "main", "geo", &["k", "g"]) else {
-        panic!("a GEOMETRY column is refused");
-    };
-    assert!(why.contains("GEOMETRY"), "{why}");
+    let geo = read(&db, "main", "geo", &["k", "g"]).unwrap();
+    assert_eq!(geo.len(), 10);
+    assert_eq!(geo[3][1], Value::Text("POINT (3 1)".into()));
+    // a table holding a VARIANT column is refused whole, by name
     let t = db.table("main", "var").unwrap();
     assert!(
         t.columns[1]
@@ -1573,4 +1765,50 @@ fn time_ns_time_tz_bit_and_bignum_read_as_duckdb_prints_them() {
     let Err(Error::Unsupported(_)) = read(&db, "main", "var", &["k"]) else {
         panic!("a table holding a VARIANT column is refused");
     };
+}
+
+#[test]
+fn geometries_read_as_the_text_duckdb_gives() {
+    let answers = String::from_utf8(gunzip("geometry.csv.gz")).unwrap();
+    // `table,k,text`, the text with commas of its own
+    let mut want: std::collections::BTreeMap<&str, Vec<(i64, Value)>> = std::collections::BTreeMap::new();
+    for line in answers.lines() {
+        let parts: Vec<&str> = line.splitn(3, ',').collect();
+        let text = match parts[2] {
+            "NULL" => Value::Null,
+            t => Value::Text(t.into()),
+        };
+        want.entry(parts[0])
+            .or_default()
+            .push((parts[1].parse().unwrap(), text));
+    }
+    assert_eq!(want.len(), 7);
+    // blobs of the spatial extension, then well-known binary and columns of coordinates
+    for file in ["geometry64", "geometry", "geometry69"] {
+        let mut db = open(file);
+        db.replay_wal(&gunzip(&format!("{file}.duckdb.wal.gz"))).unwrap();
+        for (table, want) in &want {
+            let mut got: Vec<(i64, Value)> = read(&db, "main", table, &["k", "g"])
+                .unwrap()
+                .into_iter()
+                .map(|r| match &r[..] {
+                    [Value::Int(k), g] => (*k, g.clone()),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            got.sort_by_key(|(k, _)| *k);
+            assert_eq!(got.len(), want.len(), "{file} {table}");
+            for (g, w) in got.iter().zip(want) {
+                assert_eq!(g, w, "{file} {table}");
+            }
+        }
+        let mixed = &want["mixed"];
+        for row in read(&db, "main", "nested", &["k", "s", "l"]).unwrap() {
+            let [Value::Int(k), Value::Struct(s), Value::List(l)] = &row[..] else {
+                panic!("{row:?}");
+            };
+            let (_, g) = mixed.iter().find(|(n, _)| n == k).unwrap();
+            assert_eq!((&s[0].1, &l[0], &l[1]), (g, g, &Value::Null), "{file} {k}");
+        }
+    }
 }

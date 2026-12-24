@@ -27,7 +27,7 @@ pub const SPEC_GUID: &str = "bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D";
 /// Its name in the Visualizations pane.
 pub const SPEC_DISPLAY_NAME: &str = "BIcraft Spec";
 /// Its version; raised with every change of its TypeScript.
-pub const SPEC_PACKAGE_VERSION: &str = "1.7.0.0";
+pub const SPEC_PACKAGE_VERSION: &str = "1.12.0.0";
 /// The data roles and their capabilities.json names.
 pub const CATEGORY_ROLE: &str = "category";
 pub const VALUES_ROLE: &str = "values";
@@ -72,7 +72,9 @@ pub(crate) fn capabilities() -> Value {
         "spec".into(),
         json!({"displayName": "Spec", "properties": {"json": {"displayName": "Spec (JSON)", "type": {"text": true}}}}),
     );
-    objects.extend(crate::visual_runtime::text_objects());
+    let mut text = crate::bvis::objects_of(crate::bvis::SPEC_PROPS.iter());
+    crate::visual_runtime::add_text_objects(&mut text, &["labels", "x", "xTitle", "y", "yTitle", "legend"]);
+    objects.extend(text);
     objects.extend(crate::bvis::objects_of(crate::bvis::STYLE_PROPS.iter()));
     let mut caps = caps;
     if let Some(m) = caps.as_object_mut() {
@@ -136,6 +138,7 @@ fn project() -> Result<Project, String> {
         sources,
         entry: "src/visual.ts".into(),
         string_resources,
+        externals: Vec::new(),
         warnings: Vec::new(),
     })
 }
@@ -172,8 +175,12 @@ pub fn package_bytes() -> Result<Vec<u8>, String> {
 pub fn layout_script() -> Result<String, String> {
     let mut files = std::collections::BTreeMap::new();
     files.insert("src/spec.ts".to_string(), SPEC_TS.to_string());
+    files.insert(
+        "src/golden.ts".to_string(),
+        "export { dataFromJson, layout, parse } from \"./spec\";\nexport { inkOf } from \"./runtime/contrast\";\n".to_string(),
+    );
     crate::visual_runtime::add_sources(&mut files);
-    bicraft_tsbuild::bundle(&files, "src/spec.ts").map(|o| o.js)
+    bicraft_tsbuild::bundle(&files, "src/golden.ts").map(|o| o.js)
 }
 
 /// The text of a visual's `spec.json` property.
@@ -193,6 +200,35 @@ pub(crate) fn spec_text(v: &Visual) -> Option<String> {
         .as_str()?;
     let inner = lit.strip_prefix('\'')?.strip_suffix('\'')?;
     Some(inner.replace("''", "'"))
+}
+
+/// The Y axis card's range and gridlines and the Legend card's position (`own`) over the spec's
+/// `y` and `legendPosition` (visual.ts `overSpec`): only what the spec takes, so it still parses.
+fn over_spec(spec: &mut Value, own: &Value) {
+    let at = |object: &str, property: &str| own.get(object).and_then(|o| o.get(property));
+    let Some(spec) = spec.as_object_mut() else {
+        return;
+    };
+    let bound = |p: &str| {
+        at("valueAxis", p)
+            .filter(|v| v.as_f64().is_some_and(|n| n.abs() <= 1e15))
+            .cloned()
+    };
+    let grid = at("valueAxis", "gridlineShow")
+        .filter(|v| v.is_boolean())
+        .cloned();
+    for (key, value) in [("min", bound("start")), ("max", bound("end")), ("grid", grid)] {
+        if let Some(value) = value
+            && let Some(y) = spec.entry("y").or_insert_with(|| json!({})).as_object_mut()
+        {
+            y.insert(key.into(), value);
+        }
+    }
+    match at("legend", "position").and_then(Value::as_str) {
+        Some("Bottom") => spec.insert("legendPosition".into(), json!("bottom")),
+        Some("Top") => spec.insert("legendPosition".into(), json!("top")),
+        _ => None,
+    };
 }
 
 /// Adds `spec` (the parsed spec) or `spec_error` to a Spec visual's snapshot object.
@@ -231,6 +267,10 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
                     }
                 }
             }
+            over_spec(
+                &mut value,
+                &crate::bvis::values_of(crate::bvis::SPEC_PROPS.iter(), v),
+            );
             // the text cards' settings over the spec's own `text` (each checked as the layout
             // takes it, so the spec still parses)
             let own = crate::visual_runtime::text_of(v);
@@ -345,16 +385,20 @@ pub(crate) fn visual_set_spec(s: &mut Session, p: &Value) -> Result<Value, Strin
     let from = v.visual_type.clone().unwrap_or_default();
     let mut dropped: Vec<Value> = Vec::new();
     if !from.eq_ignore_ascii_case(SPEC_GUID) {
-        // a column becomes the category (the first one), a measure or aggregation a value
+        // a column becomes the category (the first one) or the small multiples (the second), a
+        // measure or aggregation a value
         let mut fields: Vec<FieldBinding> = Vec::new();
         for b in &v.fields {
             let (role, room) = if is_value_field(&b.field) {
                 let n = fields.iter().filter(|f| f.role == VALUES_ROLE).count();
                 (VALUES_ROLE, n < spec::MAX_VALUES)
+            } else if fields.iter().any(|f| f.role == CATEGORY_ROLE) {
+                (FACET_ROLE, !fields.iter().any(|f| f.role == FACET_ROLE))
             } else {
-                (CATEGORY_ROLE, !fields.iter().any(|f| f.role == CATEGORY_ROLE))
+                (CATEGORY_ROLE, true)
             };
-            let same = fields.iter().any(|f| f.role == role && f.field == b.field);
+            // the category's own field again would split nothing
+            let same = fields.iter().any(|f| f.field == b.field);
             if room && !same {
                 fields.push(FieldBinding {
                     role: role.into(),

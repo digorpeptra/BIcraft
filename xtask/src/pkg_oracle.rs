@@ -1550,8 +1550,7 @@ mod tests {
             ("Report/definition/report.json".into(), b"{}".to_vec(), false),
             ("DataModel".into(), vec![1, 2, 3], true),
         ];
-        let dir = std::env::temp_dir().join(format!("pkg-oracle-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new("pkg-oracle");
         let f = dir.join("a.pbix");
         write_package(&f, &parts, true).unwrap();
         let obs = observe_package(&std::fs::read(&f).unwrap()).unwrap();
@@ -1566,6 +1565,5 @@ mod tests {
             ])
         );
         assert_eq!(obs["entries"][4]["method"], "stored");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

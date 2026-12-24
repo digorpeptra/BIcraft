@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use bicraft_locale::collation::TextOrder;
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
@@ -1537,11 +1538,16 @@ impl Engine<'_, '_> {
             gate()?;
             let (min, max) = match self.scan_entry(Agg::Min, *c, &d, n, PredSet::all(n), &keys)? {
                 Some(Entry {
-                    acc: Acc::Ranks { min, max, seen },
+                    acc:
+                        Acc::Ranks {
+                            min,
+                            max,
+                            seen,
+                            order,
+                        },
                     ..
                 }) => {
-                    let by_rank = self.rank_table(&d);
-                    let code = |r: u32| by_rank.1.get(r as usize).copied().unwrap_or(0);
+                    let code = |r: u32| self.code_of_rank(&d, order.as_ref(), r);
                     let mut lo = Vec::with_capacity(groups.len());
                     let mut hi = Vec::with_capacity(groups.len());
                     for g in &groups {
@@ -2231,7 +2237,12 @@ impl Engine<'_, '_> {
                         *s = true;
                     }
                 }
-                Acc::Ranks { min, max, seen }
+                Acc::Ranks {
+                    min,
+                    max,
+                    seen,
+                    order: None,
+                }
             }
             Agg::Distinct | Agg::DistinctNoBlank if distinct_grain.is_none() => {
                 let Some(bm) = bitmaps else { return Ok(None) };
@@ -2596,7 +2607,7 @@ pub(in crate::preview) fn structure_hash(m: &bicraft_model::SemanticModel) -> u6
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let culture = m.culture.as_deref();
-    if !bicraft_locale::collation::TextOrder::for_culture(culture).is_default() {
+    if TextOrder::for_culture(culture) != TextOrder::default() {
         culture.hash(&mut h);
     }
     for t in &m.tables {

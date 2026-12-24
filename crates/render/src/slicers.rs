@@ -10,12 +10,13 @@
 
 use std::collections::HashSet;
 
+use bicraft_locale::collation::TextIdentity;
 use serde_json::{Value, json};
 
 use crate::bodies::unread;
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, poly, svg_path};
 use crate::charts::Bx;
-use crate::data::{Ctx, Dataset, Fmt, PT, arr, clampf, cmp_raw, fin, get, key_of, sel_key, sk};
+use crate::data::{Ctx, Dataset, Fmt, PT, SelKey, arr, clampf, cmp_raw, fin, get, key_of, sel_key, sk};
 use crate::fmt::{fmt_cell, is_iso_date, iso_days};
 use crate::fonts::Font;
 use crate::hits::{Check, HitAction, HitShape};
@@ -158,7 +159,9 @@ struct State {
     mode: String,
     /// The mode was given by the snapshot (else guessed from the type, data and size).
     explicit: bool,
-    sel: HashSet<String>,
+    sel: HashSet<SelKey>,
+    /// Which texts are one value in the model's language.
+    identity: TextIdentity,
     sel_raw: Vec<Value>,
     inverted: bool,
     search: String,
@@ -177,7 +180,7 @@ struct State {
     look: Value,
 }
 
-fn state(v: &Value, default_mode: &str) -> State {
+fn state(v: &Value, default_mode: &str, ctx: &Ctx<'_>) -> State {
     let sl = get(v, "slicer");
     let sm = sk(sl, "mode").to_ascii_lowercase();
     let mode = match sm.as_str() {
@@ -193,7 +196,8 @@ fn state(v: &Value, default_mode: &str) -> State {
     State {
         explicit: !sm.is_empty(),
         mode,
-        sel: sel_raw.iter().map(sel_key).collect(),
+        sel: sel_raw.iter().map(|x| sel_key(ctx.identity, x)).collect(),
+        identity: ctx.identity,
         sel_raw,
         inverted: get(sl, "inverted") == &Value::Bool(true),
         search: sk(sl, "search").chars().take(200).collect(),
@@ -212,7 +216,7 @@ fn state(v: &Value, default_mode: &str) -> State {
 
 impl State {
     fn is_on(&self, x: &Value) -> bool {
-        !self.sel.is_empty() && self.sel.contains(&sel_key(x)) != self.inverted
+        !self.sel.is_empty() && self.sel.contains(&sel_key(self.identity, x)) != self.inverted
     }
 }
 
@@ -230,6 +234,33 @@ fn distinct(rows: &[Vec<Value>], c: usize) -> Vec<Value> {
         }
     }
     out
+}
+
+/// The items of slicer `v` that a reader picks one by one (a list, a dropdown or tiles over one
+/// field; a range, a relative date and a text box have none), as drawn: whether only one can be
+/// picked, and each value with its label and whether it is selected.
+pub(crate) fn choices(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<(bool, Vec<(Value, String, bool)>)> {
+    let default_mode = match sk(v, "type") {
+        "listSlicer" => "list",
+        "advancedSlicerVisual" => "tiles",
+        "slicer" => "",
+        _ => return None,
+    };
+    let st = state(v, default_mode, ctx);
+    if ds.cols.len() != 1 || !matches!(st.mode.as_str(), "list" | "dropdown" | "tiles") {
+        return None;
+    }
+    let cf = ds.cols.first().map(|c| c.cf());
+    let items = distinct(&ds.rows, 0)
+        .into_iter()
+        .map(|x| {
+            let t = fmt_cell(&x, cf.as_ref(), &ctx.loc, false);
+            let label = if t.is_empty() { ctx.blank() } else { t };
+            let on = st.is_on(&x);
+            (x, label, on)
+        })
+        .collect();
+    Some((st.single == Some(true) || st.strict, items))
 }
 
 /// A slicer's items: the values held (`vals`, with their `labels`), from place `offset` among
@@ -267,7 +298,7 @@ pub fn slicer_v2(
     v: &Value,
     default_mode: &str,
 ) {
-    let st = state(v, default_mode);
+    let st = state(v, default_mode, ctx);
     let vals = distinct(&ds.rows, 0);
     let col = ds.cols.first();
     let cf = col.map(|c| c.cf());
@@ -1664,7 +1695,7 @@ mod tests {
             let bg = theme["background"].as_str().unwrap();
             let snap = json!({"report": {"theme": theme, "pages": []}});
             let ctx = Ctx::new(&snap, &fonts, None);
-            let st = state(&v, "list");
+            let st = state(&v, "list", &ctx);
             let p = pal(&ctx, &st);
             for box_state in [0u8, 2] {
                 let Rgb(r, g, b) = box_edge(box_state, p, ctx.classic);
@@ -1673,6 +1704,73 @@ mod tests {
                 assert!(c >= 3.0, "{}: box {box_state} {edge} on {bg} is {c:.2}:1", t.id);
             }
         }
+    }
+
+    /// A slicer's ticks, a click's mark and a colour set for a value go to that value alone, as the
+    /// model's language tells values apart: `ILIK` is not `ilik` in Turkish, nor `École` `école`
+    /// in en-US (G293).
+    #[test]
+    fn a_value_is_found_by_the_models_language() {
+        for (culture, picked, same, other) in [
+            ("tr-TR", "ILIK", "ılık", "ilik"),
+            ("fr-FR", "École", "école", "Ecole"),
+            ("en-US", "Ecole", "ECOLE", "école"),
+            ("en-US", "École", "École", "école"),
+        ] {
+            let mut v = visual(
+                "slicer",
+                text_col(),
+                json!([[same], [other]]),
+                json!({"mode": "list", "selected": [picked]}),
+            );
+            v["interaction"] = json!({"selected": {"points": [[{"c": 0, "v": picked}]]}});
+            v["format"] = json!({"series_colors": [{"column": 0, "value": picked, "color": "#010203"}]});
+            let fonts = FontBook::bundled_only();
+            let snap = json!({"model": {"culture": culture}, "report": {"theme": Value::Null, "pages": []}});
+            let ctx = Ctx::new(&snap, &fonts, None);
+            ctx.ix.enter("p", &v, ctx.identity);
+            let ds = dataset(&v, "slicer", &ctx);
+            let (_, items) = choices(&v, &ds, &ctx).unwrap();
+            let ticked: Vec<(String, bool)> = items.into_iter().map(|(_, l, on)| (l, on)).collect();
+            assert_eq!(
+                ticked,
+                [(same.to_string(), true), (other.to_string(), false)],
+                "{culture} {picked}"
+            );
+            let f = vis_format(&v, "slicer", &ctx);
+            for (x, is) in [(same, true), (other, false)] {
+                let marked = ctx.ix.selected(&vec![(0, json!(x))]);
+                assert_eq!(marked, Some(is), "{culture} {picked}: {x} marked");
+                let coloured = f.colors.of_value(ctx.identity, &json!(x)).is_some();
+                assert_eq!(coloured, is, "{culture} {picked}: {x} coloured");
+            }
+        }
+    }
+
+    /// BIcraft's own slicer ticks the value the filter names by another spelling (G369).
+    #[test]
+    fn the_packs_slicer_ticks_a_value_by_the_models_language() {
+        let mut v = visual(
+            "bicraftSlicer",
+            json!({"name": "Kind", "role": "field", "data_type": "string"}),
+            json!([["École"], ["Ecole"]]),
+            json!({"mode": "list", "selected": ["école"]}),
+        );
+        v["chart_pack"] = json!({"kind": "slicer", "options": {}});
+        let fonts = FontBook::bundled_only();
+        let snap = json!({"model": {"culture": "fr-FR"}, "report": {"theme": Value::Null, "pages": []}});
+        let mut ctx = Ctx::new(&snap, &fonts, None);
+        ctx.ix = crate::hits::Ix::new(true);
+        ctx.ix.enter("p", &v, ctx.identity);
+        let ds = dataset(&v, "chart_pack", &ctx);
+        let mut cv = Canvas::new(200.0, 200.0, 1.0).unwrap();
+        crate::chart_pack::body(&mut cv, &v, &ds, Bx { w: 200.0, h: 200.0 }, &ctx).unwrap();
+        let on: Vec<(String, u8)> = cv
+            .hits
+            .iter()
+            .filter_map(|h| h.check.as_ref().map(|c| (c.label.clone(), c.state)))
+            .collect();
+        assert_eq!(on, [("École".to_string(), 1), ("Ecole".to_string(), 0)]);
     }
 
     /// A list slicer row's whole width is its click target, and a label cut with an ellipsis
@@ -1691,7 +1789,7 @@ mod tests {
             let snap = json!({"report": {"theme": Value::Null, "pages": []}});
             let mut ctx = Ctx::new(&snap, &fonts, None);
             ctx.ix = crate::hits::Ix::new(true);
-            ctx.ix.enter("p", &v);
+            ctx.ix.enter("p", &v, ctx.identity);
             let kind = if ty == "listSlicer" { "list" } else { "slicer" };
             let ds = dataset(&v, "slicer", &ctx);
             let f = vis_format(&v, "slicer", &ctx);

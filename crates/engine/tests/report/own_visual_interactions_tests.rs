@@ -203,6 +203,69 @@ fn selects(s: &Session, v: &str) -> Vec<(Value, Vec<(String, String)>)> {
     out
 }
 
+/// The Style card's reading direction (docs/community-visuals.md "Reading direction", G274), saved
+/// in the report by the format pane's command, turns every visual's drawing and hit zones: each
+/// goes to the place its reflection has (a gauge's dial alone stays as it is), and selects what it
+/// selected. `auto` follows the reader's language.
+#[test]
+fn the_reading_direction_turns_the_hit_zones() {
+    let mut s = session();
+    let (ours, _, _) = page_with_all(&mut s);
+    let p = page(&s);
+    let zones = |s: &Session, v: &str| -> Vec<((f32, f32), String)> {
+        hits(s)
+            .into_iter()
+            .filter(|h| h.visual == v && !h.tip.is_empty())
+            .map(|h| {
+                let (x, _, w, _) = h.shape.bounds();
+                let HitAction::Send { action, .. } = &h.action else {
+                    return ((x, x + w), String::new());
+                };
+                ((x, x + w), action.to_string())
+            })
+            .collect()
+    };
+    for (v, kind) in &ours {
+        let before = zones(&s, v);
+        let set = |s: &mut Session, value: &str| {
+            run(
+                s,
+                "visual.format",
+                json!({"page": p, "visual": v, "objects": [{"object": "style", "property": "direction", "value": value}]}),
+            );
+        };
+        set(&mut s, "rtl");
+        let after = zones(&s, v);
+        set(&mut s, "auto");
+        assert_eq!(zones(&s, v), before, "{kind}: auto, English");
+        run(&mut s, "view.set_language", json!({"ui_language": "ar-SA"}));
+        assert_eq!(zones(&s, v), after, "{kind}: auto, Arabic");
+        run(&mut s, "view.set_language", json!({"ui_language": "en-US"}));
+        let what = |l: &[((f32, f32), String)]| l.iter().map(|z| z.1.clone()).collect::<Vec<_>>();
+        assert_eq!(what(&before), what(&after), "{kind}");
+        // the sum of a zone's left end and its reflection's right end is the same for all
+        let pairs: Vec<_> = before
+            .iter()
+            .map(|z| z.0)
+            .zip(after.iter().map(|z| z.0))
+            .collect();
+        let turned: Vec<f32> = pairs
+            .iter()
+            .filter(|(a, b)| *kind != "bicraftGaugeKpi" || a != b)
+            .map(|(a, b)| a.0 + b.1)
+            .collect();
+        assert!(turned.len() >= 2, "{kind}: {pairs:?}");
+        assert!(
+            turned.iter().all(|x| (x - turned[0]).abs() < 0.1),
+            "{kind}: {pairs:?}"
+        );
+        assert!(
+            pairs.iter().any(|(a, b)| (a.0 - b.0).abs() > 5.0),
+            "{kind}: {pairs:?}"
+        );
+    }
+}
+
 /// The points a select action sends: `points` when several, else `point`.
 fn points_of(a: &Value) -> Vec<Value> {
     match a["points"].as_array() {

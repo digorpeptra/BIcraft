@@ -63,11 +63,14 @@ pub(super) struct Piece {
 /// Walks `text` (from `state`, or a fresh walk) into records.
 fn walk(text: String, first: bool, last: bool, state: Option<WalkState>) -> Piece {
     let resumed = state.is_some();
-    let lex = if first {
-        xml::Lexer::new(&text)
+    // a byte order mark starts the text of the first piece, which is a piece as the others: a
+    // comment its end cuts is not finished there
+    let body = if first {
+        text.strip_prefix('\u{feff}').unwrap_or(&text)
     } else {
-        xml::Lexer::piece(&text, last)
+        &text
     };
+    let lex = xml::Lexer::piece(body, last);
     let mut w = Walker::of(Src::Text(lex));
     if let Some(s) = state {
         w.st = s;
@@ -367,7 +370,14 @@ mod tests {
             "</c></row>",
         ];
         let mut rng = 0x1234_5678_9abc_def1u64;
-        for _ in 0..6 {
+        // the last rounds hold only the forms with a `<row` that is no tag, which the first cut
+        // then falls in (G277)
+        for round in 0..12 {
+            let parts = match round {
+                0..6 => &parts[..],
+                6..9 => &parts[2..3],
+                _ => &parts[3..4],
+            };
             let mut text = String::from("\u{feff}<worksheet><sheetData>");
             for r in 1..3000 {
                 rng ^= rng << 13;
@@ -383,5 +393,57 @@ mod tests {
             assert_eq!(par.len(), whole.len());
             assert!(par == whole);
         }
+    }
+
+    /// A cell of the usual form, read whole, gives the event its tokens give one by one, and leaves
+    /// the walk where they do, whatever is written before and after it.
+    #[test]
+    fn cells_read_whole_are_those_of_their_tokens() {
+        let parts = [
+            "<row r=\"{r}\">",
+            "<row>",
+            "</row>",
+            "\n text ",
+            "<c r=\"A{r}\"><v>{r}</v></c>",
+            "<c r=\"AB{r}\" s=\"0\"><v>-1.5</v></c>",
+            "<c r=\"XFD{r}\" s=\"12\" t=\"s\"><v>3</v></c>",
+            "<c r=\"C{r}\" t=\"str\"><v>é b</v></c>",
+            // a little off the usual form
+            "<c r=\"D{r}\" t=\"str\"><v>a &amp; b</v></c>",
+            "<c r=\"E{r}\" t=\"n\" s=\"1\"><v>9</v></c>",
+            "<c r=\"F{r}\" t=\"\"><v>9</v><v>1</v></c>",
+            "<c r=\"B0\"><v>5</v></c>",
+            "<c r=\"C01\" s=\"01\"><v>5</v></c>",
+            "<c r=\"b7\"><v>5</v></c>",
+            "<c r=\"ABCD1\"><v>5</v></c>",
+            "<c r=\"A1234567890\"><v>5</v></c>",
+            "<c r=\"7\"><v>5</v></c>",
+            "<c r=\"G{r}\"><v></v></c>",
+            "<c r=\"G{r}\" t=\"e\"/>",
+            "<c><v>4</v></c>",
+            "<c>5</c>",
+            "<c>",
+            "</c>",
+            "<v>",
+            "</v>",
+            "<t>",
+            "</t>",
+        ];
+        let mut rng = 0x1234_5678_9abc_def1u64;
+        let mut text = String::new();
+        for r in 1..60_000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            text.push_str(&parts[(rng % parts.len() as u64) as usize].replace("{r}", &r.to_string()));
+        }
+        let whole = events(Walker::new(&text));
+        // a walk of a stream takes the tokens one by one
+        let reader = Box::new(std::io::Cursor::new(text.into_bytes()));
+        let tokens = events(Walker::stream(xml::Stream::spawn(reader)));
+        for (i, (a, b)) in whole.iter().zip(&tokens).enumerate() {
+            assert_eq!(a, b, "event {i}");
+        }
+        assert_eq!(whole.len(), tokens.len());
     }
 }

@@ -197,6 +197,17 @@ pub fn write_report(pkg: &Package, report: &Report) -> Result<(Package, ReportWr
     Ok((out, write))
 }
 
+/// Removes a part and its entry in the content types; every other part keeps its bytes.
+pub fn forget_part(pkg: &mut Package, name: &str) {
+    pkg.parts.retain(|p| !p.name.eq_ignore_ascii_case(name));
+    if let Some(ct) = pkg.get(CONTENT_TYPES)
+        && let Some(xml) = update_content_types(&ct.data, &[], &[name.to_string()])
+    {
+        let stored = ct.stored;
+        pkg.put(CONTENT_TYPES, xml, stored);
+    }
+}
+
 /// `bytes` without insignificant whitespace when it is JSON, else unchanged.
 fn compact_json(bytes: Vec<u8>) -> Vec<u8> {
     match serde_json::from_slice::<serde_json::Value>(&bytes) {

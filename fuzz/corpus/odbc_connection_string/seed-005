@@ -1,0 +1,1 @@
+Driver={MariaDB ODBC 3.1 Driver};Server=m;Port=3307;DB=shop;ForceTLS=1

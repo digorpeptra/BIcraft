@@ -366,3 +366,62 @@ fn loaded(s: &mut Session, table: &str) -> (Vec<String>, usize) {
         .collect();
     (cols, res["row_count"].as_u64().unwrap() as usize)
 }
+
+/// `localized_names`: the columns, and the ones they are sorted by, in the culture's language.
+#[test]
+fn columns_are_named_in_the_models_language() {
+    for source in ["dax", "m"] {
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Ventes", "culture": "fr-FR"}));
+        let r = run(
+            &mut s,
+            "model.add_date_table",
+            json!({"name": "Calendrier", "source": source, "start": "2025-01-01", "end": "2025-12-31",
+                   "localized_names": true, "fiscal_year_start_month": 4}),
+        );
+        let names: Vec<&str> = r["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for n in [
+            "Date",
+            "Année",
+            "Trimestre",
+            "Mois",
+            "Numéro du mois",
+            "Jour de la semaine",
+            "Année fiscale",
+        ] {
+            assert!(names.contains(&n), "{n} in {names:?}");
+        }
+        assert!(
+            !names.iter().any(|n| n.contains("Month") || n.contains("Year")),
+            "{names:?}"
+        );
+        let rows = rows_by_day(&mut s, "Calendrier");
+        assert_eq!(
+            cell(&rows, "Calendrier", "2025-02-10", "Mois"),
+            "février",
+            "{source}"
+        );
+        let t = s.model.as_ref().unwrap().table("Calendrier").unwrap();
+        let by = |c: &str| t.column(c).unwrap().sort_by_column.clone();
+        assert_eq!(by("Mois").as_deref(), Some("Numéro du mois"));
+        assert_eq!(by("Mois année").as_deref(), Some("Numéro mois année"));
+        assert_eq!(
+            by("Jour de la semaine").as_deref(),
+            Some("Numéro du jour de la semaine")
+        );
+    }
+    // a language without names of its own says so
+    let mut s = shop();
+    let r = run(
+        &mut s,
+        "model.add_date_table",
+        json!({"start": "2025-01-01", "end": "2025-12-31", "culture": "de-DE", "localized_names": true}),
+    );
+    assert!(r["columns"].as_array().unwrap().contains(&json!("Year")), "{r}");
+    assert!(r["warnings"].to_string().contains("de-DE"), "{r}");
+}

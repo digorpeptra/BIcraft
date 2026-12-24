@@ -439,38 +439,125 @@ fn every_group_name_has_its_french() {
     assert!(names.is_empty(), "no French name: {names:?}");
 }
 
-/// Every tab fits a window 1440 wide in the seven languages, and Home and Modeling one 1100 wide
-/// in English: no arrow to scroll the ribbon.
-#[test]
-fn the_ribbon_fits_the_usual_windows() {
+/// The ribbon's tabs drawn wider than a window `width` wide, among `tabs` in the views that change
+/// them: the Data view's Table tab, the View tab with the mobile layout.
+fn wider_than_the_window(lang: &str, width: f32, tabs: &[RTab]) -> Vec<String> {
     let mut wide = Vec::new();
-    let mut check = |lang: &str, width: f32, tabs: &[RTab]| {
-        let em_wide = matches!(lang, "ja-JP" | "zh-Hans");
-        let open = if em_wide { rich_app_em_wide } else { rich_app_at };
-        let mut h = open(lang, (width, 860.0));
-        let l = h.state().lang;
-        for tab in tabs {
-            if tab.contextual() {
-                select_for(&mut h, *tab);
-            }
-            show_ribbon(&mut h, *tab);
-            // a face for characters not seen yet comes a few frames later
-            steps(&mut h, if em_wide { 6 } else { 2 });
-            let right = l.t("Scroll the ribbon right", "Faire défiler le ruban vers la droite");
-            if h.query_by_label(right).is_some() {
-                wide.push(format!("{lang} {tab:?} at {width}"));
-            }
+    let em_wide = matches!(lang, "ja-JP" | "zh-Hans");
+    let open = if em_wide { rich_app_em_wide } else { rich_app_at };
+    let mut h = open(lang, (width, 860.0));
+    let l = h.state().lang;
+    let mut check = |h: &mut Harness<'_, App>, what: String| {
+        // a face for characters not seen yet comes a few frames later, and a group folds once it
+        // has been drawn whole
+        steps(h, if em_wide { 6 } else { 4 });
+        let right = l.t("Scroll the ribbon right", "Faire défiler le ruban vers la droite");
+        if h.query_by_label(right).is_some() {
+            wide.push(format!("{lang} {what} at {width}"));
         }
     };
+    for tab in tabs {
+        if tab.contextual() {
+            select_for(&mut h, *tab);
+        }
+        show_ribbon(&mut h, *tab);
+        check(&mut h, format!("{tab:?}"));
+        match tab {
+            RTab::View => {
+                h.state_mut().show_tab(Tab::Report);
+                h.state_mut().mobile.on = true;
+                show_ribbon(&mut h, *tab);
+                check(&mut h, "View, mobile layout".into());
+                h.state_mut().mobile.on = false;
+            }
+            RTab::Table => {
+                h.state_mut().show_tab(Tab::Data);
+                h.state_mut().cmd.data.table = Some("Sales".into());
+                steps(&mut h, 6);
+                h.state_mut().cmd.data.column = Some("Category".into());
+                show_ribbon(&mut h, *tab);
+                check(&mut h, "Table, a column of the Data view".into());
+            }
+            _ => {}
+        }
+    }
+    wide
+}
+
+/// Every tab fits the usual windows, with no arrow to scroll the ribbon: one 1440 wide in the
+/// seven languages and one from 1000 wide too.
+#[test]
+fn the_ribbon_fits_the_usual_windows() {
     let all: Vec<RTab> = ribbon::TABS
         .into_iter()
         .chain([RTab::Format, RTab::Visual, RTab::Table, RTab::Measure])
         .collect();
+    let mut wide = Vec::new();
     for lang in ["en-US", "fr-FR", "de-DE", "es-ES", "ja-JP", "pt-BR", "zh-Hans"] {
-        check(lang, 1440.0, &all);
+        wide.extend(wider_than_the_window(lang, 1440.0, &all));
     }
-    check("en-US", 1100.0, &[RTab::Home, RTab::Model]);
+    for lang in ["en-US", "fr-FR", "de-DE", "es-ES", "ja-JP", "pt-BR", "zh-Hans"] {
+        for width in [1000.0, 1100.0, 1280.0] {
+            wide.extend(wider_than_the_window(lang, width, &all));
+        }
+    }
     assert!(wide.is_empty(), "wider than the window: {wide:#?}");
+}
+
+/// A group folded for lack of room shows its buttons under its own, and they run.
+#[test]
+fn a_folded_group_opens_on_its_buttons() {
+    let mut h = rich_app_at("fr-FR", (1000.0, 860.0));
+    show_ribbon(&mut h, RTab::View);
+    steps(&mut h, 4);
+    let pane = "Synchroniser les segments";
+    assert!(h.query_by_label(pane).is_none(), "folded");
+    h.get_by_role_and_label(egui::Role::Button, "Afficher les volets")
+        .click();
+    steps(&mut h, 3);
+    h.get_by_label(pane).click();
+    steps(&mut h, 3);
+    assert!(h.state().prefs.panes.sync, "the pane opens");
+    h.state_mut().prefs.panes.sync = false;
+    // with room again, the buttons are back in the ribbon
+    h.set_size(egui::vec2(1600.0, 860.0));
+    steps(&mut h, 4);
+    assert!(h.query_by_label(pane).is_some());
+}
+
+/// The form of Add a sparkline picks its colours as the Format pane's cards do: a swatch that
+/// opens on the theme's colours, not a text box.
+#[test]
+fn a_sparklines_colour_is_picked_as_a_cards() {
+    let mut h = rich_app("en-US");
+    crate::form::open(h.state_mut(), "visual.add_sparkline", json!({}));
+    steps(&mut h, 4);
+    let name = crate::form::field_label("color", crate::i18n::Lang::En);
+    let hex = |h: &Harness<'_, App>| {
+        h.state()
+            .form
+            .as_ref()
+            .unwrap()
+            .input("color")
+            .unwrap()
+            .text
+            .clone()
+    };
+    assert!(
+        h.query_by_role_and_label(egui::Role::TextInput, &name).is_none(),
+        "no text box"
+    );
+    h.get_by_role_and_label(egui::Role::Button, &name)
+        .click_accesskit();
+    steps(&mut h, 3);
+    let swatch = format!("{name} #118DFF");
+    h.get_by_label(&swatch).click();
+    steps(&mut h, 3);
+    assert_eq!(hex(&h), "#118DFF");
+    // left out again: the command's own colour
+    h.get_by_label(&format!("{name}: clear")).click_accesskit();
+    steps(&mut h, 3);
+    assert_eq!(hex(&h), "");
 }
 
 /// The title row: Save says when there are unsaved changes and saves; Undo and Redo act, greyed
@@ -899,7 +986,7 @@ pub(super) fn tab_node<'a>(h: &'a Harness<'_, App>, caption: &'a str) -> egui_ki
 }
 
 /// G127: Desktop's places that BIcraft draws besides the registry's: New page on Insert (Pages),
-/// Mark as date table on Modeling (Calendars, `table.set`'s form with the date category on the
+/// Mark as date table on Modeling (Calendars, its dialog on the
 /// selected table); the Data tab is gone and Design holds the themes and the page format.
 #[test]
 fn insert_and_modeling_show_new_page_and_mark_as_date_table() {
@@ -929,10 +1016,8 @@ fn insert_and_modeling_show_new_page_and_mark_as_date_table() {
     show_ribbon(&mut h, RTab::Model);
     h.get_by_label("Mark as date table").click();
     steps(&mut h, 3);
-    let f = h.state().form.as_ref().expect("table.set's form");
-    assert_eq!(f.id, "table.set");
-    assert_eq!(f.prefill["name"], "Sales");
-    assert_eq!(f.prefill["data_category"], "Time");
+    let d = h.state().cmd.mark_date.as_ref().expect("its dialog");
+    assert_eq!(d.table, "Sales");
 }
 
 /// A ribbon wider than the window shows that it scrolls: an arrow button at the edge with more

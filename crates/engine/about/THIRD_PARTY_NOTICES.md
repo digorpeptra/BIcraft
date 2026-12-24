@@ -420,11 +420,11 @@ and a comment naming the icon and its licence. The French search words in
 
 | | |
 |---|---|
-| Component | The storage, serialization and compression sources of DuckDB (`src/storage/`, `src/common/serializer/`, `src/include/duckdb/storage/`) and its FSST library (`third_party/fsst`), read on 2026-12-16 and 2026-12-17 as documentation of the file format |
-| Upstream | <https://github.com/duckdb/duckdb>, release `v1.5.6` |
-| Commit | `069cc9f9b5be802405797faecc284961b07c70ef` |
+| Component | The storage, serialization and compression sources of DuckDB (`src/storage/`, `src/common/serializer/`, `src/include/duckdb/storage/`) and its FSST library (`third_party/fsst`), read on 2026-12-16, 2026-12-17 and 2026-12-23 as documentation of the file format |
+| Upstream | <https://github.com/duckdb/duckdb>, releases `v1.5.6` and `v2.0.1` |
+| Commit | `069cc9f9b5be802405797faecc284961b07c70ef`, `8d78114e90` |
 | License | MIT. Copyright 2018-2025 Stichting DuckDB Foundation (the repository's `LICENSE`); FSST: MIT, Copyright (c) 2018-2020, CWI, TU Munich, FSU Jena. |
-| Used in | `crates/duckdb` (docs/formats/duckdb.md): the header, block and metadata layouts, the checksum, the field ids of the serialized catalog and table data, the layouts of nested columns (LIST, MAP, ARRAY, STRUCT, UNION) and of UUID, INTERVAL and ENUM values, and the layouts of the Uncompressed, Constant, RLE, BitPacking (128-bit values included), Dictionary, FSST, ALP, ALPRD, Chimp and Patas segments (with ALP's exponent limits and the order of its decoding multiplications). Only these facts are used; no text or code is copied. The test fixtures were written by DuckDB's command-line shell (v1.5.6, and v0.9.2 for the Chimp and Patas fixture) from synthetic SQL (`crates/duckdb/tests/fixtures/SOURCE.txt`). |
+| Used in | `crates/duckdb` (docs/formats/duckdb.md): the header, block and metadata layouts, the checksum, the field ids of the serialized catalog and table data, the layouts of nested columns (LIST, MAP, ARRAY, STRUCT, UNION) and of UUID, INTERVAL and ENUM values, and the layouts of the Uncompressed, Constant, RLE, BitPacking (128-bit values included), Dictionary, FSST, ALP, ALPRD, Chimp and Patas segments (with ALP's exponent limits and the order of its decoding multiplications). Only these facts are used; no text or code is copied. The test fixtures were written by DuckDB's command-line shell (v1.5.6, v2.0.1 for storage version 69, and v0.9.2 for the Chimp and Patas fixture) from synthetic SQL (`crates/duckdb/tests/fixtures/SOURCE.txt`). |
 
 ## HTTPS client of the Databricks, Web and OData connectors, TLS of the SQL Server, PostgreSQL and MySQL connectors
 

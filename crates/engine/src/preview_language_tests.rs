@@ -4,9 +4,12 @@
 //! docs/formats/vertipaq-system-tables.md, section 5, for fr-CA, es-ES and pl-PL), en-US's those
 //! of its default order.
 
+use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::general::set_storage_engine;
+use super::inject_table;
+use super::store::ColData;
 use crate::Session;
 
 /// Each language's words in its order; the French and Turkish ones have another in en-US.
@@ -162,11 +165,8 @@ fn visuals_and_lists_order_texts_by_the_models_language() {
             let card = visual(&mut s, "card", json!([{"role": "Values", "field": field}]));
             assert_eq!(first(&rows(&mut s, &card)), [want], "{culture} {field}");
         }
-        // a visual calculation walks the words in their order (its matrix takes `ILIK` and `ilik`
-        // for one value, which they are not in Turkish: G253)
-        if culture == "tr-TR" {
-            continue;
-        }
+        // a visual calculation walks the words in their order, `ILIK` and `ilik` two members in
+        // Turkish
         run(
             &mut s,
             "visual.calculation.add",
@@ -177,10 +177,7 @@ fn visuals_and_lists_order_texts_by_the_models_language() {
             .map(|r| r[2].as_f64().unwrap())
             .collect();
         assert_eq!(got, [1.0, 2.0, 3.0, 4.0, 5.0], "{culture} ROWNUMBER");
-        // the lists of values, where en-US keeps its lower-case code points (G253)
-        if culture == "en-US" {
-            continue;
-        }
+        // the lists of values
         let page = run(
             &mut s,
             "table.rows",
@@ -252,5 +249,279 @@ fn a_column_already_sorted_follows_a_new_language() {
         let q = "EVALUATE ROW(\"x\", MAX(W[Word]))";
         let out = run(&mut s, "dax.evaluate", json!({"query": q}));
         assert_eq!(out["results"][0]["rows"][0]["[x]"], last, "{culture}");
+    }
+}
+
+/// Two texts that are two values of a column keep each its own place, whatever names them: a
+/// sort-by column, a filter of the Data view.
+#[test]
+fn values_a_language_tells_apart_are_never_taken_for_one() {
+    for (culture, a, b) in [
+        ("tr-TR", "ILIK", "ilik"),
+        ("en-US", "École", "école"),
+        ("en-US", "Ωmega", "ωmega"),
+    ] {
+        // `b`, then `z`, then `a` by the sort-by column `N`
+        let mut s = session(culture, &[b, "z", a, "zz", "zzz"]);
+        run(
+            &mut s,
+            "column.set",
+            json!({"table": "W", "name": "Word", "sort_by_column": "N"}),
+        );
+        let word = json!({"role": "Values", "field": "W[Word]"});
+        let table = visual(&mut s, "tableEx", json!([word]));
+        assert_eq!(
+            first(&rows(&mut s, &table)),
+            [b, "z", a, "zz", "zzz"],
+            "{culture}"
+        );
+        for (filter, want) in [
+            (json!({"column": "Word", "op": "=", "value": a}), vec![a]),
+            (json!({"column": "Word", "values": [b]}), vec![b]),
+            (json!({"column": "Word", "values": ["ZZ", "none"]}), vec!["zz"]),
+        ] {
+            let page = run(
+                &mut s,
+                "table.rows",
+                json!({"table": "W", "columns": ["Word"], "filter": [filter]}),
+            );
+            let got: Vec<Vec<Value>> = serde_json::from_value(page["rows"].clone()).unwrap();
+            assert_eq!(first(&got), want, "{culture} {filter}");
+        }
+    }
+}
+
+/// What the web page needs to list a visual's values in the engine's order, which a browser cannot
+/// compute: the order of a legend and of a matrix's columns, by the language or a sort-by column.
+#[test]
+fn the_page_is_told_the_order_of_the_values_it_places() {
+    for (culture, words) in ORDERS {
+        // `N`, the rows' order, goes the other way
+        let mut backwards = words;
+        backwards.reverse();
+        let mut s = session(culture, &backwards);
+        let fields = json!([
+            {"role": "Category", "field": "W[N]"},
+            {"role": "Series", "field": "W[Word]"},
+            {"role": "Y", "field": "Sum(W[N])"}
+        ]);
+        let chart = visual(&mut s, "clusteredColumnChart", fields);
+        for (by, want) in [(None, words), (Some("N"), backwards)] {
+            if let Some(n) = by {
+                run(
+                    &mut s,
+                    "column.set",
+                    json!({"table": "W", "name": "Word", "sort_by_column": n}),
+                );
+            }
+            let snap = s.snapshot();
+            let mut visuals = snap["report"]["pages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|p| p["visuals"].as_array().unwrap());
+            let v = visuals.find(|v| v["name"] == json!(chart)).unwrap();
+            let (cols, rows) = (&v["data"]["columns"], v["data"]["rows"].as_array().unwrap());
+            let at = cols
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|c| c["name"] == "Word")
+                .unwrap_or_else(|| panic!("{v}"));
+            let listed: Vec<&str> = match cols[at]["order"].as_array() {
+                Some(o) => o
+                    .iter()
+                    .map(|r| rows[r.as_u64().unwrap() as usize][at].as_str().unwrap())
+                    .collect(),
+                None => rows.iter().map(|r| r[at].as_str().unwrap()).collect(),
+            };
+            assert_eq!(listed, want, "{culture}, sorted by {by:?}");
+        }
+    }
+}
+
+/// The values a slicer's selection, a click and a colour name reach the web page as its rows spell
+/// them, by the language: the page finds them by equality (G293).
+#[test]
+fn the_page_is_given_a_named_value_as_its_rows_spell_it() {
+    for (culture, word, named, other) in [
+        ("tr-TR", "ILIK", "ılık", "ilik"),
+        ("en-US", "Ecole", "ECOLE", "École"),
+        ("fr-FR", "École", "école", "Ecole"),
+    ] {
+        let mut s = session(culture, &[word, other, "x", "y", "z"]);
+        let slicer = visual(&mut s, "slicer", json!([{"role": "Values", "field": "W[Word]"}]));
+        let fields = json!([{"role": "Category", "field": "W[Word]"}, {"role": "Y", "field": "Sum(W[N])"}]);
+        let chart = visual(&mut s, "clusteredColumnChart", fields);
+        for v in [named, other] {
+            run(
+                &mut s,
+                "visual.series",
+                json!({"page": "P", "visual": chart, "series": [{"target": {"field": "W[Word]", "value": v}, "color": "#010203"}]}),
+            );
+        }
+        run(
+            &mut s,
+            "view.interact",
+            json!({"action": "slicer_set", "page": "P", "visual": slicer, "values": [named]}),
+        );
+        run(
+            &mut s,
+            "view.interact",
+            json!({"action": "select", "page": "P", "visual": chart, "point": [{"c": 0, "v": named}]}),
+        );
+        let snap = s.snapshot();
+        let pages = snap["report"]["pages"].as_array().unwrap();
+        let visuals: Vec<&Value> = pages
+            .iter()
+            .flat_map(|p| p["visuals"].as_array().unwrap())
+            .collect();
+        let of = |n: &str| *visuals.iter().find(|v| v["name"] == json!(n)).unwrap();
+        assert_eq!(of(&slicer)["slicer"]["selected"], json!([word]), "{culture}");
+        assert!(of(&slicer)["slicer"].get("missing").is_none(), "{culture}");
+        let v = of(&chart);
+        assert_eq!(
+            v["interaction"]["selected"]["points"],
+            json!([[{"c": 0, "v": word}]]),
+            "{culture}"
+        );
+        // the chart shows the slicer's value alone: the other colour's value is in no row
+        let colours: Vec<&Value> = v["format"]["series_colors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| &c["value"])
+            .collect();
+        assert_eq!(colours, [&json!(word), &json!(other)], "{culture}");
+    }
+}
+
+/// Places that keep a value of the data and find it again (G369): a key influencers class, a list
+/// group, the members of a matrix and the nodes of an organization chart, each named by another
+/// spelling of the value and, beside it, a value the language keeps apart.
+const SPELLINGS: [(&str, &str, &str, &str); 3] = [
+    ("tr-TR", "ILIK", "ılık", "ilik"),
+    ("en-US", "Nord", "NORD", "Nörd"),
+    ("fr-FR", "École", "école", "Ecole"),
+];
+
+#[test]
+fn a_group_lists_a_value_once_whatever_its_spelling() {
+    for (culture, word, named, other) in SPELLINGS {
+        let mut s = session(culture, &[word, other, "x", "y", "z"]);
+        let group = |a: &str, b: &str| {
+            json!({"table": "W", "column": "Word", "kind": "list", "name": "G",
+                   "groups": [{"name": "a", "values": [a]}, {"name": "b", "values": [b]}]})
+        };
+        let e = s.execute("column.group", &group(word, named)).unwrap_err();
+        assert!(e.contains("more than one group"), "{culture}: {e}");
+        run(&mut s, "column.group", group(named, other));
+        // Group data on the point `word`: it leaves the group that lists it by the other spelling
+        let fields = json!([{"role": "Category", "field": "W[Word]"}, {"role": "Y", "field": "Sum(W[N])"}]);
+        let chart = visual(&mut s, "clusteredColumnChart", fields);
+        run(
+            &mut s,
+            "visual.group_points",
+            json!({"page": "P", "visual": chart, "point": [{"c": 0, "v": word}], "name": "G", "group": "c"}),
+        );
+        let snap = s.snapshot();
+        let g = snap["model"]["tables"][0]["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "G")
+            .unwrap()["group"]["groups"]
+            .clone();
+        assert_eq!(
+            g,
+            json!([{"name": "b", "values": [other]}, {"name": "c", "values": [word]}]),
+            "{culture}"
+        );
+    }
+}
+
+#[test]
+fn a_matrixs_saved_member_is_the_datas_whatever_its_spelling() {
+    for (culture, word, named, other) in SPELLINGS {
+        let mut s = session(culture, &[word, other, "x", "y", "z"]);
+        let fields = json!([{"role": "Rows", "field": "W[Word]"}, {"role": "Rows", "field": "W[N]"}, {"role": "Values", "field": "Sum(W[N])"}]);
+        let name = visual(&mut s, "pivotTable", fields);
+        let expand = |s: &mut Session, v: &str| {
+            run(
+                s,
+                "visual.expand",
+                json!({"page": "P", "visual": name, "path": [v]}),
+            );
+        };
+        expand(&mut s, named);
+        expand(&mut s, other);
+        let snap = s.snapshot();
+        let v = snap["report"]["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["visuals"].as_array().unwrap())
+            .find(|v| v["name"] == json!(name))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            v["data"]["row_expansion"]["toggled"],
+            json!([[word], [other]]),
+            "{culture}: {}",
+            v["data"]
+        );
+    }
+}
+
+#[test]
+fn a_node_is_toggled_whatever_the_spelling_of_its_id() {
+    for (culture, word, named, other) in SPELLINGS {
+        let keys = bicraft_vertipaq::system::TextStorage::for_culture(culture, false);
+        let v = bicraft_report::Visual {
+            visual_type: Some(crate::chart_pack::find("org").unwrap().guid.into()),
+            ..Default::default()
+        };
+        let list = [named.to_string(), other.to_string()];
+        let after = crate::chart_pack::toggled_after(&v, Some(&list), word, &keys).unwrap();
+        assert_eq!(after, [other], "{culture}");
+    }
+}
+
+/// The groups of a `SUMMARIZE`, found by the columns' codes or by the rows' values, are the values the
+/// language stores: two spellings of one are one group, spelled as its first row.
+#[test]
+fn spellings_of_one_value_are_one_group() {
+    let words = [
+        "apple", "ILIK", "Apple", "école", "ilik", "École", "APPLE", "ILIK",
+    ];
+    for (culture, want) in [
+        ("en-US", vec!["apple", "ILIK", "école", "École"]),
+        ("fr-FR", vec!["apple", "ILIK", "école"]),
+        ("tr-TR", vec!["apple", "ILIK", "école", "ilik"]),
+    ] {
+        let mut s = session(culture, &["a", "b", "c", "d", "e"]);
+        let column = |v: Vec<CellValue>| ColData::from_stored(v).unwrap();
+        let texts = words.map(|w| CellValue::Text(w.into())).to_vec();
+        let ones = vec![CellValue::Int(1); words.len()];
+        let columns = vec![("Word".into(), column(texts)), ("N".into(), column(ones))];
+        inject_table(&s, "W", words.len(), columns);
+        for storage in [true, false] {
+            set_storage_engine(storage);
+            for by in ["W[Word]", "W[N], W[Word]", "ROLLUP(W[Word])"] {
+                let q = format!("EVALUATE SUMMARIZE(W, {by})");
+                let out = run(&mut s, "dax.evaluate", json!({"query": q}));
+                let mut got: Vec<&str> = out["results"][0]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|r| r["W[Word]"].as_str())
+                    .collect();
+                got.sort_by_key(|w| words.iter().position(|x| x == w));
+                let mut want = want.clone();
+                want.sort_by_key(|w| words.iter().position(|x| x == w));
+                assert_eq!(got, want, "{culture} {by}, storage {storage}");
+            }
+        }
+        set_storage_engine(true);
     }
 }

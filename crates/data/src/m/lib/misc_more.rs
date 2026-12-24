@@ -12,13 +12,16 @@
 //! (`docs/formats/data-sources.md`, *Library*); the logic is DashCraft's where it had one,
 //! adapted to `data::m` values.
 
+use crate::m::described::Meta;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
 use super::misc::{base64_encode, binary, binary_from_text, quote_csv, text_to_binary};
 use super::{Builtin, arg, b, conv_err, items, names, native, opt_number, record, text};
 use crate::m::convert;
-use crate::m::eval::{Interp, values_equal};
+use crate::m::eval::{
+    Interp, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND, values_equal,
+};
 use crate::m::lib::table::missing_mode;
 use crate::m::value::{Kind, MType, Native, Record, Res, Value, expr_err, fatal};
 
@@ -36,13 +39,13 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Binary.ApproximateLength", 1, 1, approximate_length),
     b("Json.FromValue", 1, 2, json_from_value),
     b("Value.Type", 1, 1, value_type),
-    b("Value.ReplaceMetadata", 2, 2, replace_metadata),
+    b("Value.ReplaceMetadata", 2, 2, replace_metadata).with(Meta::Whole),
     b("Value.NullableEquals", 2, 3, nullable_equals),
     b("Type.Is", 2, 2, type_is),
     b("Type.IsNullable", 1, 1, type_is_nullable),
     b("Type.NonNullable", 1, 1, type_non_nullable),
     b("Type.TableColumn", 2, 2, type_table_column),
-    b("Record.ReorderFields", 2, 3, reorder_fields),
+    b("Record.ReorderFields", 2, 3, reorder_fields).with(Meta::Items(&[])),
     b("Splitter.SplitTextByEachDelimiter", 1, 3, split_by_each_delimiter),
     b("Splitter.SplitTextByRanges", 1, 2, split_by_ranges),
     b(
@@ -228,13 +231,13 @@ fn write_json(interp: &mut Interp, v: &Value, out: &mut String, depth: usize) ->
         Value::Number(n) => out.push_str(&convert::number_to_text(*n, &culture)),
         Value::Text(t) => write_json_string(t, out),
         Value::Date(d) => write_json_string(&json_date(*d), out),
-        Value::Time(ms) => write_json_string(&json_time(*ms), out),
-        Value::DateTime(ms) => {
-            let (d, t) = convert::split_ms(*ms);
+        Value::Time(t) => write_json_string(&json_time(*t), out),
+        Value::DateTime(ticks) => {
+            let (d, t) = convert::split_ticks(*ticks);
             write_json_string(&format!("{}T{}", json_date(d), json_time(t)), out);
         }
-        Value::DateTimeZone(ms, offset) => {
-            let (d, t) = convert::split_ms(*ms);
+        Value::DateTimeZone(ticks, offset) => {
+            let (d, t) = convert::split_ticks(*ticks);
             let sign = if *offset < 0 { '-' } else { '+' };
             let o = offset.unsigned_abs();
             write_json_string(
@@ -248,8 +251,9 @@ fn write_json(interp: &mut Interp, v: &Value, out: &mut String, depth: usize) ->
                 out,
             );
         }
-        Value::Duration(ms) => write_json_string(&xml_duration(*ms), out),
+        Value::Duration(t) => write_json_string(&xml_duration(*t), out),
         Value::Binary(_) => write_json_string(&base64_encode(&binary(v)?), out),
+        Value::Described(d) => write_json(interp, &d.value, out, depth - 1)?,
         Value::List(l) => {
             out.push('[');
             for (i, x) in l.iter().enumerate() {
@@ -324,16 +328,16 @@ fn json_date(day: i64) -> String {
 }
 
 /// `HH:mm:ss`, with the fraction of a second when it is not zero.
-fn json_time(ms: i64) -> String {
+fn json_time(t: i64) -> String {
     let mut s = format!(
         "{:02}:{:02}:{:02}",
-        ms / 3_600_000,
-        ms / 60_000 % 60,
-        ms / 1000 % 60
+        t / TICKS_PER_HOUR,
+        t / TICKS_PER_MINUTE % 60,
+        t / TICKS_PER_SECOND % 60
     );
-    let frac = ms % 1000;
+    let frac = t % TICKS_PER_SECOND;
     if frac != 0 {
-        let digits = format!("{frac:03}");
+        let digits = format!("{frac:07}");
         s.push('.');
         s.push_str(digits.trim_end_matches('0'));
     }
@@ -341,14 +345,14 @@ fn json_time(ms: i64) -> String {
 }
 
 /// An ISO 8601 duration as .NET's `XmlConvert` writes it (`P1DT2H3M4S`, `-PT0.5S`, `PT0S`).
-fn xml_duration(ms: i64) -> String {
-    let negative = ms < 0;
-    let ms = ms.unsigned_abs();
-    let days = ms / 86_400_000;
-    let hours = ms / 3_600_000 % 24;
-    let minutes = ms / 60_000 % 60;
-    let seconds = ms / 1000 % 60;
-    let frac = ms % 1000;
+fn xml_duration(t: i64) -> String {
+    let negative = t < 0;
+    let t = t.unsigned_abs();
+    let days = t / TICKS_PER_DAY as u64;
+    let hours = t / TICKS_PER_HOUR as u64 % 24;
+    let minutes = t / TICKS_PER_MINUTE as u64 % 60;
+    let seconds = t / TICKS_PER_SECOND as u64 % 60;
+    let frac = t % TICKS_PER_SECOND as u64;
     let mut s = String::new();
     if negative {
         s.push('-');
@@ -368,7 +372,7 @@ fn xml_duration(ms: i64) -> String {
         if seconds != 0 || frac != 0 || (days == 0 && hours == 0 && minutes == 0) {
             let _ = write!(s, "{seconds}");
             if frac != 0 {
-                let digits = format!("{frac:03}");
+                let digits = format!("{frac:07}");
                 s.push('.');
                 s.push_str(digits.trim_end_matches('0'));
             }
@@ -394,11 +398,14 @@ fn value_type(_: &mut Interp, a: &[Value]) -> Res<Value> {
     }))
 }
 
-/// `Value.ReplaceMetadata(value, meta)`: bicraft keeps no metadata (`Value.Metadata` is empty),
-/// so the value comes back as it is; `meta` must be a record or null.
-fn replace_metadata(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    match arg(a, 1) {
-        Value::Null | Value::Record(_) => Ok(arg(a, 0).clone()),
+/// `Value.ReplaceMetadata(value, meta)`: the value with the record `meta` in place of its metadata
+/// (null: with none).
+fn replace_metadata(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    match arg(a, 1).plain() {
+        Value::Null | Value::Record(_) => {
+            interp.describes = true;
+            Ok(arg(a, 0).clone().with_metadata(arg(a, 1).clone()))
+        }
         other => conv_err(other, "Record"),
     }
 }
@@ -501,7 +508,7 @@ fn reorder_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
 // Splitters
 // ---------------------------------------------------------------------------------------------
 
-fn opt_bool(v: &Value) -> Res<bool> {
+pub(crate) fn opt_bool(v: &Value) -> Res<bool> {
     match v {
         Value::Null => Ok(false),
         Value::Logical(b) => Ok(*b),
@@ -632,7 +639,7 @@ fn split_by_character_transition(_: &mut Interp, a: &[Value]) -> Res<Value> {
 /// Splits `text` at the delimiters (`each`: each one once, in order; else any of them at every
 /// place) outside quotes. Quotes are removed, `""` inside quotes is one quote, an unclosed
 /// quote runs to the end of the text.
-fn split_quoted(text: &str, delimiters: &[Rc<str>], csv: bool, each: bool) -> Vec<String> {
+pub(super) fn split_quoted(text: &str, delimiters: &[String], csv: bool, each: bool) -> Vec<String> {
     let mut parts = Vec::new();
     let mut part = String::new();
     let mut in_quotes = false;
@@ -656,9 +663,9 @@ fn split_quoted(text: &str, delimiters: &[Rc<str>], csv: bool, each: bool) -> Ve
             continue;
         }
         let hit = if each {
-            delimiters.get(next).filter(|d| rest.starts_with(&***d))
+            delimiters.get(next).filter(|d| rest.starts_with(d.as_str()))
         } else {
-            delimiters.iter().find(|d| rest.starts_with(&***d))
+            delimiters.iter().find(|d| rest.starts_with(d.as_str()))
         };
         if let Some(d) = hit {
             parts.push(std::mem::take(&mut part));
@@ -680,7 +687,7 @@ fn split_quoted(text: &str, delimiters: &[Rc<str>], csv: bool, each: bool) -> Ve
 
 /// Splits at runs of white space outside quotes; white space at the start or end gives an empty
 /// first or last part.
-fn split_whitespace(text: &str, csv: bool) -> Vec<String> {
+pub(super) fn split_whitespace(text: &str, csv: bool) -> Vec<String> {
     let mut parts = Vec::new();
     let mut part = String::new();
     let mut in_quotes = false;
@@ -719,77 +726,52 @@ fn split_whitespace(text: &str, csv: bool) -> Vec<String> {
     parts
 }
 
-fn rev(s: &str) -> String {
+pub(super) fn rev(s: &str) -> String {
     s.chars().rev().collect()
 }
 
-/// `split` on the reversed text when `from_end`, the parts reversed back.
-fn from_end(text: &str, from_end: bool, split: impl Fn(&str) -> Vec<String>) -> Vec<String> {
-    if !from_end {
-        return split(text);
-    }
-    let mut parts: Vec<String> = split(&rev(text)).iter().map(|p| rev(p)).collect();
-    parts.reverse();
-    parts
+/// The steps counted for reading a text to split.
+pub(super) fn splitter_steps(t: &str) -> u64 {
+    (t.len() / 64) as u64 + 1
 }
 
-/// Runs one of the splitters above on a text.
-pub(crate) fn call_splitter(interp: &mut Interp, n: &Native, t: &str) -> Res<Vec<String>> {
-    interp.tick((t.len() / 64) as u64 + 1)?;
-    Ok(match n {
-        Native::SplitByEachDelimiter(ds, csv, end) => {
-            let ds_rev: Vec<Rc<str>> = ds.iter().map(|d| Rc::from(rev(d))).collect();
-            let ds = if *end { ds_rev } else { ds.to_vec() };
-            from_end(t, *end, |s| split_quoted(s, &ds, *csv, true))
+/// Splits `t` between two characters that pass the tests, one of which is a function.
+pub(super) fn split_at_transitions(
+    interp: &mut Interp,
+    (before, after): &(CharTest, CharTest),
+    t: &str,
+) -> Res<Vec<String>> {
+    interp.tick(splitter_steps(t))?;
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut previous: Option<char> = None;
+    for c in t.chars() {
+        interp.tick(1)?;
+        if let Some(p) = previous
+            && before.test(interp, p)?
+            && after.test(interp, c)?
+        {
+            parts.push(std::mem::take(&mut part));
         }
-        Native::SplitByRanges(ranges, end) => from_end(t, *end, |s| {
-            let chars: Vec<char> = s.chars().collect();
-            ranges
-                .iter()
-                .map(|&(offset, count)| {
-                    let start = offset.min(chars.len());
-                    let stop = start.saturating_add(count).min(chars.len());
-                    chars.get(start..stop).unwrap_or_default().iter().collect()
-                })
-                .collect()
-        }),
-        Native::SplitByRepeatedLengths(len, end) => from_end(t, *end, |s| {
-            let chars: Vec<char> = s.chars().collect();
-            chars.chunks((*len).max(1)).map(|c| c.iter().collect()).collect()
-        }),
-        Native::SplitByWhitespace(csv) => split_whitespace(t, *csv),
-        Native::SplitByTransition(tests) => {
-            let (before, after) = &**tests;
-            let mut parts = Vec::new();
-            let mut part = String::new();
-            let mut previous: Option<char> = None;
-            for c in t.chars() {
-                interp.tick(1)?;
-                if let Some(p) = previous
-                    && before.test(interp, p)?
-                    && after.test(interp, c)?
-                {
-                    parts.push(std::mem::take(&mut part));
-                }
-                part.push(c);
-                previous = Some(c);
-            }
-            parts.push(part);
-            parts
-        }
-        _ => vec![t.to_string()],
-    })
+        part.push(c);
+        previous = Some(c);
+    }
+    parts.push(part);
+    Ok(parts)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Records of times
 // ---------------------------------------------------------------------------------------------
 
-fn time_fields(ms: i64) -> [(&'static str, Value); 3] {
+fn time_fields(t: i64) -> [(&'static str, Value); 3] {
     [
-        ("Hour", Value::num((ms / 3_600_000) as f64)),
-        ("Minute", Value::num((ms / 60_000 % 60) as f64)),
-        ("Second", Value::num((ms % 60_000) as f64 / 1000.0)),
+        ("Hour", Value::num((t / TICKS_PER_HOUR) as f64)),
+        ("Minute", Value::num((t / TICKS_PER_MINUTE % 60) as f64)),
+        (
+            "Second",
+            Value::num((t % TICKS_PER_MINUTE) as f64 / TICKS_PER_SECOND as f64),
+        ),
     ]
 }
 
@@ -797,7 +779,7 @@ fn time_fields(ms: i64) -> [(&'static str, Value); 3] {
 fn time_to_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
     match arg(a, 0) {
         Value::Null => Ok(Value::Null),
-        Value::Time(ms) => Ok(Value::record(time_fields(*ms).to_vec())),
+        Value::Time(t) => Ok(Value::record(time_fields(*t).to_vec())),
         other => conv_err(other, "Time"),
     }
 }
@@ -807,8 +789,8 @@ fn time_to_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn dtz_to_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
     match arg(a, 0) {
         Value::Null => Ok(Value::Null),
-        Value::DateTimeZone(ms, offset) => {
-            let (d, t) = convert::split_ms(*ms);
+        Value::DateTimeZone(ticks, offset) => {
+            let (d, t) = convert::split_ticks(*ticks);
             let (y, m, dd) = convert::ymd(d);
             let mut fields = vec![
                 ("Year", Value::num(y as f64)),

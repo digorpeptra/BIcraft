@@ -9,6 +9,10 @@
 //! included), so they are the same in every session and never collide within a level
 //! ([`assign`]). The UI's own view buttons (Page options, Show panes, Check) have no command and
 //! no letter.
+//!
+//! A group folded into one button for want of room ([`crate::ribbon::show`]) has a letter of its
+//! own over that button: it opens the group, whose buttons then show the letters they have when
+//! the group is whole.
 
 use egui::{Context, Event, Id, Key, LayerId, Order, Rect, Response, Ui};
 
@@ -26,6 +30,8 @@ pub enum Level {
     Tabs,
     /// A letter over each button of this tab.
     Buttons(Tab),
+    /// A letter over each button of this folded group of the tab (its English name), open.
+    Group(Tab, &'static str),
 }
 
 /// The key tips' state (view state).
@@ -47,6 +53,10 @@ pub struct Tips {
     tabs: Vec<(Tab, Rect)>,
     /// The command buttons drawn in this frame, in global coordinates.
     buttons: Vec<(&'static str, Rect)>,
+    /// The menu of the folded group whose letter was typed.
+    group: Option<Id>,
+    /// A button of that group was pressed by its letter: the menu closes, as after a click.
+    close_group: bool,
     /// The badges drawn in the last frame: code and rectangle (tests).
     pub(crate) drawn: Vec<(String, Rect)>,
 }
@@ -126,11 +136,47 @@ pub fn tab_codes(l: Lang) -> Vec<(Tab, String)> {
 }
 
 /// The codes of tab `tab`'s buttons in `l`: its commands and menu buttons, in the layout's
-/// order.
+/// order, then its groups that can fold (by their English names).
 pub fn button_codes(tab: Tab, l: Lang) -> Vec<(&'static str, String)> {
     let buttons = crate::ribbon_layout::tipped(tab, l);
     let texts: Vec<&str> = buttons.iter().map(|(_, text)| *text).collect();
     buttons.iter().map(|(id, _)| *id).zip(assign(&texts)).collect()
+}
+
+/// The codes of the buttons of `tab`'s group `group` (its English name), as [`button_codes`]
+/// gives them.
+fn group_codes(tab: Tab, group: &str, l: Lang) -> Vec<(&'static str, String)> {
+    let mine = crate::ribbon_layout::group_tipped(tab, group);
+    let mut codes = button_codes(tab, l);
+    codes.retain(|(id, _)| mine.contains(id));
+    codes
+}
+
+/// Whether `id` names a group of `tab` that can fold.
+fn folds(tab: Tab, id: &str) -> bool {
+    crate::ribbon_layout::groups(tab)
+        .iter()
+        .any(|g| g.fold.is_some() && g.name == id)
+}
+
+/// The menu of folded group `group` of `tab`, on its button `resp`: its letter opens it and
+/// shows its buttons' letters.
+pub fn group_menu<'a>(
+    app: &mut App,
+    ui: &Ui,
+    tab: Tab,
+    group: &'static str,
+    resp: &Response,
+) -> egui::Popup<'a> {
+    let tipped = button(app, ui, group, resp);
+    let popup = menu(app, resp, tipped);
+    if tipped {
+        app.keyboard.tips.group = Some(egui::Popup::default_response_id(resp));
+        if !group_codes(tab, group, app.lang).is_empty() {
+            app.keyboard.tips.level = Level::Group(tab, group);
+        }
+    }
+    popup
 }
 
 /// The ribbon is there and takes the keys: no File view, dialog, palette or form.
@@ -152,7 +198,7 @@ fn key_char(k: Key) -> Option<char> {
 /// they take reach nothing else.
 pub fn input(app: &mut App, ctx: &Context) {
     app.keyboard.tips.tabs.clear();
-    app.keyboard.tips.buttons.clear();
+    let last = std::mem::take(&mut app.keyboard.tips.buttons);
     let events = ctx.input(|i| i.events.clone());
     let mut toggle = false;
     let mut back = false;
@@ -222,9 +268,13 @@ pub fn input(app: &mut App, ctx: &Context) {
     let shown = active || tips.level != Level::Off;
     if tips.level != Level::Off && back {
         tips.level = match tips.level {
+            Level::Group(tab, _) => Level::Buttons(tab),
             Level::Buttons(_) => Level::Tabs,
             _ => Level::Off,
         };
+        if let Some(id) = tips.group.take() {
+            egui::Popup::close_id(ctx, id);
+        }
         tips.typed.clear();
         keys.clear();
     }
@@ -247,9 +297,22 @@ pub fn input(app: &mut App, ctx: &Context) {
             }
             Level::Buttons(tab) => {
                 let codes = button_codes(tab, l);
+                // the letter of a group that is whole opens nothing
+                let there = |id: &str| !folds(tab, id) || last.iter().any(|(x, _)| *x == id);
+                if let Some((id, _)) = codes.iter().find(|(id, k)| *k == typed && there(id)) {
+                    app.keyboard.tips.typed.clear();
+                    app.keyboard.tips.press = Some(id);
+                    app.keyboard.tips.level = Level::Off;
+                } else if !codes.iter().any(|(_, k)| k.starts_with(&typed)) {
+                    app.keyboard.tips.typed.clear();
+                }
+            }
+            Level::Group(tab, group) => {
+                let codes = group_codes(tab, group, l);
                 if let Some((id, _)) = codes.iter().find(|(_, k)| *k == typed) {
                     app.keyboard.tips.typed.clear();
                     app.keyboard.tips.press = Some(id);
+                    app.keyboard.tips.close_group = true;
                     app.keyboard.tips.level = Level::Off;
                 } else if !codes.iter().any(|(_, k)| k.starts_with(&typed)) {
                     app.keyboard.tips.typed.clear();
@@ -342,6 +405,18 @@ pub fn finish(app: &mut App, ctx: &Context) {
         let p = crate::ribbon::prefill(app, c, None);
         crate::ribbon::invoke(app, id, p);
     }
+    let tips = &mut app.keyboard.tips;
+    if std::mem::take(&mut tips.close_group)
+        && let Some(id) = tips.group.take()
+    {
+        egui::Popup::close_id(ctx, id);
+    }
+    // the group closed by itself (a button run with Enter): its letters go
+    if matches!(tips.level, Level::Group(..))
+        && !tips.group.is_some_and(|id| egui::Popup::is_id_open(ctx, id))
+    {
+        tips.level = Level::Off;
+    }
     paint(app, ctx);
 }
 
@@ -362,13 +437,20 @@ fn paint(app: &mut App, ctx: &Context) {
                 Some((code, *r))
             })
             .collect(),
-        Level::Buttons(tab) => button_codes(tab, l)
-            .into_iter()
-            .filter_map(|(id, code)| {
-                let (_, r) = tips.buttons.iter().find(|(i, _)| *i == id)?;
-                Some((code, *r))
-            })
-            .collect(),
+        Level::Buttons(_) | Level::Group(..) => {
+            let codes = match tips.level {
+                Level::Buttons(tab) => button_codes(tab, l),
+                Level::Group(tab, group) => group_codes(tab, group, l),
+                _ => Vec::new(),
+            };
+            codes
+                .into_iter()
+                .filter_map(|(id, code)| {
+                    let (_, r) = tips.buttons.iter().find(|(i, _)| *i == id)?;
+                    Some((code, *r))
+                })
+                .collect()
+        }
     };
     let t = Tokens::of(app.prefs.theme);
     let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("bicraft-key-tips")));

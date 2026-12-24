@@ -27,7 +27,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A",
     name: "bicraftLineAreaPlus",
     display_name: "BIcraft Line / Area+",
-    version: "1.0.12.0",
+    version: "1.0.17.0",
     description: "Lines or areas on a continuous date axis, stacked or stacked to 100 %, with a band between two measures, shading beyond up to three thresholds, labels on the last or extreme points, colours by series or by up to three rules, a dashed forecast and series named at the line ends (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -252,7 +252,7 @@ pub(crate) const DEF: Def = Def {
         },
         super::PLOT_AREA,
     ],
-    text: &["labels", "x", "y", "legend"],
+    text: &["labels", "x", "xTitle", "y", "yTitle", "legend"],
     visual_ts: include_str!("linearea_visual.ts"),
     layout_ts: ("linearea.ts", include_str!("linearea.ts")),
     categorical,

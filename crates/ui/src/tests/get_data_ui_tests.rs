@@ -5,7 +5,7 @@
 //! `table.enter_data`; the Data pane's Edit data reading `table.entered_data` back and OK
 //! replacing the table.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bicraft_engine::Session;
 use egui::accesskit::Role;
@@ -21,10 +21,8 @@ use crate::registry::Tab as RTab;
 use crate::shell::Caps;
 
 /// A folder of our own with a CSV file and a JSON file.
-fn sources(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-get-data-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn sources(tag: &str) -> crate::tempdir::TempDir {
+    let dir = crate::tempdir::TempDir::new(&format!("ui-get-data-{tag}"));
     std::fs::write(dir.join("sales.csv"), "Product,Amount\nBike,100\nCar,1000\n").unwrap();
     std::fs::write(
         dir.join("shop.json"),
@@ -2122,6 +2120,26 @@ fn get_data_odata_lists_entity_sets_previews_and_loads() {
     assert_eq!(p["allow_connectors"], json!(["odata"]), "{p}");
     until(&mut h, "the dialog closes", |a| a.cmd.get_data.is_none());
     until(&mut h, "the table is in the model", |a| has_table(a, "Products"));
+}
+
+/// Load says which columns it left out, those a model cannot hold: the nested ones of an entity
+/// set here; a table that has none says nothing of the kind.
+#[test]
+fn load_names_the_columns_it_left_out() {
+    let srv = bicraft_webdata::fake::start_shop().unwrap();
+    let mut h = app("en-US");
+    click(&mut h, "Get data");
+    click(&mut h, "OData feed");
+    type_into(&mut h, "Feed URL", &srv.url("/sales/"));
+    click(&mut h, "Connect");
+    until(&mut h, "the sets", |a| listed(a, 3));
+    h.get_by_label("Load Customers").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table", |a| has_table(a, "Customers"));
+    let said = h.state().status.clone();
+    assert!(said.contains("Address") && said.contains("Orders"), "{said}");
+    assert!(!said.contains("Name"), "{said}");
 }
 
 #[test]

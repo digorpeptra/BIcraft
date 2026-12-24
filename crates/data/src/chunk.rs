@@ -165,11 +165,14 @@ pub struct Chunk {
     columns: Vec<ChunkColumn>,
     rows: usize,
     date_kinds: Vec<Option<DateKind>>,
+    /// [`TableData::left_out`].
+    left_out: Vec<String>,
 }
 
 impl From<TableData> for Chunk {
     fn from(t: TableData) -> Self {
         let rows = t.row_count();
+        let left_out = t.left_out().to_vec();
         let date_kinds = (0..t.columns().len()).map(|i| t.date_kind(i)).collect();
         let columns = t
             .into_columns()
@@ -184,6 +187,7 @@ impl From<TableData> for Chunk {
             columns,
             rows,
             date_kinds,
+            left_out,
         }
     }
 }
@@ -229,7 +233,12 @@ impl Chunk {
             columns,
             rows,
             date_kinds: Vec::new(),
+            left_out: Vec::new(),
         })
+    }
+
+    pub(crate) fn set_left_out(&mut self, names: Vec<String>) {
+        self.left_out = names;
     }
 
     pub(crate) fn set_date_kinds(&mut self, kinds: Vec<Option<DateKind>>) {
@@ -278,7 +287,7 @@ impl Chunk {
             columns,
             rows: self.rows,
             date_kinds: self.date_kinds,
-            left_out: Vec::new(),
+            left_out: self.left_out,
         })
     }
 }
@@ -292,6 +301,14 @@ pub fn conform_chunk(data: Chunk, columns: &[Column]) -> Result<Chunk, Error> {
     for col in columns.iter().filter(|c| c.expression.is_none()) {
         let names: Vec<&str> = source.iter().map(|c| c.name.as_str()).collect();
         let Some((idx, shared)) = crate::source_of(col, columns, &names) else {
+            if crate::blank_binary(col, &data.left_out) {
+                out.push(ChunkColumn {
+                    name: col.name.clone(),
+                    data_type: col.data_type,
+                    values: Values::Cells(vec![CellValue::Null; data.rows]),
+                });
+                continue;
+            }
             return Err(Error::MissingColumn {
                 column: col.name.clone(),
                 source_column: crate::source_name(col).to_string(),

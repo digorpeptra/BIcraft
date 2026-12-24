@@ -1,0 +1,5 @@
+{"resourceType":"Bundle","type":"searchset","total":2,
+"link":[{"relation":"self","url":"https://h/r4/Patient"},{"relation":"next","url":"https://h/r4/Patient?_page=2"}],
+"entry":[{"fullUrl":"https://h/r4/Patient/1","resource":{"resourceType":"Patient","id":"1","active":true,"gender":"female","birthDate":"1974-12-25","_birthDate":{"extension":[{"url":"u","valueDateTime":"1974-12-25T14:35:45-05:00"}]},"name":[{"use":"official","family":"Chalmers","given":["Peter","James"]}],"multipleBirthInteger":3,"meta":{"versionId":"1"}},"search":{"mode":"match","score":1.5}},
+{"resource":{"resourceType":"Organization","id":"o"},"search":{"mode":"include"}},
+{"resource":{"resourceType":"OperationOutcome","issue":[{"severity":"warning","code":"processing"}]},"search":{"mode":"outcome"}}]}

@@ -27,7 +27,7 @@ use crate::actions::Call;
 use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const REPLACE: &str = "model.replace_dax";
 pub const TEMPLATE: &str = "measure.from_template";
@@ -409,7 +409,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 }
 
 fn show_replace(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.bulk_replace.clone() else {
+    let Some(mut d) = app.cmd.bulk_replace.take() else {
         return;
     };
     let l = app.lang;
@@ -429,7 +429,7 @@ fn show_replace(app: &mut App, ctx: &egui::Context) {
             });
             replace_footer(ui, &d, l, &mut calls, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     app.cmd.bulk_replace = (open && !close).then_some(d);
@@ -442,7 +442,7 @@ fn text_row(ui: &mut Ui, label: &str, value: &mut String, width: f32) -> egui::R
     ui.horizontal(|ui| {
         let r = ui.label(label);
         ui.add(
-            egui::TextEdit::singleline(value)
+            crate::text_box::TextEdit::singleline(value)
                 .char_limit(10_000)
                 .desired_width(width),
         )
@@ -490,7 +490,7 @@ fn replace_body(ui: &mut Ui, d: &mut Replace, l: Lang, calls: &mut Vec<(Call, Th
             ] {
                 let r = ui.label(label);
                 ui.add(
-                    egui::TextEdit::singleline(v)
+                    crate::text_box::TextEdit::singleline(v)
                         .char_limit(10_000)
                         .desired_width(640.0),
                 )
@@ -543,6 +543,13 @@ fn replace_body(ui: &mut Ui, d: &mut Replace, l: Lang, calls: &mut Vec<(Call, Th
     let ready = !d.find.is_empty() && !d.kinds.is_empty();
     if ui
         .add_enabled(ready, egui::Button::new(l.t("Preview", "Aperçu")))
+        .why(
+            ready,
+            l.t(
+                "Type a text to find, and tick where to look.",
+                "Saisissez un texte à rechercher et cochez où chercher.",
+            ),
+        )
         .clicked()
     {
         d.asked.clone_from(&key);
@@ -700,7 +707,7 @@ pub fn template_key(d: &Template) -> String {
 }
 
 fn show_template(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.bulk_template.clone() else {
+    let Some(mut d) = app.cmd.bulk_template.take() else {
         return;
     };
     let l = app.lang;
@@ -724,7 +731,7 @@ fn show_template(app: &mut App, ctx: &egui::Context) {
         });
         template_footer(ui, &d, l, &mut calls, &mut close);
     });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     app.cmd.bulk_template = (open && !close).then_some(d);
@@ -749,7 +756,7 @@ fn inherit_row(ui: &mut Ui, l: Lang, label: &str, v: &mut Option<String>) {
         if let Some(x) = v.as_mut() {
             let r = ui.label(label);
             ui.add(
-                egui::TextEdit::singleline(x)
+                crate::text_box::TextEdit::singleline(x)
                     .char_limit(1000)
                     .desired_width(220.0),
             )
@@ -844,8 +851,9 @@ fn template_fields(ui: &mut Ui, d: &mut Template, all: &[String], l: Lang, t: &T
                 );
                 let r = ui.label(l.t("DAX template", "Gabarit DAX"));
                 ui.add(
-                    egui::TextEdit::multiline(&mut d.expression)
+                    crate::text_box::TextEdit::multiline(&mut d.expression)
                         .code_editor()
+                        .lock_focus(false)
                         .char_limit(100_000)
                         .desired_rows(3)
                         .desired_width(540.0),
@@ -878,6 +886,13 @@ fn template_actions(ui: &mut Ui, d: &mut Template, l: Lang, t: &Tokens, calls: &
     let key = template_key(d);
     if ui
         .add_enabled(template_ready(d), egui::Button::new(l.t("Preview", "Aperçu")))
+        .why(
+            template_ready(d),
+            l.t(
+                "Tick a base measure, and write the template if it is your own.",
+                "Cochez une mesure de base, et écrivez le gabarit s'il s'agit du vôtre.",
+            ),
+        )
         .clicked()
     {
         d.asked.clone_from(&key);

@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftHistogram4C8E1A7D3F9B2E6A0D5C",
     name: "bicraftHistogram",
     display_name: "BIcraft Histogram",
-    version: "1.5.0.0",
+    version: "1.10.0.0",
     description: "Counts the values of a numeric column in bins (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -123,11 +123,19 @@ pub(super) const DEF: Def = Def {
             kind: PropKind::Bool,
             display: "Title",
         },
+        super::GRID_WIDTH,
+        super::GRID_STYLE,
+        super::AXIS_COLOR,
+        super::PLOT_COLOR,
+        super::PLOT_TRANSPARENCY,
+        super::OUTLINE[0],
+        super::OUTLINE[1],
+        super::OUTLINE[2],
     ],
     mappings,
     layout_ts: include_str!("bvis/histogram.ts"),
     visual_ts: include_str!("bvis/histogram_visual.ts"),
-    text: &["labels", "x", "y"],
+    text: &["labels", "x", "xTitle", "y", "yTitle"],
 };
 
 /// Each distinct value of the column is a category (up to 30,000), its frequency the measure.

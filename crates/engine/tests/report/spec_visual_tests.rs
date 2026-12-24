@@ -50,6 +50,15 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
     let mut negative_hl = json!({"categories": ["x", "y"], "values": [[-30, 50]]});
     negative_hl["highlights"] = json!([[-12, 50]]);
     vec![
+        // each value's own dynamic format, unless the mark sets decimals; kept with its row when sorted
+        (
+            "own_formats",
+            json!({"x": {"sort": {"field": "value", "order": "descending"}}, "marks": [{"type": "bar", "y": "value"},
+                {"type": "text", "label": "value", "y": "value"}, {"type": "text", "label": "value", "y": "value", "decimals": 1}]}),
+            json!({"categories": ["a", "b", "c"], "values": [[100, 200, 442]], "formats": [["0\" h\"", "$#,0.00", null]]}),
+            400.0,
+            240.0,
+        ),
         (
             "hl_bar",
             spec::template("bar").unwrap(),
@@ -395,6 +404,29 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
             480.0,
             220.0,
         ),
+        // the legend under the plot, and under the grid of small multiples (G151)
+        (
+            "legend_below",
+            json!({"legendPosition": "bottom", "x": {"title": "Region"}, "y": {"min": -50, "max": 400, "grid": false},
+                   "marks": [{"type": "bar", "y": "value", "name": "Sales"}, {"type": "line", "y": "value.1", "name": "Target"}]}),
+            json!({"categories": ["a", "b", "c"], "values": [[10, 250, 30], [20, 100, 60]]}),
+            360.0,
+            240.0,
+        ),
+        (
+            "legend_below_facets",
+            json!({"legendPosition": "bottom", "text": {"legend": {"size": 16}}, "marks": [{"type": "bar", "y": "value", "name": "Sales"}]}),
+            json!({"categories": ["a", "b", "a", "b"], "values": [[1, 5, 2, 3]], "facets": ["x", "x", "y", "y"]}),
+            420.0,
+            240.0,
+        ),
+        (
+            "legend_below_no_room",
+            json!({"legendPosition": "bottom", "marks": [{"type": "bar", "y": "value", "name": "Sales"}]}),
+            json!({"categories": ["a"], "values": [[1]]}),
+            90.0,
+            50.0,
+        ),
         (
             "facets_many_with_right_axis",
             json!({"padding": 4, "facet": {"columns": 8}, "style": {"preset": "minimal"}, "legend": false,
@@ -466,9 +498,106 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
             300.0,
             200.0,
         ),
+        // G105 (1.11.0.0): stacked areas and lines
         (
-            "bad_stack_line",
-            json!({"marks": [{"type": "line", "stack": true}]}),
+            "stacked_areas_signs_gaps",
+            // B is missing at c, C crosses zero twice, D is alone at a and never negative
+            json!({"marks": [
+                {"type": "area", "y": "value", "stack": true, "name": "A"},
+                {"type": "area", "y": "value.1", "stack": true, "name": "B", "label": "value.1"},
+                {"type": "area", "y": "value.2", "stack": true, "name": "C"},
+                {"type": "area", "y": "value.3", "stack": true, "name": "D"},
+                {"type": "line", "y": "value", "stack": true},
+                {"type": "line", "y": "value.1", "stack": true},
+                {"type": "line", "y": "value.2", "stack": true},
+                {"type": "line", "y": "value.3", "stack": true}]}),
+            json!({"categories": ["a", "b", "c", "d", "e", "f"],
+                   "values": [[10, 20, 15, 12, 18, 0], [5, 8, null, 6, 7, 9], [4, -6, -3, 5, 0, 0], [3, null, 2, 4, 1, null]]}),
+            420.0,
+            260.0,
+        ),
+        (
+            "stacked_lines_minimal_rtl",
+            json!({"style": {"preset": "minimal", "direction": "rtl"}, "y": {"title": "Montant"},
+                   "marks": [{"type": "line", "y": "value", "stack": true, "label": "value"},
+                             {"type": "line", "y": "value.1", "stack": true, "label": "value.1"},
+                             {"type": "bar", "y": "value"}, {"type": "bar", "y": "value.1", "stack": true}]}),
+            json!({"categories": ["a", "b", "c", "d"], "values": [[10, 20, 15, 12], [-5, null, 8, null]], "locale": "fr-FR"}),
+            360.0,
+            220.0,
+        ),
+        (
+            "stacked_areas_percent_time",
+            // the third month sums to 0; a line on the right axis reads its own scale
+            json!({"x": {"scale": "time"}, "marks": [
+                {"type": "area", "y": "value", "stack": "percent", "name": "A", "opacity": 0.8},
+                {"type": "area", "y": "value.1", "stack": "percent", "name": "B", "opacity": 0.8},
+                {"type": "line", "y": "value", "stack": "percent"},
+                {"type": "line", "y": {"field": "value.2", "axis": "right"}, "name": "Rate"}]}),
+            json!({"categories": [{"date": "2024-01-01"}, {"date": "2024-02-01"}, {"date": "2024-03-01"}, {"date": "2024-04-15"}],
+                   "values": [[10, 300, 0, 5], [30, -100, 0, null], [0.5, 0.25, 0.75, 0.5]], "locale": "fr-FR"}),
+            400.0,
+            240.0,
+        ),
+        (
+            "stacked_areas_series_sorted",
+            // an area and the line on its edge, repeated for each measure; the totals are 6, 14, 11
+            json!({"x": {"sort": {"field": "stack", "order": "descending"}}, "style": {"preset": "bold"},
+                   "marks": [{"type": "area", "stack": true}, {"type": "line", "stack": true, "label": "value"}]}),
+            json!({"categories": ["a", "b", "c"], "values": [[1, 9, 2], [2, 1, 8], [3, 4, 1]], "names": ["X", "Y", "Z"],
+                   "highlights": [[1, null, null], [null, null, 4], [null, null, null]]}),
+            360.0,
+            240.0,
+        ),
+        (
+            "stacked_areas_facets",
+            json!({"facet": {"columns": 2}, "marks": [
+                {"type": "area", "y": "value", "stack": true, "name": "A"}, {"type": "area", "y": "value.1", "stack": true, "name": "B"}]}),
+            json!({"categories": ["a", "b", "c", "a", "b", "c", "a", "c"], "values": [[1, 5, 2, 3, 1, 6, 4, 2], [1, 1, 9, -1, -2, 1, 1, 3]],
+                   "facets": ["East", "East", "East", "West", "West", "West", "North", "North"]}),
+            440.0,
+            300.0,
+        ),
+        (
+            "stacked_areas_kept_in_axis",
+            json!({"x": {"scale": "linear"}, "y": {"zero": false, "min": 5, "max": 30}, "marks": [
+                {"type": "area", "y": "value", "stack": true}, {"type": "area", "y": "value.1", "stack": true},
+                {"type": "line", "y": "value", "stack": true}, {"type": "line", "y": "value.1", "stack": true}]}),
+            json!({"categories": [1, 2, 4], "values": [[10, 20, 25], [10, 15, 20]]}),
+            320.0,
+            200.0,
+        ),
+        (
+            "bad_stack_area_x",
+            json!({"x": {"scale": "linear"}, "marks": [{"type": "area", "x": "value.1", "stack": true}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_stack_area_y2",
+            json!({"marks": [{"type": "area", "y2": 4, "stack": true}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_stack_line_right",
+            json!({"marks": [{"type": "line", "stack": true, "y": {"field": "value", "axis": "right"}}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_stack_line_mixed",
+            json!({"marks": [{"type": "area", "stack": true}, {"type": "line", "stack": "percent"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_stack_point",
+            json!({"marks": [{"type": "point", "stack": true}]}),
             json!({}),
             0.0,
             0.0,
@@ -782,7 +911,24 @@ fn axis_labels_clear_the_legend_and_stay_inside_the_visual() {
             .filter(|p| axis_text(p, "end"))
             .map(|p| num(p, "y") - num(p, "size") / 2.0)
             .fold(f64::INFINITY, f64::min);
-        if legend_bottom.is_finite() && tick_top.is_finite() {
+        if s.legend_below {
+            // the legend under the plot: its swatches start below every tick label
+            let labels = prims
+                .iter()
+                .filter(|p| axis_text(p, "middle") || axis_text(p, "end"))
+                .map(|p| num(p, "y") + num(p, "size") / 2.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let top = prims
+                .iter()
+                .filter(swatch)
+                .map(|p| num(p, "y"))
+                .fold(f64::INFINITY, f64::min);
+            if top < labels {
+                errors.push(format!(
+                    "{name}: the legend starts at {top}, the axis labels end at {labels}"
+                ));
+            }
+        } else if legend_bottom.is_finite() && tick_top.is_finite() {
             if legend_bottom > tick_top {
                 errors.push(format!(
                     "{name}: the legend ends at {legend_bottom}, the top y tick label starts at {tick_top}"
@@ -1020,6 +1166,40 @@ fn set_spec_embeds_the_visual_and_the_renderer_draws_it() {
 /// G105: a field bound to the `facet` role (small multiples) reaches the renderer's data as its
 /// own column, and the renderer draws the spec as panels.
 #[test]
+fn the_axis_and_legend_cards_reach_the_spec() {
+    let mut s = session();
+    let name = add_chart(&mut s);
+    let page = page(&s);
+    let spec = json!({"y": {"max": 900}, "marks": [{"type": "bar", "y": "value", "name": "Sales"}]});
+    run(
+        &mut s,
+        "visual.set_spec",
+        json!({"page": page, "visual": name, "spec": spec}),
+    );
+    let before = snap_visual(&s, &name)["spec"].clone();
+    assert_eq!(before, spec, "nothing set: the spec as it is");
+    for (object, property, value) in [
+        ("valueAxis", "start", json!(-20)),
+        ("valueAxis", "end", json!(500)),
+        ("valueAxis", "gridlineShow", json!(false)),
+        ("legend", "position", json!("Bottom")),
+    ] {
+        run(
+            &mut s,
+            "visual.format",
+            json!({"page": page, "visual": name, "objects": [{"object": object, "property": property, "value": value}]}),
+        );
+    }
+    let got = snap_visual(&s, &name)["spec"].clone();
+    assert_eq!(got["y"]["min"].as_f64(), Some(-20.0), "{got}");
+    assert_eq!(got["y"]["max"].as_f64(), Some(500.0), "{got}");
+    assert_eq!(got["y"]["grid"], json!(false), "{got}");
+    assert_eq!(got["legendPosition"], json!("bottom"), "{got}");
+    let parsed = bicraft_render::spec::parse(&got).unwrap();
+    assert!(parsed.legend_below, "{got}");
+}
+
+#[test]
 fn a_small_multiples_field_reaches_the_drawing() {
     let mut s = session();
     let v = add_chart(&mut s);
@@ -1041,6 +1221,53 @@ fn a_small_multiples_field_reaches_the_drawing() {
     assert!(cols.contains("facet"), "{cols}");
     let (status, note) = render_status(&mut s, &v);
     assert_eq!(status, "drawn", "{note}");
+}
+
+/// G105: the chart's second grouping field becomes the small multiples; a third one, and the
+/// category's own field given twice, are dropped and said.
+#[test]
+fn set_spec_binds_the_second_grouping_field_to_small_multiples() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "T", "m": "let Source = #table(type table [K = text, R = text, Q = text, V = Int64.Type], {{\"a\", \"East\", \"q\", 1}, {\"b\", \"West\", \"q\", 2}}) in Source"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let p = page(&s);
+    for (series, multiples, facet, dropped) in
+        [("T[R]", "T[Q]", "T[R]", "T[Q]"), ("T[K]", "T[R]", "T[R]", "T[K]")]
+    {
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": p, "visual_type": "columnChart", "x": 10, "y": 10, "width": 400, "height": 260,
+                   "fields": [{"role": "Category", "field": "T[K]"}, {"role": "Series", "field": series},
+                              {"role": "Rows", "field": multiples}, {"role": "Y", "field": "Sum(T[V])"}]}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let out = run(
+            &mut s,
+            "visual.set_spec",
+            json!({"page": p, "visual": v, "spec": {"marks": [{"type": "area", "stack": true}]}}),
+        );
+        let of = |role: &str| {
+            out["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["role"] == role)
+                .map(|f| f["field"].clone())
+        };
+        assert_eq!(of("category"), Some(json!("T[K]")), "{out}");
+        assert_eq!(of("facet"), Some(json!(facet)), "{out}");
+        assert_eq!(out["dropped"].as_array().unwrap().len(), 1, "{out}");
+        assert_eq!(out["dropped"][0]["field"], dropped, "{out}");
+        assert_eq!(render_status(&mut s, &v).0, "drawn");
+    }
 }
 
 #[test]
@@ -1138,7 +1365,7 @@ fn the_spec_template_scaffolds_a_project_that_packs() {
         caps["objects"]["spec"]["properties"]["json"]["type"],
         json!({"text": true})
     );
-    // its names in English and French (stringResources/<locale>/resources.resjson), which the
+    // its names in each language (stringResources/<locale>/resources.resjson), which the
     // package carries
     assert_eq!(caps["dataRoles"][0]["displayNameKey"], "Role_category");
     let fr: Value = serde_json::from_str(
@@ -1161,19 +1388,23 @@ fn the_spec_template_scaffolds_a_project_that_packs() {
     assert_eq!(
         packed["modules"],
         json!([
+            "src/runtime/catalog.ts",
             "src/runtime/contrast.ts",
             "src/runtime/data.ts",
+            "src/runtime/direction.ts",
             "src/runtime/format.ts",
             "src/runtime/formatting.ts",
             "src/runtime/interactions.ts",
             "src/runtime/keys.ts",
             "src/runtime/landing.ts",
+            "src/runtime/legend.ts",
             "src/runtime/paint.ts",
             "src/runtime/selection.ts",
             "src/runtime/strings.ts",
             "src/runtime/style.ts",
             "src/runtime/textsettings.ts",
             "src/runtime/tooltips.ts",
+            "src/runtime/unchanged.ts",
             "src/spec.ts",
             "src/visual.ts"
         ]),

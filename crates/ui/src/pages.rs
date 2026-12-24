@@ -32,7 +32,8 @@ const MAX_PIXELS: u64 = 40_000_000;
 /// thousandths of a report pixel and its colour; `None` for none), and the reader's today (a
 /// serial day: a Gantt's today line; `None` without a clock), and the tables' rows read past the
 /// snapshot's (`crate::visual_rows::Further::key`: 0 for none), and the faces found for the
-/// characters the bundled ones lack (`Fallback::generation`: 0 for none).
+/// characters the bundled ones lack (`Fallback::generation`: 0 for none), and the parts of the
+/// browser app that have come (`bicraft_parts::answered`: a map drawn before its details).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Key {
     pub seq: u64,
@@ -47,6 +48,7 @@ pub struct Key {
     pub grid: Option<(u32, u32, u32, [u8; 4])>,
     pub today: Option<i64>,
     pub faces: u64,
+    pub parts: usize,
 }
 
 /// The reader's view of each Gantt, by visual name: the app's view state
@@ -54,7 +56,7 @@ pub struct Key {
 pub type GanttViews = HashMap<String, GanttView>;
 
 /// The first item the reader scrolled each visual to, by visual name (a grid's first column by
-/// `bicraft_render::hits::across_key`): the app's view state
+/// `bicraft_render::hits::across_key`, a legend's first entry under `legend_key`): the app's view state
 /// ([`bicraft_render::RenderOptions::scroll`], #35).
 pub type Scrolls = HashMap<String, usize>;
 
@@ -78,6 +80,7 @@ impl Key {
             grid: None,
             today: None,
             faces: 0,
+            parts: 0,
         }
     }
     /// The same page with the Gantts in the reader's views `g`.
@@ -127,6 +130,10 @@ impl Key {
     /// The same page with the faces of generation `faces` found.
     pub fn with_faces(self, faces: u64) -> Key {
         Key { faces, ..self }
+    }
+    /// The same page with `parts` parts of the browser app come.
+    pub fn with_parts(self, parts: usize) -> Key {
+        Key { parts, ..self }
     }
     /// The same page with the pointer at `p` (`None`: away from every button).
     pub fn with_pointer(self, p: Option<&Pointer>) -> Key {
@@ -516,6 +523,8 @@ mod stand_in_tests {
                 visuals: Vec::new(),
                 texts: Vec::new(),
                 hits: Vec::new(),
+                plots: Vec::new(),
+                index: bicraft_render::hover::Index::default(),
                 grids: Vec::new(),
                 rgba: vec![0; 4],
             }))

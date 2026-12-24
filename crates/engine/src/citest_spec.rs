@@ -9,6 +9,8 @@ use bicraft_pbir::Regex;
 use serde_json::{Map, Value};
 
 use crate::citest::Level;
+use crate::citest_layout::{CARDS, CATEGORY_CHARTS, EqualHeights, Grid, Gutters};
+use crate::contrast::Limits;
 
 /// The only test-file version this build reads.
 pub(crate) const VERSION: u64 = 1;
@@ -256,6 +258,30 @@ pub(crate) enum ReportRuleKind {
         forbid_hardcoded_colors: bool,
     },
     NoHiddenPageNavigation,
+    /// The colour pairs of the pages (and the theme) against the least contrast of each kind.
+    Contrast {
+        limits: Limits,
+        theme: bool,
+    },
+    Grid {
+        grid: Grid,
+        include_tooltips: bool,
+    },
+    Gutters {
+        gutters: Gutters,
+        include_tooltips: bool,
+    },
+    EqualHeights {
+        heights: EqualHeights,
+        include_tooltips: bool,
+    },
+    ExplicitSort {
+        types: Vec<String>,
+    },
+    MaxSlicersPerPage {
+        max: usize,
+        count_hidden: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -861,6 +887,15 @@ fn categories(o: &Obj<'_>) -> Result<Vec<&'static str>, String> {
         .collect())
 }
 
+/// The visual types listed under `key`, `default` without it.
+fn types_or(o: &Obj<'_>, key: &str, default: &[&str]) -> Result<Vec<String>, String> {
+    if o.has(key) {
+        o.strings(key)
+    } else {
+        Ok(default.iter().map(|s| (*s).to_string()).collect())
+    }
+}
+
 fn report_rule(v: &Value, i: usize, ids: &mut Ids) -> Result<ReportRule, String> {
     let at = format!("report.rules[{i}]");
     let o = obj(v, &at)?;
@@ -882,11 +917,7 @@ fn report_rule(v: &Value, i: usize, ids: &mut Ids) -> Result<ReportRule, String>
         "alt_text" => {
             keys.push("exclude_types");
             ReportRuleKind::AltText {
-                exclude_types: if o.has("exclude_types") {
-                    o.strings("exclude_types")?
-                } else {
-                    DECORATIVE.iter().map(|s| (*s).to_string()).collect()
-                },
+                exclude_types: types_or(&o, "exclude_types", DECORATIVE)?,
             }
         }
         "page_size" => {
@@ -943,10 +974,83 @@ fn report_rule(v: &Value, i: usize, ids: &mut Ids) -> Result<ReportRule, String>
             }
         }
         "no_hidden_page_navigation" => ReportRuleKind::NoHiddenPageNavigation,
+        "contrast" => {
+            keys.extend(["min_text", "min_large_text", "min_shapes", "min_series", "theme"]);
+            ReportRuleKind::Contrast {
+                limits: crate::contrast::limits(&|k| o.get(k).cloned()).map_err(|e| format!("{at}: {e}"))?,
+                theme: o.boolean("theme")?.unwrap_or(false),
+            }
+        }
+        "grid" => {
+            keys.extend([
+                "step",
+                "columns",
+                "gutter",
+                "margin",
+                "tolerance",
+                "exclude_types",
+                "include_tooltips",
+            ]);
+            let columns = match o.count("columns")? {
+                None => None,
+                Some(n @ 1..=100) => u32::try_from(n).ok(),
+                Some(_) => return Err(format!("{}: 1 to 100", o.path("columns"))),
+            };
+            ReportRuleKind::Grid {
+                grid: Grid {
+                    step: o.non_negative("step")?.unwrap_or(8.0),
+                    columns,
+                    gutter: o.non_negative("gutter")?.unwrap_or(0.0),
+                    margin: o.non_negative("margin")?.unwrap_or(0.0),
+                    tolerance: o.non_negative("tolerance")?.unwrap_or(1.0),
+                    exclude_types: o.strings("exclude_types")?,
+                },
+                include_tooltips: o.boolean("include_tooltips")?.unwrap_or(false),
+            }
+        }
+        "gutters" => {
+            keys.extend(["size", "within", "tolerance", "exclude_types", "include_tooltips"]);
+            ReportRuleKind::Gutters {
+                gutters: Gutters {
+                    size: o.non_negative("size")?,
+                    within: o.non_negative("within")?.unwrap_or(48.0),
+                    tolerance: o.non_negative("tolerance")?.unwrap_or(4.0),
+                    exclude_types: types_or(&o, "exclude_types", DECORATIVE)?,
+                },
+                include_tooltips: o.boolean("include_tooltips")?.unwrap_or(false),
+            }
+        }
+        "equal_heights" => {
+            keys.extend(["types", "tolerance", "include_tooltips"]);
+            ReportRuleKind::EqualHeights {
+                heights: EqualHeights {
+                    types: types_or(&o, "types", CARDS)?,
+                    tolerance: o.non_negative("tolerance")?.unwrap_or(1.0),
+                },
+                include_tooltips: o.boolean("include_tooltips")?.unwrap_or(false),
+            }
+        }
+        "explicit_sort" => {
+            keys.push("types");
+            ReportRuleKind::ExplicitSort {
+                types: types_or(&o, "types", CATEGORY_CHARTS)?,
+            }
+        }
+        "max_slicers_per_page" => {
+            keys.extend(["max", "count_hidden"]);
+            let max = o
+                .count("max")?
+                .ok_or_else(|| format!("{at}: max_slicers_per_page needs `max`"))?;
+            ReportRuleKind::MaxSlicersPerPage {
+                max: usize::try_from(max).unwrap_or(usize::MAX),
+                count_hidden: o.boolean("count_hidden")?.unwrap_or(false),
+            }
+        }
         other => {
             return Err(format!(
                 "{}: unknown kind `{other}` (fields_exist, bookmarks_valid, max_visuals_per_page, \
-                 alt_text, page_size, theme, no_hidden_page_navigation)",
+                 alt_text, page_size, theme, no_hidden_page_navigation, contrast, grid, gutters, \
+                 equal_heights, explicit_sort, max_slicers_per_page)",
                 o.path("kind")
             ));
         }

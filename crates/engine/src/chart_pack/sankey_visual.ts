@@ -15,20 +15,20 @@ import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Slice, card, color, group, number, toggle } from "./runtime/formatting";
 import { Look, color as colorOf } from "./runtime/style";
-import { pick } from "./runtime/strings";
+import { word } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
-const SOURCE = { en: "Source", fr: "Source" };
-const DESTINATION = { en: "Destination", fr: "Destination" };
-const WEIGHT = { en: "Weight", fr: "Poids" };
-const NODE = { en: "Node", fr: "Nœud" };
-const INFLOW = { en: "Incoming", fr: "Entrant" };
-const OUTFLOW = { en: "Outgoing", fr: "Sortant" };
+const SOURCE = "Source";
+const DESTINATION = "Destination";
+const WEIGHT = "Weight";
+const NODE = "Node";
+const INFLOW = "Incoming";
+const OUTFLOW = "Outgoing";
 /** The link colour choices (`links.colorBy`). */
 const COLOR_BY = [
-    { value: "source", en: "Source", fr: "Source" },
-    { value: "destination", en: "Destination", fr: "Destination" },
-    { value: "fixed", en: "One color", fr: "Une couleur" },
+    { value: "source", name: "Source" },
+    { value: "destination", name: "Destination" },
+    { value: "fixed", name: "One color" },
 ];
 
 /** A drop-down of fixed items for an `enumeration` property (the API's `ItemDropdown`). */
@@ -111,9 +111,9 @@ export class Visual extends PackVisual implements IVisual {
 
     protected required() {
         return [
-            { role: "source", en: SOURCE.en, fr: SOURCE.fr },
-            { role: "destination", en: DESTINATION.en, fr: DESTINATION.fr },
-            { role: "weight", en: WEIGHT.en, fr: WEIGHT.fr },
+            { role: "source", label: SOURCE },
+            { role: "destination", label: DESTINATION },
+            { role: "weight", label: WEIGHT },
         ];
     }
 
@@ -186,7 +186,7 @@ export class Visual extends PackVisual implements IVisual {
 
     protected point(hit: Hit): Point | null {
         const [source, destination, weight] = this.cols;
-        const name = (c: RoleColumn | null, text: { en: string; fr: string }) => (c && c.name !== "" ? c.name : pick(this.locale, text));
+        const name = (c: RoleColumn | null, text: string) => (c && c.name !== "" ? c.name : word(this.locale, text));
         const value = (v: any) => formatValue(v, weight ? weight.format : "", this.locale);
         let rows: number[];
         let tip: TooltipItem[];
@@ -201,12 +201,12 @@ export class Visual extends PackVisual implements IVisual {
         } else {
             const nodeName = cellText(hit.name);
             rows = this.rowsWhere((row) => pathOf(row).some((p) => p.text === nodeName));
-            tip = [{ displayName: pick(this.locale, NODE), value: String(hit.label) }];
+            tip = [{ displayName: word(this.locale, NODE), value: String(hit.label) }];
             if (hit.inflow > 0) {
-                tip.push({ displayName: pick(this.locale, INFLOW), value: value(hit.inflow) });
+                tip.push({ displayName: word(this.locale, INFLOW), value: value(hit.inflow) });
             }
             if (hit.outflow > 0) {
-                tip.push({ displayName: pick(this.locale, OUTFLOW), value: value(hit.outflow) });
+                tip.push({ displayName: word(this.locale, OUTFLOW), value: value(hit.outflow) });
             }
         }
         // the host gives one identity per row (source and destination), so a link or a node is
@@ -227,25 +227,25 @@ export class Visual extends PackVisual implements IVisual {
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
-        const fr = this.locale.toLowerCase().startsWith("fr");
-        const nodes = card("nodes", fr ? "Nœuds" : "Nodes", [
-            group("nodes_group", fr ? "Nœuds" : "Nodes", [
-                number("nodes", "width", fr ? "Largeur" : "Width", objectValue(dv, "nodes", "width", 12), 2, 60),
-                number("nodes", "padding", fr ? "Espacement" : "Spacing", objectValue(dv, "nodes", "padding", 10), 0, 60),
+        const L = (text: string) => word(this.locale, text);
+        const nodes = card("nodes", L("Nodes"), [
+            group("nodes_group", L("Nodes"), [
+                number("nodes", "width", L("Width"), objectValue(dv, "nodes", "width", 12), 2, 60),
+                number("nodes", "padding", L("Spacing"), objectValue(dv, "nodes", "padding", 10), 0, 60),
             ]),
         ]);
-        const items = COLOR_BY.map((c) => ({ value: c.value, displayName: fr ? c.fr : c.en }));
-        const links = card("links", fr ? "Liens" : "Links", [
-            group("links_group", fr ? "Liens" : "Links", [
-                dropdown("links", "colorBy", fr ? "Couleur selon" : "Color by", colorBy(dv), items),
-                color("links", "fill", fr ? "Couleur" : "Color", objectValue(dv, "links", "fill", FIXED_LINK)),
-                number("links", "opacity", fr ? "Opacité (%)" : "Opacity (%)", objectValue(dv, "links", "opacity", 40), 5, 100),
+        const items = COLOR_BY.map((c) => ({ value: c.value, displayName: L(c.name) }));
+        const links = card("links", L("Links"), [
+            group("links_group", L("Links"), [
+                dropdown("links", "colorBy", L("Color by"), colorBy(dv), items),
+                color("links", "fill", L("Color"), objectValue(dv, "links", "fill", FIXED_LINK)),
+                number("links", "opacity", L("Opacity (%)"), objectValue(dv, "links", "opacity", 40), 5, 100),
             ]),
         ]);
-        const labels = card("labels", fr ? "Étiquettes" : "Labels", [
-            group("labels_group", fr ? "Étiquettes" : "Labels", [
-                toggle("labels", "show", fr ? "Afficher" : "Show", objectValue(dv, "labels", "show", true)),
-                number("labels", "fontSize", fr ? "Taille du texte" : "Text size", objectValue(dv, "labels", "fontSize", 11 + this.look().value - 10), 8, 20),
+        const labels = card("labels", L("Labels"), [
+            group("labels_group", L("Labels"), [
+                toggle("labels", "show", L("Show"), objectValue(dv, "labels", "show", true)),
+                number("labels", "fontSize", L("Text size"), objectValue(dv, "labels", "fontSize", 11 + this.look().value - 10), 8, 20),
             ]),
         ]);
         // a swatch per drawn node, named after it, saved with the identity of the node's first row
@@ -272,7 +272,7 @@ export class Visual extends PackVisual implements IVisual {
             swatch.control.properties.descriptor.selector = id.getSelector();
             swatches.push(swatch);
         }
-        const colors = card("colors", fr ? "Couleurs des nœuds" : "Node colors", [group("colors_group", fr ? "Couleurs des nœuds" : "Node colors", swatches)]);
+        const colors = card("colors", L("Node colors"), [group("colors_group", L("Node colors"), swatches)]);
         // the reset button clears the colours by place too
         for (let i = 1; i <= NODE_COLORS; i++) {
             colors.revertToDefaultDescriptors.push({ objectName: "colors", propertyName: "node" + i });

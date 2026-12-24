@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use bicraft_report::Visual;
+use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -121,6 +122,12 @@ pub const STYLE: Object = Object {
             display: "Value chips",
             kind: PropKind::Bool,
             key: "stylePills",
+        },
+        Prop {
+            name: "direction",
+            display: "Reading direction",
+            kind: PropKind::Enum(crate::bvis::DIRECTION_ITEMS),
+            key: "styleDirection",
         },
     ],
 };
@@ -277,10 +284,15 @@ pub const VISUALS: &[Def] = &[
     linearea::DEF,
     waterfall::DEF,
     gauge::DEF,
+    crate::table_pack::card::DEF,
+    crate::table_pack::slicer::DEF,
+    crate::table_pack::matrix::DEF,
 ];
 
 pub(crate) const KIT_TS: &str = include_str!("chart_pack/kit.ts");
 pub(crate) const BASE_TS: &str = include_str!("chart_pack/base.ts");
+/// Moves a drawing larger than its visual (the organization chart's tree).
+const PAN_TS: &str = include_str!("chart_pack/pan.ts");
 pub(crate) const LAYOUTS_TS: &str = include_str!("chart_pack/layouts.ts");
 pub(crate) const CSS: &str = include_str!("chart_pack/pack.css");
 
@@ -341,16 +353,23 @@ pub fn capabilities(d: &Def) -> Value {
         );
     }
     crate::visual_runtime::add_text_objects(&mut objects, d.text);
-    let caps = json!({
+    let mut caps = json!({
         "dataRoles": roles,
         "dataViewMappings": [{"conditions": [cond], "categorical": (d.categorical)()}],
         "objects": objects,
         "privileges": []
     });
+    crate::table_pack::capabilities(d.kind, &mut caps);
     // `supportsHighlight` where highlights can reach the visual: they come on value columns
     // (docs/formats/bicraft-visuals.md "Highlights"), so not for the Venn diagram, which has none
-    let highlight = d.roles.iter().any(|r| r.kind == "Measure");
+    let highlight = highlights(d);
     crate::visual_runtime::with_capabilities(caps, crate::visual_runtime::Uses { highlight })
+}
+
+/// Whether another visual's selection highlights the visual (it has a measure and draws parts of
+/// it); the table pack's visuals are filtered, as a card or a table is.
+pub(crate) fn highlights(d: &Def) -> bool {
+    !crate::table_pack::has(d.kind) && d.roles.iter().any(|r| r.kind == "Measure")
 }
 
 /// The visual's sources: its class (`src/visual.ts`), its layout, the pack's kit and base, the
@@ -362,6 +381,13 @@ pub fn sources(d: &Def) -> BTreeMap<String, String> {
     s.insert("src/kit.ts".to_string(), KIT_TS.to_string());
     s.insert("src/base.ts".to_string(), BASE_TS.to_string());
     s.insert("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string());
+    if crate::table_pack::has(d.kind) {
+        crate::table_pack::add_sources(&mut s);
+    }
+    if d.kind == "org" {
+        s.insert("src/pan.ts".to_string(), PAN_TS.to_string());
+        crate::table_pack::add_scroll_sources(&mut s);
+    }
     crate::visual_runtime::add_sources(&mut s);
     s
 }
@@ -382,6 +408,11 @@ fn project(d: &Def) -> Result<Project, String> {
         "author": {"name": "BIcraft", "email": ""},
     });
     let mut caps = capabilities(d);
+    let more = if crate::table_pack::has(d.kind) {
+        crate::table_pack::CSS
+    } else {
+        ""
+    };
     let string_resources = crate::visual_runtime::localize(&mut caps)?;
     Ok(Project {
         folder: std::path::PathBuf::new(),
@@ -392,11 +423,12 @@ fn project(d: &Def) -> Result<Project, String> {
         class_name: "Visual".into(),
         api_version: API_VERSION.into(),
         capabilities: caps,
-        css: format!("{CSS}{}", crate::visual_runtime::CSS),
+        css: format!("{CSS}{more}{}", crate::visual_runtime::CSS),
         icon: Some(crate::builtin_visuals::icon_png(d.guid)?),
         sources: sources(d),
         entry: "src/visual.ts".into(),
         string_resources,
+        externals: Vec::new(),
         warnings: Vec::new(),
     })
 }
@@ -441,6 +473,7 @@ pub fn layout_script() -> Result<String, String> {
     files.insert("src/kit.ts".to_string(), KIT_TS.to_string());
     files.insert("src/layouts.ts".to_string(), LAYOUTS_TS.to_string());
     files.insert("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string());
+    crate::table_pack::add_scroll_sources(&mut files);
     crate::visual_runtime::add_sources(&mut files);
     bicraft_tsbuild::bundle(&files, "src/layouts.ts").map(|o| o.js)
 }
@@ -733,12 +766,13 @@ pub fn pane_cards(d: &Def) -> Value {
 
 fn build_cards(d: &Def) -> Value {
     let internal = |object: &str, prop: &str| {
-        d.objects.iter().any(|o| {
-            o.name == object
-                && o.props
-                    .iter()
-                    .any(|p| p.name == prop && matches!(p.kind, PropKind::TextList))
-        })
+        object == crate::table_pack::matrix::LEVELS
+            || d.objects.iter().any(|o| {
+                o.name == object
+                    && o.props
+                        .iter()
+                        .any(|p| p.name == prop && matches!(p.kind, PropKind::TextList))
+            })
     };
     cards_of_capabilities(d.kind, capabilities(d), internal)
 }
@@ -866,7 +900,12 @@ const MAX_NODE_ID: usize = 100;
 /// button, as its TypeScript computes them (`org_visual.ts` `flip`): `current` (the reader's
 /// list) or the stored `tree.toggled`, without `id` when it was there, else with `id` added
 /// last (the newest [`bicraft_render::chart_pack::org::MAX_TOGGLED`] kept).
-pub(crate) fn toggled_after(v: &Visual, current: Option<&[String]>, id: &str) -> Result<Vec<String>, String> {
+pub(crate) fn toggled_after(
+    v: &Visual,
+    current: Option<&[String]>,
+    id: &str,
+    keys: &TextStorage,
+) -> Result<Vec<String>, String> {
     if !v
         .visual_type
         .as_deref()
@@ -881,9 +920,10 @@ pub(crate) fn toggled_after(v: &Visual, current: Option<&[String]>, id: &str) ->
         Some(c) => c.to_vec(),
         None => stored_toggled(v),
     };
-    if let Some(i) = list.iter().position(|x| x == id) {
-        list.remove(i);
-    } else {
+    // `id` or another spelling of it the model stores as one value (`keys`)
+    let before = list.len();
+    list.retain(|x| x != id && !keys.equivalent(x, id));
+    if list.len() == before {
         list.push(id.to_string());
         let max = bicraft_render::chart_pack::org::MAX_TOGGLED;
         if list.len() > max {
@@ -951,7 +991,7 @@ pub(crate) fn visual_toggle_node(s: &mut Session, p: &Value) -> Result<Value, St
         .ok_or("`id` (the node's id, a text) is required")?;
     let report = s.report.as_ref().ok_or("no report is open")?;
     let (page, v) = crate::interact::find_visual(report, p)?;
-    let list = toggled_after(v, None, id)?;
+    let list = toggled_after(v, None, id, &crate::datasrc::member_keys(s.model.as_ref()))?;
     let (page, visual) = (page.name.clone(), v.name.clone());
     crate::visual_props::visual_format(
         s,

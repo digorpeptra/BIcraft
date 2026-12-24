@@ -187,7 +187,8 @@ mandatory in server mode (the Helm chart sets one).
   by the server on every request. From the app's owner screen they are signed by the session
   cookie, the id of the owner's own view, its CSRF token and the same origin, so another site
   cannot use an owner's cookie to mint a token; without a view the cookie is not accepted on them
-  at all. The list holds no token, user name or custom data, is bounded and stays in memory. When a
+  at all. The list holds no token, user name or custom data, is bounded, and is written only to the
+  operator's `--viewer-logins-dir`. When a
   token or a reader's sign-in ends, the page drops the
   report's data and says so; it is the server that refuses, the page only stops showing.
 - A reader's model roles, user name and `CUSTOMDATA()` text come from the operator's grants or a
@@ -273,6 +274,9 @@ it locally.
 
 | Date | Change |
 |---|---|
+| 2026-12-23 | The browser app's page may frame a `blob:` document, which only its own script can make: the PDF Print prints, blocked until then (`frame-src blob:`). Every route an embed token reaches is listed and tested (G162). |
+| 2026-12-23 | What a reader or a frame is sent is what they may read: no query text under model roles, no text of the model in a frame, nothing of other callers' activity, no condition of a hidden filter. What a reader leaves in a report is kept per identity and roles (G41, G162). |
+| 2026-12-23 | Behind the workspace controller, the embed page wakes no workspace for a caller without a token and says nothing of which exist while they sleep; a reader is not told a workspace's other readers, their model roles or custom data; replicas with one private folder share the revoked embed tokens (G162). |
 | 2026-12-02 | First version: assets, eight adversaries, out of scope; claims checked against `main` at bf47078e. |
 | 2026-12-02 | The M evaluator and the Snowflake and Databricks answer readers are fuzzed (`m_evaluate`, `snowflake_answers`, `databricks_answers`; gap G134 closed). |
 | 2026-12-02 | Privacy levels are kept per user, not in the file; a source with no level blocks combining; a file's option to ignore the levels needs the user's confirmation. |

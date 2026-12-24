@@ -398,6 +398,7 @@ impl<'a> Reader<'a> {
                 self.expr(lhs, role, out, d);
                 self.expr(rhs, role, out, d);
             }
+            Expr::Chain { operands, .. } => operands.iter().for_each(|x| self.expr(x, role, out, d)),
             Expr::Var { bindings, body, .. } => {
                 for b in bindings {
                     self.expr(&b.value, role, out, d);

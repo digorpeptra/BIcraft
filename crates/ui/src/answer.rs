@@ -437,10 +437,12 @@ pub fn show(ui: &mut Ui, v: &Value, a: &mut Answer, salt: egui::Id, max_h: f32, 
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.add(
-                    egui::TextEdit::multiline(&mut text.as_str())
+                    crate::text_box::TextEdit::multiline(&mut text.as_str())
                         .code_editor()
+                        .lock_focus(false)
                         .desired_width(f32::INFINITY),
-                );
+                )
+                .accessible_name("JSON");
             });
         return;
     }
@@ -472,8 +474,7 @@ pub fn show(ui: &mut Ui, v: &Value, a: &mut Answer, salt: egui::Id, max_h: f32, 
 
 fn value_text(s: &str, tone: Tone, t: &Tokens) -> RichText {
     let color = match tone {
-        Tone::Text => t.text,
-        Tone::Number | Tone::Flag => t.accent_text,
+        Tone::Text | Tone::Number | Tone::Flag => t.text,
         Tone::Null => t.text_faint,
     };
     RichText::new(s).color(color)
@@ -572,7 +573,9 @@ fn tree(ui: &mut Ui, n: &Node, grids: &mut [Grid], salt: egui::Id, depth: usize,
                     .default_open(depth < 4)
                     .show(ui, |ui| {
                         if let Some(g) = grids.get_mut(*i) {
-                            grid(ui, g, salt.with(*i), 260.0, t, l);
+                            crate::widgets::part(ui, &k, |ui| {
+                                grid(ui, g, salt.with(*i), 260.0, t, l);
+                            });
                         }
                     });
             }
@@ -711,7 +714,7 @@ pub fn grid(ui: &mut Ui, g: &mut Grid, salt: egui::Id, max_h: f32, t: &Tokens, l
                     t.text,
                 );
                 if let Some(asc) = sorted {
-                    triangle(ui, pos2(r.max.x - 9.0, r.center().y), asc, t.accent_text);
+                    triangle(ui, pos2(r.max.x - 9.0, r.center().y), asc, t.text);
                 }
                 x += w;
                 ui.painter()
@@ -742,9 +745,8 @@ pub fn grid(ui: &mut Ui, g: &mut Grid, salt: egui::Id, max_h: f32, t: &Tokens, l
                             if cell.text.is_empty() {
                                 continue;
                             }
-                            let color = if cell.num.is_some() { t.accent_text } else { t.text };
                             let lab =
-                                Label::new(RichText::new(&cell.text).font(theme::font(12.0)).color(color))
+                                Label::new(RichText::new(&cell.text).font(theme::font(12.0)).color(t.text))
                                     .truncate();
                             if cell.num.is_some() {
                                 ui.put(cr, lab.halign(egui::Align::Max));
@@ -761,7 +763,7 @@ pub fn grid(ui: &mut Ui, g: &mut Grid, salt: egui::Id, max_h: f32, t: &Tokens, l
 }
 
 /// The sort mark: a small triangle pointing up (ascending) or down.
-fn triangle(ui: &Ui, c: egui::Pos2, up: bool, color: egui::Color32) {
+pub(crate) fn triangle(ui: &Ui, c: egui::Pos2, up: bool, color: egui::Color32) {
     let (a, b) = if up { (-3.0, 3.0) } else { (3.0, -3.0) };
     ui.painter().add(egui::Shape::convex_polygon(
         vec![

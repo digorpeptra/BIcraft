@@ -2,10 +2,12 @@
 //! through `ureq` (blocking, rustls), and the response cache of one connector.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind};
+use bicraft_data::retry::Throttle;
 
 use crate::Settings;
 use crate::auth::{self, Credential, Lookup};
@@ -103,13 +105,44 @@ fn encode_path(text: &str) -> String {
     out
 }
 
+/// `url` as it is sent: spaces, characters outside ASCII and the few ASCII ones no URL holds
+/// percent-encoded (UTF-8), as a browser does; what is encoded already stays.
+pub fn escape(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for c in url.trim().chars() {
+        if c == ' ' || !c.is_ascii() || matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}') {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `url` for a message: clipped, and without what stands before an `@` in its host part (a user
+/// name and a password).
+fn shown(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return clip(url);
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, tail) = rest.split_at(end);
+    match host.rsplit_once('@') {
+        Some((_, host)) => clip(&format!("{scheme}://…@{host}{tail}")),
+        None => clip(url),
+    }
+}
+
 /// A checked absolute `http`/`https` URL.
 pub fn check_url(url: &str) -> Result<(), ConnectError> {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err(unsupported(format!(
             "`{}` is not an http or https URL",
-            clip(url)
+            shown(url)
         )));
     }
     if url.len() > MAX_URL {
@@ -118,7 +151,7 @@ pub fn check_url(url: &str) -> Result<(), ConnectError> {
     if url.chars().any(|c| c.is_control() || c == ' ') {
         return Err(unsupported(format!(
             "the URL `{}` holds a space or a control character",
-            clip(url)
+            shown(url)
         )));
     }
     let rest = url.split_once("://").map_or("", |(_, r)| r);
@@ -126,7 +159,7 @@ pub fn check_url(url: &str) -> Result<(), ConnectError> {
     if host.is_empty() || host.contains('@') {
         return Err(unsupported(format!(
             "the URL `{}` names no host (or holds a user name)",
-            clip(url)
+            shown(url)
         )));
     }
     Ok(())
@@ -140,11 +173,42 @@ pub fn clip(t: &str) -> String {
     }
 }
 
+/// Leaves out the headers that sign a request in, which only the origin they were written for gets.
+pub(crate) fn leave_credentials(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(n, _)| !n.eq_ignore_ascii_case("authorization") && !n.eq_ignore_ascii_case("cookie"));
+}
+
 /// `scheme://host[:port]` of a URL (lower case), to keep links on the feed's origin.
 pub fn origin(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
+}
+
+/// `url` when it is on the origin of the feed or site `home`, written with that origin; `None`:
+/// another host or port. A default port may be written or not, and between two URLs on their
+/// schemes' default ports the scheme may differ: a service behind a proxy that ends TLS writes
+/// `http://` links to itself. The scheme used is always `home`'s.
+pub fn on_origin(url: &str, home: &str) -> Option<String> {
+    let parts = |u: &str| {
+        let (scheme, host) = origin(u)
+            .split_once("://")
+            .map(|(s, h)| (s.to_string(), h.to_string()))?;
+        let port = match scheme.as_str() {
+            "https" => ":443",
+            _ => ":80",
+        };
+        let bare = host.strip_suffix(port).unwrap_or(&host).to_string();
+        // an address in brackets holds `:` itself
+        let named = bare.rsplit(']').next().unwrap_or(&bare).contains(':');
+        Some((scheme, bare, named))
+    };
+    let ((s1, h1, port), (s2, h2, _)) = (parts(url)?, parts(home)?);
+    if h1 != h2 || (s1 != s2 && port) {
+        return None;
+    }
+    let rest = url.get(origin_as_written(url).len()..)?;
+    Some(format!("{}{rest}", origin_as_written(home)))
 }
 
 /// `base` with `relative` appended as a path (one `/` between them), before its query.
@@ -166,6 +230,20 @@ pub fn join_path(base: &str, relative: &str) -> String {
         out.push_str(q);
     }
     out
+}
+
+/// `url` without the pairs of its query named `name`.
+fn without_pair(url: &str, name: &str) -> String {
+    let Some((path, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let named = |pair: &&str| decode_component(pair.split('=').next().unwrap_or(pair)) == name;
+    let kept: Vec<&str> = query.split('&').filter(|p| !named(p)).collect();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    }
 }
 
 /// `url` with `pairs` appended to its query string (encoded).
@@ -216,6 +294,86 @@ pub struct Response {
     pub body: Arc<Vec<u8>>,
     /// The wait a `Retry-After` header names in whole seconds (a throttled answer), if any.
     pub retry_after: Option<Duration>,
+    /// The URL that answered: the request's own, or the last one it was redirected to.
+    pub url: String,
+    /// The headers of [`SHOWN`] the answer had, in its order.
+    pub headers: Vec<(String, String)>,
+}
+
+/// The response headers given with a body (Microsoft Learn, *Web.Contents*: outside a custom
+/// connector only a subset is, for security): those Learn's *Web.Headers* page shows.
+const SHOWN: &[&str] = &[
+    "Cache-Control",
+    "Content-Encoding",
+    "Content-Length",
+    "Content-Type",
+    "Date",
+    "Expires",
+    "Vary",
+];
+
+/// The statuses `Web.Contents` sends a request again for (Microsoft Learn, *Handle status codes
+/// by using Web.Contents*).
+fn transient(status: u16) -> bool {
+    matches!(status, 408 | 429 | 503 | 504 | 509)
+}
+
+/// The shortest wait before a request is sent again (Learn, same page).
+const MIN_WAIT: Duration = Duration::from_millis(500);
+
+/// How one request is sent, beside what it says ([`Client::send_with`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Handling<'a> {
+    /// The cache is not read.
+    pub fresh: bool,
+    /// Statuses the caller handles itself: neither followed nor sent again.
+    pub manual: &'a [u16],
+    /// Headers (names in any case) the cache does not tell requests apart by.
+    pub uncached: &'a [String],
+}
+
+/// A body sent in `encoding` (a `Content-Encoding`), at most `limit` bytes once read.
+fn decoded(body: Vec<u8>, encoding: &str, limit: u64, url: &str) -> Result<Vec<u8>, ConnectError> {
+    let encoding = encoding.trim().to_ascii_lowercase();
+    if body.is_empty() || encoding.is_empty() || encoding == "identity" {
+        return Ok(body);
+    }
+    let raw = body.as_slice();
+    let mut reader: Box<dyn Read + '_> = match encoding.as_str() {
+        "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(raw)),
+        // zlib as RFC 9110 says, or the bare stream some servers send
+        "deflate" => match raw {
+            [a, b, ..] if a & 0x0F == 8 && (u16::from(*a) * 256 + u16::from(*b)) % 31 == 0 => {
+                Box::new(flate2::read::ZlibDecoder::new(raw))
+            }
+            _ => Box::new(flate2::read::DeflateDecoder::new(raw)),
+        },
+        other => {
+            return Err(net(format!(
+                "{} answered in the encoding `{}`, which was not asked for",
+                clip(url),
+                clip(other)
+            )));
+        }
+    };
+    let mut out = Vec::new();
+    reader
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| {
+            net(format!(
+                "the {encoding} response of {} is damaged: {e}",
+                clip(url)
+            ))
+        })?;
+    if u64::try_from(out.len()).unwrap_or(u64::MAX) > limit {
+        return Err(ConnectError::new(
+            ConnectErrorKind::Limit,
+            format!("the response of {} is larger than {limit} bytes", clip(url)),
+        ));
+    }
+    Ok(out)
 }
 
 /// The wait of a `Retry-After` value in whole seconds (its HTTP-date form is not read).
@@ -280,10 +438,33 @@ pub struct Client {
 
 /// Whether a status is a redirect with a `Location`.
 fn redirect(status: u16) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
+    matches!(status, 300 | 301 | 302 | 303 | 307 | 308)
 }
 
-/// `location` resolved against `url` (absolute, origin-relative or path-relative).
+/// A path without its `.` and `..` segments (RFC 3986, 5.2.4).
+fn without_dots(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut parts = path.split('/').peekable();
+    while let Some(p) = parts.next() {
+        let last = parts.peek().is_none();
+        match p {
+            "." | ".." => {
+                // the first, empty part stands for the leading `/`
+                if p == ".." && out.len() > 1 {
+                    out.pop();
+                }
+                if last {
+                    out.push("");
+                }
+            }
+            _ => out.push(p),
+        }
+    }
+    out.join("/")
+}
+
+/// `location` resolved against `url` (RFC 3986, 5.2: absolute, relative to the origin, to the
+/// path or to the query).
 pub fn resolve(url: &str, location: &str) -> String {
     let l = location.trim();
     let lower = l.get(..8).unwrap_or(l).to_ascii_lowercase();
@@ -294,16 +475,18 @@ pub fn resolve(url: &str, location: &str) -> String {
         let scheme = url.split("://").next().unwrap_or("https");
         return format!("{scheme}://{rest}");
     }
-    if l.starts_with('/') {
-        return format!("{}{l}", origin_as_written(url));
-    }
     let path = url.split(['?', '#']).next().unwrap_or(url);
-    match path.rfind('/') {
-        Some(i) if i > path.find("://").map_or(0, |j| j + 2) => {
-            format!("{}{l}", path.get(..=i).unwrap_or(path))
-        }
-        _ => format!("{path}/{l}"),
+    if l.is_empty() || l.starts_with('?') || l.starts_with('#') {
+        return format!("{path}{l}");
     }
+    let (to, rest) = l.split_at(l.find(['?', '#']).unwrap_or(l.len()));
+    let from = origin_as_written(url);
+    let folder = path
+        .get(from.len()..)
+        .and_then(|p| p.rfind('/').and_then(|i| p.get(..=i)))
+        .filter(|_| !to.starts_with('/'))
+        .unwrap_or(if to.starts_with('/') { "" } else { "/" });
+    format!("{from}{}{rest}", without_dots(&format!("{folder}{to}")))
 }
 
 /// `scheme://host[:port]` of a URL as written.
@@ -374,8 +557,48 @@ impl Client {
     /// client's own cap) is [`ConnectErrorKind::Limit`]. Any status comes back: the caller
     /// decides what an error is.
     pub fn send(&self, r: &Request, max_bytes: usize, fresh: bool) -> Result<Response, ConnectError> {
+        let how = Handling {
+            fresh,
+            ..Handling::default()
+        };
+        self.follow(r, r, max_bytes, how)
+    }
+
+    /// [`Client::send`] as `how` says, a request the service could not take now (408, 429, 503,
+    /// 504, 509) sent again up to [`Settings::web_retry`]'s bounds, after the wait its
+    /// `Retry-After` names in seconds, else an exponential backoff.
+    pub fn send_with(&self, r: &Request, max_bytes: usize, how: Handling) -> Result<Response, ConnectError> {
+        let mut key = r.clone();
+        key.headers
+            .retain(|(n, _)| !how.uncached.iter().any(|u| u.eq_ignore_ascii_case(n)));
+        let mut throttle = Throttle::new(self.settings.web_retry);
+        loop {
+            let out = self.follow(r, &key, max_bytes, how)?;
+            if !transient(out.status) || how.manual.contains(&out.status) {
+                return Ok(out);
+            }
+            let longest = self.settings.web_retry.max_wait;
+            let named = out.retry_after.map(|w| w.max(MIN_WAIT).min(longest));
+            if !throttle.wait(named) {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// One request and its redirects, answered from the cache under `key` or kept there.
+    fn follow(
+        &self,
+        r: &Request,
+        key: &Request,
+        max_bytes: usize,
+        how: Handling,
+    ) -> Result<Response, ConnectError> {
         check_url(&r.url)?;
-        if !fresh && let Some(hit) = self.cached(r) {
+        // an answer a redirect led to is not the one of a query that handles redirects itself
+        let followed = |hit: &Response| hit.url != r.url && how.manual.iter().any(|s| redirect(*s));
+        if !how.fresh
+            && let Some(hit) = self.cached(key).filter(|hit| !followed(hit))
+        {
             return Ok(hit);
         }
         let mut hop = r.clone();
@@ -383,7 +606,7 @@ impl Client {
         loop {
             let (status, location, out) = self.send_once(&hop, max_bytes)?;
             match location {
-                Some(loc) if redirect(status) => {
+                Some(loc) if redirect(status) && !how.manual.contains(&status) => {
                     hops = hops.saturating_add(1);
                     if hops > self.settings.max_redirects {
                         return Err(net(format!(
@@ -392,21 +615,23 @@ impl Client {
                             self.settings.max_redirects
                         )));
                     }
-                    let next = resolve(&hop.url, &loc);
+                    let next = resolve(&hop.url, &escape(&loc));
                     check_url(&next)?;
                     if origin(&next) != origin(&hop.url) {
-                        hop.headers.retain(|(n, _)| {
-                            !n.eq_ignore_ascii_case("authorization") && !n.eq_ignore_ascii_case("cookie")
-                        });
+                        leave_credentials(&mut hop.headers);
                     }
-                    if status == 303 || (matches!(status, 301 | 302) && hop.body.is_some()) {
+                    if !matches!(status, 307 | 308) {
                         hop.body = None;
                     }
-                    hop.url = next;
+                    // a key the server repeats is added again where it is stored for
+                    hop.url = match &r.api_key_name {
+                        Some(name) => without_pair(&next, name),
+                        None => next,
+                    };
                 }
                 _ => {
                     if (200..300).contains(&out.status) {
-                        self.keep(r, &out);
+                        self.keep(key, &out);
                     }
                     return Ok(out);
                 }
@@ -476,6 +701,12 @@ impl Client {
                 }
             },
         }
+        if !headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding"))
+        {
+            headers.push(("Accept-Encoding".into(), "gzip, deflate".into()));
+        }
         check_headers(&headers)?;
         let limit = u64::try_from(max_bytes)
             .unwrap_or(u64::MAX)
@@ -511,10 +742,11 @@ impl Client {
             ))
         })?;
         let status = resp.status();
+        // some servers write a location in UTF-8 as it is
         let location = resp
             .headers()
             .get("location")
-            .and_then(|v| v.to_str().ok())
+            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
             .map(str::to_string);
         let content_type = resp
             .headers()
@@ -522,6 +754,20 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
+        let text = |v: &ureq::http::HeaderValue| v.to_str().ok().map(str::to_string);
+        let encoding = resp
+            .headers()
+            .get("content-encoding")
+            .and_then(text)
+            .unwrap_or_default();
+        let shown = resp
+            .headers()
+            .iter()
+            .filter_map(|(n, v)| {
+                let name = SHOWN.iter().find(|s| s.eq_ignore_ascii_case(n.as_str()))?;
+                Some(((*name).to_string(), text(v)?))
+            })
+            .collect();
         let retry_after = resp
             .headers()
             .get("retry-after")
@@ -539,12 +785,15 @@ impl Client {
                 ),
                 e => net(format!("reading the response of {} failed: {e}", clip(&r.url))),
             })?;
+        let body = decoded(body, &encoding, limit, &r.url)?;
         let out = Response {
             status: status.as_u16(),
             reason: status.canonical_reason().unwrap_or("").to_string(),
             content_type,
             body: Arc::new(body),
             retry_after,
+            url: r.url.clone(),
+            headers: shown,
         };
         Ok((out.status, location, out))
     }
@@ -568,6 +817,15 @@ mod tests {
         );
         assert!(check_url("ftp://h/x").is_err());
         assert!(check_url("http://user@h/x").is_err());
+        // a password in a URL is not repeated
+        for url in [
+            "http://alice:hunter2@h/x",
+            "ftp://alice:hunter2@h",
+            "http://alice:hun ter2@h/x",
+        ] {
+            let e = check_url(url).unwrap_err().message;
+            assert!(!e.contains("ter2") && !e.contains("alice"), "{e}");
+        }
         assert!(check_url("http:///x").is_err());
         assert!(check_url("https://h.example.com/x?y=1").is_ok());
         assert_eq!(origin("HTTP://H:80/a/b"), "http://h:80");
@@ -578,5 +836,35 @@ mod tests {
         assert_eq!(resolve("http://h/a/b", "/z"), "http://h/z");
         assert_eq!(resolve("https://h/a", "//k/q"), "https://k/q");
         assert_eq!(resolve("http://h/a", "HTTPS://o/p"), "HTTPS://o/p");
+        assert_eq!(resolve("http://h/a/b?x=1", "?x=2"), "http://h/a/b?x=2");
+        assert_eq!(resolve("http://h/a/b/c", "../d?u=../e"), "http://h/a/d?u=../e");
+        assert_eq!(resolve("http://h/a/b", "./../../.."), "http://h/");
+        assert_eq!(resolve("http://h", "c/./d"), "http://h/c/d");
+        assert_eq!(resolve("http://h/a/b", "/c/../d/?q"), "http://h/d/?q");
+        let on = |u: &str, home: &str| on_origin(u, home);
+        assert_eq!(
+            on("HTTP://H/a?x", "https://h/f").as_deref(),
+            Some("https://h/a?x")
+        );
+        assert_eq!(
+            on("https://h:443/a", "https://h/f").as_deref(),
+            Some("https://h/a")
+        );
+        assert_eq!(
+            on("http://[::1]:8080/a", "http://[::1]:8080/").as_deref(),
+            Some("http://[::1]:8080/a")
+        );
+        for (u, home) in [
+            ("https://other/a", "https://h/f"),
+            ("https://h:8443/a", "https://h/f"),
+            ("http://h:8080/a", "https://h:8080/f"),
+            ("https://h.evil/a", "https://h/f"),
+        ] {
+            assert_eq!(on(u, home), None, "{u}");
+        }
+        assert_eq!(
+            escape("http://h/été/my file%20.csv?q=a b"),
+            "http://h/%C3%A9t%C3%A9/my%20file%20.csv?q=a%20b"
+        );
     }
 }

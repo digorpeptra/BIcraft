@@ -104,10 +104,12 @@ pub fn of(app: &App, id: &str, v: &Value) -> Option<Vec<Line>> {
     Some(match id {
         "edit.history" => history(v, l),
         "model.usage" => usage(app, v),
+        "function.references" => references(app, v),
         "model.unused" => unused(v, l),
         "model.analyze" => model_findings(app, v),
         "model.validate" => checks(app, Check::Model, v, snap),
         "report.validate" => checks(app, Check::Report, v, snap),
+        "report.contrast" => contrast(v, l),
         "dax.aggregations" => aggregations(v, l),
         "dax.memory" => memory(v, l),
         "about.licenses" => licences(v, l),
@@ -183,7 +185,7 @@ fn kind_word(kind: &str, l: Lang) -> &str {
             l.t("Calculation group", "Groupe de calcul")
         }
         "row filter" => l.t("Row filter", "Filtre de lignes"),
-        "user-defined function" => l.t("Function", "Fonction"),
+        "function" | "user-defined function" => l.t("Function", "Fonction"),
         "relationship" => l.t("Relationship", "Relation"),
         "object-level security" => l.t("Object security", "Sécurité des objets"),
         "hierarchy" => l.t("Hierarchy", "Hiérarchie"),
@@ -322,6 +324,38 @@ fn use_words(app: &App, u: &Value) -> (String, Option<Go>) {
     }
     let go = (!at.is_empty()).then(|| Go::At(json!({"location": at})));
     (parts.join(" · "), go)
+}
+
+/// Find references of a user-defined function, or of its parameter: a row per place.
+fn references(app: &App, v: &Value) -> Vec<Line> {
+    let l = app.lang;
+    let found = list(v, "/references");
+    let name = match s(v, "parameter") {
+        "" => s(v, "function").to_string(),
+        p => format!("{} · {p}", s(v, "function")),
+    };
+    let n = found.len();
+    let mut out = vec![Line::Text(crate::trn!(
+        l,
+        n,
+        ["{name}: {n} reference", "{name}: {n} references"],
+        ["{name} : {n} référence", "{name} : {n} références"],
+        name
+    ))];
+    let place = |r: &Value| {
+        let (line, column) = (self::n(r, "line"), self::n(r, "column"));
+        let at = crate::tr!(
+            l,
+            "Line {line}, column {column}",
+            "Ligne {line}, colonne {column}",
+            line,
+            column
+        );
+        let (words, go) = use_words(app, r);
+        row(format!("{words} · {at}"), s(r, "text").to_string(), go)
+    };
+    rows(&mut out, found.iter().map(place), l);
+    out
 }
 
 /// Where used: one object's uses, or every object with whether anything uses it.
@@ -515,6 +549,67 @@ fn checks(app: &App, check: Check, v: &Value, snap: Option<&Value>) -> Vec<Line>
             omitted
         )));
     }
+    out
+}
+
+/// The colours of the report that lack contrast, each going to its visual, then what was not judged.
+fn contrast(v: &Value, l: Lang) -> Vec<Line> {
+    let low: Vec<&Value> = list(v, "/pairs").iter().filter(|p| !flag(p, "passes")).collect();
+    let checked = count(n(v, "checked"), l);
+    let mut out = vec![Line::Text(if flag(v, "passed") {
+        crate::tr!(
+            l,
+            "✓ Enough contrast ({checked} colour pairs checked)",
+            "✓ Contraste suffisant ({checked} paires de couleurs vérifiées)",
+            checked
+        )
+    } else {
+        let failures = count(n(v, "failures"), l);
+        crate::tr!(
+            l,
+            "Not enough contrast: {failures} of {checked} colour pairs",
+            "Contraste insuffisant : {failures} paires de couleurs sur {checked}",
+            failures,
+            checked
+        )
+    })];
+    let line = |p: &Value| {
+        let ratio = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        let (color, background) = (s(p, "color"), s(p, "background"));
+        let (have, want) = (format!("{:.2}", ratio("ratio")), ratio("min").to_string());
+        let quoted = match s(p, "text") {
+            "" => s(p, "part").to_string(),
+            t => t.to_string(),
+        };
+        Line::Row {
+            severity: Some("warning"),
+            text: crate::tr!(
+                l,
+                "{quoted}: {color} on {background}, {have}:1 (at least {want}:1)",
+                "{quoted} : {color} sur {background}, {have}:1 (au moins {want}:1)",
+                quoted,
+                color,
+                background,
+                have,
+                want
+            ),
+            detail: s(p, "page").to_string(),
+            go: (!s(p, "page_name").is_empty()).then(|| {
+                Go::At(
+                    json!({"location": {"page": s(p, "page"), "page_name": s(p, "page_name"),
+                                           "visual": s(p, "visual")}}),
+                )
+            }),
+        }
+    };
+    rows(&mut out, low.into_iter().map(line), l);
+    out.extend(
+        list(v, "/notes")
+            .iter()
+            .filter_map(Value::as_str)
+            .take(MAX_ROWS)
+            .map(|t| Line::Note(t.to_string())),
+    );
     out
 }
 
@@ -716,7 +811,11 @@ pub fn show(ui: &mut Ui, lines: &[Line], l: Lang, t: &Tokens) -> Option<Go> {
                                 Go::Redo(_) => l.t("Redo to here", "Rétablir jusqu'ici"),
                                 Go::At(_) => l.t("Go to", "Aller à"),
                             };
-                            if ui.button(label).clicked() {
+                            let r = ui.button(label);
+                            crate::widgets::about(&r, &format!("{text} {detail}"));
+                            ui.ctx()
+                                .accesskit_node_builder(r.id, |n| n.set_position_in_set(i + 1));
+                            if r.clicked() {
                                 picked = Some(go.clone());
                             }
                         }

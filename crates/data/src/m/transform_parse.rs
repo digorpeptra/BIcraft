@@ -12,13 +12,13 @@
 use serde_json::{Value as Json, json};
 
 use super::ast::{BinOp, Expr, ListItem, UnOp};
-use super::eval::MS_PER_DAY;
 use super::lexer::{Tok, tokenize};
 use super::parser::parse;
 use super::transform::ColumnType;
 use super::transform_more::{COLUMN_OPS, ColumnOp, OpArgs};
 use super::value::Value;
 use crate::Limits;
+use crate::value::MS_PER_DAY;
 
 /// Longest step text read for settings, in bytes.
 const MAX_TEXT: usize = 64 << 10;

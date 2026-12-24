@@ -92,13 +92,11 @@ pub(super) fn load(model: &SemanticModel, col_id: impl Fn(&str, &str) -> Option<
                             .unwrap_or_default()
                             .to_string(),
                         ordinal: i.get("ordinal").and_then(Value::as_i64).unwrap_or(0),
-                        expr: parse(i.get("expression").and_then(expression_text).as_deref()),
-                        format: parse(
-                            i.get("formatStringDefinition")
-                                .and_then(|f| f.get("expression"))
-                                .and_then(expression_text)
-                                .as_deref(),
-                        ),
+                        expr: i
+                            .get("expression")
+                            .and_then(expression_text)
+                            .and_then(|t| parse(Some(&crate::udf::expand_calls(model, &t)))),
+                        format: format_expr(model, i.get("formatStringDefinition")),
                     })
                     .collect()
             })
@@ -116,7 +114,7 @@ pub(super) fn load(model: &SemanticModel, col_id: impl Fn(&str, &str) -> Option<
 }
 
 /// An expression as TMSL writes it: a string, or an array of lines.
-fn expression_text(v: &Value) -> Option<String> {
+pub(super) fn expression_text(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Array(lines) => Some(
@@ -130,16 +128,15 @@ fn expression_text(v: &Value) -> Option<String> {
     }
 }
 
+/// The expression of a `formatStringDefinition`, the model's functions it calls expanded.
+fn format_expr(model: &SemanticModel, definition: Option<&Value>) -> Option<Rc<Expr>> {
+    let text = expression_text(definition?.get("expression")?)?;
+    parse(Some(&crate::udf::expand_calls(model, &text)))
+}
+
 /// The dynamic format string expression of a model measure.
-pub(super) fn measure_format_expr(m: &bicraft_model::Measure) -> Option<Expr> {
-    parse(
-        m.extra
-            .get("formatStringDefinition")
-            .and_then(|f| f.get("expression"))
-            .and_then(expression_text)
-            .as_deref(),
-    )
-    .map(|e| (*e).clone())
+pub(super) fn measure_format_expr(model: &SemanticModel, m: &bicraft_model::Measure) -> Option<Expr> {
+    format_expr(model, m.extra.get("formatStringDefinition")).map(|e| (*e).clone())
 }
 
 impl Engine<'_, '_> {
@@ -223,7 +220,13 @@ impl Engine<'_, '_> {
     }
 
     /// Evaluates `e` with `def` as the selected measure.
-    fn with_selected(&mut self, def: &Rc<MeasureDef>, e: &Expr, fc: &FCtx, s: &Scope) -> Result<V, Fail> {
+    pub(super) fn with_selected(
+        &mut self,
+        def: &Rc<MeasureDef>,
+        e: &Expr,
+        fc: &FCtx,
+        s: &Scope,
+    ) -> Result<V, Fail> {
         let env = Env::new();
         let inner = Scope {
             fc,

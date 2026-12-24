@@ -182,7 +182,7 @@ fn buttons_screenshots() {
             false,
             "Action…",
             "Mettre en forme le visuel",
-            "Cartes du visuel",
+            "Visuel, cartes",
         ),
         ("en-US", "dark", true, "Action…", "Format visual", "Visual cards"),
     ] {

@@ -46,6 +46,9 @@ pub(in crate::preview) enum Kind {
     /// An iterator over a sum of products, as the sum of one aggregation per term
     /// (`preview_eval_linear.rs`).
     Terms,
+    /// A row iterator's scan: the rows of a table by the values its expression reads, which is
+    /// then evaluated once per combination of them.
+    Iterate,
     /// The existing combinations of columns.
     Group,
     /// The distinct values of a column among the visible rows.
@@ -65,6 +68,7 @@ impl Kind {
             Kind::Aggregate(_) => "aggregate",
             Kind::Sums => "sums",
             Kind::Terms => "terms",
+            Kind::Iterate => "iterate",
             Kind::Group => "group",
             Kind::Values => "values",
             Kind::Rows => "rows",
@@ -368,7 +372,7 @@ impl Engine<'_, '_> {
         for f in filters.iter().take(MAX_FILTERS) {
             let bits = match &f.kind {
                 FKind::Codes(b) | FKind::Rows(b) => Some(b),
-                FKind::Link(_) | FKind::Fact(..) => None,
+                FKind::Link(_) | FKind::Fact(..) | FKind::Cond(_) => None,
                 FKind::Code(x) => {
                     let Some(c) = f.cols.first().copied() else {
                         labels.push(clip(self.filter_label(f)));
@@ -474,6 +478,14 @@ impl Engine<'_, '_> {
             } else {
                 tr.end_if_worked(false);
             }
+        }
+    }
+
+    /// Ends a row iterator's request with the combinations its scan met (`None`: no scan).
+    pub(super) fn trace_tally(&mut self, tally: Option<&bicraft_scan::Tally>) {
+        if self.tracing() {
+            let met = tally.map(|t| t.counts.iter().filter(|c| **c > 0).count());
+            self.trace_end(met.is_some(), met);
         }
     }
 
@@ -584,6 +596,10 @@ impl Engine<'_, '_> {
             FKind::Link(l) => {
                 let name = |t: usize| self.tabs.get(t).map(|i| i.name.as_str()).unwrap_or_default();
                 format!("'{}' rows reaching the same '{}' rows", name(f.table), name(l.to))
+            }
+            FKind::Cond(_) => {
+                let cols: Vec<String> = f.cols.iter().map(|c| self.col_name(*c)).collect();
+                format!("a condition on {}", cols.join(", "))
             }
             FKind::Fact(k, i) => {
                 let name = |t: usize| self.tabs.get(t).map(|i| i.name.as_str()).unwrap_or_default();

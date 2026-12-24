@@ -2,9 +2,9 @@
 // crates/render/src/bvis_box.rs.
 "use strict";
 
-import { Prim, clip, dressed, inside, line, shownOr, text } from "./spec";
-import { Data, Out, TITLE_H, axisDomain, axisOf, axisTitle, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, num, optColor, optFlag, path, poly, rowExtra, rows, scale, textAt, textOf, xAxis, yGrid, yLabels } from "./common";
-import { boxPlain, boxed, color, dot, lookOf, minimal, mix, pushCard } from "./runtime/style";
+import { Prim, dressed, est, inside, line, shownOr, text, unitText } from "./spec";
+import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, linesOf, namesOf, num, optColor, optFlag, path, plotBack, poly, rowExtra, rows, scale, textAt, textOf, titleBelow, titleBeside, titleOf, valueText, xAxis, xGrid, yGrid, yLabels } from "./common";
+import { boxPlain, boxed, clipTo, color, dot, lookOf, minimal, mix, pushCard } from "./runtime/style";
 
 export const MAX_BOXES = 100;
 export const MAX_OUTLIERS = 500;
@@ -119,7 +119,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const medianC = optColor(o, "colors", "median", minimal(k) ? fill : mix(fill, "#000000", 0.25));
     const meanC = optColor(o, "colors", "mean", k.label);
     const outC = optColor(o, "colors", "outliers", fill);
-    const grid = optColor(o, "colors", "grid", k.grid);
+    const ln = linesOf(o, k);
     const showMean = optFlag(o, "box", "mean", true);
     const showOut = optFlag(o, "box", "outliers", true);
     const horizontal = optFlag(o, "box", "horizontal", false);
@@ -141,6 +141,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const tx = textAt(o, "x", k.tick, k.text);
     const ty = textAt(o, "y", k.tick, k.text);
     const showX = hasCat && shownOr(tx, true);
+    // the medians' values, beside their boxes
+    const tl = textAt(o, "labels", k.value, k.label);
+    const labels = shownOr(tl, false);
     const vals: number[] = [];
     for (const b of boxes) {
         vals.push(b.s.low, b.s.high);
@@ -159,17 +162,19 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     }
     const ax = axisOf(o);
     const dom = axisDomain(ax, vals, false);
-    // the value axis's title (the values' name): turned on the left, below when horizontal
-    const vc = col(d, "value", 0);
-    const title = ax.title && vc !== null && vc.name !== "" ? vc.name : "";
-    const th = title !== "" ? TITLE_H : 0;
+    const most = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
+    // the axis titles: the values' name at the left and the categories' below, or the other way round when horizontal
+    const vt = titleOf(o, "yTitle", "y", k, namesOf(d, ["value"]), ax.title);
+    const ct = titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false);
+    const side = horizontal ? ct : vt;
+    const foot = horizontal ? vt : ct;
     // horizontal: the category names in a column on the left, the values along the bottom
-    const names = boxes.map((b) => clip(b.g.name, 24));
+    const names = boxes.map((b) => clipTo(b.g.name, 24));
     const lw = horizontal && showX ? labelWidth(names, tx.set.size, (w - 2 * PAD) * 0.4) : 0;
-    const left = horizontal ? PAD + lw : PAD + th + 36 + gutterExtra(k, ty, dom, lang);
+    const left = horizontal ? PAD + side.h + lw : PAD + side.h + 36 + gutterExtra(k, ty, dom, lang);
     const right = w - PAD;
     const top = horizontal ? PAD : PAD + 6;
-    const bottom = horizontal ? h - PAD - 18 - rowExtra(k, ty) - th : h - PAD - (showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 0);
+    const bottom = horizontal ? h - PAD - 18 - rowExtra(k, ty) - foot.h : h - PAD - (showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 0) - foot.h;
     if (right - left < 8 || bottom - top < 8) {
         return prims;
     }
@@ -181,13 +186,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         return line(a[0], a[1], b[0], b[1], fill, width);
     };
     pushCard(prims, k, w, h);
-    if (ax.gridlines && horizontal) {
-        for (const t of dom.ticks) {
-            const x = scale(dom, left, right, t);
-            prims.push(line(x, top, x, bottom, grid, 1));
-        }
-    } else if (ax.gridlines) {
-        yGrid(prims, k, dom, left, right, top, bottom, grid);
+    plotBack(prims, ln, left, right, top, bottom);
+    if (ax.gridlines) {
+        (horizontal ? xGrid : yGrid)(prims, ln, dom, left, right, top, bottom);
     }
     const step = (horizontal ? bottom - top : right - left) / boxes.length;
     // with violins, each violin as wide as 80 % of its band (at most 96 px), the box a quarter of it
@@ -259,6 +260,18 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
                 prims.push(dot(k, q[0], q[1], minimal(k) ? 2.5 : 3, outC, minimal(k) ? 0.6 : 0.75));
             }
         }
+        if (labels) {
+            // clear of the box (or violin) and of the next one, else left out
+            const s2 = unitText(tl, s.median, most, lang, valueText(d, ["value"], s.median, lang));
+            const wide = est(s2, tl.set.size);
+            const half2 = (violin ? vw : bw) / 2;
+            const at = pt(s.median, c + half2 + 4);
+            const free = g + 1 < boxes.length ? step - 2 * half2 - 8 : step / 2 - half2 - 4;
+            if (horizontal ? tl.set.size <= free : wide <= free) {
+                const x = horizontal ? inside(at[0], s2, tl.set.size, w) : at[0];
+                prims.push(dressed(text(x, horizontal ? at[1] + tl.set.size / 2 : at[1], s2, tl.set.size, k.label, horizontal ? "middle" : "start", 0), tl));
+            }
+        }
         if (out) {
             out.units.push({ rows: boxes[g].g.rows, stats: [s.n, s.min, s.q1, s.median, s.q3, s.max, s.mean, s.outliers.length] });
             // the box first: it takes the keyboard focus
@@ -273,10 +286,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     }
     const size = tx.set.size;
     if (horizontal) {
-        xAxis(prims, k, dom, left, right, bottom, w, ty, lang);
-        if (title !== "") {
-            axisTitle(prims, k, title, (left + right) / 2, h - PAD - TITLE_H / 2, right - left, 0, ty);
-        }
+        xAxis(prims, k, ln.axis, dom, left, right, bottom, w, ty, lang);
+        titleBelow(prims, k, foot, left, right, h - PAD);
+        titleBeside(prims, k, side, top, bottom);
         if (showX) {
             for (let g = 0; g < boxes.length; g++) {
                 prims.push(dressed(text(left - 6, top + step * (g + 0.5), fit(names[g], lw - 6, size), size, k.text, "end", 0), tx));
@@ -285,10 +297,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         return prims;
     }
     yLabels(prims, k, dom, left - 4, top, bottom, ty, lang);
-    if (title !== "") {
-        axisTitle(prims, k, title, PAD + TITLE_H / 2, (top + bottom) / 2, bottom - top, -90, ty);
-    }
-    prims.push(line(left, bottom, right, bottom, k.axis, 1));
+    titleBeside(prims, k, side, top, bottom);
+    titleBelow(prims, k, foot, left, right, h - PAD);
+    prims.push(line(left, bottom, right, bottom, ln.axis, 1));
     if (showX) {
         for (let g = 0; g < boxes.length; g++) {
             const cx = left + step * (g + 0.5);

@@ -311,6 +311,7 @@ impl StructEval {
                 .map_err(|f| format!("row {}: {}", row.saturating_add(1), fail_text(f)))?;
             out.push(v.to_cell());
         }
+        super::super::whole::one_kind(&mut out);
         Ok(out)
     }
 }

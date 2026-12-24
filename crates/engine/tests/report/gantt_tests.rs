@@ -376,6 +376,13 @@ fn the_readers_expand_collapse_hides_and_shows_a_categorys_tasks_in_the_view_onl
         json!([{"path": [{"c": 4, "v": "Build"}], "collapsed": false}])
     );
     assert!(drawn_texts(&mut s, &page).contains(&"Design".to_string()));
+    // the category named by another spelling is the same one, not a second entry (G369)
+    let mut other = toggle(true);
+    other["path"] = json!(["BUILD"]);
+    run(&mut s, "view.interact", other);
+    let rows = snapshot_visual(&s, &v)["format"]["gantt_rows"].clone();
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+    assert_eq!(rows[0]["collapsed"], true);
     // the report is not changed; reset drops the reader's state
     assert_eq!(s.report.as_ref().unwrap().pages[0].visuals[0], saved);
     let state = run(&mut s, "view.interact", toggle(true))["state"].clone();

@@ -1038,3 +1038,206 @@ fn a_rename_rewrites_the_bodies_of_a_querys_functions() {
         .collect();
     assert_eq!(in_query, vec!["[Total]", "[Total]"], "{found:?}");
 }
+
+/// The model's functions: one calls another, the first has a doc comment and periods in its name.
+const FUNCTIONS: &str = "/// Adds the tax\n/// @param {NUMERIC} amount - é😀 before tax\n/// @param {NUMERIC} [rate] - its rate\nfunction 'Tax.Add' = (amount : NUMERIC, rate : NUMERIC = 0.1) => amount * (1 + rate)\n\nfunction Twice =\n\t\t(x) =>\n\t\t\t/* Tax.Add(1) */ Tax.Add(x) * 2\n";
+
+/// A project with [`FUNCTIONS`] and a measure that calls one.
+fn project_with_functions(dir: &Path) -> (String, String) {
+    project(dir);
+    let def = dir.join("Shop.SemanticModel/definition");
+    std::fs::write(
+        def.join("database.tmdl"),
+        "database Shop\n\tcompatibilityLevel: 1702\n",
+    )
+    .unwrap();
+    std::fs::write(def.join("functions.tmdl"), FUNCTIONS).unwrap();
+    let sales = format!(
+        "{}\n\tmeasure Net = \"é😀 Tax.Add(1)\" & tax.add([Total])\n",
+        SALES.replace("Amont", "Amount")
+    );
+    std::fs::write(def.join("tables/Sales.tmdl"), &sales).unwrap();
+    (sales, path_uri(&def.join("functions.tmdl")))
+}
+
+/// G97: completion, hover, signature help, go to definition and references know the model's
+/// functions, and a query's own `DEFINE FUNCTION`, which hides the model's.
+#[test]
+fn the_models_functions_are_completed_explained_and_found() {
+    let dir = TempDir::new("lsp-udf");
+    let (sales_text, functions) = project_with_functions(&dir);
+    let sales = path_uri(&dir.join("Shop.SemanticModel/definition/tables/Sales.tmdl"));
+    let query = path_uri(&dir.join("q.dax"));
+    let own = path_uri(&dir.join("own.dax"));
+    let query_text = "EVALUATE ROW(\"é😀\", Tax.Add([Total], 0.2), \"y\", Twi";
+    let own_text =
+        "DEFINE\n\t/// Mine\n\tFUNCTION Tax.Add = (mine) => mine\nEVALUATE { Tax.Add(1), Twice(2) }";
+    let (l, c) = after(query_text, "\"é😀\", Tax.A");
+    let (al, ac) = after(query_text, "Tax.Add([Total], 0");
+    let (el, ec) = after(query_text, "\"y\", Twi");
+    let (ol, oc) = after(own_text, "{ Tax.A");
+    let (dl, dc) = after(FUNCTIONS, "function 'Tax");
+    let (sl, sc) = after(&sales_text, "& tax.a");
+    let refs = |id: u64, uri: &str, line: usize, character: usize, declaration: bool| {
+        request(
+            id,
+            "textDocument/references",
+            json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}, "context": {"includeDeclaration": declaration}}),
+        )
+    };
+    let mut msgs = init(&dir);
+    msgs.extend([
+        open(&query, query_text),
+        open(&own, own_text),
+        open(&sales, &sales_text),
+        open(&functions, FUNCTIONS),
+        at(&query, 2, "textDocument/hover", l, c),
+        at(&query, 3, "textDocument/signatureHelp", al, ac),
+        at(&query, 4, "textDocument/completion", el, ec),
+        at(&query, 5, "textDocument/definition", l, c),
+        at(&own, 6, "textDocument/hover", ol, oc),
+        at(&own, 7, "textDocument/definition", ol, oc),
+        refs(8, &query, l, c, true),
+        refs(9, &functions, dl, dc, false),
+        refs(10, &own, ol, oc, true),
+        at(&sales, 11, "textDocument/hover", sl, sc),
+    ]);
+    let (out, _) = session(frames(&msgs), Options::default());
+    let hover = |id: u64| -> String {
+        let h = &result(&out, id)["result"]["contents"]["value"];
+        h.as_str().unwrap_or_else(|| panic!("no hover {id}")).to_string()
+    };
+    let h = hover(2);
+    assert!(
+        h.contains("Tax.Add(amount : NUMERIC[, rate") && h.contains("Adds the tax"),
+        "{h}"
+    );
+    assert_eq!(hover(11), h, "the same in a TMDL file, whatever the letter case");
+    let help = &result(&out, 3)["result"];
+    assert!(
+        help["signatures"][0]["label"]
+            .as_str()
+            .unwrap()
+            .starts_with("Tax.Add("),
+        "{help}"
+    );
+    assert_eq!(help["activeParameter"], 1, "{help}");
+    let items = result(&out, 4)["result"]["items"].as_array().unwrap();
+    let twice = items
+        .iter()
+        .find(|i| i["label"] == "Twice")
+        .unwrap_or_else(|| panic!("{items:?}"));
+    assert_eq!(covered(query_text, &twice["textEdit"]["range"]), "Twi");
+    assert_eq!(twice["detail"], "Twice(x)");
+    let def = &result(&out, 5)["result"];
+    assert_eq!(def["uri"], json!(functions), "{def}");
+    assert!(
+        covered(FUNCTIONS, &def["range"]).starts_with("function 'Tax.Add'"),
+        "{def}"
+    );
+
+    // the query's own function: its doc comment, its declaration, its call alone
+    assert!(
+        hover(6).contains("Tax.Add(mine)") && hover(6).contains("Mine"),
+        "{}",
+        hover(6)
+    );
+    let def = &result(&out, 7)["result"];
+    assert_eq!(
+        (&def["uri"], &def["range"]["start"]["line"]),
+        (&json!(own), &json!(2)),
+        "{def}"
+    );
+    let found = result(&out, 10)["result"].as_array().unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(
+        found
+            .iter()
+            .all(|f| f["uri"] == json!(own) && covered(own_text, &f["range"]) == "Tax.Add")
+    );
+
+    // the model's: the query, the measure, the other function and the declaration
+    let texts = |id: u64| -> Vec<String> {
+        let found = result(&out, id)["result"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no references {id}"));
+        let text = |u: &Value| match u {
+            u if *u == json!(query) => query_text,
+            u if *u == json!(sales) => sales_text.as_str(),
+            u if *u == json!(functions) => FUNCTIONS,
+            u => panic!("{u}"),
+        };
+        found
+            .iter()
+            .map(|f| covered(text(&f["uri"]), &f["range"]))
+            .collect()
+    };
+    let mut all = texts(8);
+    all.sort();
+    assert_eq!(all.len(), 4, "{all:?}");
+    assert!(
+        all[0..2] == ["Tax.Add", "Tax.Add"] && all[2].starts_with("function 'Tax.Add'"),
+        "{all:?}"
+    );
+    assert_eq!(all[3], "tax.add");
+    assert_eq!(texts(9).len(), 3, "from its declaration, without it");
+}
+
+/// G97: a function's rename follows in every file, or is refused with the engine's message; a
+/// query's own function is renamed in the query alone.
+#[test]
+fn a_function_is_renamed_where_it_is_called() {
+    let dir = TempDir::new("lsp-udf-rename");
+    let (sales_text, functions) = project_with_functions(&dir);
+    let sales = path_uri(&dir.join("Shop.SemanticModel/definition/tables/Sales.tmdl"));
+    let query = path_uri(&dir.join("q.dax"));
+    let own = path_uri(&dir.join("own.dax"));
+    let query_text = "EVALUATE ROW(\"é😀\", Tax.Add([Total], 0.2))";
+    let own_text = "DEFINE\n\tFUNCTION Tax.Add = (mine) => mine\nEVALUATE { Tax.Add(1), Twice(2) }";
+    let (l, c) = after(query_text, "\"é😀\", Tax.A");
+    // just after the name, where an editor leaves the cursor
+    let (ol, oc) = after(own_text, "FUNCTION Tax.Add");
+    let rename = |id: u64, uri: &str, line: usize, character: usize, name: &str| {
+        request(
+            id,
+            "textDocument/rename",
+            json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}, "newName": name}),
+        )
+    };
+    let mut msgs = init(&dir);
+    msgs.extend([
+        open(&query, query_text),
+        open(&own, own_text),
+        rename(2, &query, l, c, "Tva.é"),
+        rename(3, &query, l, c, "Twice"),
+        rename(4, &query, l, c, "SUM"),
+        rename(5, &own, ol, oc, "Mine"),
+        rename(6, &own, ol, oc, "SUM"),
+        rename(7, &own, ol, oc, "Twice"),
+    ]);
+    let (out, _) = session(frames(&msgs), Options::default());
+    let edit = &result(&out, 2)["result"];
+    let f = applied(FUNCTIONS, edit, &functions);
+    assert!(f.contains("\nfunction 'Tva.é' = (amount"), "{f}");
+    assert!(f.contains("/* Tax.Add(1) */ Tva.é(x) * 2"), "{f}");
+    let s = applied(&sales_text, edit, &sales);
+    assert!(s.contains("\"é😀 Tax.Add(1)\" & Tva.é([Total])"), "{s}");
+    assert_eq!(
+        applied(query_text, edit, &query),
+        query_text.replace("Tax.Add", "Tva.é")
+    );
+    assert!(
+        edit["changes"].get(&own).is_none(),
+        "the query's own function is another: {edit}"
+    );
+    for (id, word) in [(3, "Twice"), (4, "SUM"), (6, "SUM"), (7, "Twice")] {
+        let refused = result(&out, id);
+        let message = refused["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{id}: {refused}"));
+        assert!(message.contains(word), "{id}: {message}");
+    }
+    let edit = &result(&out, 5)["result"];
+    assert_eq!(applied(own_text, edit, &own), own_text.replace("Tax.Add", "Mine"));
+    assert_eq!(edit["changes"].as_object().unwrap().len(), 1, "{edit}");
+}

@@ -303,14 +303,19 @@ pub fn plain_flat(
     budget: &mut Budget,
 ) -> Result<()> {
     let mut total = 0usize;
+    // (a page that ends too soon is damaged, whatever the lengths it says before)
+    let mut over = Ok(());
     for i in 0..n {
         let len = match t {
             PhysType::ByteArray => cur.u32_le()? as usize,
             PhysType::Fixed(len) => len,
             _ => return Err(bad("values of another physical type")),
         };
-        budget.check_value(len)?;
         let value = cur.take(len)?;
+        over = over.and_then(|()| budget.check_value(len));
+        if over.is_err() {
+            continue;
+        }
         // `offsets` ends with the end of the previous value (0 at first)
         if i > 0 {
             offsets.push(u32::try_from(bytes.len()).map_err(|_| bad("a column's text is over 4 GiB"))?);
@@ -318,6 +323,7 @@ pub fn plain_flat(
         total = total.saturating_add(len);
         bytes.extend_from_slice(value);
     }
+    over?;
     if n > 0 {
         offsets.push(u32::try_from(bytes.len()).map_err(|_| bad("a column's text is over 4 GiB"))?);
     }

@@ -22,10 +22,10 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use crate::datamodel::{Layout, parse, units};
-use crate::dec_fast::{Job, Pending, Scratch, Source, decode_job, plan};
-use crate::dec_par::{OwnedPiece, thread_count, zeroed};
-use crate::{Error, WINDOW_SIZE_LOG2_MAX};
+use crate::datamodel::{Layout, framing};
+use crate::dec_fast::{BlockRef, Job, Pending, PlanState, Scratch, Source, decode_job, jobs_of};
+use crate::dec_par::{PieceBlocks, thread_count, zeroed};
+use crate::{BLOCK_HEADER_SIZE, BlockHeader, Error, WINDOW_SIZE_LOG2_MAX};
 
 /// Bytes of a job, when its blocks are smaller (a writer's chunk of 2 MiB is often one block):
 /// small, so that a range decodes little around it.
@@ -40,16 +40,63 @@ const AWAITED: u64 = u64::MAX;
 /// The bytes asked for in a job are noted by this many.
 const GRAIN: usize = 64;
 
+/// The compressed bytes of a [`RangedDataModel`]: in memory, or read from a file when a range needs
+/// them.
+pub trait PartSource: Send + Sync {
+    /// How many there are.
+    fn size(&self) -> usize;
+
+    /// A reader for the reads of one range, dropped after them.
+    fn reader(&self) -> Result<Box<dyn PartReader + '_>, Error>;
+}
+
+/// Reads bytes of a [`PartSource`], from several threads at once.
+pub trait PartReader: Sync {
+    /// Fills `buf` with the bytes at `at`. An error rather than bytes that are not the part's.
+    fn read(&self, at: usize, buf: &mut [u8]) -> Result<(), Error>;
+}
+
+impl PartReader for &[u8] {
+    fn read(&self, at: usize, buf: &mut [u8]) -> Result<(), Error> {
+        let bytes = at.checked_add(buf.len()).and_then(|end| self.get(at..end));
+        buf.copy_from_slice(bytes.ok_or(Error::Internal("a read outside the part"))?);
+        Ok(())
+    }
+}
+
+impl PartSource for &[u8] {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn reader(&self) -> Result<Box<dyn PartReader + '_>, Error> {
+        Ok(Box::new(*self))
+    }
+}
+
+impl PartSource for Vec<u8> {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn reader(&self) -> Result<Box<dyn PartReader + '_>, Error> {
+        Ok(Box::new(self.as_slice()))
+    }
+}
+
 /// A compressed `DataModel` (or `cache.abf`) whose decompressed bytes are read by ranges.
-pub struct RangedDataModel {
-    piece: OwnedPiece,
+pub struct RangedDataModel<'s> {
+    source: Box<dyn PartSource + 's>,
+    /// Each block: its range in the part and its header.
+    blocks: PieceBlocks,
+    jobs: Vec<Job>,
     len: usize,
     /// [`KEPT_BYTES`]; tests keep less.
     kept: usize,
     state: Mutex<State>,
 }
 
-impl std::fmt::Debug for RangedDataModel {
+impl std::fmt::Debug for RangedDataModel<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RangedDataModel")
             .field("len", &self.len)
@@ -103,27 +150,54 @@ fn asked(grains: &[bool], r: Range<usize>) -> bool {
             .is_some_and(|g| g.contains(&true))
 }
 
-impl RangedDataModel {
-    /// Checks every block header of `part` and keeps it compressed. The bytes are given back when
-    /// it is not compressed, or its framing is not one the fast decoder reads.
-    pub fn new(part: Vec<u8>) -> Result<RangedDataModel, Vec<u8>> {
-        let laid_out = (|| {
-            let parsed = parse(&part).ok()?;
-            if parsed.layout == Layout::Uncompressed {
-                return None;
+impl<'s> RangedDataModel<'s> {
+    /// Reads and checks every block header of the part. An error: it cannot be read, it is not
+    /// compressed, or its framing is not one the fast decoder reads.
+    pub fn new(source: impl PartSource + 's) -> Result<RangedDataModel<'s>, Error> {
+        let odd = || Error::Framing("not one the fast decoder reads");
+        let size = source.size();
+        let (blocks, jobs, len) = {
+            let reader = source.reader()?;
+            let framing = framing(size, &mut |at, buf| reader.read(at, buf))?;
+            if framing.layout == Layout::Uncompressed {
+                return Err(Error::Framing("the part is not compressed"));
             }
-            let plan = plan(&units(&parsed), WINDOW_SIZE_LOG2_MAX)?;
-            Some((OwnedPiece::layout(&part, &plan, JOB_BYTES)?, plan.total))
-        })();
-        match laid_out {
-            Some((parts, len)) => Ok(RangedDataModel {
-                piece: OwnedPiece::from_parts(part, parts),
-                len,
-                kept: KEPT_BYTES,
-                state: Mutex::new(State::default()),
-            }),
-            None => Err(part),
-        }
+            let mut state = PlanState::default();
+            let (mut blocks, mut places) = (PieceBlocks::new(), Vec::new());
+            for chunk in framing.chunks {
+                state.unit(chunk.session);
+                let from = state.out_pos;
+                let (mut at, end) = (chunk.payload.start, chunk.payload.end);
+                while at < end {
+                    let mut head = [0u8; BLOCK_HEADER_SIZE];
+                    if end - at < BLOCK_HEADER_SIZE {
+                        return Err(odd());
+                    }
+                    reader.read(at, &mut head)?;
+                    let header = BlockHeader::parse(&head)?;
+                    let next = at
+                        .checked_add(header.block_size())
+                        .filter(|&n| n > at && n <= end);
+                    let next = next.ok_or_else(odd)?;
+                    let place = state.block(&header, WINDOW_SIZE_LOG2_MAX).ok_or_else(odd)?;
+                    places.push((header.original_size as usize, place));
+                    blocks.push((at..next, header));
+                    at = next;
+                }
+                if state.out_pos - from != chunk.uncompressed_size as usize {
+                    return Err(odd());
+                }
+            }
+            (blocks, jobs_of(places.into_iter(), JOB_BYTES), state.out_pos)
+        };
+        Ok(RangedDataModel {
+            source: Box::new(source),
+            blocks,
+            jobs,
+            len,
+            kept: KEPT_BYTES,
+            state: Mutex::new(State::default()),
+        })
     }
 
     /// Size of the decompressed data.
@@ -135,9 +209,18 @@ impl RangedDataModel {
         self.len == 0
     }
 
-    /// The compressed bytes.
-    pub fn compressed(&self) -> &[u8] {
-        self.piece.bytes()
+    /// Size of the compressed part.
+    pub fn compressed_len(&self) -> usize {
+        self.source.size()
+    }
+
+    /// All the decompressed bytes, by [`crate::decompress_datamodel`], whose error says what is wrong
+    /// with the data.
+    pub fn whole(&self) -> Result<Vec<u8>, Error> {
+        let size = self.source.size();
+        let mut part = zeroed(size).ok_or(Error::LimitExceeded(size))?;
+        self.source.reader()?.read(0, &mut part)?;
+        crate::decompress_datamodel(&part, self.len)
     }
 
     /// The decompressed bytes of `range`: those [`crate::decompress_datamodel`] gives there. An
@@ -190,12 +273,12 @@ impl RangedDataModel {
     #[doc(hidden)]
     pub fn decoded_jobs(&self) -> (usize, usize) {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        (state.decoded, self.piece.jobs().len())
+        (state.decoded, self.jobs.len())
     }
 
     /// The job that holds byte `at` of the output.
     fn job_at(&self, at: usize) -> Option<(usize, &Job)> {
-        let jobs = self.piece.jobs();
+        let jobs = &self.jobs;
         let j = jobs.partition_point(|j| j.out_start <= at).checked_sub(1)?;
         jobs.get(j).map(|job| (j, job))
     }
@@ -254,11 +337,9 @@ impl RangedDataModel {
                     .collect();
                 self.decode(state, &missing)?;
             }
-            let (Some(mut grains), Some(job), Some(slot)) = (
-                needs.remove(&j),
-                self.piece.jobs().get(j),
-                state.slots.get_mut(&j),
-            ) else {
+            let (Some(mut grains), Some(job), Some(slot)) =
+                (needs.remove(&j), self.jobs.get(j), state.slots.get_mut(&j))
+            else {
                 return Err(Error::Internal("a job not decoded"));
             };
             slot.used = state.clock;
@@ -291,7 +372,7 @@ impl RangedDataModel {
         }
         let mut source = Vec::new();
         for (j, matches) in &found {
-            let start = self.piece.jobs().get(*j).map_or(0, |job| job.out_start);
+            let start = self.jobs.get(*j).map_or(0, |job| job.out_start);
             for i in matches.iter().rev() {
                 let p = state.slots.get(j).and_then(|s| s.pending.get(*i)).copied();
                 let p = p.ok_or(Error::Internal("a match not recorded"))?;
@@ -326,11 +407,50 @@ impl RangedDataModel {
         Ok(())
     }
 
+    /// Job `j`'s blocks as the decoder takes them, their bytes read into `part`, and the job
+    /// renumbered over them.
+    fn job<'p>(
+        &self,
+        j: usize,
+        reader: &dyn PartReader,
+        part: &'p mut Vec<u8>,
+    ) -> Result<(Vec<BlockRef<'p>>, Job), Error> {
+        let missing = || Error::Internal("job blocks");
+        let job = self.jobs.get(j).ok_or_else(missing)?;
+        let blocks = self.blocks.get(job.blocks.clone()).ok_or_else(missing)?;
+        let from = blocks.first().map_or(0, |(r, _)| r.start);
+        let size = blocks.last().map_or(0, |(r, _)| r.end).saturating_sub(from);
+        part.clear();
+        part.try_reserve(size).map_err(|_| Error::LimitExceeded(size))?;
+        part.resize(size, 0);
+        reader.read(from, part)?;
+        let part = &*part;
+        let one = |(r, header): &(Range<usize>, BlockHeader)| {
+            let bytes = part.get(r.start.checked_sub(from)?..r.end.checked_sub(from)?)?;
+            // the header checked when the part was opened
+            (BlockHeader::parse(bytes).ok()? == *header).then_some(BlockRef {
+                bytes,
+                header: *header,
+            })
+        };
+        let blocks: Option<Vec<BlockRef<'p>>> = blocks.iter().map(one).collect();
+        let blocks = blocks.ok_or(Error::Framing("a block changed since the part was opened"))?;
+        let local = Job {
+            blocks: 0..blocks.len(),
+            ..job.clone()
+        };
+        Ok((blocks, local))
+    }
+
     /// Decodes `jobs`, their history unknown, on as many threads as there are.
     fn decode(&self, state: &mut State, jobs: &[usize]) -> Result<(), Error> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
         let next = AtomicUsize::new(0);
-        let decode_one = |j: usize, scratch: &mut Scratch| -> Result<Slot, Error> {
-            let (blocks, job) = self.piece.job(j).ok_or(Error::Internal("job blocks"))?;
+        let reader = self.source.reader()?;
+        let decode_one = |j: usize, scratch: &mut Scratch, part: &mut Vec<u8>| -> Result<Slot, Error> {
+            let (blocks, job) = self.job(j, &*reader, part)?;
             let mut bytes = zeroed(job.out_len).ok_or(Error::LimitExceeded(job.out_len))?;
             let mut pending = Vec::new();
             let source = Source::Deferred {
@@ -347,10 +467,10 @@ impl RangedDataModel {
             })
         };
         let work = || {
-            let mut scratch = Scratch::new();
+            let (mut scratch, mut part) = (Scratch::new(), Vec::new());
             let mut done = Vec::new();
             while let Some(j) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                done.push((*j, decode_one(*j, &mut scratch)));
+                done.push((*j, decode_one(*j, &mut scratch, &mut part)));
             }
             done
         };
@@ -456,7 +576,7 @@ mod tests {
             let mut ranged = RangedDataModel::new(part.clone()).unwrap();
             // (jobs dropped between two reads, some of their matches copied)
             ranged.kept = [KEPT_BYTES, 1 << 20][case % 2];
-            assert_eq!((ranged.len(), ranged.compressed()), (input.len(), &part[..]));
+            assert_eq!((ranged.len(), ranged.compressed_len()), (input.len(), part.len()));
             for _ in 0..60 {
                 let from = splitmix(&mut r) as usize % (input.len() + 1);
                 let most = [40, 5_000, 900_000, 4_000_000][splitmix(&mut r) as usize % 4];
@@ -467,6 +587,7 @@ mod tests {
                 );
             }
             assert!(ranged.read(0..input.len()).unwrap() == input, "{mode:?}");
+            assert!(ranged.whole().unwrap() == input, "{mode:?}");
             assert!(ranged.read(5..input.len() + 1).is_err());
         }
     }

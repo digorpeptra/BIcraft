@@ -19,10 +19,8 @@ use crate::ribbon::VisualSel;
 use crate::shell::{Caps, Shell};
 use crate::source::{Driver, Link, Loaded, Request, Running, Update};
 
-fn tmp(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("bicraft-ui-exports-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&d);
-    d.join(name)
+fn tmp(name: &str) -> crate::tempdir::TempPath {
+    crate::tempdir::TempPath::new("ui-exports", name)
 }
 
 /// A model with data and a report of two pages (`Overview` with a chart `c1`, `Second`).
@@ -105,7 +103,7 @@ fn export_to_pdf_picks_pages_and_writes_the_file() {
     let pdf = tmp("report.pdf");
     let _ = std::fs::remove_file(&pdf);
     let mut shell = engine_shell(Caps::DESKTOP, session);
-    let p2 = pdf.clone();
+    let p2 = pdf.to_path_buf();
     shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(p2.clone()))
     }));
@@ -194,7 +192,7 @@ fn export_data_from_the_header_and_the_setting() {
     let out = tmp("chart.xlsx");
     let _ = std::fs::remove_file(&out);
     let mut shell = engine_shell(Caps::DESKTOP, session);
-    let o2 = out.clone();
+    let o2 = out.to_path_buf();
     shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(o2.clone()))
     }));
@@ -361,8 +359,11 @@ fn print_writes_a_pdf_of_the_pages_and_hands_it_to_the_os() {
     // the session's OS opener records what it would open: nothing is launched
     let opened: std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>> = Default::default();
     let o2 = std::sync::Arc::clone(&opened);
+    let printed = tmp("printed");
+    let print_dir = printed.to_path_buf();
     let shell = engine_shell(Caps::DESKTOP, move || {
         let mut s = session();
+        s.print_dir = Some(print_dir.clone());
         let o3 = std::sync::Arc::clone(&o2);
         s.external_opener = Some(bicraft_engine::ExternalOpener(std::sync::Arc::new(
             move |p: &Path| {
@@ -395,7 +396,6 @@ fn print_writes_a_pdf_of_the_pages_and_hands_it_to_the_os() {
     assert!(info.marked && !info.outline.is_empty());
     h.get_by_label_contains("Written:");
     h.get_by_label("Opened in your PDF application: print it from there.");
-    let _ = std::fs::remove_file(&seen[0]);
 }
 
 #[test]

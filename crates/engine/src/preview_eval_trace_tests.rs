@@ -145,6 +145,40 @@ fn query_detail_names_a_sum_of_products_and_its_scans() {
 }
 
 #[test]
+fn query_detail_lists_the_scans_of_row_iterators() {
+    let mut s = star_with(3_000, false, true);
+    // a body evaluated once per combination of the values it reads, for one cell and for a
+    // grouping's cells at once
+    let body = "IF(Ventes[Quantite] > 2, 1.5, 0.5)";
+    for q in [
+        format!("EVALUATE ROW(\"x\", SUMX(Ventes, {body}))"),
+        format!("EVALUATE SUMMARIZECOLUMNS(Produit[Categorie], \"x\", SUMX(Ventes, {body}))"),
+    ] {
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        let d = detailed(&mut s, &q);
+        let it = requests(&d)
+            .into_iter()
+            .find(|r| r["kind"] == "iterate")
+            .unwrap_or_else(|| panic!("{q}: {d:#}"));
+        assert_eq!(it["table"], "Ventes", "{it:#}");
+        assert!(it["columns"].to_string().contains("'Ventes'[Quantite]"), "{it:#}");
+        assert_eq!(it["answered"], true, "{it:#}");
+        let scanned = it["rows_scanned"].as_u64().unwrap_or(0);
+        let returned = it["rows_returned"].as_u64().unwrap_or(0);
+        assert!(scanned >= 3_000 && returned > 0 && returned < scanned, "{it:#}");
+        assert!(d["rows_scanned"].as_u64().unwrap_or(0) >= scanned, "{d:#}");
+    }
+    // a body that is one column: that column's aggregation over the kept rows
+    let d = detailed(
+        &mut s,
+        "EVALUATE ROW(\"x\", MAXX(FILTER(Ventes, Ventes[Quantite] > 2), Ventes[Montant]))",
+    );
+    let agg = aggregate_of(&d, "'Ventes'[Montant]").unwrap_or_else(|| panic!("{d:#}"));
+    assert_eq!(agg["function"], "MAX", "{agg:#}");
+    assert!(agg["rows_scanned"].as_u64().unwrap_or(0) >= 3_000, "{agg:#}");
+}
+
+#[test]
 fn query_detail_is_only_there_when_asked_and_never_outlives_its_query() {
     let mut s = star_with(3_000, false, true);
     let plain =

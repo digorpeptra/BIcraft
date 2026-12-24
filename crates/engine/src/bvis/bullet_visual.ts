@@ -8,21 +8,19 @@ import { Unit, optColor, optFlag, optNum, textAt } from "./common";
 import { paneText } from "./spec";
 import { Look, color as colorOf, lookOf, minimal } from "./runtime/style";
 import { layout } from "./bullet";
-import { BVisual, Def, rowTooltip } from "./host";
+import { BVisual, Def, axisCard, outlineCard, plotCard, rowTooltip, titlePane } from "./host";
 import { card, color, colorRule, group, number, toggle } from "./runtime/formatting";
-import { pick } from "./runtime/strings";
-
-const L = (locale: string, en: string, fr: string) => pick(locale, { en, fr });
+import { word } from "./runtime/strings";
 
 const DEF: Def = {
     title: "BIcraft Bullet",
     roles: [
-        { name: "category", en: "Category", fr: "Catégorie" },
-        { name: "value", en: "Value", fr: "Valeur" },
-        { name: "target", en: "Target", fr: "Cible" },
-        { name: "bands", en: "Bands", fr: "Plages" },
-        { name: "maximum", en: "Maximum", fr: "Maximum" },
-        { name: "tooltips", en: "Tooltips", fr: "Info-bulles" },
+        { name: "category", label: "Category" },
+        { name: "value", label: "Value" },
+        { name: "target", label: "Target" },
+        { name: "bands", label: "Bands" },
+        { name: "maximum", label: "Maximum" },
+        { name: "tooltips", label: "Tooltips" },
     ],
     required: ["value"],
     idRole: "category",
@@ -34,46 +32,52 @@ const DEF: Def = {
             labels: paneText(textAt(o, "labels", k.value, k.label), optFlag(o, "labels", "show", false), false),
             x: paneText(textAt(o, "x", optFlag(o, "style", "vertical", false) ? k.tick : k.name, k.label), true, false),
             y: paneText(textAt(o, "y", k.tick, k.text), true, false),
+            xTitle: titlePane(o, "xTitle", "x", k, false),
+            yTitle: titlePane(o, "yTitle", "y", k, false),
         };
     },
     cards(o: any, locale: string) {
-        const pct = (prop: string, en: string, fr: string, def: number) => number("bands", prop, L(locale, en, fr), optNum(o, "bands", prop, def, 0, 1000), 0, 1000);
+        const pct = (prop: string, name: string, def: number) => number("bands", prop, word(locale, name), optNum(o, "bands", prop, def, 0, 1000), 0, 1000);
         const k = lookOf(o.style, o.$theme);
         const value = optColor(o, "colors", "value", colorOf(k, 0));
         return [
-            card("bands", L(locale, "Bands", "Plages"), [
-                group("bands_group", L(locale, "Bands as % of the target (without band fields)", "Plages en % de la cible (sans champ de plage)"), [
-                    pct("first", "First band", "Première plage", 60),
-                    pct("second", "Second band", "Deuxième plage", 80),
-                    pct("third", "Third band", "Troisième plage", 100),
+            card("bands", word(locale, "Bands"), [
+                group("bands_group", word(locale, "Bands as % of the target (without band fields)"), [
+                    pct("first", "First band", 60),
+                    pct("second", "Second band", 80),
+                    pct("third", "Third band", 100),
                 ]),
-                group("bands_look", L(locale, "Band look", "Apparence des plages"), [
-                    color("bands", "color", L(locale, "Band color", "Couleur des plages"), optColor(o, "bands", "color", value)),
-                    number("bands", "opacity", L(locale, "Lowest band opacity (%)", "Opacité de la plage la plus basse (%)"), optNum(o, "bands", "opacity", 30, 0, 100), 0, 100),
-                ]),
-            ]),
-            card("bar", L(locale, "Value bar", "Barre de valeur"), [
-                group("bar_group", L(locale, "Value bar", "Barre de valeur"), [
-                    number("bar", "thickness", L(locale, "Thickness (% of the bands' thickness)", "Épaisseur (% de l'épaisseur des plages)"), optNum(o, "bar", "thickness", 100 / 3, 5, 100), 5, 100),
+                group("bands_look", word(locale, "Band look"), [
+                    color("bands", "color", word(locale, "Band color"), optColor(o, "bands", "color", value)),
+                    number("bands", "opacity", word(locale, "Lowest band opacity (%)"), optNum(o, "bands", "opacity", 30, 0, 100), 0, 100),
                 ]),
             ]),
-            card("target", L(locale, "Target", "Cible"), [
-                group("target_group", L(locale, "Target tick", "Repère de cible"), [
-                    number("target", "width", L(locale, "Width (px)", "Largeur (px)"), optNum(o, "target", "width", minimal(k) ? 2 : 3, 1, 12), 1, 12),
-                    number("target", "length", L(locale, "Length (% of the bands' thickness)", "Longueur (% de l'épaisseur des plages)"), optNum(o, "target", "length", 70, 10, 100), 10, 100),
+            card("bar", word(locale, "Value bar"), [
+                group("bar_group", word(locale, "Value bar"), [
+                    number("bar", "thickness", word(locale, "Thickness (% of the bands' thickness)"), optNum(o, "bar", "thickness", 100 / 3, 5, 100), 5, 100),
                 ]),
             ]),
-            card("colors", L(locale, "Colors", "Couleurs"), [
-                group("colors_group", L(locale, "Colors", "Couleurs"), [
-                    colorRule("colors", "value", L(locale, "Value", "Valeur"), value),
-                    color("colors", "target", L(locale, "Target", "Cible"), optColor(o, "colors", "target", k.label)),
+            card("target", word(locale, "Target"), [
+                group("target_group", word(locale, "Target tick"), [
+                    number("target", "width", word(locale, "Width (px)"), optNum(o, "target", "width", minimal(k) ? 2 : 3, 1, 12), 1, 12),
+                    number("target", "length", word(locale, "Length (% of the bands' thickness)"), optNum(o, "target", "length", 70, 10, 100), 10, 100),
                 ]),
             ]),
-            card("labels", L(locale, "Data labels", "Étiquettes de données"), [
-                group("labels_group", L(locale, "Data labels", "Étiquettes de données"), [toggle("labels", "show", L(locale, "Show", "Afficher"), optFlag(o, "labels", "show", false))]),
+            card("colors", word(locale, "Colors"), [
+                group("colors_group", word(locale, "Colors"), [
+                    colorRule("colors", "value", word(locale, "Value"), value),
+                    color("colors", "target", word(locale, "Target"), optColor(o, "colors", "target", k.label)),
+                    color("colors", "grid", word(locale, "Gridlines"), optColor(o, "colors", "grid", k.grid)),
+                ]),
             ]),
-            card("style", L(locale, "Style", "Style"), [
-                group("style_group", L(locale, "Style", "Style"), [toggle("style", "vertical", L(locale, "Vertical", "Vertical"), optFlag(o, "style", "vertical", false))]),
+            axisCard(o, locale, false),
+            plotCard(o, locale),
+            outlineCard(o, locale),
+            card("labels", word(locale, "Data labels"), [
+                group("labels_group", word(locale, "Data labels"), [toggle("labels", "show", word(locale, "Show"), optFlag(o, "labels", "show", false))]),
+            ]),
+            card("style", word(locale, "Style"), [
+                group("style_group", word(locale, "Style"), [toggle("style", "vertical", word(locale, "Vertical"), optFlag(o, "style", "vertical", false))]),
             ]),
         ];
     },

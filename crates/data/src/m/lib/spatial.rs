@@ -457,7 +457,7 @@ fn shape_text(interp: &mut Interp, v: &Value, axes: Axes, depth: usize, out: &mu
             }
             let has_z = r.get("Z").is_some_and(|z| !z.is_null());
             let has_m = r.get("M").is_some_and(|m| !m.is_null());
-            out.push_str(if has_m && !has_z { "POINT M (" } else { "POINT (" });
+            out.push_str(if has_m && !has_z { "POINT M (" } else { "POINT(" });
             coords(&r, axes, out)?;
             out.push(')');
         }

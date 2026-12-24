@@ -133,7 +133,7 @@ impl Props<'_> {
         let r = ui
             .add_enabled(
                 self.editable,
-                egui::TextEdit::singleline(&mut buf)
+                crate::text_box::TextEdit::singleline(&mut buf)
                     .char_limit(MAX_TEXT)
                     .hint_text(hint.to_string())
                     .desired_width(f32::INFINITY),
@@ -577,8 +577,9 @@ impl Props<'_> {
         let r = ui
             .add_enabled(
                 self.editable && !cut,
-                egui::TextEdit::multiline(&mut buf)
+                crate::text_box::TextEdit::multiline(&mut buf)
                     .code_editor()
+                    .lock_focus(false)
                     .char_limit(MAX_CODE)
                     .desired_rows(3)
                     .desired_width(f32::INFINITY),

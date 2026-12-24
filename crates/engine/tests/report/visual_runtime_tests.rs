@@ -103,14 +103,58 @@ var hc = R.contrastOf({ colorPalette: { isHighContrast: true, foreground: { valu
 out.contrast = [hc, R.contrastOf({ colorPalette: { isHighContrast: false } }), R.contrastOf(undefined),
   R.contrastPrim({ t: "rect", fill: "#1F6F8B", opacity: 0.5 }, hc), R.contrastPrim({ t: "poly", fill: "#1F6F8B", opacity: 0.35 }, hc), R.contrastPrim({ t: "text", fill: "#555555" }, hc),
   R.contrastPrim({ t: "rect", fill: "#1F6F8B", opacity: 1, rx: 4, grad: "#4A8BA2", stroke: "#123456", sw: 1, shadow: 6 }, hc)];
+out.contrastAs = [
+  R.contrastPrim({ t: "rect", fill: "#1F6F8B", opacity: 1 }, hc, "hollow"), R.contrastPrim({ t: "poly", fill: "#1F6F8B", opacity: 1 }, hc, "solid"),
+  R.contrastPrim({ t: "rect", fill: "#1F6F8B", opacity: 0.4, role: "plot" }, hc), R.contrastPrim({ t: "rect", w: 20, h: 20, fill: "#1F6F8B", opacity: 1 }, hc).stroke
+];
+
+// an update that draws the same picture: the same values in new objects, a changed one, then one that failed
+function upd(v, w, ident) { return { type: 2, viewport: { width: w, height: 50 }, dataViews: [{ metadata: { objects: { a: { b: true } } }, categorical: { categories: [{ values: v, identity: ident }] } }] }; }
+var un = new R.Unchanged(); var ran = [];
+function step(o) { un.update(o, undefined, function () { ran.push("draw"); }, function () { ran.push("shown"); }); }
+function Ident() { this.k = 1; }
+var one = new Ident();
+step(upd([1, "a", NaN, new Date(5)], 10, one)); step(upd([1, "a", NaN, new Date(5)], 10, one));
+step(upd([1, "a", NaN, new Date(6)], 10, one)); step(upd([1, "a", NaN, new Date(6)], 11, one)); step(upd([1, "a", NaN, new Date(6)], 11, new Ident()));
+var kept = upd([1, 2], 9, one); step(kept); kept.dataViews[0].categorical.categories[0].values[1] = 3; step(kept);
+try { un.update(upd([7], 9, one), undefined, function () { throw new Error("x"); }, function () {}); } catch (e) { ran.push("failed"); }
+step(upd([7], 9, one));
+out.unchanged = ran;
+
+// a selection of thousands of points: found by key, and only the marks that change are touched
+(function () {
+  var compared = 0; var writes = 0; var N = 4000;
+  function keyed(k) { return { getKey: function () { return "k" + k; }, equals: function (o) { compared++; return !!o && o.k === k; }, k: k }; }
+  var ids = []; var chosen = [];
+  for (var i = 0; i < N; i++) { ids.push(keyed(i)); if (i % 2) { chosen.push(keyed(i)); } }
+  out.manyRows = [R.rowsOf(chosen, ids).length, compared <= 2 * N];
+  var cur = [];
+  var mgr = { getSelectionIds: function () { return cur; }, select: function (id) { cur = [id]; return Promise.resolve(cur); }, clear: function () { cur = []; } };
+  var it = new R.Interactions({ createSelectionManager: function () { return mgr; } }, { addEventListener: function () {} });
+  function mark() { var a = {}; return { setAttribute: function (k, v) { writes++; a[k] = v; }, getAttribute: function (k) { return k in a ? a[k] : null; }, removeAttribute: function (k) { writes++; delete a[k]; } }; }
+  var targets = ids.map(function (x, r) { return { row: r, el: mark() }; });
+  it.wire({ container: mark(), targets: targets, ids: ids, tooltip: function () { return []; }, label: function () { return ""; }, contrast: null });
+  cur = [ids[1]]; it.refresh();
+  writes = 0; it.refresh(); var idle = writes;
+  cur = [ids[2]]; it.refresh();
+  out.manyMarks = [idle, writes > 0 && writes < 20, targets[2].el.getAttribute("opacity"), targets[1].el.getAttribute("opacity")];
+  // high contrast: an outlined mark keeps its outline when nothing is selected
+  var box = mark(); box.setAttribute("stroke", "#FFFF00"); box.setAttribute("stroke-width", "1");
+  cur = [];
+  it.wire({ container: mark(), targets: [{ row: 0, el: box }], ids: [ids[0]], tooltip: function () { return []; }, label: function () { return ""; }, contrast: hc });
+  var edges = [box.getAttribute("stroke")];
+  cur = [ids[0]]; it.refresh(); edges.push(box.getAttribute("stroke"));
+  cur = []; it.refresh(); edges.push(box.getAttribute("stroke"), box.getAttribute("stroke-width"));
+  out.edges = edges;
+})();
 out.model = [
   R.model([R.card("c", "C", [R.group("g", "G", [R.toggle("o", "show", "Show", true), R.number("o", "n", "N", 3, 0, 10)])])]),
   R.card("s", "S", [R.group("g", "G", [R.textArea("spec", "json", "Spec (JSON)", "{}")])], false).revertToDefaultDescriptors,
   R.color("o", "fill", "Fill", "#112233").control
 ];
-out.strings = [R.t("fr-FR", "blank"), R.t("de-DE", "blank"), R.t("fr", "points", "X", 3), R.t("en", "nokey"),
+out.strings = [R.word("fr-FR", "(Blank)"), R.word("de-DE", "(Blank)"), R.word("fr", "{0}: {1} data points", "X", 3), R.word("it", "{0} no phrase|context", "{0}"),
   R.landingText("en", ["Category", "Values"]), R.landingText("fr-FR", ["Catégorie", "Valeurs"]),
-  R.joinNames("en", ["A", "B", "C"]), R.langOf("FR_ca"), R.pick("fr", { en: "e", fr: "f" })];
+  R.joinNames("en", ["A", "B", "C"]), ["FR_ca", "zh-CN", "zh-Hant-TW", "frr", "constructor"].map(R.langOf), R.joinNames("ja", ["A", "B", "C"])];
 
 // the interactions, wired to a stand-in host and stand-in elements
 function el(row) {
@@ -320,10 +364,28 @@ fn the_runtime_behaves_under_node() {
                 {"foreground": "#FFFF00", "background": "#000000", "selected": "#00FFFF"}, null, null,
                 {"t": "rect", "fill": "#FFFF00", "opacity": 1},
                 {"t": "poly", "fill": "#000000", "opacity": 1, "stroke": "#FFFF00"},
-                {"t": "text", "fill": "#FFFF00"},
+                {"t": "text", "fill": "#FFFF00", "halo": "#000000"},
                 {"t": "rect", "fill": "#FFFF00", "opacity": 1, "rx": 4, "stroke": "#000000", "sw": 1}
             ]),
         ),
+        (
+            "contrastAs",
+            json!([
+                {"t": "rect", "fill": "#000000", "opacity": 1, "stroke": "#FFFF00", "sw": 1},
+                {"t": "poly", "fill": "#FFFF00", "opacity": 1, "stroke": "#FFFF00"},
+                {"t": "rect", "fill": "#000000", "opacity": 1, "role": "plot"},
+                "#000000"
+            ]),
+        ),
+        (
+            "unchanged",
+            json!([
+                "draw", "shown", "draw", "draw", "draw", "draw", "draw", "failed", "draw"
+            ]),
+        ),
+        ("manyRows", json!([2000, true])),
+        ("manyMarks", json!([0, true, null, "0.4"])),
+        ("edges", json!(["#FFFF00", "#00FFFF", "#FFFF00", "1"])),
         (
             "model",
             json!([
@@ -340,14 +402,14 @@ fn the_runtime_behaves_under_node() {
             "strings",
             json!([
                 "(Vide)",
-                "(Blank)",
+                "(Leer)",
                 "X : 3 points de données",
-                "nokey",
+                "{0} no phrase",
                 "Add fields to Category and Values to draw this visual.",
                 "Ajoutez des champs dans Catégorie et Valeurs pour dessiner ce visuel.",
                 "A, B and C",
-                "fr",
-                "f"
+                ["fr", "zh", "en", "en", "en"],
+                "A、BとC"
             ]),
         ),
         (
@@ -400,7 +462,7 @@ fn ms(y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> f64 {
 /// The date labels of BIcraft's visuals (G105, G109, G110): the runtime's TypeScript
 /// (`dateLabel`) writes every date of a corpus with every format string as the renderer's Rust
 /// does (`bicraft_render::date_label`: the DAX `FORMAT` rules and the visuals' named formats), in
-/// English and French; a few are checked against what they must read.
+/// each language of the catalogue; a few are checked against what they must read.
 #[test]
 fn date_labels_match_the_renderer() {
     let label = |d: f64, f: &str, loc: &str| bicraft_render::date_label(d, f, loc);
@@ -486,7 +548,7 @@ fn date_labels_match_the_renderer() {
     ];
     let mut cases = Vec::new();
     let mut rust = Vec::new();
-    for loc in ["en-US", "fr-FR"] {
+    for (_, loc) in bicraft_render::visual_words::languages() {
         for f in formats {
             for d in dates {
                 cases.push(json!([d, f, loc]));

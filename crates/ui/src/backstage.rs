@@ -27,7 +27,7 @@ use crate::icons::{self, Icon};
 use crate::language;
 use crate::prefs::Recent;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// Narrowest the side menu gets; it widens to its longest label ([`nav_width`]).
 pub const NAV_W: f32 = 160.0;
@@ -50,7 +50,12 @@ pub const INFO_COMMANDS: [&str; 4] = ["model.new", "objects.import", "about.lice
 pub const DIAGNOSTICS: &str = "about.diagnostics";
 
 /// The commands listed under the Export page's tasks.
-pub const EXPORT_COMMANDS: [&str; 2] = ["report.extract", "report.check"];
+pub const EXPORT_COMMANDS: [&str; 4] = [
+    "report.extract",
+    "report.check",
+    "query.export_template",
+    "source.export_pbids",
+];
 
 /// Every engine command the File view runs (the registry's File tab; the coverage test reads it):
 /// Open and Recent, Save, Save As, New, Info, the Export tasks, [`EXPORT_COMMANDS`], [`INFO_COMMANDS`]
@@ -71,6 +76,8 @@ pub const IDS: &[&str] = &[
     "model.set",
     "report.check",
     "report.extract",
+    "query.export_template",
+    "source.export_pbids",
     "file.diff",
     "model.new",
     "template.new",
@@ -289,6 +296,8 @@ pub struct Backstage {
     pub doc_usage: bool,
     pub doc_hidden: bool,
     pub doc_m: &'static str,
+    /// The other reports whose usage the document lists (`model.document {reports}`).
+    pub doc_reports: Vec<String>,
 }
 
 impl Backstage {
@@ -314,6 +323,15 @@ impl Backstage {
             doc_usage: true,
             doc_hidden: true,
             doc_m: "full",
+            doc_reports: Vec::new(),
+        }
+    }
+
+    /// Open, on the files of the server workspace ([`App::list_files`] asks for them).
+    pub fn browse() -> Backstage {
+        Backstage {
+            place: Place::Browse,
+            ..Backstage::new(Page::Open)
         }
     }
 
@@ -629,11 +647,12 @@ fn arrow_link(ui: &mut Ui, text: &str) -> bool {
 /// A search box.
 fn search(ui: &mut Ui, query: &mut String, hint: &str, width: f32) {
     ui.add(
-        egui::TextEdit::singleline(query)
+        crate::text_box::TextEdit::singleline(query)
             .hint_text(hint)
             .char_limit(200)
             .desired_width(width),
-    );
+    )
+    .accessible_name(hint);
 }
 
 /// File name and folder of a path, split as text (nothing on disk is read).
@@ -926,7 +945,7 @@ fn square_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> egui::R
         t.text,
         !enabled,
     );
-    let ink = if enabled { t.text } else { t.text_faint };
+    let ink = if enabled { t.text } else { t.disabled };
     let galley = p.layout(label.to_string(), theme::font(12.0), ink, rect.width() - 8.0);
     p.galley(
         pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 46.0),
@@ -941,7 +960,9 @@ fn task_row(ui: &mut Ui, icon: Icon, button: &str, title: &str, detail: &str, en
     let t = Tokens::get(ui.ctx());
     let mut clicked = false;
     ui.horizontal_top(|ui| {
-        clicked = square_button(ui, icon, button, enabled).clicked();
+        clicked = square_button(ui, icon, button, enabled)
+            .why(enabled, if detail.is_empty() { title } else { detail })
+            .clicked();
         ui.add_space(12.0);
         ui.vertical(|ui| {
             ui.add_space(4.0);
@@ -1546,6 +1567,23 @@ fn info(app: &mut App, ui: &mut Ui) {
             ) {
                 app.save();
             }
+            let notes = crate::import_notes::count(app);
+            if notes > 0
+                && task_row(
+                    ui,
+                    Icon::Info,
+                    l.t("Import notes", "Notes d'import"),
+                    &crate::import_notes::label(notes, l),
+                    l.t(
+                        "What was left out or changed when the file was read",
+                        "Ce qui a été omis ou modifié à la lecture du fichier",
+                    ),
+                    true,
+                )
+            {
+                app.cmd.import_notes.open = true;
+                app.close_backstage_now = true;
+            }
             let reload = l.t("Reload the file", "Recharger le fichier");
             let detail = if unsaved {
                 l.t(
@@ -1689,12 +1727,14 @@ fn target(app: &App, bs: &mut Backstage, ui: &mut Ui, default: &str, exts: &[&st
     }
     let mut go = false;
     ui.horizontal(|ui| {
-        ui.label(l.t("File name", "Nom du fichier"));
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut bs.target)
-                .char_limit(300)
-                .desired_width(300.0),
-        );
+        let name = ui.label(l.t("File name", "Nom du fichier")).id;
+        let r = ui
+            .add(
+                crate::text_box::TextEdit::singleline(&mut bs.target)
+                    .char_limit(300)
+                    .desired_width(300.0),
+            )
+            .labelled_by(name);
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             go = true;
         }
@@ -1863,7 +1903,7 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                     ));
                     ui.add_space(8.0);
                     let other = if app.shell.pick_file.is_some() {
-                        let go = widgets::primary(ui, l.t("Choose a file…", "Choisir un fichier…"), !path.is_empty(), "").clicked();
+                        let go = widgets::primary(ui, l.t("Choose a file…", "Choisir un fichier…"), !path.is_empty(), l.t("Save the file first.", "Enregistrez d'abord le fichier.")).clicked();
                         app.pick_file_at(egui::Id::unique("backstage.compare"), go)
                             .map(|p| p.display().to_string())
                     } else {
@@ -1902,13 +1942,22 @@ fn redact(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str, dirty: boo
         );
     }
     ui.add_space(8.0);
-    ui.checkbox(
+    let data = ui.checkbox(
         &mut bs.redact_data,
         l.t(
             "Replace the stored text values too (PBIX)",
             "Remplacer aussi les valeurs texte stockées (PBIX)",
         ),
     );
+    // the list shown is the other choice's
+    if data.changed()
+        && app
+            .output
+            .as_ref()
+            .is_some_and(|(id, _)| *id == Task::Redact.id())
+    {
+        app.output = None;
+    }
     ui.add_space(6.0);
     let ext = path
         .rsplit_once('.')
@@ -1921,7 +1970,25 @@ fn redact(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str, dirty: boo
     };
     if path.is_empty() {
         dim(ui, l.t("Save the file first.", "Enregistrez d'abord le fichier."));
-    } else if app.shell.view_exports {
+        return;
+    }
+    // (a reader of a server runs no command: the list comes with the copy downloaded)
+    if !app.shell.no_commands && !app.reads_only() {
+        let preview = ui
+            .button(l.t("Show what would be replaced", "Afficher ce qui serait remplacé"))
+            .on_hover_text(l.t(
+                "Lists the values by kind and place, without showing them; writes nothing",
+                "Liste les valeurs par type et par emplacement, sans les afficher ; n'écrit rien",
+            ));
+        if preview.clicked() {
+            app.run(
+                actions::file_redact_preview(path, bs.redact_data),
+                Then::Output(Task::Redact.id()),
+            );
+        }
+        ui.add_space(6.0);
+    }
+    if app.shell.view_exports {
         // the browser on a server: the server redacts the saved file, the browser downloads it
         if download_button(
             app,
@@ -2002,6 +2069,9 @@ fn document(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
             "Indiquer où chaque objet est utilisé (visuels, filtres, signets, filtres de lignes, autre DAX)",
         ),
     );
+    if bs.doc_usage {
+        document_reports(app, ui, bs);
+    }
     ui.checkbox(
         &mut bs.doc_hidden,
         l.t("Include hidden objects", "Inclure les objets masqués"),
@@ -2053,10 +2123,58 @@ fn document(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
             exported(app, Task::Document, &to)
         };
         app.run(
-            actions::model_document(&to, format, split, bs.doc_usage, bs.doc_hidden, bs.doc_m),
+            actions::model_document(
+                &to,
+                format,
+                split,
+                bs.doc_usage,
+                bs.doc_hidden,
+                bs.doc_m,
+                &bs.doc_reports,
+            ),
             then,
         );
     }
+}
+
+/// The other reports bound to the model whose usage Document the model lists too: each with a
+/// Remove button, and a button to add one (where the shell picks files).
+fn document_reports(app: &App, ui: &mut Ui, bs: &mut Backstage) {
+    if app.shell.pick_file.is_none() || app.shell.view_exports {
+        return;
+    }
+    let l = app.lang;
+    ui.indent("bicraft-doc-reports", |ui| {
+        let mut gone = None;
+        for (i, r) in bs.doc_reports.iter().enumerate() {
+            let name = r.rsplit(['/', '\\']).next().unwrap_or(r);
+            ui.horizontal(|ui| {
+                ui.label(name).on_hover_text(r);
+                let b = ui.small_button(l.t("Remove", "Retirer"));
+                let words = crate::tr!(l, "Remove {name}", "Retirer {name}", name);
+                b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &words));
+                if b.clicked() {
+                    gone = Some(i);
+                }
+            });
+        }
+        if let Some(i) = gone {
+            bs.doc_reports.remove(i);
+        }
+        let go = ui
+            .button(l.t("Add another report…", "Ajouter un autre rapport…"))
+            .on_hover_text(l.t(
+                "Also say where that report uses the model's objects",
+                "Indiquer aussi où ce rapport utilise les objets du modèle",
+            ))
+            .clicked();
+        if let Some(p) = app.pick_file_at(egui::Id::unique("backstage.document.reports"), go) {
+            let p = p.display().to_string();
+            if !bs.doc_reports.contains(&p) {
+                bs.doc_reports.push(p);
+            }
+        }
+    });
 }
 
 /// The Download button of an export the server makes from the view and the browser downloads
@@ -2221,12 +2339,14 @@ fn pdf_pages(app: &App, ui: &mut Ui, bs: &mut Backstage, what: &str) -> Option<V
     );
     ui.horizontal(|ui| {
         ui.radio_value(&mut bs.pdf_pages, "range", l.t("Pages:", "Pages :"));
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut bs.pdf_range)
-                .char_limit(60)
-                .desired_width(120.0)
-                .hint_text("1-3, 5"),
-        );
+        let r = ui
+            .add(
+                crate::text_box::TextEdit::singleline(&mut bs.pdf_range)
+                    .char_limit(60)
+                    .desired_width(120.0)
+                    .hint_text("1-3, 5"),
+            )
+            .accessible_name(l.t("Pages to export", "Pages à exporter"));
         if r.changed() {
             bs.pdf_pages = "range";
         }
@@ -2304,6 +2424,7 @@ fn data_setting(app: &mut App, ui: &mut Ui) {
         ),
     ] {
         let r = ui.add_enabled(can.is_ok(), egui::RadioButton::new(mode == id, l.t(en, fr)));
+        let r = crate::panes::reason(r, l, &can);
         if r.clicked() && mode != id {
             pick = Some(id);
         }
@@ -2373,6 +2494,11 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                                 ui.label(RichText::new(clip(line, 300)).monospace());
                             }
                         });
+                } else if v.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                    let text = redacted_text(v, l);
+                    let r = ui.label(RichText::new(&text).color(t.text));
+                    crate::keyboard::live_region(ui.ctx(), r.id, &text);
+                    redacted_places(ui, v, l);
                 } else {
                     // a view's export (the browser on a server) names the file downloaded
                     let downloaded = v.get("download").and(v.get("name")).and_then(Value::as_str);
@@ -2437,27 +2563,8 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                         );
                     }
                     // Redact a copy: what was replaced, and the check of the written bytes
-                    if let Some(n) = v.get("redacted").and_then(Value::as_u64) {
-                        let data = v.get("data_values").and_then(Value::as_u64).unwrap_or(0);
-                        ui.label(format!(
-                            "{} · {} · {}",
-                            crate::trn!(
-                                l,
-                                n,
-                                ["{n} value replaced", "{n} values replaced"],
-                                ["{n} valeur remplacée", "{n} valeurs remplacées"]
-                            ),
-                            crate::trn!(
-                                l,
-                                data,
-                                ["{n} data value", "{n} data values"],
-                                ["{n} valeur de données", "{n} valeurs de données"]
-                            ),
-                            l.t(
-                                "no original value left in the copy",
-                                "aucune valeur d'origine dans la copie"
-                            ),
-                        ));
+                    if v.get("redacted").is_some() {
+                        ui.label(redacted_text(v, l));
                         for n in v
                             .get("notes")
                             .and_then(Value::as_array)
@@ -2469,6 +2576,7 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                                 dim(ui, &clip(s, 300));
                             }
                         }
+                        redacted_places(ui, v, l);
                     }
                 }
                 for w in v
@@ -2486,12 +2594,107 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
     });
 }
 
+/// Redact a copy, in one line: how many values it replaced, or would (`dry_run`).
+fn redacted_text(v: &Value, l: Lang) -> String {
+    let n = v.get("redacted").and_then(Value::as_u64).unwrap_or(0);
+    let data = v.get("data_values").and_then(Value::as_u64).unwrap_or(0);
+    let dry = v.get("dry_run").and_then(Value::as_bool) == Some(true);
+    let values = if dry {
+        crate::trn!(
+            l,
+            n,
+            ["{n} value would be replaced", "{n} values would be replaced"],
+            ["{n} valeur serait remplacée", "{n} valeurs seraient remplacées"]
+        )
+    } else {
+        crate::trn!(
+            l,
+            n,
+            ["{n} value replaced", "{n} values replaced"],
+            ["{n} valeur remplacée", "{n} valeurs remplacées"]
+        )
+    };
+    let data = crate::trn!(
+        l,
+        data,
+        ["{n} data value", "{n} data values"],
+        ["{n} valeur de données", "{n} valeurs de données"]
+    );
+    let end = if dry {
+        l.t("nothing was written", "rien n'a été écrit")
+    } else {
+        l.t(
+            "no original value left in the copy",
+            "aucune valeur d'origine dans la copie",
+        )
+    };
+    format!("{values} · {data} · {end}")
+}
+
+/// The kinds of values `file.redact` replaces, in the order listed: (id, English, French).
+const REDACTED_KINDS: [(&str, &str, &str); 10] = [
+    ("connection", "Connection strings", "Chaînes de connexion"),
+    ("credential", "Credentials", "Identifiants de connexion"),
+    ("account", "Accounts", "Comptes"),
+    ("server", "Servers", "Serveurs"),
+    ("database", "Databases", "Bases de données"),
+    ("schema", "Schemas", "Schémas"),
+    ("item", "Source tables", "Tables des sources"),
+    ("path", "File paths", "Chemins de fichiers"),
+    ("url", "Web addresses", "Adresses web"),
+    ("text", "Other texts", "Autres textes"),
+];
+
+/// Where Redact a copy replaces values: per kind, each placeholder with its places. The answer
+/// holds no original value.
+fn redacted_places(ui: &mut Ui, v: &Value, l: Lang) {
+    let t = Tokens::get(ui.ctx());
+    let all = v
+        .get("placeholders")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let kind_of = |p: &Value| {
+        let k = p.get("kind").and_then(Value::as_str).unwrap_or_default();
+        REDACTED_KINDS.iter().position(|x| x.0 == k)
+    };
+    let last = REDACTED_KINDS.len().saturating_sub(1);
+    let height = (ui.ctx().content_rect().height() * 0.45).max(160.0);
+    egui::ScrollArea::vertical()
+        .id_salt("bicraft-redacted")
+        .max_height(height)
+        .show(ui, |ui| {
+            for (i, (id, en, fr)) in REDACTED_KINDS.iter().enumerate() {
+                // (a kind not known here goes with the other texts)
+                let of: Vec<&Value> = all.iter().filter(|p| kind_of(p).unwrap_or(last) == i).collect();
+                if of.is_empty() {
+                    continue;
+                }
+                let title = format!("{} ({})", l.t(en, fr), of.len());
+                egui::CollapsingHeader::new(title)
+                    .id_salt(("bicraft-redacted", id))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for p in of.iter().take(500) {
+                            let name = p.get("placeholder").and_then(Value::as_str).unwrap_or_default();
+                            let count = p.get("count").and_then(Value::as_u64).unwrap_or(0);
+                            let times =
+                                crate::trn!(l, count, ["{n} time", "{n} times"], ["{n} fois", "{n} fois"]);
+                            ui.label(RichText::new(format!("{} · {times}", clip(name, 120))).color(t.text));
+                            for at in p.get("places").and_then(Value::as_array).into_iter().flatten() {
+                                dim(ui, &format!("    {}", clip(at.as_str().unwrap_or_default(), 300)));
+                            }
+                        }
+                    });
+            }
+        });
+}
+
 /// New project: the name, then (desktop) the folder dialog; the project opens in a new tab.
 fn new_dialog(app: &mut App, ctx: &egui::Context, bs: &mut Backstage) {
     let l = app.lang;
     let Some(name) = &mut bs.new_name else { return };
     let mut go = false;
-    let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+    let mut cancel = crate::keyboard::escape(ctx);
     let title = if bs.template.is_some() {
         l.t(
             "New project from a template",
@@ -2507,19 +2710,20 @@ fn new_dialog(app: &mut App, ctx: &egui::Context, bs: &mut Backstage) {
         .show(ctx, |ui| {
             ui.set_min_width(340.0);
             ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(
+                let label = ui.allocate_ui_with_layout(
                     vec2(120.0, 22.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.set_min_width(120.0);
-                        ui.label(l.t("Project name", "Nom du projet"));
+                        ui.label(l.t("Project name", "Nom du projet")).id
                     },
                 );
                 ui.add(
-                    egui::TextEdit::singleline(name)
+                    crate::text_box::TextEdit::singleline(name)
                         .char_limit(100)
                         .desired_width(220.0),
-                );
+                )
+                .labelled_by(label.inner);
             });
             ui.add_space(4.0);
             ui.label(

@@ -14,9 +14,10 @@ use crate::Session;
 use crate::params::{allow, force, opt_bool, opt_str, str_param};
 use crate::refs::{field_text, parse_field, same_field};
 use crate::report::{
-    KNOWN_VISUAL_TYPES, MAX_VISUAL_TYPE, binding_matches, bindings_json, check_role, opt_index, page_at_mut,
-    page_index, parts, resolve_for_binding, role_verdict, visual_index,
+    KNOWN_VISUAL_TYPES, MAX_VISUAL_TYPE, binding_matches, bindings_json, check_any_role, opt_index,
+    page_at_mut, page_index, parts, resolve_for_binding, role_verdict, visual_index,
 };
+use crate::roles::Typed;
 
 /// The positions in `v.fields` of role `role`'s bindings, in order.
 fn role_positions(v: &Visual, role: &str) -> Vec<usize> {
@@ -80,19 +81,24 @@ pub(crate) fn visual_move_field(s: &mut Session, p: &Value) -> Result<Value, Str
     let key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let role = str_param(p, "role")?;
-    check_role(role)?;
+    check_any_role(role)?;
     let to_role = opt_str(p, "to_role")?.unwrap_or(role);
-    check_role(to_role)?;
+    check_any_role(to_role)?;
     let to_index = opt_index(p, "to_index")?;
     let force = force(p)?;
     let (model, r) = parts(s)?;
     let pi = page_index(r, key)?;
+    let custom = crate::custom_visual_roles::of_visual(r, pi, visual);
     let page = page_at_mut(r, pi)?;
     let vi = visual_index(page, visual)?;
     let v = page
         .visuals
         .get_mut(vi)
         .ok_or("internal: visual index out of range")?;
+    let typed = Typed {
+        name: v.visual_type.as_deref(),
+        custom: custom.as_ref(),
+    };
     let from = source_position(v, p, role)?;
     let mut after = v.fields.clone();
     if from >= after.len() {
@@ -122,7 +128,7 @@ pub(crate) fn visual_move_field(s: &mut Session, p: &Value) -> Result<Value, Str
         .first()
         .and_then(|&i| after.get(i))
         .map(|b| b.role.clone())
-        .or_else(|| crate::roles::canonical_role(v.visual_type.as_deref(), to_role).map(str::to_string))
+        .or_else(|| crate::roles::canonical_role(typed, to_role).map(str::to_string))
         .unwrap_or_else(|| to_role.to_string());
     let at = match to_index {
         Some(i) if i < target.len() => target.get(i).copied().unwrap_or(after.len()),
@@ -151,11 +157,8 @@ pub(crate) fn visual_move_field(s: &mut Session, p: &Value) -> Result<Value, Str
         return Err(format!("{text} is already there"));
     }
     let mut warnings = Vec::new();
-    let before = crate::roles::check_bindings(model, v.visual_type.as_deref(), &v.fields);
-    let added = crate::roles::new_issues(
-        &before,
-        crate::roles::check_bindings(model, v.visual_type.as_deref(), &after),
-    );
+    let before = crate::roles::check_bindings(model, typed, &v.fields);
+    let added = crate::roles::new_issues(&before, crate::roles::check_bindings(model, typed, &after));
     role_verdict(added, force, &mut warnings)?;
     v.fields = after;
     let out = json!({
@@ -181,7 +184,7 @@ pub(crate) fn visual_set_aggregation(s: &mut Session, p: &Value) -> Result<Value
     let key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let role = str_param(p, "role")?;
-    check_role(role)?;
+    check_any_role(role)?;
     let aggregation = match p.get("aggregation") {
         None => return Err("missing parameter `aggregation` (a function name, or null)".into()),
         Some(Value::Null) => None,
@@ -198,12 +201,17 @@ pub(crate) fn visual_set_aggregation(s: &mut Session, p: &Value) -> Result<Value
     let (model, r) = parts(s)?;
     let measures = crate::report_measures::report_measures(r);
     let pi = page_index(r, key)?;
+    let custom = crate::custom_visual_roles::of_visual(r, pi, visual);
     let page = page_at_mut(r, pi)?;
     let vi = visual_index(page, visual)?;
     let v = page
         .visuals
         .get_mut(vi)
         .ok_or("internal: visual index out of range")?;
+    let typed = Typed {
+        name: v.visual_type.as_deref(),
+        custom: custom.as_ref(),
+    };
     let at = source_position(v, p, role)?;
     let old = v
         .fields
@@ -243,11 +251,8 @@ pub(crate) fn visual_set_aggregation(s: &mut Session, p: &Value) -> Result<Value
     if let Some(b) = after.get_mut(at) {
         b.field = field;
     }
-    let before = crate::roles::check_bindings(model, v.visual_type.as_deref(), &v.fields);
-    let added = crate::roles::new_issues(
-        &before,
-        crate::roles::check_bindings(model, v.visual_type.as_deref(), &after),
-    );
+    let before = crate::roles::check_bindings(model, typed, &v.fields);
+    let added = crate::roles::new_issues(&before, crate::roles::check_bindings(model, typed, &after));
     role_verdict(added, force, &mut warnings)?;
     v.fields = after;
     let now = v.fields.get(at).map(|b| field_text(&b.field));
@@ -277,8 +282,9 @@ fn fits(kind: RoleKind, field: &FieldRef) -> bool {
 /// `visual.set_type {page, visual, visual_type}`: the visual's type changes; each field keeps its
 /// role when the new type has it, else goes to the first role of the new type that takes it (a
 /// column to a grouping role, a measure to a value role) and has room; a field no role takes is
-/// dropped and listed in `dropped`. Formatting is kept. A type whose roles are not known (a
-/// custom visual) keeps every field as it is.
+/// dropped and listed in `dropped`. Formatting is kept. A custom visual of the report takes the
+/// fields in the roles its package declares; a type whose roles are not known keeps every field
+/// as it is.
 pub(crate) fn visual_set_type(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "visual", "visual_type"])?;
     let key = str_param(p, "page")?;
@@ -319,6 +325,7 @@ pub(crate) fn visual_set_type(s: &mut Session, p: &Value) -> Result<Value, Strin
     };
     let (model, r) = parts(s)?;
     let pi = page_index(r, key)?;
+    let custom = crate::custom_visual_roles::of_type(r, Some(visual_type));
     let page = page_at_mut(r, pi)?;
     let vi = visual_index(page, visual)?;
     let v = page
@@ -335,7 +342,8 @@ pub(crate) fn visual_set_type(s: &mut Session, p: &Value) -> Result<Value, Strin
     let own = builtin.map(crate::builtin_visuals::BuiltinVisual::visual_type);
     let catalog = bicraft_visuals::visual(visual_type)
         .filter(|t| t.roles_known)
-        .or(own.as_ref());
+        .or(own.as_ref())
+        .or(custom.as_ref());
     let mut fields: Vec<FieldBinding> = Vec::with_capacity(v.fields.len());
     let mut dropped: Vec<Value> = Vec::new();
     match catalog {
@@ -394,7 +402,11 @@ pub(crate) fn visual_set_type(s: &mut Session, p: &Value) -> Result<Value, Strin
         }
     }
     // what the new type still needs is a warning, never a refusal: the person changes it on
-    for i in crate::roles::check_bindings(model, Some(visual_type), &fields) {
+    let typed = Typed {
+        name: Some(visual_type),
+        custom: custom.as_ref(),
+    };
+    for i in crate::roles::check_bindings(model, typed, &fields) {
         warnings.push(i.message);
     }
     let moved: Vec<Value> = v
@@ -444,7 +456,7 @@ pub(crate) fn visual_rename_field(s: &mut Session, p: &Value) -> Result<Value, S
     let key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let role = str_param(p, "role")?;
-    check_role(role)?;
+    check_any_role(role)?;
     let name = match p.get("name") {
         None => {
             return Err("missing parameter `name` (the new name, or null to restore the field's own)".into());
@@ -529,7 +541,7 @@ pub(crate) fn visual_show_value_as(s: &mut Session, p: &Value) -> Result<Value, 
     let key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let role = str_param(p, "role")?;
-    check_role(role)?;
+    check_any_role(role)?;
     let kind = parse_show_as(p)?;
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
@@ -626,7 +638,7 @@ pub(crate) fn visual_show_items_no_data(s: &mut Session, p: &Value) -> Result<Va
     let key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let role = str_param(p, "role")?;
-    check_role(role)?;
+    check_any_role(role)?;
     let show = opt_bool(p, "show")?.ok_or("missing parameter `show` (true or false)")?;
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
@@ -712,7 +724,7 @@ pub(crate) fn visual_bind_hierarchy(s: &mut Session, p: &Value) -> Result<Value,
     let key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let role = str_param(p, "role")?;
-    check_role(role)?;
+    check_any_role(role)?;
     let hierarchy = str_param(p, "hierarchy")?;
     let table = opt_str(p, "table")?;
     let index = opt_index(p, "index")?;
@@ -770,6 +782,7 @@ pub(crate) fn visual_bind_hierarchy(s: &mut Session, p: &Value) -> Result<Value,
         return Err(format!("hierarchy `{h_name}` has no levels"));
     }
     let pi = page_index(r, key)?;
+    let custom = crate::custom_visual_roles::of_visual(r, pi, visual);
     let page = page_at_mut(r, pi)?;
     let vi = visual_index(page, visual)?;
     let v = page
@@ -779,8 +792,13 @@ pub(crate) fn visual_bind_hierarchy(s: &mut Session, p: &Value) -> Result<Value,
     let Some(vtype) = v.visual_type.clone() else {
         return Err(format!("`{}` is a visual group; groups have no fields", v.name));
     };
+    let typed = Typed {
+        name: Some(&vtype),
+        custom: custom.as_ref(),
+    };
     let info = bicraft_visuals::visual(&vtype)
         .filter(|t| t.roles_known)
+        .or(custom.as_ref())
         .and_then(|t| t.data_roles.iter().find(|r| r.name.eq_ignore_ascii_case(role)));
     if info.is_some_and(|r| r.kind == RoleKind::Measure) && !force {
         return Err(format!(
@@ -793,7 +811,7 @@ pub(crate) fn visual_bind_hierarchy(s: &mut Session, p: &Value) -> Result<Value,
         .first()
         .and_then(|&i| v.fields.get(i))
         .map(|b| b.role.clone())
-        .or_else(|| crate::roles::canonical_role(Some(&vtype), role).map(str::to_string))
+        .or_else(|| crate::roles::canonical_role(typed, role).map(str::to_string))
         .unwrap_or_else(|| role.to_string());
     let new: Vec<FieldBinding> = levels
         .iter()
@@ -833,11 +851,8 @@ pub(crate) fn visual_bind_hierarchy(s: &mut Session, p: &Value) -> Result<Value,
         after.insert(pos, b);
     }
     let mut warnings = Vec::new();
-    let before = crate::roles::check_bindings(Some(model), Some(&vtype), &v.fields);
-    let added = crate::roles::new_issues(
-        &before,
-        crate::roles::check_bindings(Some(model), Some(&vtype), &after),
-    );
+    let before = crate::roles::check_bindings(Some(model), typed, &v.fields);
+    let added = crate::roles::new_issues(&before, crate::roles::check_bindings(Some(model), typed, &after));
     role_verdict(added, force, &mut warnings)?;
     // the query, written now: a drill role marks its active level (Desktop: the first one when
     // none was active, the others not)

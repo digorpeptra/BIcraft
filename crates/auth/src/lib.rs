@@ -1243,4 +1243,7 @@ fn proxy_identity<'h>(
 }
 
 #[cfg(test)]
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+#[cfg(test)]
 mod tests;

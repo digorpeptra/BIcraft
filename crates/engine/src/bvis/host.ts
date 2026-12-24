@@ -10,19 +10,22 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Prim } from "./spec";
-import { Data, Out, Unit, axisOf, dataOf, labelOf, plainObjects } from "./common";
+import { Prim, paneText } from "./spec";
+import { Data, Out, Unit, axisOf, dataOf, labelOf, linesOf, optColor, optFlag, optNum, plainObjects, titleOf, turn, turnedOptions } from "./common";
 import { Contrast, contrastOf, contrastPrim } from "./runtime/contrast";
 import { boundRoles } from "./runtime/data";
+import { turnRoot } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
-import { Card, card, group, model, number, toggle, withLook } from "./runtime/formatting";
+import { Card, card, color, dropdown, group, model, number, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
+import { LegendScroll } from "./runtime/legend";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
 import { Look, lookOf } from "./runtime/style";
 import { TextShown, textOf, withText } from "./runtime/textsettings";
-import { joinNames, langOf, pick } from "./runtime/strings";
+import { joinNames, word } from "./runtime/strings";
 import { TooltipItem, tooltipText } from "./runtime/tooltips";
+import { Unchanged } from "./runtime/unchanged";
 
 const SVG = "http://www.w3.org/2000/svg";
 /** Most primitives drawn. */
@@ -32,8 +35,8 @@ const MAX_IDS = 5000;
 
 export interface Role {
     name: string;
-    en: string;
-    fr: string;
+    /** Its display name in English (the catalogue's key). */
+    label: string;
 }
 
 export interface Def {
@@ -61,14 +64,14 @@ export function rowTooltip(d: Data, u: Unit, locale: string): TooltipItem[] {
     for (const c of d.cols) {
         if (row >= 0 && row < c.cells.length) {
             const v = c.cells[row];
-            out.push({ displayName: c.name, value: typeof v === "string" && v !== "" ? labelOf(c, row) : formatValue(v, c.format, locale) });
+            out.push({ displayName: c.name, value: typeof v === "string" && v !== "" ? labelOf(c, row) : formatValue(v, (c.own && c.own[row]) || c.format, locale) });
         }
     }
     return out;
 }
 
-const NEEDS = { en: "Add a field to {0} to draw this visual.", fr: "Ajoutez un champ dans {0} pour dessiner ce visuel." };
-const NOTHING = { en: "No values to draw.", fr: "Aucune valeur à dessiner." };
+const NEEDS = "Add a field to {0} to draw this visual.";
+const NOTHING = "No values to draw.";
 
 function element(p: Prim, outline: boolean, c: Contrast | null): Element | null {
     const el = (name: string, attrs: { [k: string]: any }) => {
@@ -127,20 +130,56 @@ function element(p: Prim, outline: boolean, c: Contrast | null): Element | null 
 
 /**
  * The value axis's card (`axis`): its start and end (empty: from the data; moved out where they
- * would hide a value), gridlines and, where the visual draws one, its title.
+ * would hide a value), gridlines with their width and style, and the axis line's colour. The
+ * titles have their switch in the X axis and Y axis cards; `grid`: gridlines are drawn unless
+ * turned off.
  */
-export function axisCard(o: any, locale: string, title: boolean): Card {
-    const L = (en: string, fr: string) => pick(locale, { en, fr });
-    const a = axisOf(o);
-    const slices = [
-        number("axis", "start", L("Start", "Début"), a.start === null ? (undefined as any) : a.start),
-        number("axis", "end", L("End", "Fin"), a.end === null ? (undefined as any) : a.end),
-        toggle("axis", "gridlines", L("Gridlines", "Quadrillage"), a.gridlines),
+export function axisCard(o: any, locale: string, grid?: boolean): Card {
+    const L = (text: string) => word(locale, text);
+    const a = axisOf(o, grid);
+    const l = linesOf(o, lookOf(o.style, o.$theme));
+    const styles = [
+        { value: "solid", displayName: L("Solid") },
+        { value: "dashed", displayName: L("Dashed") },
+        { value: "dotted", displayName: L("Dotted") },
     ];
-    if (title) {
-        slices.push(toggle("axis", "title", L("Title", "Titre"), a.title));
-    }
-    return card("axis", L("Value axis", "Axe des valeurs"), [group("axis_group", L("Value axis", "Axe des valeurs"), slices)]);
+    const slices = [
+        number("axis", "start", L("Start"), a.start === null ? (undefined as any) : a.start),
+        number("axis", "end", L("End"), a.end === null ? (undefined as any) : a.end),
+        toggle("axis", "gridlines", L("Gridlines"), a.gridlines),
+        number("axis", "gridWidth", L("Gridline width"), l.gridWidth, 0.5, 10),
+        dropdown("axis", "gridStyle", L("Gridline style"), l.gridStyle, styles),
+        color("axis", "color", L("Axis line color"), l.axis),
+    ];
+    return card("axis", L("Value axis"), [group("axis_group", L("Value axis"), slices)]);
+}
+
+/** The plot area's card (`plotArea`: a background colour and its transparency). */
+export function plotCard(o: any, locale: string): Card {
+    const L = (text: string) => word(locale, text);
+    return card("plotArea", L("Plot area"), [
+        group("plotArea_group", L("Plot area"), [
+            color("plotArea", "color", L("Background color"), optColor(o, "plotArea", "color", "#FFFFFF")),
+            number("plotArea", "transparency", L("Background transparency (%)"), optNum(o, "plotArea", "transparency", 0, 0, 100), 0, 100),
+        ]),
+    ]);
+}
+
+/** The bars' border card (`outline`). */
+export function outlineCard(o: any, locale: string): Card {
+    const L = (text: string) => word(locale, text);
+    return card("outline", L("Outline"), [
+        group("outline_group", L("Outline"), [
+            toggle("outline", "show", L("Show"), optFlag(o, "outline", "show", false)),
+            color("outline", "color", L("Color"), optColor(o, "outline", "color", lookOf(o.style, o.$theme).label)),
+            number("outline", "width", L("Width"), optNum(o, "outline", "width", 1, 0.5, 10), 0.5, 10),
+        ]),
+    ]);
+}
+
+/** Axis title `part` as its text card shows it: the font its axis's labels (`axis`) give it, `show` its default. */
+export function titlePane(o: any, part: string, axis: string, k: Look, show: boolean): TextShown {
+    return paneText(titleOf(o, part, axis, k, "-", show).t, show, false);
 }
 
 export class BVisual implements IVisual {
@@ -148,7 +187,11 @@ export class BVisual implements IVisual {
     private readonly host: any;
     private readonly locale: string;
     private readonly interactions: Interactions;
+    private readonly legend: LegendScroll;
+    /** What the last update brought: a scrolled legend draws it again. */
+    private last: any = null;
     private readonly def: Def;
+    private readonly unchanged = new Unchanged();
     private options: any = {};
     private theme: { colors: string[] } = { colors: [] };
 
@@ -160,9 +203,15 @@ export class BVisual implements IVisual {
         this.root.className = "bicraft-bvis";
         options.element.appendChild(this.root);
         this.interactions = new Interactions(this.host, this.root);
+        this.legend = new LegendScroll(this.root, this.locale, () => this.draw(Object.assign({}, this.last, { type: 0 })));
     }
 
     public update(options: VisualUpdateOptions): void {
+        this.unchanged.update(options, this.host, () => this.draw(options), () => this.interactions.refresh());
+    }
+
+    private draw(options: VisualUpdateOptions): void {
+        this.last = options;
         const dataView: any = options.dataViews ? options.dataViews[0] : undefined;
         this.options = plainObjects(dataView && dataView.metadata ? dataView.metadata.objects : undefined);
         // the text cards' settings, which the layout reads as `$text`
@@ -176,10 +225,11 @@ export class BVisual implements IVisual {
         this.root.style.setProperty("--bicraft-fg", contrast ? contrast.foreground : "");
         this.root.style.setProperty("--bicraft-focus", contrast ? contrast.selected : "");
         clear(this.root);
-        const fr = langOf(this.locale) === "fr";
+        const rtl = turnedOptions(this.options, this.locale);
+        turnRoot(this.root, rtl);
         const roleName = (n: string) => {
             const r = this.def.roles.filter((x) => x.name === n)[0];
-            return r ? (fr ? r.fr : r.en) : n;
+            return r ? word(this.locale, r.label) : n;
         };
         const bound = boundRoles(dataView);
         if (bound.length === 0) {
@@ -188,7 +238,7 @@ export class BVisual implements IVisual {
         }
         const missing = this.def.required.filter((r) => bound.indexOf(r) < 0);
         if (missing.length > 0) {
-            showMessage(this.root, pick(this.locale, NEEDS).replace("{0}", joinNames(this.locale, missing.map(roleName))));
+            showMessage(this.root, word(this.locale, NEEDS, joinNames(this.locale, missing.map(roleName))));
             return;
         }
         const w = options.viewport ? options.viewport.width : 0;
@@ -196,9 +246,9 @@ export class BVisual implements IVisual {
         const data = dataOf(dataView, this.locale);
         const out: Out = { units: [], hits: [] };
         const outline: { [p: number]: boolean } = {};
-        const prims = this.def.layout(data, Object.assign({}, this.options, { $theme: theme }), w, h, out);
+        const prims = turn(this.def.layout(data, Object.assign({}, this.options, { $theme: theme, $legendFirst: this.legend.first }), w, h, out), this.options, this.locale, w, out);
         if (prims.length === 0) {
-            showMessage(this.root, pick(this.locale, NOTHING));
+            showMessage(this.root, word(this.locale, NOTHING));
             return;
         }
         for (const p of out.outline || []) {
@@ -207,7 +257,7 @@ export class BVisual implements IVisual {
         const svg = document.createElementNS(SVG, "svg");
         svg.setAttribute("width", String(w));
         svg.setAttribute("height", String(h));
-        lookSvg(svg, freshData(options) && motionAllowed(lookOf(this.options.style, theme).motion, contrast !== null));
+        lookSvg(svg, freshData(options) && motionAllowed(lookOf(this.options.style, theme).motion, contrast !== null), rtl);
         const drawn: (Element | null)[] = [];
         for (let i = 0; i < prims.length && i < MAX_PRIMS; i++) {
             const p = prims[i];
@@ -236,14 +286,16 @@ export class BVisual implements IVisual {
             tooltip: (u) => (u >= 0 && u < out.units.length ? this.def.tooltip(data, out.units[u], this.locale) : []),
             label: (u) => (u >= 0 && u < out.units.length ? tooltipText(this.def.tooltip(data, out.units[u], this.locale)) : ""),
             contrast,
+            rtl,
         });
+        this.legend.show(svg, out.legend, contrast ? contrast.foreground : undefined);
     }
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const o = Object.assign({}, this.options, { $theme: this.theme });
         const style = o.style && typeof o.style === "object" ? o.style : {};
         const k = lookOf(style, this.theme);
-        return model(withLook(withText(this.def.cards(o, this.locale), this.locale, this.def.shown(o, k)), this.locale, k, style.palette)) as any;
+        return model(withLook(withText(this.def.cards(o, this.locale), this.locale, this.def.shown(o, k)), this.locale, k, style.palette, style.direction)) as any;
     }
 
     /** One selection id per unit (several for a unit of many category values), none without a host or the id column. */

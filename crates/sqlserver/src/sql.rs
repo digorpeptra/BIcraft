@@ -33,8 +33,8 @@ pub fn derived(query: &str) -> String {
 }
 
 /// The `DECLARE` of each named parameter of a native query (`Value.NativeQuery(…, [id = 5])`
-/// reads `@id`), in order, one per line: a regular name, and a null, logical, number, text or
-/// binary value, written as a literal of the value's own kind. Sent before the query in the
+/// reads `@id`), in order, one per line: a regular name, and a null, logical, number, text,
+/// binary, date, time or date and time value, written as a literal of the value's own kind. Sent before the query in the
 /// same batch.
 pub fn declares(params: &[(String, Arg)]) -> Result<String, String> {
     let mut out = String::new();
@@ -79,15 +79,50 @@ pub fn declares(params: &[(String, Arg)]) -> Result<String, String> {
                 }
                 ("varbinary(max)", hex)
             }
+            Arg::Date { year, month, day } => ("date", format!("'{year:04}-{month:02}-{day:02}'")),
+            Arg::Time(ms) => ("time(3)", format!("'{}'", clock(*ms))),
+            // the ISO 8601 form with `T`, read the same whatever the session's language
+            Arg::DateTime {
+                year,
+                month,
+                day,
+                millis,
+                offset_minutes,
+            } => {
+                let at = format!("{year:04}-{month:02}-{day:02}T{}", clock(*millis));
+                match offset_minutes {
+                    None => ("datetime2(3)", format!("'{at}'")),
+                    Some(o) => {
+                        let sign = if *o < 0 { '-' } else { '+' };
+                        let m = o.unsigned_abs();
+                        (
+                            "datetimeoffset(3)",
+                            format!("'{at}{sign}{:02}:{:02}'", m / 60, m % 60),
+                        )
+                    }
+                }
+            }
             _ => {
                 return Err(format!(
-                    "Value.NativeQuery: the parameter `{name}` must be null, a logical, a number, a text or a binary value"
+                    "Value.NativeQuery: the parameter `{name}` must be null, a logical, a number, a text, a binary, a date, a time or a date and time value"
                 ));
             }
         };
         out.push_str(&format!("DECLARE @{name} {ty} = {lit};\n"));
     }
     Ok(out)
+}
+
+/// Milliseconds since midnight as `hh:mm:ss.fff`.
+fn clock(ms: u32) -> String {
+    let s = ms / 1000;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        s / 3600,
+        s / 60 % 60,
+        s % 60,
+        ms % 1000
+    )
 }
 
 /// `N'text'`.
@@ -99,7 +134,9 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "1" } else { "0" }.to_string(),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+            return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
+        }
         Literal::Text(t) => text_literal(t),
         Literal::Date { year, month, day } => format!("DATEFROMPARTS({year}, {month}, {day})"),
     })
@@ -627,6 +664,8 @@ mod tests {
             group: None,
             joins: Vec::new(),
             union: Vec::new(),
+            having: vec![],
+            join_limits: vec![],
         };
         assert_eq!(
             select(&q, "[db].[dbo].[T]", &cols).unwrap(),

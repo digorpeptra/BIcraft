@@ -196,9 +196,12 @@ the visual imports it with relative imports and `bicraft_tsbuild` bundles it in 
 | `selection.ts` | one selection id per category value (`createSelectionIdBuilder().withCategory(column, i)`), `select` (Ctrl or ⌘ adds or removes), clicking the only selected point clears, `clear`, the host's selection kept across updates (`getSelectionIds`) and restored by bookmarks (`registerOnSelectCallback`), `showContextMenu`; nothing is selectable when `hostCapabilities.allowInteractions` is false |
 | `interactions.ts` | the wiring of drawn points: hover tooltips, click to select, background click to clear, context menu (right click, the Menu key, Shift+F10), Tab to each point (one tab stop per category value, `role="option"`, `aria-selected`, an accessible name made of its tooltip lines), Enter or Space selects (Ctrl adds), arrows, Home and End move, Escape clears; points not selected are drawn at opacity 0.4 (in high contrast: as outlines), a selected line vertex gets a ring |
 | `keys.ts` | the key rules (`keyAction`, `moveFocus`) |
-| `contrast.ts` | `host.colorPalette.isHighContrast`: foreground, background and `foregroundSelected`, and a drawn primitive recoloured with them (fills and strokes in the foreground, areas as outlines) |
+| `direction.ts` | the reading direction: the setting's values, the languages written from right to left (`rtlLocale`), the mirror of a finished layout (`mirror`), a text's base direction ("Reading direction" below) |
+| `contrast.ts` | `host.colorPalette.isHighContrast`: foreground, background and `foregroundSelected`, and a drawn primitive recoloured with them (fills and strokes in the foreground, areas as outlines; since 2026-12-23 what stands for no value, a day without data or a gauge's bands, as an outline, a gauge's value filled, touching bars parted by a line of the background, a plot area's own background left out) |
+| `unchanged.ts` | telling an update that draws the same picture ("Updates that change only the selection" below) |
 | `landing.ts` | the landing page shown while no field is bound, and one-line messages |
-| `strings.ts` | the runtime's strings in English and French, chosen from `host.locale` (`fr`, `fr-*`: French; anything else: English) |
+| `legend.ts` | a one-row legend: the entries shown from the one the reader scrolled to, "+7" for those out of view (`legendRowOf`, the twin of `crates/render/src/legends.rs`), and its scroll bar (`LegendScroll`: the wheel over the legend, a drag, the arrows, Page Up / Page Down, Home, End) |
+| `strings.ts`, `catalog.ts` | the phrases and the culture of the host's language (`host.locale`), [seven of them](#languages); `catalog.ts` is written by BIcraft for each visual |
 | `formatting.ts` | the format pane's model: cards (with or without a reset), groups and slices (`ToggleSwitch`, `ColorPicker`, `NumUpDown` with bounds, `TextInput`, `TextArea`) |
 
 `visual_runtime::with_capabilities` adds what the runtime needs to a visual's
@@ -220,6 +223,92 @@ date formats, keys, selection rules, tooltips, roles, high contrast, the format 
 strings, and the interactions wired to a stand-in host (click, Ctrl+Enter, Ctrl+click, a click on
 the only selected point, a bookmark's selection, Escape, arrows and End, tooltips, context menus,
 a background click, a host without selection or tooltips).
+
+### Updates that change only the selection
+
+Since 2026-12-23 (G151). Power BI updates a visual after a selection too, with the same data. The runtime
+compares what the drawing reads (the data view's values, the size, the host's colours, the day)
+with the update before (`unchanged.ts`), and then only shows the selection on the marks already
+drawn: no layout, no element, no selection id is made again. A selection identity counts as itself,
+so an identity the host makes anew counts as a change and the visual draws, as before; whether Desktop hands
+them over unchanged is not observed. The selected rows are
+found by the ids' keys (`ISelectionId.getKey`), not pair by pair, and only the marks whose state
+changes are touched. BIcraft's own figures, in Chromium on a 4-core Linux machine, medians
+of three runs:
+
+| Scatter+, 10,000 points, no density | Before | After |
+|---|---|---|
+| First drawing | 395 ms | 396 ms |
+| Update after selecting half of the points | 556 ms | 118 ms |
+| The same update again | 630 ms | 4 ms |
+| Update after selecting one other point | 484 ms | 102 ms |
+
+A Waterfall+ of 200 categories draws in about 30 ms and takes 3 ms for a new selection (13 ms
+before); a Line / Area+ of 2,000 points, 90 and 23 ms (86 before).
+
+In high contrast a mark keeps its own outline whatever the selection. Until then the first selection
+state removed it, and a box plot's boxes, whiskers and medians, a bullet's bands and target, a
+gauge's value and a Sankey's links were not visible at all.
+
+### Languages
+
+The visuals speak English, French, German, Spanish, Brazilian Portuguese, Japanese and Simplified
+Chinese (G311). One catalogue by language, `crates/render/src/visual_words/<tag>.json`, holds the
+phrases by their English (`Range|axis`: the text, then its context), with `{0}`, `{1}` for what is
+filled in. Code asks for a phrase in English: `word(locale, "Series {0}", 3)` in TypeScript,
+`visual_words::word` and `fill` in the renderer. The engine writes `runtime/catalog.ts` into each
+visual: the phrases its sources hold as a text, and each language's culture from `bicraft-locale`
+(separators, percent sign, display units, month and weekday names, date patterns); and the package's
+`stringResources`, the names of its roles and options in the seven languages. A language without a
+phrase shows the English one, but a package whose role or option has no translation is not built, and
+a test fails when a phrase is missing from a language, loses a placeholder or is asked for by nothing.
+A new phrase goes into the six files. The faults
+of a spec (`fault("…")` in `spec.ts`) go into the Spec visual's package alone.
+
+The layouts estimate a text's width at 0.55 of its size per letter; a Japanese, Chinese or Korean character, as
+wide as it is high, counts two (`widthUnits`, `clipTo` in `visual_runtime/style.ts`, their twins in
+`crates/render/src/look.rs`, by blocks of Unicode's [East Asian Width](https://www.unicode.org/reports/tr11/)).
+
+### Reading direction
+
+Every visual has one setting for the readers of Arabic, Hebrew, Persian and Urdu, in the Style card:
+**Reading direction** (Sens de lecture; format property `style.direction`, for the Spec visual also the
+spec's `style.direction`).
+
+| Value | Name | The visual reads |
+|---|---|---|
+| `ltr` (default) | Left to right / De gauche à droite | as before the setting existed, whatever the host's language |
+| `rtl` | Right to left / De droite à gauche | from right to left |
+| `auto` | Follow the language / Suivre la langue | from right to left when the host's locale (`host.locale`) is written so: a script subtag decides (`uz-Arab`, `ur-Latn`), else the language (`ar`, `he`, `fa`, `ur`, `ps`, `sd`, `ug`, `ckb`, `yi`, `dv`…) |
+
+The layouts know nothing of it. A finished layout is mirrored once, in the shared runtime
+(`visual_runtime/direction.ts`), and by its twin in BIcraft's renderer (`crates/render/src/direction.rs`:
+pages, exports, the app), so all of them turn alike.
+
+- **What turns.** The categories run from right to left and the value axis stands at the right; horizontal
+  bars grow to the left; numeric and date axes, trends, a calendar's weeks, a Sankey's flow and a tree's
+  children start at the right; small multiples fill their grid from the right; the legend starts at the
+  right, each mark at the right of its text; titles, labels and axis texts move to the other side with
+  what they name; the landing page and messages start at the right.
+- **What does not.** Texts are moved, never reversed: each is drawn with the base direction of its first
+  letter ([UAX #9](https://www.unicode.org/reports/tr9/), rules P2 and P3), so a number or a Latin name keeps
+  its order. A Gauge / KPI+'s dial, with its needle, ticks, minimum and maximum, is read clockwise in
+  every language, as a clock is; its trend turns, and so do its linear bullet and its place among small
+  multiples. A picture in an Org Chart's node moves with its node and is not flipped. No visual draws a
+  geographic shape. The scroll bar of a card, a slicer or a matrix ([formats/table-pack.md](formats/table-pack.md))
+  goes to the left. The Org Chart's `Left to right` option (a tree that grows sideways)
+  grows to the left once the visual is turned.
+- **Interaction.** Tooltips, selection and hit zones belong to the drawn elements, so they follow. The
+  Left key goes to the next point and the Right key to the previous one; Up, Down, Home and End are
+  unchanged.
+- **Not covered.** The tooltip box is Power BI's own. A text that starts with a sign and whose first
+  letter is Arabic or Hebrew (`-5` with a currency in letters) has its sign placed by the bidirectional
+  algorithm, at the right of the digits.
+
+Not opened in Power BI Desktop yet. Checks (`crates/engine/tests/report/direction_tests.rs`,
+`own_visual_interactions_tests.rs`): each packaged visual under Node, unset, set and following the host's
+language; the TypeScript mirror against the renderer's on every golden case; the setting saved in a report
+moving the renderer's hit zones. What is left: [G274](gaps-open.md#g274-bicrafts-visuals-read-from-right-to-left-2026-12-23).
 
 ### Seen in Desktop (2.159.1231.0, 2026-11-24)
 
@@ -377,6 +466,23 @@ bars, the table's rows, the card's text, each visual's point count and `aria-sel
   interactions on the other seven visuals as sources (the rule is the host's, the same for all),
   bookmarks on the other nine, touch input.
 
+### Dynamic format strings (2026-12-23)
+
+A measure whose format string is a DAX expression gives each value its own (G345). Every BIcraft visual with a
+measure declares the property Learn's
+[dynamic format API](https://learn.microsoft.com/power-bi/developer/visuals/dynamic-format) names,
+`general.formatString` (`with_capabilities`, `crates/engine/src/visual_runtime.rs`); Power BI then gives the
+format of row `i` in the value column's `objects[i].general.formatString`, a matrix cell's in its own `objects`.
+The runtime's `rowFormat` and `ownFormat` (`data.ts`) read it; without one the column's `source.format` stands.
+
+- The layouts take it as `own` in their input (the chart and table packs: one list per cell of the rows,
+  `ownFormat` in `kit.ts`), `formats` on a column (the histogram, bullet, box plot and dumbbell) or `formats` in
+  the data (the Spec visual); the renderer fills the same from `data.formats`, and the golden cases named `own_*`
+  hold the two drawers equal.
+- A label takes the value's format where it is one row's value; a sum of rows, an axis and a total the visual
+  works out keep the column's. Display units and decimals set on the Data labels card win.
+- Not seen in Power BI Desktop yet: [G345](gaps-open.md#g345-dynamic-format-strings-on-the-page-2026-12-23).
+
 ## Built in by default (M12.4)
 
 BIcraft's visuals are listed in one registry, `crates/engine/src/builtin_visuals.rs`
@@ -385,10 +491,11 @@ BIcraft's visuals are listed in one registry, `crates/engine/src/builtin_visuals
 report), display name, version, data roles (name, kind, most fields), a function that builds its
 package once per process (`build_once` over its `visual_project::Project`) and its icon
 (`builtin_visuals::icon_png`).
-Registered today, fourteen visuals: the Spec visual (`spec_visual::SPEC`); the first pack's part A
+Registered today, seventeen visuals: the Spec visual (`spec_visual::SPEC`); the first pack's part A
 (`bicraftHistogram`, `bicraftBullet`, `bicraftBoxPlot`, `bicraftDumbbell`), each through
 `chart(bvis::DEFS[i])`; its part B (`bicraftOrgChart`, `bicraftVenn`, `bicraftMarimekko`,
-`bicraftCalendarHeatmap`, `bicraftSankey`, `bicraftScatterPlus`, `bicraftLineAreaPlus`, `bicraftWaterfallPlus`, `bicraftGaugeKpi`), each through `pack(&chart_pack::VISUALS[i])`. Every package is still
+`bicraftCalendarHeatmap`, `bicraftSankey`, `bicraftScatterPlus`, `bicraftLineAreaPlus`, `bicraftWaterfallPlus`, `bicraftGaugeKpi`), each through `pack(&chart_pack::VISUALS[i])`; the table pack (`bicraftCard`, `bicraftListSlicer`, `bicraftMatrix`,
+[formats/table-pack.md](formats/table-pack.md)), registered with it. Every package is still
 built by its own module (`spec_visual`, `bvis`, `chart_pack`); `visual.set_spec`,
 `visual.set_bicraft_visual` and `chart_pack::install` embed it through the registry's `ensure`,
 so they all follow the same version rule. A new visual adds one line to `VISUALS`.
@@ -403,7 +510,8 @@ so they all follow the same version rule. A new visual adds one line to `VISUALS
   full-height columns of different widths; the calendar heatmap a week grid of shaded days; the
   Sankey crossing flows between two pairs of nodes; Scatter+ dots of several sizes, filled or ringed,
   along a trend line under a marginal histogram; Line / Area+ a band shaded between two lines, the
-  first ending in a dot. The pane paints that drawing in the theme's
+  first ending in a dot; the card two cards of a value over its label; the list slicer three check boxes,
+  one ticked; the matrix a grid under an inked header. The pane paints that drawing in the theme's
   ink (light, dark, disabled, with the cells' hover and selected fills); each package carries the
   same drawing as its `assets/icon.png`, rasterized at 20 × 20 (the size Power BI shows) on a
   transparent background (`builtin_visuals::icon_png`). Since 2026-11-25 (G111) the PNG is

@@ -291,7 +291,7 @@ fn compare(interp: &mut Interp, a: &[Value], ignore_case: bool) -> Res<Value> {
         interp,
         &Native::Comparer {
             ignore_case,
-            ordinal: true,
+            culture: None,
         },
         a.to_vec(),
     )

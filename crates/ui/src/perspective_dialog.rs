@@ -15,7 +15,7 @@ use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const ADD: &str = "perspective.add";
 pub const SET: &str = "perspective.set";
@@ -197,7 +197,7 @@ pub fn open(app: &mut App, name: Option<&str>) {
 
 /// Draws the dialog when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.perspective.clone() else {
+    let Some(mut d) = app.cmd.perspective.take() else {
         return;
     };
     let l = app.lang;
@@ -232,7 +232,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             footer(ui, &mut d, &tabs, l, &mut calls, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     app.cmd.perspective = (open && !close).then_some(d);
@@ -309,7 +309,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, all: &[String], tabs: &[ModelTable], l: Lan
                     .color(t.text_dim),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut d.new_name)
+                crate::text_box::TextEdit::singleline(&mut d.new_name)
                     .char_limit(256)
                     .desired_width(190.0),
             )
@@ -318,6 +318,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, all: &[String], tabs: &[ModelTable], l: Lan
                 let name = d.new_name.trim().to_string();
                 if ui
                     .add_enabled(!name.is_empty(), egui::Button::new(l.t("Create", "Créer")))
+                    .why(!name.is_empty(), l.t("Type a name.", "Saisissez un nom."))
                     .clicked()
                 {
                     calls.push(Call {
@@ -351,7 +352,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, all: &[String], tabs: &[ModelTable], l: Lan
             ui.horizontal(|ui| {
                 let label = ui.label(l.t("Name", "Nom"));
                 ui.add(
-                    egui::TextEdit::singleline(&mut d.rename)
+                    crate::text_box::TextEdit::singleline(&mut d.rename)
                         .char_limit(256)
                         .desired_width(260.0),
                 )

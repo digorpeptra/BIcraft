@@ -5,7 +5,8 @@
 //!
 //! From the public OData v2/v3 protocol documents (*Atom Format*, *JSON Verbose Format*) and
 //! RFC 4287/5023 (Atom, AtomPub), in our words in docs/formats/odata.md. The XML is read with
-//! no DTD, a node cap and a depth check, and nothing recurses on the payload's nesting.
+//! no DTD, a node cap and a depth check; complex values and entries expanded in one another nest
+//! at most [`MAX_NESTED`] deep.
 
 use serde_json::{Map, Value, json};
 
@@ -14,6 +15,12 @@ use crate::http;
 
 /// Most XML nodes a payload may have.
 const MAX_NODES: u32 = 8_000_000;
+
+/// Deepest nesting of complex values and of entries expanded inside one another.
+const MAX_NESTED: usize = 32;
+
+/// What the `rel` of an entry's navigation links starts with, before the property's name.
+const RELATED: &str = "http://schemas.microsoft.com/ado/2007/08/dataservices/related/";
 
 /// The namespace of an Atom payload's property metadata (`m:properties`, `m:type`, `m:null`).
 const METADATA_NS: &str = "http://schemas.microsoft.com/ado/2007/08/dataservices/metadata";
@@ -86,6 +93,18 @@ pub fn from_atom(body: &[u8], url: &str) -> Result<Value, String> {
     let xml_base = root.attribute(("http://www.w3.org/XML/1998/namespace", "base"));
     let metadata = format!("{}$metadata", xml_base.map_or_else(|| base(url), base));
     let el = |n: &roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
+    // an error the service met after it had begun its answer
+    if let Some(m) = root
+        .children()
+        .find(|n| el(n, "error") && n.tag_name().namespace() == Some(METADATA_NS))
+    {
+        let text = m
+            .children()
+            .find(|n| el(n, "message"))
+            .and_then(|n| n.text())
+            .unwrap_or("no message");
+        return Ok(json!({"value": [], "error": {"message": text}}));
+    }
     match root.tag_name().name() {
         "service" => {
             let mut sets = Vec::new();
@@ -118,7 +137,7 @@ pub fn from_atom(body: &[u8], url: &str) -> Result<Value, String> {
             };
             let mut rows = Vec::with_capacity(entries.len());
             for e in entries {
-                rows.push(Value::Object(properties(e)));
+                rows.push(Value::Object(entity(e, xml_base, url, 0)?));
             }
             let set = root
                 .children()
@@ -146,9 +165,99 @@ pub fn from_atom(body: &[u8], url: &str) -> Result<Value, String> {
     }
 }
 
-/// The primitive properties of an Atom entry (`m:properties` in its `content`, or directly in
-/// the entry for a media entry): booleans as JSON booleans, nulls as null, the rest as text.
-fn properties(entry: roxmltree::Node) -> Map<String, Value> {
+/// An Atom entry of a page read at `url`: its properties, its own URL (its `edit` link) and its
+/// navigation links, each with the entry or the feed expanded in it, if any.
+fn entity(
+    entry: roxmltree::Node,
+    xml_base: Option<&str>,
+    url: &str,
+    depth: usize,
+) -> Result<Map<String, Value>, String> {
+    if depth > MAX_NESTED {
+        return Err(format!("entries are expanded more than {MAX_NESTED} deep"));
+    }
+    let mut out = properties(entry)?;
+    let el = |n: &roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
+    let absolute = |href: &str| resolve(href, xml_base, &folder(url));
+    for link in entry.children().filter(|n| el(n, "link")) {
+        let (Some(rel), Some(href)) = (link.attribute("rel"), link.attribute("href")) else {
+            continue;
+        };
+        if rel == "edit" || (rel == "self" && !out.contains_key("odata.id")) {
+            out.insert("odata.id".into(), json!(absolute(href)));
+            continue;
+        }
+        let Some(name) = rel.strip_prefix(RELATED) else {
+            continue;
+        };
+        out.insert(format!("{name}@odata.navigationLinkUrl"), json!(absolute(href)));
+        let Some(inline) = link.children().find(|n| el(n, "inline")) else {
+            continue;
+        };
+        if let Some(feed) = inline.children().find(|n| el(n, "feed")) {
+            let mut rows = Vec::new();
+            for e in feed.children().filter(|n| el(n, "entry")) {
+                rows.push(Value::Object(entity(e, xml_base, url, depth + 1)?));
+            }
+            out.insert(name.to_string(), Value::Array(rows));
+            if let Some(next) = feed
+                .children()
+                .find(|n| el(n, "link") && n.attribute("rel") == Some("next"))
+                .and_then(|l| l.attribute("href"))
+            {
+                out.insert(format!("{name}@odata.nextLink"), json!(absolute(next)));
+            }
+        } else if let Some(e) = inline.children().find(|n| el(n, "entry")) {
+            out.insert(
+                name.to_string(),
+                Value::Object(entity(e, xml_base, url, depth + 1)?),
+            );
+        } else {
+            // expanded, and nothing there
+            let many = link.attribute("type").is_some_and(|t| t.contains("type=feed"));
+            out.insert(name.to_string(), if many { json!([]) } else { Value::Null });
+        }
+    }
+    Ok(out)
+}
+
+/// The value of a property's element: null, a boolean, the items of a collection, the
+/// properties of a complex value, else its text.
+fn property(p: roxmltree::Node, depth: usize) -> Result<Value, String> {
+    if p.attribute((METADATA_NS, "null")) == Some("true") {
+        return Ok(Value::Null);
+    }
+    if depth > MAX_NESTED {
+        return Err(format!("values nest more than {MAX_NESTED} deep"));
+    }
+    let ty = p.attribute((METADATA_NS, "type")).unwrap_or("");
+    let parts: Vec<roxmltree::Node> = p.children().filter(roxmltree::Node::is_element).collect();
+    if ty.starts_with("Collection(") {
+        let items: Result<Vec<Value>, String> = parts.into_iter().map(|c| property(c, depth + 1)).collect();
+        return items.map(Value::Array);
+    }
+    if !parts.is_empty() || !(ty.is_empty() || ty.starts_with("Edm.")) {
+        let mut out = Map::new();
+        for c in parts {
+            out.insert(c.tag_name().name().to_string(), property(c, depth + 1)?);
+        }
+        // a value of a type without properties here is a text (an enumeration's)
+        return Ok(match p.text().map(str::trim) {
+            Some(t) if out.is_empty() && !t.is_empty() => json!(t),
+            _ => Value::Object(out),
+        });
+    }
+    let text: String = p.children().filter_map(|c| c.text()).collect();
+    Ok(match (ty, text.trim()) {
+        ("Edm.Boolean", "true") => Value::Bool(true),
+        ("Edm.Boolean", "false") => Value::Bool(false),
+        _ => Value::String(text),
+    })
+}
+
+/// The properties of an Atom entry (`m:properties` in its `content`, or directly in the entry
+/// for a media entry).
+fn properties(entry: roxmltree::Node) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     let is_props = |n: &roxmltree::Node| {
         n.is_element() && n.tag_name().name() == "properties" && n.tag_name().namespace() == Some(METADATA_NS)
@@ -160,25 +269,10 @@ fn properties(entry: roxmltree::Node) -> Map<String, Value> {
         .chain(entry.children().filter(is_props));
     for props in holders {
         for p in props.children().filter(roxmltree::Node::is_element) {
-            let name = p.tag_name().name().to_string();
-            if p.attribute((METADATA_NS, "null")) == Some("true") {
-                out.insert(name, Value::Null);
-                continue;
-            }
-            if p.children().any(|c| c.is_element()) {
-                // a complex value: no column reads it
-                continue;
-            }
-            let text: String = p.children().filter_map(|c| c.text()).collect();
-            let v = match (p.attribute((METADATA_NS, "type")), text.trim()) {
-                (Some("Edm.Boolean"), "true") => Value::Bool(true),
-                (Some("Edm.Boolean"), "false") => Value::Bool(false),
-                _ => Value::String(text),
-            };
-            out.insert(name, v);
+            out.insert(p.tag_name().name().to_string(), property(p, 0)?);
         }
     }
-    out
+    Ok(out)
 }
 
 /// A verbose JSON payload (`{"d": …}`) at `url` as JSON light; any other JSON as it is.
@@ -227,10 +321,17 @@ mod tests {
   xmlns:d="http://schemas.microsoft.com/ado/2007/08/dataservices"
   xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata">
   <title type="text">Products</title><link rel="self" title="Products" href="Products" />
-  <entry><content type="application/xml"><m:properties>
+  <entry><link rel="edit" title="Product" href="Products(1)" />
+   <link rel="http://schemas.microsoft.com/ado/2007/08/dataservices/related/Category" href="Products(1)/Category"
+    type="application/atom+xml;type=entry"><m:inline><entry><content><m:properties><d:ID>9</d:ID></m:properties></content></entry></m:inline></link>
+   <link rel="http://schemas.microsoft.com/ado/2007/08/dataservices/related/Orders" href="Products(1)/Orders"
+    type="application/atom+xml;type=feed"><m:inline><feed><entry><content><m:properties><d:ID>7</d:ID></m:properties></content></entry>
+     <link rel="next" href="Orders?$skiptoken=7" /></feed></m:inline></link>
+   <content type="application/xml"><m:properties>
     <d:ID m:type="Edm.Int32">1</d:ID><d:Name>Chai &amp; co</d:Name>
     <d:Ok m:type="Edm.Boolean">true</d:Ok><d:Note m:null="true" />
     <d:Addr m:type="NS.Address"><d:City>X</d:City></d:Addr>
+    <d:Tags m:type="Collection(Edm.String)"><d:element>a</d:element><d:element>b</d:element></d:Tags>
   </m:properties></content></entry>
   <entry><m:properties><d:ID m:type="Edm.Int32">2</d:ID></m:properties></entry>
   <link rel="next" href="Products?$skiptoken=2" />
@@ -240,7 +341,15 @@ mod tests {
             v,
             json!({
                 "odata.metadata": "http://h/svc/$metadata#Products",
-                "value": [{"ID": "1", "Name": "Chai & co", "Ok": true, "Note": null}, {"ID": "2"}],
+                "value": [
+                    {"ID": "1", "Name": "Chai & co", "Ok": true, "Note": null, "Addr": {"City": "X"},
+                     "Tags": ["a", "b"], "odata.id": "http://h/svc/Products(1)",
+                     "Category@odata.navigationLinkUrl": "http://h/svc/Products(1)/Category",
+                     "Category": {"ID": "9"},
+                     "Orders@odata.navigationLinkUrl": "http://h/svc/Products(1)/Orders",
+                     "Orders": [{"ID": "7"}], "Orders@odata.nextLink": "http://h/svc/Orders?$skiptoken=7"},
+                    {"ID": "2"},
+                ],
                 "odata.nextLink": "http://h/svc/Products?$skiptoken=2",
             })
         );
@@ -256,6 +365,19 @@ mod tests {
                 {"name": "Orders", "url": "http://h/svc/Orders", "kind": "EntitySet"},
             ]})
         );
+        // an error in the middle of a feed is not the end of it
+        let v = from_atom(
+            br#"<feed xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata"><entry/>
+                <m:error><m:code/><m:message>lost</m:message></m:error></feed>"#,
+            "http://h/svc/A",
+        )
+        .unwrap();
+        assert_eq!(v["error"]["message"], "lost");
+        let deep = format!(
+            "<feed><entry><content><m:properties xmlns:m=\"{METADATA_NS}\">{}</m:properties></content></entry></feed>",
+            "<a>".repeat(60) + &"</a>".repeat(60)
+        );
+        assert!(from_atom(deep.as_bytes(), "http://h/").is_err());
         for bad in [
             "<x/>",
             "<feed>",

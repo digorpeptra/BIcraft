@@ -15,7 +15,7 @@ use super::cols::{Cell, View};
 use super::eval::blocks::BLOCK;
 use super::value::{Table, Value};
 use crate::value::{self as cv, Coercion};
-use crate::{CellValue, DataType};
+use crate::{CellValue, DataType, Values};
 
 /// Fewest rows worth waking the pool for.
 const MANY: usize = if cfg!(test) { 20 } else { 1 << 12 };
@@ -29,14 +29,14 @@ struct Source<'a> {
     declared: Option<DataType>,
 }
 
-/// The columns of `t`, each with its type and its rows as codes; `None` for a column
+/// The columns of `t`, each with its type and its rows as codes, or as machine numbers; `None` for a column
 /// [`super::column_data`] loads: `declared` gives none for it, its rows are not held as cells, or
 /// some value does not load straight.
 pub(super) fn columns(
     t: &Table,
     declared: &[Option<Option<DataType>>],
     errors_as_null: bool,
-) -> Vec<Option<(DataType, CodedColumn)>> {
+) -> Vec<Option<(DataType, Values)>> {
     let held = t.rows.held_cols().map(|c| c.as_slice()).unwrap_or_default();
     let cells: Vec<_> = declared
         .iter()
@@ -56,7 +56,18 @@ pub(super) fn columns(
             })
         })
         .collect();
-    let one = |i: usize| sources.get(i).and_then(Option::as_ref).and_then(Source::coded);
+    let one = |i: usize| {
+        let source = sources.get(i)?.as_ref()?;
+        let data_type = match source.declared {
+            Some(t) => t,
+            None => source.inferred()?,
+        };
+        let values = match source.numbers(data_type) {
+            Some(v) => v,
+            None => Values::Coded(source.coded(data_type)?),
+        };
+        Some((data_type, values))
+    };
     let all = || (0..sources.len()).map(one).collect();
     if t.rows.len() < MANY {
         return all();
@@ -77,15 +88,92 @@ fn by_blocks<T: Send>(
 }
 
 impl Source<'_> {
-    fn coded(&self) -> Option<(DataType, CodedColumn)> {
-        let data_type = match self.declared {
-            Some(t) => t,
-            None => self.inferred()?,
-        };
+    /// A column of numbers or dates as one machine number per row, which the load codes faster than
+    /// it puts blocks of codes together; `None` for another type or when some value does not load so.
+    fn numbers(&self, data_type: DataType) -> Option<Values> {
+        match data_type {
+            DataType::Int64 => {
+                let (values, blank) = self.packed(data_type, |v| match v {
+                    CellValue::Int(n) => Some(n),
+                    _ => None,
+                })?;
+                Some(Values::Int { values, blank })
+            }
+            DataType::Decimal => {
+                let (values, blank) = self.packed(data_type, |v| match v {
+                    CellValue::Decimal(n) => Some(n),
+                    _ => None,
+                })?;
+                Some(Values::Decimal { values, blank })
+            }
+            DataType::Double => {
+                let (values, blank) = self.packed(data_type, |v| match v {
+                    CellValue::Real(x) => Some(x),
+                    _ => None,
+                })?;
+                Some(Values::Real { values, blank })
+            }
+            DataType::DateTime => {
+                let (values, blank) = self.packed(data_type, |v| match v {
+                    CellValue::DateTime(x) => Some(x),
+                    _ => None,
+                })?;
+                Some(Values::DateTime { values, blank })
+            }
+            _ => None,
+        }
+    }
+
+    /// Each row's number, as `number` takes it from the loaded value, and which rows are blank (none
+    /// when it is empty).
+    fn packed<T: Copy + Default + Send>(
+        &self,
+        data_type: DataType,
+        number: impl Fn(CellValue) -> Option<T> + Sync,
+    ) -> Option<(Vec<T>, Vec<bool>)> {
+        let blocks = by_blocks(self.rows, |rows| {
+            let mut values = Vec::with_capacity(rows.len());
+            let mut blank: Vec<bool> = Vec::new();
+            for row in rows {
+                let v = match self.view.cell(row) {
+                    Some(c) => self.loaded(&c, data_type)?,
+                    None => self.odd_at(row).filter(|v| cv::fits(v, data_type))?.clone(),
+                };
+                if matches!(v, CellValue::Null) {
+                    blank.resize(values.len(), false);
+                    blank.push(true);
+                    values.push(T::default());
+                } else {
+                    values.push(number(v)?);
+                }
+            }
+            Some((values, blank))
+        })?;
+        let mut out = (Vec::with_capacity(self.rows), Vec::new());
+        for (values, blank) in blocks {
+            if !blank.is_empty() {
+                out.1.resize(out.0.len(), false);
+                out.1.extend(blank);
+            }
+            out.0.extend(values);
+        }
+        if !out.1.is_empty() {
+            out.1.resize(self.rows, false);
+        }
+        Some(out)
+    }
+
+    /// A cell loaded into a column of type `data_type`; `None` when it does not load straight.
+    fn loaded(&self, c: &Cell<'_>, data_type: DataType) -> Option<CellValue> {
         let mode = Coercion {
             parse_text: false,
             format_text: false,
         };
+        let v = super::cell(&c.value(), self.declared, false).ok()?;
+        cv::coerce(v, data_type, mode).ok()
+    }
+
+    fn coded(&self, data_type: DataType) -> Option<CodedColumn> {
         let blocks = by_blocks(self.rows, |rows| {
             let mut out = CodedBlock::with_capacity(rows.len());
             for row in rows {
@@ -94,10 +182,7 @@ impl Source<'_> {
                     Some(Cell::Text(std::borrow::Cow::Borrowed(t))) if data_type == DataType::String => {
                         CellRef::Text(t)
                     }
-                    Some(c) => {
-                        let v = super::cell(&c.value(), self.declared, false).ok()?;
-                        scalar(cv::coerce(v, data_type, mode).ok()?)?
-                    }
+                    Some(c) => scalar(self.loaded(&c, data_type)?)?,
                     None => CellRef::from(self.odd_at(row).filter(|v| cv::fits(v, data_type))?),
                 });
             }
@@ -107,7 +192,7 @@ impl Source<'_> {
         for b in &blocks {
             out.append_block(b).ok()?;
         }
-        Some((data_type, out))
+        Some(out)
     }
 
     fn odd_at(&self, row: usize) -> Option<&CellValue> {

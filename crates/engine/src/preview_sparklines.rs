@@ -266,7 +266,7 @@ fn key_of<'a>(cells: impl Iterator<Item = &'a Value>) -> String {
 }
 
 /// Order of X values: numbers by value, text (ISO dates sort as dates) as text (in the order of
-/// the model's language when it names one), blanks first.
+/// the model's language), blanks first.
 fn cmp_x(lang: TextOrder, a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
@@ -279,7 +279,7 @@ fn cmp_x(lang: TextOrder, a: &Value, b: &Value) -> Ordering {
             .unwrap_or(Ordering::Equal),
         (Value::Number(_), _) => Ordering::Less,
         (_, Value::Number(_)) => Ordering::Greater,
-        (Value::String(x), Value::String(y)) if !lang.is_default() => lang.compare(x, y),
+        (Value::String(x), Value::String(y)) => lang.compare(x, y),
         _ => a.to_string().cmp(&b.to_string()),
     }
 }
@@ -469,7 +469,15 @@ pub(super) fn apply(
                 row.insert(pos, Value::Null);
             }
         }
-        for key in ["cell_styles", "error_bars"] {
+        for key in ["anomalies", "forecast"] {
+            if let Some(e) = o.get_mut(key)
+                && let Some(c) = e.get("column").and_then(Value::as_u64)
+                && usize::try_from(c).is_ok_and(|c| c >= at)
+            {
+                e["column"] = json!(c.saturating_add(1));
+            }
+        }
+        for key in ["cell_styles", "error_bars", super::analytics::LINES] {
             let field = if key == "cell_styles" { "c" } else { "column" };
             for e in o.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
                 if let Some(c) = e.get(field).and_then(Value::as_u64)

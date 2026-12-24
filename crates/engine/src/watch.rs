@@ -194,11 +194,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("bicraft-watch-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn temp(name: &str) -> crate::tempdir::TempDir {
+        crate::tempdir::TempDir::new(&format!("watch-{name}"))
     }
 
     #[test]
@@ -207,7 +204,7 @@ mod tests {
         std::fs::create_dir_all(d.join("M.SemanticModel/definition")).unwrap();
         std::fs::create_dir_all(d.join("M.SemanticModel/.pbi")).unwrap();
         std::fs::write(d.join("M.SemanticModel/definition/model.tmdl"), "model Model\n").unwrap();
-        let roots = vec![d.clone()];
+        let roots = vec![d.to_path_buf()];
         let a = fingerprint(&roots);
         assert_eq!(a, fingerprint(&roots));
         // Ignored: Desktop's cache and unrelated files.
@@ -220,7 +217,6 @@ mod tests {
         assert_ne!(a, b);
         std::fs::write(d.join("M.SemanticModel/definition/t.tmdl"), "table Tx\n").unwrap();
         assert_ne!(b, fingerprint(&roots));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -252,7 +248,6 @@ mod tests {
         assert!(w.poll());
         w.reloaded(&f, &s);
         assert!(!w.poll());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

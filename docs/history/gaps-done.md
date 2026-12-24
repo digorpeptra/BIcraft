@@ -2848,7 +2848,7 @@ not measured on such queries.
     its `fetch`, and the server raises the flag of that request alone. Closing the tab stops it too.
     The browser's half is compiled for wasm32 and not run in a browser.
   - Keeping the large steps above a group by was measured: worth it for the group by's input kept as
-    columns, not done here ([G244](../gaps-open.md#g244-editing-a-large-power-query-step-above-a-group-by-2026-12-22)).
+    columns, not done here ([G244](#g244-editing-a-large-power-query-step-above-a-group-by-2026-12-22-closed-2026-12-23)).
   - Tests, each seen failing with its change taken out: `a_renamed_or_moved_step_keeps_the_tables_below_it`,
     `a_step_reading_shared_follows_the_queries_named_elsewhere`,
     `a_kept_table_equals_the_evaluated_one_on_generated_queries` (`tests_reuse.rs`),
@@ -2987,6 +2987,20 @@ Linux.
   twice; the release workflow installs it.
 - **Effort.** S.
 
+### G241. Standard deviations by group (2026-12-22, closed 2026-12-23)
+
+- **Gap.** `STDEV.P` and its family over a column of many values scan the fact once per group, on one thread (4.9–5.1 s, about 0.2 s estimated).
+- **Evidence.** Finding 10 of the [engine review of December 2026](../design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
+- **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
+- **Done (2026-12-23).** One scan on every thread gives the values each group holds and their rows
+  (`value_counts`, `crates/scan/src/lib.rs`), from which each group's result is computed as before,
+  over its values in the same order: `STDEV.P`, `STDEV.S`, `VAR.P`, `VAR.S` and `MEDIAN` over 10 M
+  rows, 2.4–7.4 s → 0.16–0.39 s, the same bits
+  ([storage-engine.md](../storage-engine.md#requests-preview_eval_storagers),
+  [benchmarks.md](../benchmarks.md#standard-deviations-and-medians-by-group-2026-12-23)). A query
+  whose memory cap does not leave 24 bytes per row keeps the scan per group.
+- **Effort.** M.
+
 ### G247. The first window of a large visual's rows (2026-12-22, closed 2026-12-23)
 
 Left by G246 (#35). A table or a list slicer of 1,000,000 rows waited about 1.7 s for the first rows
@@ -3010,3 +3024,450 @@ from it. A matrix and a chart evaluate theirs when their page opens.
   two values, and what reads every row (measure filters, conditional formatting of cells, "Show
   value as", visual calculations, sparklines, items with no data), DirectQuery groups.
 - **Effort.** M.
+
+### G147. Icon gallery (2026-12-03, closed 2026-12-23)
+
+- **Status.** Closed 2026-12-23, mostly done 2026-12-03. Asked by the maintainers:
+  an Insert › Icons gallery and a command that puts an icon on a page as a standard Power BI
+  object Desktop opens.
+- **Done (2026-12-03).** The Lucide set (release 1.87.0, 2,177 icons, ISC with the Feather icons
+  MIT) is vendored unmodified in `crates/lucide/vendor/` (`SOURCE.txt`, `LICENSE`, also under
+  `licenses/lucide/` and in `about.licenses`) and packed, deflated, into the binary (152,189 bytes
+  for 880,073 bytes of SVG; the French word list about 12 kB more). `icon.add` (Insert › Icons,
+  CLI, MCP; [mcp.md](../mcp.md) "Text boxes, images, buttons and page format") inserts an image
+  visual whose SVG, recoloured (`color` or a theme swatch `theme_color`), sized and with its stroke
+  width, is a registered `Image` resource, as `image.add` stores an SVG file, with the icon's name
+  as alt text ([formats/icons.md](../formats/icons.md), which also says why this form rather than a
+  `data:` URL). `icon.search` (the palette's Find icons) matches English words of the names, tags,
+  categories and former names, and French ones from BIcraft's own list. The gallery searches as
+  you type, draws the icons in the chosen colour, says the match count and the insertion through
+  the status bar, and is reached by keyboard. Tests: `crates/lucide` (catalogue, search, styling),
+  `crates/engine/tests/report/icons_tests.rs` (recoloured SVG, theme colour, PBIP and PBIX round
+  trips, bad params, search), `crates/ui/src/tests/icon_gallery_ui_tests.rs` (search in English and
+  French, pick, insert, live region), and the hostile-params sweep.
+- **Checked in Desktop (2026-12-22, Power BI Desktop 2.161.851.0, branch `feat/desktop-opens-our-files`).** A PBIX with icons in hex and theme colours opens
+  with no message, draws them, and is saved with nothing lost
+  ([formats/icons.md](../formats/icons.md#what-desktop-draws-black-box-observation)).
+- **Done (2026-12-23).** `icon.set` (Change icon in the icon's menu, the same gallery opened on it)
+  changes an inserted icon's drawing, colour or line width in place; its size is the visual's, set
+  by its handles or the General card. An icon in a theme colour follows the `theme.*` commands, in
+  their undo step ([formats/icons.md](../formats/icons.md#changing-an-inserted-icon)). Tests:
+  `an_inserted_icon_is_changed_in_place`, `an_icon_in_a_theme_colour_follows_the_theme` (PBIX saved
+  over the old colour, PBIP), `icon_set_refuses_what_is_no_icon` (engine),
+  `change_icon_opens_the_gallery_on_the_selected_icon` (UI).
+- **Limit.** A theme changed in Power BI Desktop leaves the icons as they are until the next theme
+  change in BIcraft: an image has no theme reference.
+
+### G150. Translation spreadsheets (2026-12-03, closed 2026-12-23)
+
+- **Status.** Closed 2026-12-23, mostly done 2026-12-03. Asked by the maintainers: translators need a
+  spreadsheet of a model's captions, descriptions and display folders instead of editing
+  translations one by one.
+- **Done (2026-12-03).** `translations.export {out?, format?, cultures?, missing_only?}` writes one
+  row per translatable object and property (`Kind`, `Object` as a full name, `Property`,
+  `Default`, one column per culture) to CSV (UTF-8 with a byte order mark, RFC 4180, formula
+  guard) or XLSX (the Export data writer); `translations.import {path | data, format?, preview?}`
+  reads it back (CSV with `,`, `;` or tab, or an XLSX's first sheet), matches rows by kind and
+  full name, adds new culture columns checked against `bicraft_locale`, sets every non-empty
+  cell in one undo step, and reports rows whose object is gone (`unknown`), whose default text
+  changed (`stale`), unusable cells, duplicates and ignored columns; the preview changes nothing.
+  No new stored shape: the translations are those of `translation.set`
+  ([formats/translations.md](../formats/translations.md), new note). The app's Export translations
+  and Import translations dialogs (Model › Translations, the palette; desktop Save dialog or
+  workspace download, the shell's upload; EN, FR; live-region results). Tests in
+  `crates/engine/tests/model/translations_io_tests.rs` (CSV and XLSX round trips with no change and
+  no undo step, an edited cell in one undo step with its preview, a new culture with a notes
+  column ignored, unknown culture names refused, gone and stale rows, the formula guard, quotes
+  and line breaks, TMDL and PBIX files that keep the imported translations) and
+  `crates/ui/src/tests/translations_ui_tests.rs` (export through the Save dialog, import preview
+  then apply, French); the hostile-params sweep, the sandbox path table and the roles
+  classification cover both commands.
+- **Done (2026-12-05).** A PBIX save keeps the translation of a perspective or a role it creates
+  itself: the metadata writer queues the translation rows of a named object its base does not
+  have yet and writes them once the save has inserted the object's row
+  (`PendingTranslation`, `Lookups::add_named` in `crates/metadata/src/nested.rs`), because a
+  culture is written before the perspectives and roles of the same edit. A shared expression
+  needs no such row: a PBIX built from scratch writes its expressions before its cultures, and
+  one with a `DataModel` cannot take a new expression at all (`expression.add` refuses it).
+  Tests: `translations_tests.rs` (`pbix_keeps_translations_of_a_perspective_and_a_role_added_after_opening`,
+  `a_first_pbix_save_keeps_every_translation`) and
+  `translations_io_tests.rs` (`imported_translations_survive_tmdl_and_pbix` without its former
+  workaround), seen red first.
+- **Done (2026-12-23).** A culture column whose language is not in BIcraft's locale tables is added
+  when it names its region (`cy-GB`), with a warning to check its spelling, in the preview too; a
+  bare unknown language still refuses the file, so a short header (`Old`) is not taken for one.
+  Test: `a_culture_whose_language_the_tables_lack_is_added_with_a_warning`. Power BI Desktop was not
+  tried with such a culture.
+- **Checked in Desktop (2026-12-22, Power BI Desktop 2.161.851.0, branch `feat/desktop-opens-our-files`).** A PBIX with translations imported from an edited CSV, a new
+  culture included, opens with no message and is saved with every translation kept.
+
+### G149. Query detail (2026-12-03, closed 2026-12-23)
+
+- **Status.** Closed 2026-12-23, mostly done 2026-12-03. Asked by the maintainers: to tune DAX, a developer
+  sees where a query spends its time in BIcraft's own engine, split between its column store and
+  the rest of its evaluation, with each request the evaluator makes to the column store. These are
+  BIcraft's measurements of itself only (AGENTS.md §1).
+- **Done (2026-12-03).** `dax.evaluate {detail: true}` (CLI `dax-query --detail`, MCP
+  `evaluate_dax_query {detail}`; [mcp.md](../mcp.md#query-detail)) returns `detail`: the total, the
+  column-store part and the rest, the requests (aggregations, several sums in one pass, kept `SUMMARIZECOLUMNS` tables,
+  combinations, distinct values, visible rows, `ALL` tables) with table, columns, grouping
+  columns, the filters pushed into them in words, rows scanned and returned, time and cache
+  (`miss`, `hit`, `derived`, `aggregation`), and the rows handed to the evaluation. The hooks are
+  on the column store's entry points (`preview_eval_storage.rs`) and record into a trace on the
+  preview state (`preview_eval_trace.rs`) only while one is asked for; the evaluator's existing
+  clock and limits are reused, no second timing system. Each Performance analyzer event carries
+  the same detail for its visual (at most 500 requests). The app shows it in the DAX query view
+  (the Query detail button, then Results or Time and requests over the answer) and in each unrolled row
+  of the Performance analyzer: a bar of the two parts with both times and shares in words (also its
+  accessible name), the counts and the table of requests, in English and French, from theme
+  tokens. Overhead measured on the engine bench: [storage-engine.md](../storage-engine.md#query-detail).
+  Tests (structure only, never a duration): `crates/engine/src/preview_eval_trace_tests.rs`
+  (requests with table, columns, grouping and rows; a repeat answered from the cache; the filters
+  of a `CALCULATE` named in the request; no detail unless asked, none left behind by a failed
+  query), `crates/engine/src/perf_tests.rs` (each recorded visual carries its detail),
+  `crates/ui/src/tests/dax_query_ui_tests.rs` (the toggle, `detail: true` sent, the bar and table
+  through the accessibility tree, EN and FR).
+- **Done (2026-12-23).** The scans of row iterators are listed: the tally of the rows by the values
+  the expression reads (`iterate`, for one cell and for a grouping's cells at once), and the
+  aggregation of an iterator over one column or a product. The expression's own evaluation stays in
+  the evaluator's part. Test: `query_detail_lists_the_scans_of_row_iterators`.
+- **Dropped.** `TOPN`: the grouped scans it reads were already listed, except those made by ranges
+  of groups under a memory cap; choosing the rows is evaluation. The relationship indexes: built
+  once per model, not per query. DirectQuery: the answer's `direct_query` entry has the SQL.
+  Merging repeated requests: their number is what tells a slow query, and the list is capped.
+- **Run in the browser (2026-12-23, Chromium, `bicraft-cli serve`).** The query detail of a `SUMX`
+  shows its two parts and the row iterator's request.
+
+### G244. Editing a large Power Query step above a group by (2026-12-22, closed 2026-12-23)
+
+- **Gap.** The session keeps the tables a preview evaluated whole when each fits a quarter of its
+  128 MiB (G221). Over a large file the steps above a group by do not, so editing the group by, or a
+  step just above it, and showing a step below reads the file again.
+- **Evidence.** Measured on G221's 1,000,000-row query (a release run, BIcraft's own numbers, one
+  Windows machine beside other builds, a prototype since removed): editing the step just above the
+  group by, then showing the last step, takes 30.2–30.6 s, and 7.5–8.1 s when the step above the
+  edit is kept. Kept as rows, one such table takes 146–287 MB, more than the whole budget. Kept as
+  columns (4-byte codes and the distinct texts, 8 bytes a number or date) it would take 31–64 MB
+  (estimated from its cells), so one or two fit. Keeping all 19 of them made the first preview 59 s
+  instead of 32 s, about 1.4 s a table.
+- **Since G248 (2026-12-22).** The steps run on columns, so evaluating them all again is what
+  opening the editor takes, 0.63–0.88 s on that query, and a kept table holds the columns
+  themselves (9 bytes a cell and the texts). What keeps the large ones out is the size counted for
+  them, still that of a cell held as a value.
+- **Want.** The last large table before a small one (the group by's input) kept as columns, within
+  the same 128 MiB and without dropping the small tables below it; the kept result equal to the
+  evaluated one. Steps far above the group by stay evaluated again: their tables would not all fit.
+- **Where.** `crates/data/src/m/eval/reuse.rs` (`Kept`, `keep_table`, `keep_steps`).
+- **Effort.** S.
+- **Done (2026-12-23, branch `claude/g261-loading`).** A kept table counts the memory it takes, a column
+  several steps share once, and a text that repeats in a column is held once. The large tables above
+  a small one are kept from the last one up, while they and the query's small tables take at most
+  three quarters of the 128 MiB. G221's query over 1,000,000 rows, the last step shown again, 5 runs
+  each on a shared cloud machine of 4 threads: after an edit of the group by 0.92 s (0.87–0.96) →
+  0.11 s (0.10–0.12), of the step above it 0.94 s (0.81–0.95) → 0.10 s (0.09–0.12), three steps above
+  0.92 s (0.81–0.92) → 0.14 s (0.12–0.14); the first preview 0.87 s (0.79–1.00) → 0.86 s (0.81–0.95).
+  Tests, each seen failing with a deliberate mistake:
+  `an_edit_of_a_group_by_starts_from_the_large_table_above_it`,
+  `the_bytes_kept_are_counted_once_and_bounded`, `a_compact_column_has_the_same_cells`.
+
+### G317. Long sums are refused as too deep (2026-12-23, closed 2026-12-23)
+
+- **What.** A chain of more than about 250 operands joined by `+`, `-`, `*`, `/` or comparisons gets
+  `too-deep`, although it is valid DAX: the parser builds a tree as high as the chain is long, and
+  everything that walks a tree (binder, type checker, dependencies, evaluator) recurses that far.
+  Chains of `&`, `&&` and `||` have no such limit since 2026-12-23 (they stopped at 128 operands,
+  which long SVG and HTML texts pass): they give the same value however they are grouped, so they are
+  built balanced (`crates/dax/src/parser.rs`, `balanced`). Regrouping sums would change their
+  rounding, hence the results.
+- **Fixed with it.** The limit counted levels of parentheses and operators but not the height of
+  the tree: chains nested in each other's first operand (`((1+1+…)+1+…)+1+…`, 20 levels) made a tree
+  thousands high and ended the process by a stack overflow in the binder. The height is now
+  counted (`MAX_HEIGHT`, 256). Tests, seen failing: `nested_chains_do_not_overflow_the_stack`,
+  `long_chains_of_associative_operators_are_accepted`.
+- **Done (2026-12-23).** A chain of more than 128 operands joined by `+` and `-`, or by `*` and `/`,
+  is one flat node (`Expr::Chain`, `crates/dax/src/ast.rs`), added up from left to right: the same
+  bits as the tree. Every walk of an expression knows it (check, types, dependencies, renames,
+  the best practice rules, the evaluator and its fast paths, visual calculations). A shorter chain
+  stays the tree it was. Bounds: the length of the text; parentheses still nest 128 deep, and a chain
+  counts as one level. Chains of comparisons, and of `^`, still stop at 256. The fast paths that
+  need a tree (the simple measures of a visual, blocks of rows past 256 operations, sums of terms)
+  leave a long chain to the general evaluator; a DirectQuery source is asked for it only where every
+  operator is `+` or `-`. Tests, seen failing without it: `long_sums_and_products_are_accepted` (up
+  to 100,000 operands), `long_sums_are_checked_like_short_ones`, `long_sums_are_evaluated_in_order`.
+- **Effort.** M. **Priority.** P3: no real measure with such a sum is known.
+### G259. The browser app is larger than its budget (2026-12-22, closed 2026-12-23)
+
+- **Gap.** The browser downloaded 9.60 MB in gzip (28.46 MB) before the first page, over the 8 MB budget of [webui.md](../webui.md#size); 9.26 MB in v0.11.1, 3.95 MB on 2026-10-29. Later loads revalidate and download nothing.
+- **Done (2026-12-23).** 7.17 MB in gzip (20.87 MB). What each part weighs is in [webui.md](../webui.md#what-each-part-weighs). The icon gallery, the templates' names and pictures and the interface's languages are loaded from the server when they are used (`crates/parts`, `crates/ui/src/parts.rs`), with a message and "Try again" when it cannot answer; of the fonts egui brings only Hack is left, the server sends the glyphs of the others (`FaceServer::with_last`); `bicraft-ui` is compiled for size. 7.30 MB (21.19 MB) later the same day, with the app as the viewer.
+- **Done (2026-12-23, branch `claude/g259-browser-size`).** 6.96 MB in gzip (20.79 MB), from 7.29 MB
+  (21.61 MB) the same day: each of the four faces with Calibri's widths is loaded by the first text that
+  needs it, and the page drawn again (`FaceSource::Part`, `crates/render/src/fonts.rs`); the 1:50m map was
+  already out (G92). `wasm-opt` tried and not used: it takes less than 1 % off the download and the app
+  starts later ([webui.md](../webui.md#wasm-opt)). Looked at in Chromium without a window: the start of a
+  workspace, a report, both galleries while they load and once here, the File view in light and dark, the
+  reading view with and without tabs, Calibri before, after and without its faces. One thing was wrong and
+  is fixed: a workspace without an open file said "No report in this file. Its model is in the Model
+  view."; it says "Nothing open", with a button to its files. Not looked at in Firefox or Safari.
+- **Where.** `apps/bicraft-web`, `crates/view/src/webui.rs`, `xtask/src/webui.rs`.
+### G283. Small defects of the app's interface (2026-12-23, closed 2026-12-23)
+
+From the interface review of 2026-12-22, checked one by one.
+
+- **Done (2026-12-23), branch `claude/ui-leftovers`.**
+  - A greyed control says why, in its tooltip and in the accessibility tree (`widgets::Why`): about 140
+    buttons, menu items and fields did not (the bookmarks pane, the filters' erasers, the drill
+    icons, the Power Query editor, the command palette, the dialogs). Every frame the UI tests draw is
+    checked (`crates/ui/src/tests/greyed.rs`).
+  - Long names and formulas: text fields already kept their width; the Model view's Properties
+    pane, the formula bar's right side and the drop-downs of names (Home table, Sort by column, the
+    relationships') grew. They keep their width (`long_names_and_formulas_move_nothing_out_of_the_window`).
+  - Every ribbon tab fits a window from 1000 wide in English, French, German, Spanish and Portuguese:
+    groups fold into one button when there is no room, and the Data view's Table tab has two columns of
+    column tools, not three.
+  - Mark as date table has its dialog (`crates/ui/src/mark_date_dialog.rs`): the table, its date
+    column, what a date column must hold, and why a column does not qualify, read with one DAX
+    query. The command checks again when it marks.
+  - The colours of a command's form, the sparkline's among them, use the Format pane's colour
+    control instead of a text box.
+- **Done (2026-12-23), branch `claude/g128-surfaces`.**
+  - A folded group has a key tip: its letter opens it on its buttons, each with the letter it has when the
+    group is whole (`key_tips.rs`, `Level::Group`).
+  - Unmark, in Mark as date table's dialog, runs `table.set {data_category: null}`, which clears the key
+    too; the snapshot says which tables are marked (`date_table`).
+  - The ribbon's fit is checked from 1000 wide in Japanese and Chinese too.
+- **Kept as it is.** The reasons the command itself gives are in English, as every engine error. Why a
+  drop-down or a field is greyed was read for each; the test checks that there is a reason, and that it
+  is not the control's name.
+- **Where.** `crates/ui/src/widgets.rs`, `ribbon.rs` (`folded`), `ribbon_layout.rs`, `mark_date_dialog.rs`.
+- **Effort.** S.
+
+### G277. A worksheet cut inside a comment gives a row too many (2026-12-23)
+
+Found by a harder test of the walk of worksheets while working on G261; not fixed there.
+
+- **Gap.** A worksheet read to its end is cut into pieces before a `<row` tag. The first piece is read as
+  a whole text (`xml::Lexer::new` in `walk`, `crates/data/src/m/lib/source/par.rs`), so when its end falls
+  inside a comment or a CDATA section that holds `<row`, the unfinished comment is taken as finished
+  and the row written in it is read as a row of the sheet.
+- **Evidence.** Generated sheets made of `<!-- <row r="1"><c><v>9</v></c></row> -->` or of cells whose
+  value is `<![CDATA[1<row r="2">]]>`: the walk by pieces gives one row and one cell more than the walk
+  of the whole text. Excel writes neither; other programs may write comments.
+- **Want.** The first piece read as the start of a longer text (a byte order mark dropped, then
+  `Lexer::piece`), and those two forms in `a_sheet_walked_in_pieces_gives_the_events_of_one_walk` often
+  enough to be cut.
+- **Where.** `crates/data/src/m/lib/source/par.rs` (`walk`).
+- **Effort.** S.
+- **Done (2026-12-23, branch `claude/g293-case-kept`).** The first piece is read as the start of a longer
+  text, as the others are, its byte order mark dropped: a comment or a CDATA section its end cuts is
+  walked again from there with the next piece. A usual sheet takes the same time: 600,000 rows of six
+  columns loaded 8 times by each build in turn (`load_bench`, release, a shared cloud machine of 4 threads),
+  median 0.37 s (0.33–0.44) before and 0.37 s (0.34–0.40) after. Test, seen failing without the change:
+  `a_sheet_walked_in_pieces_gives_the_events_of_one_walk`, with sheets made only of those two forms.
+
+### G293. Some values are still matched by lower case on the page (2026-12-23)
+
+Found while listing the places that compare texts ([text-order.md](../text-order.md)).
+
+- **Gap.** The renderer and the HTML page look up a slicer's selected values, the point a click marks and the
+  colour set for a value by lower case (`sel_key` in `crates/render/src/data.rs`, `same` in `hits.rs`, `selKey`
+  in `crates/view/src/page.html`), where the engine filters by the stored value. Two values that differ by a
+  case the language keeps apart are shown alike: with `ILIK` picked in a tr-TR model, or `École` in an en-US
+  one, a slicer that lists `ilik` or `école` too ticks both and filters by one. Read in the code, not seen on a
+  page.
+- **Want.** The same identity as the engine's: `TextStorage` in a crate the renderer sees
+  (`bicraft-collation`), or the positions of the selected values written in the snapshot, as
+  `slicer.missing` is.
+- **Where.** The files above; `crates/vertipaq/src/system/collation.rs`.
+- **Effort.** S.
+- **Done (2026-12-23, branch `claude/g293-case-kept`).** One identity, `TextIdentity` in
+  `bicraft-collation`, which the VertiPaq storage is made of too. The renderer (the app, images, PDF)
+  finds a slicer's ticks, a click's mark, a value's colour and a Gantt's categories by it. The web
+  page, which has no collation, is given the values a selection or a colour names as its rows
+  spell them (`bicraft_render::mark_texts`, [view-snapshot.md](../view-snapshot.md)) and finds them by
+  equality.
+- **Other places read (2026-12-23).**
+  - Wrong and fixed: `visual.analyze` and `visual.explain_anomaly` took `École` and `école` of an en-US
+    model for one member (`visual_analyze.rs`); the Filters pane showed a value unticked when the
+    report's filter spells it otherwise (`NORD` for `Nord`), though the engine filters by it
+    (`filters_pane.rs`).
+  - Right already: cross-filter and cross-highlight, slicer clicks and synced slicers, drill, expanded
+    rows, drillthrough, report-page tooltips, bookmarks, See records and the data exports pass or compare
+    the stored value, by `TextStorage` where they compare; image and PDF exports are the renderer's.
+    Searches ignore case on purpose; Power Query compares by code units on purpose.
+  - Left, none of which shows two values as one:
+    [G369](#g369-a-setting-written-with-another-spelling-of-its-value-is-not-found-2026-12-23).
+- **Tests**, each seen failing without its change: `a_value_is_found_by_the_models_language` (render),
+  `the_page_is_given_a_named_value_as_its_rows_spell_it` and `a_point_is_told_apart_as_the_engine_groups`
+  (engine), `the_page_keeps_apart_values_that_differ_by_case` (view, drawn under node), and
+  `a_click_on_a_value_is_the_right_condition` (ui).
+### G281. A visual over several joined tables is slow on MariaDB (2026-12-23, closed 2026-12-23)
+
+Found while timing DirectQuery visuals on a real MariaDB 10.11.14 (G10).
+
+- **Gap.** Over 5,000,000 rows on loopback, a visual grouped by a product's category and a calendar's
+  year takes 5.5–6.7 s, no less than reading the rows back
+  ([benchmarks.md](../benchmarks.md#directquery-on-a-real-postgresql-and-a-real-mariadb-2026-12-23)).
+  The server spends about 4 s joining every sale to one table by its primary key, and 5 s more
+  grouping by a text.
+- **Known.** Grouping the sales by one of their own keys takes 1.5 s (505 products) to 2.4 s (100,000
+  customers); by product and day, 553,417 groups, 64–67 s with MariaDB's default 16 MB of memory for a
+  temporary table and 9.5 s with 256 MB. `join_cache_level=8` changed nothing. A key without an index
+  is worse: 20,000 sales joined to 1,096 days on an unindexed date took seconds, the table scanned for
+  each sale (seen in the process list, not timed).
+- **Want.** The fact grouped by its keys first and the groups joined, where the keys make few groups; the
+  reason in the note when a key has no index.
+- **Where.** `fewer_joins` in `crates/engine/src/preview_dq_agg.rs`; the statement in
+  `crates/data/src/m/remote.rs` and `crates/mysql/src/sql.rs`.
+- **Effort.** M.
+- **Done (2026-12-23).** Measured on MariaDB 10.11.14 over 5,000,000 rows, one statement at a time,
+  indicative (a compiler ran beside): grouping the sales by their keys first (553,417 groups of
+  product and day) in a derived table and joining those did not end in 40 s, and on PostgreSQL 16
+  took 3.8 s instead of 0.9. What the join costs is looking up each sale's key in the table merged into
+  the statement; with the joined `SELECT` kept as a table of its own the server indexes it by the key:
+  14.2 → 7.7 s for two dimensions, and 1.7 → 0.04 s for 20,000 sales and 1,096 days without an index. So a
+  dimension of 100,000 keys at most is joined on MySQL and MariaDB as its first million rows, a
+  `LIMIT` in its `SELECT` (`Dim::cut`, `RemoteQuery::join_limits`); at 1,000,000 keys it was four times
+  slower than the lookups or worse, so a larger one is joined as before. And where the keys make up to
+  200,000 groups of 20 sales or more, the fact is grouped by them and the dimensions related here, no
+  longer 10,000 (`splits`). A key without an index needs no reason in the note any more.
+  Visuals before and after: [benchmarks.md](../benchmarks.md#directquery-measure-filters-two-facts-and-joins-2026-12-23).
+  Tests: `mysql_filters_on_values_are_applied_to_the_groups_at_the_source` (every join cut),
+  `groups_are_filtered_sorted_and_cut`, `dimensions_are_read_whole_while_the_groups_stay_few`; the
+  answers of both real servers equal to the tables imported.
+- **Not done.** Writing a small dimension's column as a `CASE` over lists of the fact's keys spares the
+  join altogether, but took 5.4 s where the cut join takes 5.4. MySQL itself was not run.
+
+### G347. The columns of a query TABLE by their table's name (2026-12-23, closed 2026-12-23)
+
+- **What.** In a query with `DEFINE TABLE T = …` and no visual shape, `dax.evaluate` names the result's
+  columns `[c]` where Learn's page of virtual tables shows `T[c]`, and `T[c]` in a later expression is
+  refused as an unknown column (`[c]` works); a `COLUMN` defined on such a table is refused too. A
+  table with a visual shape has all three since G318, except as the argument of `SUM`, `SUMMARIZE`,
+  `VALUES` and the other functions that take a column. Renaming a model column does not follow it into
+  the clause of a shape (`GROUP [Year]`) whose table takes the name from the model.
+- **Found by.** Writing the tests of G318.
+- **Done (2026-12-23, branch `claude/g347-query-tables`).** A query's table, with or without a visual
+  shape, is one more table of the evaluation, with columns of its own and no relationship
+  (`crates/engine/src/preview_eval_query_tables.rs`; Learn, *Virtual Table*, "lineage of its own";
+  the engine's verdicts `keyword-names-001` to `-013` of the check corpus take `SUM(T[c])`): the result
+  says `T[c]`, every function that takes a column takes it, filters and context transition reach it, a
+  `COLUMN` can be defined on it. Its texts are held in one spelling, as a column's are. Named like a model
+  table, it hides that one; a query that would then need the model's (a measure of the model that reads it,
+  a definition before it) is refused. The recorded queries agree as before; random queries over such
+  tables (6,000 more on 2026-12-23) agree with and without the storage engine, and with the model's own
+  columns. Finding and renaming a model column in an editor follows it into the query's tables, from
+  one to the next, the clause of a visual shape and its calculations, and leaves alone a column the query
+  names itself (`crates/dax/src/query_tables.rs`). Tests, each seen failing without its change:
+  `a_query_table_is_read_by_its_columns`, `the_columns_of_a_shaped_table_are_aggregated`,
+  `a_query_table_hides_the_model_table_of_its_name`, `a_querys_own_tables_answer_as_the_general_evaluator`,
+  `a_renamed_column_is_followed_into_the_querys_tables`, `a_table_the_query_hides_is_renamed_before_it_only`.
+  What is left is [G404](../gaps-open.md#g404-a-querys-own-tables-what-is-left-2026-12-23).
+- **Effort.** S–M. **Priority.** P3.
+### G323. Two keys of one double are refused when a PBIX is saved (2026-12-23, closed 2026-12-23)
+
+Found by [G286](../gaps-open.md#g286-whole-numbers-past-253-are-doubles-in-queries-2026-12-23)'s random comparison.
+
+- **Gap.** `file.save_as` to a PBIX checks that the "one" side of a relationship is unique on doubles
+  (`key_of`, `crates/pbix/src/structural.rs`): identifiers 1152921504606846977 and …978 are "duplicate
+  values", and the save is refused. `cell_key` (`crates/engine/src/pbix_struct.rs`), which matches the
+  stored rows of a calculated table with those computed again, takes such rows for one another. The check
+  made when a relationship is edited (`relationship_set::check_unique`) tells them apart.
+- **Want.** The key of the evaluator: a whole number no double holds is its own (`Key::of`,
+  `crates/engine/src/preview_store.rs`). Then `a_saved_and_reopened_model_answers_as_before` can draw
+  neighbouring identifiers (`near` in `preview_eval_same_tests.rs`, 1,024 there for now).
+- **Effort.** S.
+- **Done (2026-12-23, branch `claude/g323-long-keys`).** `key_of` and `cell_key` hold a whole number no
+  double holds as itself. Such a model saves to a PBIX and answers the same queries once opened again, whole or
+  by ranges; a key that is there twice is still refused. A data column added to a stored table finds the rows
+  of such keys, where it gave a row the value of its neighbour; a column that stores doubles is still
+  matched as doubles. Tests, each seen failing on the code before:
+  `a_saved_and_reopened_model_answers_as_before`, whose identifiers are now neighbours,
+  `one_side_must_be_unique`, `data_column_added_to_an_import_table_is_read_from_its_query`.
+
+
+### G324. Visual calculations hold whole numbers as doubles (2026-12-23, closed 2026-12-23)
+
+- **Gap.** `preview_viscalc.rs` has a value type of its own (`V::Num(f64)`), and finds the members of an
+  axis by that number's text: in a visual with a visual calculation, two identifiers of 19 digits with one
+  double are one member, and a calculation over whole numbers past 2^53 loses their last digits. Read in the
+  code, not tried.
+- **Want.** The same whole-number case as [G286](../gaps-open.md#g286-whole-numbers-past-253-are-doubles-in-queries-2026-12-23).
+- **Effort.** S to M.
+
+## P3
+- **Done (2026-12-23, branch `claude/g323-long-keys`).** `preview_viscalc.rs` has the evaluator's `V::Whole`
+  ([visual-calculations.md](../formats/visual-calculations.md#whole-numbers-past-253-2026-12-23-g324)): members,
+  comparisons, sorts, ranks, lookups, texts, arithmetic, sums and averages. Tests, each seen failing on the code
+  before (151 of 240 random calculations differed): `members_that_share_their_double_are_kept_apart` and
+  `calculations_on_whole_numbers_are_the_measures_in_dax`, which compares random calculations with the same
+  measures written in DAX. Two older defects found beside it:
+  [G378](../gaps-open.md#g378-two-functions-of-visual-calculations-give-a-wrong-number-2026-12-23).
+
+### G369. A setting written with another spelling of its value is not found (2026-12-23)
+
+Found while listing the places where a text stands for a value (G293). Read in the code, not seen in a
+report: Desktop writes the value as the model stores it, so only files written by hand or a changed
+source give two spellings.
+
+- **Gap.** These compare a value kept in the report or the model with the model's values by exact
+  text, where the engine takes `NORD` and `Nord` for one:
+  - setting or clearing the colour of `Nord` when the file's selector says `NORD` adds a second entry or
+    leaves the first (`same_literal` in `crates/engine/src/visual_series.rs`, `Lit::same` for value
+    styles);
+  - a Sankey's node colour named `NORD` is not drawn on the node `Nord` (`node_colors` in
+    `crates/engine/src/chart_pack.rs`, `crates/render/src/chart_pack/sankey.rs`);
+  - the Data groups dialog shows `Nord` as not grouped when the group's expression lists `NORD`
+    (`crates/ui/src/group_dialog.rs`).
+- **Want.** `TextIdentity` in each, or the value respelled as the model's before it is compared.
+- **Effort.** S.
+- **Done (2026-12-23, branch `claude/g369-spellings`).** Each place takes for one value what the model
+  stores as one (`TextIdentity`, `TextStorage`):
+  - per-value formats (colours, labels, any entry with a selector) and value styles edit the entry of the
+    value whatever its spelling; the entry of the very text first, and no other spelling keeps the property.
+    Property values (a title's text) are still compared exactly;
+  - a Sankey's node colours, an organization chart's toggled nodes (drawn and clicked), the emphasized series of
+    a line chart and the choice of BIcraft's slicer: `spell` in `crates/render/src/chart_pack.rs`. Their
+    TypeScript, which Power BI does not tell the model's language, takes the very text, else the same one up to
+    the case of ASCII letters (`respelled`). The Sankey's needs nothing: Power BI matches its selectors;
+  - the Data groups dialog; `column.group` and Group data, which knew ASCII case only (`École` and `école`
+    went into two groups in French, `ILIK` and `ilik` were refused in Turkish);
+  - the members a matrix has expanded, the class a key influencers visual analyses, a Gantt's reader state, the
+    swatches of the Format pane.
+- **Read and right already.** Slicer defaults, bookmarks' selections and filters, roles, field parameters.
+  Conditional formats by rule compare numbers only, and there is no sort by a list of values.
+- **Left.** [G420](../gaps-open.md#g420-values-compared-by-exact-text-where-two-columns-or-a-rule-meet-2026-12-23).
+- **Tests**, each seen failing with its fix undone: `a_colour_is_edited_whatever_the_spelling_of_its_value`,
+  `two_spellings_of_one_value_in_a_file`, `the_authors_colour_is_found_by_another_spelling`,
+  `a_group_lists_a_value_once_whatever_its_spelling`,
+  `a_matrixs_saved_member_is_the_datas_whatever_its_spelling`, `members_of_a_parent_spelled_twice_share_its_node`,
+  `a_node_is_toggled_whatever_the_spelling_of_its_id`, `planted_class_influencer_ranks_first`,
+  `the_readers_expand_collapse_hides_and_shows_a_categorys_tasks_in_the_view_only`,
+  `the_packaged_slicer_runs_under_node` and the golden drawings of the chart and table packs (engine);
+  `a_value_an_option_names_is_spelled_as_the_rows`, `the_packs_slicer_ticks_a_value_by_the_models_language`
+  (render); `a_member_of_another_spelling_is_grouped`, `the_data_colours_rows_follow_the_fields` (ui).
+
+### G370. A Data view test looks for a label the app no longer has (2026-12-23)
+
+- **Gap.** `a_previews_texts_sort_in_the_models_language` (`crates/ui/src/tests/data_view_tests.rs`) fails on every
+  run: it clicks `Preview query Words`, and G84 renamed that control `{name}, preview the query` while G253 was
+  adding the test. The two merges met on `next` without a conflict. Nothing says the sort itself is wrong.
+- **Want.** The test clicks the control by its present name, `Words, preview the query`.
+- **Where.** The test above; the label is in `crates/ui/src/data_view.rs`.
+- **Effort.** S.
+- **Done (2026-12-23).** The merge of the tree this lot builds on had the present name already: the test
+  passes, and no change was needed.
+
+### G373. The answer window's numbers cannot be read in dark mode (2026-12-23)
+
+- **Gap.** The window that shows a read command's answer (`crates/ui/src/answer.rs`) writes numbers and
+  yes/no values, and draws the mark of the column it is sorted by, in the token `accent_text`, which is
+  the ink for text on an accent fill (slate in light and dark). On the dark theme's cards and canvas
+  that is 1.0:1 and 1.3:1, where 4.5:1 is the rule. Found on 2026-12-23 from a screenshot of another list that
+  used the same mark; read in the code, not yet seen in that window.
+- **Want.** `text` (or `accent_ink`) in `value_text`, the grid's cells and its sort mark, and a contrast
+  test that opens an answer with a table (`crates/ui/src/tests/contrast_ui_tests.rs`).
+- **Effort.** S.
+- **Done (2026-12-23, branch `claude/g369-spellings`).** All three in `text`. The "Update model" lenses of
+  the DAX query view had the same ink on their cards, and take `text` too; the token's other uses are on accent
+  fills. Tests, seen failing without the change: `an_answer_meets_its_contrast_in_every_theme`,
+  `the_lenses_of_a_query_meet_their_contrast_in_every_theme`.

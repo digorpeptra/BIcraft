@@ -354,6 +354,7 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 .tl .scb { position: absolute; pointer-events: auto; touch-action: none; }
 .tl .scb .sct { position: absolute; background: #ffffff; }
 .tl .scb:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tl .scb.thin:focus-visible { outline-offset: 1px; }
 .tl .slg { position: absolute; inset: 0; pointer-events: none; }
 .tl .sli { position: absolute; pointer-events: auto; }
 .tl .sli:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -395,6 +396,9 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 #ixtip td { padding: 1px 6px 1px 0; vertical-align: top; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
 #ixtip td.k { color: #605e5c; }
 #ixtip td.v { font-weight: 600; }
+#ixtip .hd { font-weight: 700; padding-bottom: 3px; }
+#ixtip td.d { padding-right: 6px; vertical-align: middle; }
+#ixtip td.d span { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
 #ixpop { position: fixed; z-index: 1001; background: #ffffff; color: #252423; border: 1px solid #c8c6c4; box-shadow: 0 4px 12px rgba(0,0,0,.2);
   font: 13px "Segoe UI", sans-serif; padding: 8px; min-width: 180px; max-width: 320px; max-height: 360px; overflow: auto; }
 #ixpop .it { display: flex; align-items: center; gap: 6px; padding: 3px 4px; cursor: pointer; white-space: nowrap; }
@@ -1092,11 +1096,13 @@ function ixRect(P, x, y, w, hh, act, tip) {
   P.s.append(r);
   return ixHit(r, act, tip);
 }
-const ixSame = (a, b) => typeof a === 'string' && typeof b === 'string' ? a.toLowerCase() === b.toLowerCase() : a === b || (a == null && b == null);
+// Equal values: the engine writes the values a selection or a colour names as the rows spell them
+// (docs/view-snapshot.md), a browser cannot tell which texts the model's language takes for one.
+const ixSame = (a, b) => a === b || (a == null && b == null);
 // The grouping values of category i and series j of a chart (chartData) as a view.interact point.
 function cdPoint(cd, i, j) {
   const p = [];
-  if (cd.ci >= 0 && i != null) p.push({ c: cd.ci, v: cd.raw[i] === undefined ? null : cd.raw[i] });
+  if (cd.ci >= 0 && i != null) { p.push({ c: cd.ci, v: cd.raw[i] === undefined ? null : cd.raw[i] }); cd.more.forEach((c, k) => p.push({ c, v: cd.rawMore[i] ? cd.rawMore[i][k] : null })); }
   const se = j != null ? cd.series[j] : null;
   if (cd.li >= 0 && se && !se.y2) p.push({ c: cd.li, v: se.raw === undefined ? null : se.raw });
   return p;
@@ -1147,18 +1153,86 @@ function cdTip(cd, i, j, ctx) {
   if (cd.ci >= 0) rows.push([cd.catName, cd.cats[i]]);
   if (cd.li >= 0 && !se.y2) rows.push([cd.legendName, se.name]);
   const x = se.vals[i];
-  rows.push([cd.li >= 0 && !se.y2 ? se.col.name : se.name, x == null ? U('blank', '(Vide)', '(Blank)') : fmtCell(x, se.col, ctx)]);
+  rows.push([cd.li >= 0 && !se.y2 ? se.col.name : se.name, x == null ? U('blank', '(Vide)', '(Blank)') : fmtCell(x, serCol(se, i), ctx)]);
   const h = hv(se, i);
-  if (h !== undefined) rows.push([T('Surligné', 'Highlighted'), h == null ? U('blank', '(Vide)', '(Blank)') : fmtCell(h, se.col, ctx)]);
+  if (h !== undefined) rows.push([T('Surligné', 'Highlighted'), h == null ? U('blank', '(Vide)', '(Blank)') : fmtCell(h, serCol(se, i), ctx)]);
   return rows;
+}
+// What the pointer reads, as the app does (G332, crates/render/src/hover.rs): the element under it
+// with tooltip rows; else, in a line or area chart's plot, the category nearest in x at any height;
+// else a small mark a few pixels away. A click keeps to the element under it.
+// `PLOT`: an svg's plots, `{area: [x, y, w, h], guide, stops: [{x, head, rows, marks, dots: [[y,
+// colour, act]]}]}`; `PLOTPT`: the points' own discs, which their plot answers for.
+const PLOT = new WeakMap(), PLOTPT = new WeakSet(), IX_REACH = 5, IX_SMALL = 12;
+function plotAdd(s, p) { p.stops.sort((a, b) => a.x - b.x); PLOT.set(s, (PLOT.get(s) || []).concat([p])); }
+function plotStop(p, x) {
+  let a = 0, b = p.stops.length;
+  while (a < b) { const m = (a + b) >> 1; if (p.stops[m].x < x) a = m + 1; else b = m; }
+  const l = p.stops[a - 1], r = p.stops[a];
+  return l && (!r || x - l.x <= r.x - x) ? l : r || null;
+}
+function ixRead(e) {
+  let own = null;
+  for (let t = e.target; t && t !== document && !own; t = t.parentNode) if (TIP.has(t)) own = t;
+  if (own && !PLOTPT.has(own)) return { el: own, rows: TIP.get(own) };
+  const s = e.target && e.target.closest ? e.target.closest('svg') : null, m = s && s.getScreenCTM();
+  if (!m || !m.a || !m.d) return null;
+  const at = new DOMPoint(e.clientX, e.clientY).matrixTransform(m.inverse());
+  // a disc at the plot's very edge reaches a little out of it
+  const pad = own ? 8 : 0;
+  for (const p of (PLOT.get(s) || []).slice().reverse()) {
+    const [x, y, w, hh] = p.area;
+    if (at.x < x - pad || at.x > x + w + pad || at.y < y - pad || at.y > y + hh + pad) continue;
+    const st = plotStop(p, at.x);
+    if (!st) continue;
+    const near = st.dots.filter(d => d[2]).sort((a, b) => Math.abs(a[0] - at.y) - Math.abs(b[0] - at.y))[0];
+    return { s, plot: p, stop: st, head: st.head, rows: st.rows, marks: st.marks, act: near ? near[2] : null };
+  }
+  if (own) return { el: own, rows: TIP.get(own) };
+  let best = null, far = IX_REACH;
+  for (const q of smallMarks(s)) {
+    const d = Math.hypot(at.x - clamp(at.x, q.x, q.x + q.w), at.y - clamp(at.y, q.y, q.y + q.h));
+    if (d <= far) { far = d; best = q.el; }
+  }
+  return best ? { el: best, rows: TIP.get(best) } : null;
+}
+// The small marks of a drawing with tooltip rows, and their boxes (measured once: a drawing does
+// not change, another one replaces it).
+const SMALLS = new WeakMap();
+function smallMarks(s) {
+  let list = SMALLS.get(s);
+  if (!list) {
+    list = [];
+    for (const el of s.querySelectorAll('rect,circle,path,polygon')) {
+      if (!TIP.has(el) || PLOTPT.has(el)) continue;
+      const b = el.getBBox();
+      if (Math.min(b.width, b.height) < IX_SMALL) list.push({ el, x: b.x, y: b.y, w: b.width, h: b.height });
+    }
+    SMALLS.set(s, list);
+  }
+  return list;
+}
+// The line down the plot and the dot at each line's value, over the category read.
+let GUIDE = null;
+function guideDraw(r) {
+  const st = r && r.stop || null;
+  if (GUIDE && GUIDE.stop === st) return;
+  if (GUIDE) { GUIDE.g.remove(); GUIDE = null; }
+  if (!st) return;
+  const g = svg('g', { 'pointer-events': 'none' }), [, y, , hh] = r.plot.area;
+  g.append(svg('line', { x1: rd(st.x), x2: rd(st.x), y1: rd(y), y2: rd(y + hh), stroke: r.plot.guide, 'stroke-width': 1 }));
+  for (const d of st.dots) g.append(svg('circle', { cx: rd(st.x), cy: rd(d[0]), r: 4.5, fill: d[1] }));
+  r.s.append(g);
+  GUIDE = { stop: st, g };
 }
 function ixTip(e) {
   let el = document.getElementById('ixtip');
-  let rows = null;
-  for (let t = e.target; t && t !== document; t = t.parentNode) { rows = TIP.get(t); if (rows) break; }
-  if (!rows) { if (el) el.style.display = 'none'; return; }
+  const r = ixRead(e), rows = r ? r.rows : null, marks = r && r.marks || [];
+  guideDraw(r);
+  if (!rows || !rows.length) { if (el) el.style.display = 'none'; return; }
   if (!el) { el = h('div', { id: 'ixtip', role: 'tooltip' }); document.body.append(el); }
-  fill(el, h('table', null, rows.slice(0, 12).map(([k, v]) => h('tr', null, h('td', { class: 'k' }, clip(str(k), 80)), h('td', { class: 'v' }, clip(str(v), 120))))));
+  const dot = i => h('td', { class: 'd' }, marks[i] ? h('span', { style: { background: marks[i] } }) : null);
+  fill(el, r.head ? h('div', { class: 'hd' }, clip(str(r.head), 120)) : null, h('table', null, rows.slice(0, 12).map(([k, v], i) => h('tr', null, marks.length ? dot(i) : null, h('td', { class: 'k' }, clip(str(k), 80)), h('td', { class: 'v' }, clip(str(v), 120))))));
   el.style.display = 'block';
   const w = el.offsetWidth, hh = el.offsetHeight;
   el.style.left = Math.max(4, Math.min(e.clientX + 14, window.innerWidth - w - 4)) + 'px';
@@ -1352,10 +1426,10 @@ document.addEventListener('click', e => {
 }, true);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') { ixClose(); ctxClose(); } });
 // the tooltip goes with the pointer, and with the element it describes (a new snapshot redraws it)
-const ixTipOff = () => { const el = document.getElementById('ixtip'); if (el) el.style.display = 'none'; };
+const ixTipOff = () => { const el = document.getElementById('ixtip'); if (el) el.style.display = 'none'; guideDraw(null); };
 document.addEventListener('mouseleave', ixTipOff);
 document.addEventListener('click', ixTipOff);
-document.addEventListener('mousemove', e => { if (UI.mode === 'render') ixTip(e); else { const el = document.getElementById('ixtip'); if (el) el.style.display = 'none'; } });
+document.addEventListener('mousemove', e => { if (UI.mode === 'render') ixTip(e); else ixTipOff(); });
 
 function validationCounts() {
   const snap = S.snap;
@@ -1601,7 +1675,7 @@ const LANG_FR = /^fr\b/i.test(String(navigator.language || ''));
 const T = (fr, en) => LANG_FR ? fr : en;
 // Generated visual text (auto titles, (Blank), Total, slicer All…) follows the snapshot's UI
 // language (`ui.strings`, M10.2); the viewer's own chrome follows the browser.
-const UI_KEYS = new Set(['and', 'list_separator', 'blank', 'total', 'all', 'multiple_selections', 'search', 'other', 'increase', 'decrease', 'goal', 'empty_visual', 'no_filters_applied', 'open_in_desktop']);
+const UI_KEYS = new Set(['and', 'list_separator', 'blank', 'total', 'all', 'multiple_selections', 'search', 'other', 'increase', 'decrease', 'goal', 'empty_visual', 'no_filters_applied', 'negatives_not_drawn', 'open_in_desktop']);
 function U(key, fr, en) {
   const st = isObj(S.snap) && isObj(S.snap.ui) && isObj(S.snap.ui.strings) ? S.snap.ui.strings : null;
   const x = st && UI_KEYS.has(key) ? st[key] : null;
@@ -1642,12 +1716,12 @@ function contrastToggle() {
 // The page in high contrast: fetched once per snapshot and page, a note while it is drawn; null when it
 // cannot be (the page is then drawn as usual and `hcError` says why).
 // The reader's scroll positions on a page as the drawing routes take them (#35): `<visual index>.
-// <first>[.<across>]` joined by `-`, by the visual's index in the page's `visuals`.
+// <first>[.<across>[.<legend>]]` joined by `-`, by the visual's index in the page's `visuals`.
 function scQuery(page, pk) {
   const out = [];
   arr(page.visuals).forEach((v, i) => {
-    const key = pk + '/' + str(obj(v).name), d = SCROLLED.get(key) || 0, a = SCROLLED.get(key + ACROSS) || 0;
-    if (str(obj(v).name) && (d || a) && out.length < 64) out.push(i + '.' + Math.min(d, 1e6) + (a ? '.' + Math.min(a, 1e6) : ''));
+    const key = pk + '/' + str(obj(v).name), d = SCROLLED.get(key) || 0, a = SCROLLED.get(key + ACROSS) || 0, l = SCROLLED.get(key + LEGEND) || 0;
+    if (str(obj(v).name) && (d || a || l) && out.length < 64) out.push([i, Math.min(d, 1e6)].concat(a || l ? [Math.min(a, 1e6)] : [], l ? [Math.min(l, 1e6)] : []).join('.'));
   });
   return out.join('-');
 }
@@ -1839,9 +1913,120 @@ function fmtParts(f) {
   FP.set(f, p);
   return p;
 }
-const withCur = (s, p) => !p.cur ? s : p.pre ? p.cur + (p.sp ? NB : '') + s : s + (p.sp ? NB : '') + p.cur;
+// The sign goes before a leading currency: "-$40.00", as the renderer's `with_cur`.
+const withCur = (s, p) => {
+  if (!p.cur) return s;
+  const sp = p.sp ? NB : '', sign = p.pre && /^[-\u2212]/.test(s) ? s[0] : '';
+  return p.pre ? sign + p.cur + sp + s.slice(sign.length) : s + sp + p.cur;
+};
+// A format string's sections, each a list of [character, literal]; quotes and backslashes are gone.
+function fmtSections(f) {
+  const out = [[]];
+  let q = false, esc = false;
+  for (const c of str(f).slice(0, 200)) {
+    if (esc) { out[out.length - 1].push([c, true]); esc = false; }
+    else if (c === '\\' && !q) esc = true;
+    else if (c === '"') q = !q;
+    else if (c === ';' && !q) out.push([]);
+    else out[out.length - 1].push([c, q]);
+  }
+  return out;
+}
+const isDigitPh = e => !!e && !e[1] && (e[0] === '0' || e[0] === '#');
+// What a number format writes around the digits (fmt.rs `around`): null when it writes no digit.
+function fmtAround(f) {
+  let out = '', digits = false;
+  for (const e of fmtSections(f)[0]) {
+    if (isDigitPh(e)) digits = true;
+    else if (!/\s/.test(e[0]) && (e[1] || (e[0] !== ',' && e[0] !== '.'))) out += e[0];
+  }
+  return digits || !out || /^\p{L}+$/u.test(str(f).trim()) ? out : null;
+}
+// Where a section's scaling commas are: right after its last digit before the point, or its last one.
+function scaleCommasAt(sec) {
+  const dot = sec.findIndex(e => !e[1] && e[0] === '.'), at = [];
+  let last = -1, int = -1;
+  sec.forEach((e, i) => { if (isDigitPh(e)) { last = i; if (dot < 0 || i < dot) int = i; } });
+  for (const from of int === last ? [last] : [int, last]) if (from >= 0) for (let i = from + 1; sec[i] && !sec[i][1] && sec[i][0] === ','; i++) at.push(i);
+  return at;
+}
+// Whether a number format needs all its rules (fmt.rs `wants_full_format`): scaling commas, or literal
+// text but a currency and spaces.
+const wantsFullFmt = f => !!str(f).trim() && !isDateFmt(f) && fmtSections(f).some(sec =>
+  /\S/.test(sec.filter(e => e[1]).map(e => e[0]).join('').replace(/€|\$|£|¥|₹|CHF/g, '')) || scaleCommasAt(sec).length > 0);
+// `n` under all the rules of format string `f` (chart_pack/gauge.rs `full_format`), with `prec`
+// decimals when given; null for what this page does not write (an exponent).
+function fullFmt(n, f, ctx, prec) {
+  const secs = fmtSections(f);
+  let sec = secs[0], x = n;
+  if (n < 0 && secs[1] && secs[1].length) { sec = secs[1]; x = -n; } else if (n === 0 && secs[2] && secs[2].length) sec = secs[2];
+  const plain = sec.map(e => e[1] ? ' ' : e[0]).join('');
+  if (!Number.isFinite(n) || /[0#]E[+-]/i.test(plain)) return null;
+  const commas = scaleCommasAt(sec), first = sec.findIndex(isDigitPh), dot = plain.indexOf('.');
+  x = x / Math.pow(1000, commas.length) * Math.pow(100, plain.split('%').length - 1);
+  let last = -1;
+  sec.forEach((e, i) => { if (isDigitPh(e)) last = i; });
+  const int = plain.slice(0, dot < 0 ? undefined : dot).replace(/[^0#]/g, ''), dec = dot < 0 ? '' : plain.slice(dot).replace(/[^0#]/g, '');
+  const min = prec != null ? prec : dec.replace(/#+$/, '').length, max = prec != null ? prec : dec.length;
+  let t = first < 0 ? '' : numText(ctx, x, min, Math.max(min, max), /[0#],+[0#]/.test(plain.slice(0, dot < 0 ? undefined : dot)));
+  const sign = /^-/.test(t) || (first < 0 && x < 0) ? '-' : '';
+  t = t.replace(/^-/, '');
+  // the format's point is written without decimals after it too
+  const point = numText(ctx, 0.5, 1, 1).charAt(1);
+  if (dot >= 0 && prec == null && first >= 0 && !t.includes(point)) t += point;
+  const zeros = int.replace(/^#+/, '').length;
+  if (!zeros) t = t.replace(/^0(?=\D)/, ''); else t = '0'.repeat(Math.max(0, zeros - t.search(/\D|$/))) + t;
+  let out = '';
+  sec.forEach((e, i) => { if (i === first) out += t; if (e[1] || (!isDigitPh(e) && !commas.includes(i) && !(first >= 0 && i > first && i <= last) && !(first >= 0 && i === dot))) out += e[0]; });
+  return sign + out;
+}
+// A format that writes the value out, without a digit of it: no display unit applies (fmt.rs `written_out`).
+const writtenOut = (n, col, ctx) => col && str(col.fmt).includes('"') && Number.isFinite(n) && !isDateFmt(col.fmt) && fmtAround(col.fmt) == null ? fullFmt(n, col.fmt, ctx) : null;
+// Dynamic format strings (`data.formats`; data.rs `CellFormats`): each row's own formats by column.
+// A column that has them keeps the measure's static format (`fixed`) and the whole visual's
+// (`total`); its `fmt` is that of an axis (`settleFormats`).
+const OWN_FMTS = new WeakMap();
+const colAs = (col, f) => f === col.fmt ? col : Object.assign({}, col, { fmt: f });
+// Column `col` as value `i` of row `r` is written, and as a total is.
+const cellCol = (r, i, col) => { if (!col || col.fixed === undefined) return col; const f = (r && OWN_FMTS.get(r) || {})[i]; return colAs(col, f == null ? col.fixed : f); };
+const totalCol = col => col && col.fixed !== undefined ? colAs(col, col.total) : col;
+// Column of series `se` as its value of category `i` is written (data.rs `Series::cf`).
+const serCol = (se, i) => se.col && se.col.fixed !== undefined ? colAs(se.col, (se.fmts && se.fmts[i]) || se.col.fixed) : se.col;
+// Column `j` of row `r` is about to be added to category `i`: several rows added up have no format.
+function serFmt(se, i, r, j) {
+  if (se.col.fixed === undefined || !finite(r[j])) return;
+  if (!se.fmts) se.fmts = [];
+  se.fmts[i] = se.vals[i] == null ? cellCol(r, j, se.col).fmt : null;
+}
+// Reads `data.formats`; an axis takes the whole visual's format when the values' all write the same
+// text around the digits, else none (data.rs `settle_formats`).
+function settleFormats(d, cols, rows, totals, subtotals) {
+  const f = obj(d.formats), texts = arr(f.texts);
+  const text = k => Number.isInteger(k) && typeof texts[k] === 'string' ? texts[k].slice(0, 200) : null;
+  for (const e of arr(f.columns).slice(0, 40).filter(isObj)) {
+    const col = cols[e.c];
+    if (!col || col.fixed !== undefined) continue;
+    col.fixed = col.fmt;
+    col.total = text(e.total) == null ? col.fixed : text(e.total);
+    const met = new Set();
+    const read = (list, l) => list.forEach((r, k) => {
+      const t = text(arr(l)[k]);
+      if (t != null) OWN_FMTS.set(r, Object.assign(OWN_FMTS.get(r) || {}, { [e.c]: t }));
+      if (r[e.c] != null) met.add(t == null ? col.fixed : t);
+    });
+    read(rows, e.rows);
+    subtotals.forEach((l, k) => read(l.data, arr(e.subtotals)[k]));
+    if (totals) OWN_FMTS.set(totals, Object.assign(OWN_FMTS.get(totals) || {}, { [e.c]: col.total }));
+    const same = fmtAround(col.total);
+    col.fmt = same != null && [...met].every(t => fmtAround(t) === same) ? col.total : '';
+  }
+}
 function fmtVal(n, col, ctx, abbrev) {
   if (typeof n !== 'number' || !Number.isFinite(n)) return n == null ? '' : clip(str(n), 200);
+  // scaling commas, literal text or a negative section of its own: the whole format string (fmt.rs `fmt_val`)
+  const f = str(col && col.fmt), whole = (!abbrev || Math.abs(n) < 1000) && wantsFullFmt(f) || (!abbrev && n < 0 && !isDateFmt(f) && arr(fmtSections(f)[1]).length > 0);
+  const all = writtenOut(n, col, ctx) || (whole ? fullFmt(n, f, ctx) : null);
+  if (all) return clip(all, 200);
   const p = fmtParts(col && col.fmt);
   const s = fmtValU(n, col, ctx, abbrev, p);
   return n > 0 && s && p.plus ? '+' + s : s;
@@ -2184,6 +2369,8 @@ function renderCtx() {
     chartPx: (classic ? 8 : 9) * PT,
     // a Fluent 2 base theme (the renderer's `fluent2_bars`): a waterfall breakdown's thinner bar
     fluent2: !classic && t.fluent2 === true,
+    // its secondary text (data.rs `fluent2_secondary`): the class a theme file sets, else #616161
+    secondary: hexColor(obj(t.color_classes).foreground_neutral_secondary, '#616161'),
     loc, fmts, types, colFmts, pages, classic, culture: str(model.culture),
     id: hash32(key) + ':' + key.length, pagesId: signature(pages),
   };
@@ -2197,7 +2384,7 @@ const RK = {
   clusteredcolumnchart: 'col', columnchart: 'colS', stackedcolumnchart: 'colS', hundredpercentstackedcolumnchart: 'colP',
   clusteredbarchart: 'bar', barchart: 'barS', stackedbarchart: 'barS', hundredpercentstackedbarchart: 'barP',
   linechart: 'line', areachart: 'area', stackedareachart: 'areaS', hundredpercentstackedareachart: 'areaP',
-  lineclusteredcolumncombochart: 'combo', linestackedcolumncombochart: 'comboS', ribbonchart: 'colS', funnel: 'funnel', pagenavigator: 'nav',
+  lineclusteredcolumncombochart: 'combo', linestackedcolumncombochart: 'comboS', ribbonchart: 'ribbon', funnel: 'funnel', pagenavigator: 'nav',
   treemap: 'treemap', scatterchart: 'scatter', waterfallchart: 'waterfall',
   listslicer: 'slicerList', advancedslicervisual: 'slicerTiles', textslicer: 'slicerText',
   piechart: 'pie', donutchart: 'donut', tableex: 'table', pivottable: 'matrix', slicer: 'slicer',
@@ -2207,10 +2394,8 @@ const renderKind = v => { const t = str(v.type).toLowerCase(); return own(RK, t)
 const NO_TITLE = new Set(['card', 'cardNew', 'multiRow', 'text', 'shape', 'image', 'button', 'nav', 'slicer', 'slicerList', 'slicerTiles', 'slicerText', 'table', 'matrix']);
 const DECOR = new Set(['text', 'shape', 'image', 'button', 'nav']);
 const NO_BG = new Set(['shape', 'image', 'button', 'nav']);
-const CHARTS = new Set(['col', 'colS', 'colP', 'bar', 'barS', 'barP', 'line', 'area', 'areaS', 'areaP', 'combo', 'comboS', 'pie', 'donut', 'gauge', 'kpi', 'funnel', 'treemap', 'scatter', 'waterfall']);
+const CHARTS = new Set(['col', 'colS', 'colP', 'bar', 'barS', 'barP', 'line', 'area', 'areaS', 'areaP', 'combo', 'comboS', 'pie', 'donut', 'gauge', 'kpi', 'funnel', 'treemap', 'scatter', 'waterfall', 'ribbon']);
 
-// Case-insensitive value key (Power BI compares text without case).
-const selKey = x => typeof x === 'string' ? 's:' + x.toLowerCase() : keyOf(x);
 const alignOf = a => { const s = str(a).toLowerCase(); return s === 'center' || s === 'right' ? s : 'left'; };
 function axisOf(a) {
   const lo = num(a.min, NaN), hi = num(a.max, NaN);
@@ -2247,7 +2432,7 @@ function visFormat(v, kind, ctx) {
   for (const c of arr(f.series_colors).slice(0, 500)) {
     const o = obj(c), col = hexColor(o.color, null);
     if (!col) continue;
-    if (own(o, 'value')) colors.byVal.set(selKey(o.value), col);
+    if (own(o, 'value')) colors.byVal.set(keyOf(o.value), col);
     else if (Number.isInteger(o.column)) colors.byCol.set(o.column, col);
     else colors.def = col;
   }
@@ -2273,7 +2458,8 @@ function visFormat(v, kind, ctx) {
       img: imgOf(b.image), fit: fitOf(b.image_fit) },
     border: { show: bo.show === true, color: hexColor(bo.color, ctx.grid), radius: clamp(num(bo.radius, 0), 0, 400) },
     labels: typeof dl === 'boolean' ? dl : isObj(dl) && typeof dl.show === 'boolean' ? dl.show : null,
-    legend: { show: typeof lg.show === 'boolean' ? lg.show : null, pos: str(lg.position).toLowerCase(), title: typeof lg.title === 'boolean' ? lg.title : null, text: clip(str(lg.title_text), 200) },
+    legend: { show: typeof lg.show === 'boolean' ? lg.show : null, pos: str(lg.position).toLowerCase(), title: typeof lg.title === 'boolean' ? lg.title : null, text: clip(str(lg.title_text), 200),
+      color: hexColor(lg.labels_color, null), px: Number.isFinite(lg.font_size) ? clamp(lg.font_size, 6, 40) * PT : null },
     x: axisOf(obj(f.x_axis)), y: axisOf(obj(f.y_axis)), y2: axisOf(obj(f.y2_axis)), raw: f,
     colors, colStyles,
     lines: arr(f.reference_lines).filter(isObj).slice(0, 20),
@@ -2282,6 +2468,20 @@ function visFormat(v, kind, ctx) {
 }
 const AGG = { sum: ['Somme de ', 'Sum of '], avg: ['Moyenne de ', 'Average of '], average: ['Moyenne de ', 'Average of '], min: ['Minimum de ', 'Min of '],
   max: ['Maximum de ', 'Max of '], count: ['Nombre de ', 'Count of '], countnonnull: ['Nombre de ', 'Count of '], distinctcount: ['Nombre distinct de ', 'Count of distinct '] };
+// An automatic title split where its categories start (data.rs `auto_title_parts`): ["Sales", "by
+// Region"], the second empty without a "by" part.
+function titleParts(t) {
+  const m = /^([^]*?) ((?:by|par|nach|por|per) [^]*)$/.exec(t);
+  return m ? [m[1], m[2]] : [t, ''];
+}
+// A Fluent 2 KPI's title line by its text size (lib.rs `fluent2_kpi_title_line`).
+const KPI_TITLE_LINES = [[12, 14], [16, 18], [20, 22], [24, 26.66], [32, 34.66]];
+function kpiTitleLine(size) {
+  const l = KPI_TITLE_LINES, k = l.findIndex(p => size <= p[0]);
+  if (k > 0) return l[k - 1][1] + (l[k][1] - l[k - 1][1]) * (size - l[k - 1][0]) / (l[k][0] - l[k - 1][0]);
+  const p = k < 0 ? l[l.length - 1] : l[0];
+  return size + p[1] - p[0];
+}
 function autoTitle(v) {
   const fs = arr(v.fields).filter(isObj).slice(0, 40);
   const by = (...rc) => fs.filter(f => rc.includes(roleClass(f.role))).map(fieldLabel);
@@ -2344,6 +2544,10 @@ function dataset(v, kind, ctx) {
     if (cols.length) {
       const rows = [];
       for (const r of arr(d.rows)) { if (rows.length >= 5000) break; if (Array.isArray(r)) rows.push(r); }
+      cols.forEach((c, i) => {
+        const o = obj(d.columns[i]).order;
+        if (o === 'rows' || Array.isArray(o)) c.own = { rows, i, order: arr(o).slice(0, 5000), rank: null };
+      });
       // conditional formatting, per cell: "r:c" → {bg, fg, fill, bar}
       const styles = new Map();
       for (const s of arr(d.cell_styles).slice(0, 50000)) {
@@ -2355,18 +2559,23 @@ function dataset(v, kind, ctx) {
           icon: /^[A-Za-z0-9_-]{1,100}$/.test(str(ic.name)) ? { name: str(ic.name), pos: str(ic.position), align: str(ic.align) } : null,
           url: webUrl(o.url) });
       }
-      const note = d.filters_ignored === true ? clip(str(d.filters_ignored_reason) || T('filtres non appliqués', 'filters not applied'), 600) : null;
+      const note = d.filters_ignored === true ? clip(str(d.filters_ignored_reason) || T('filtres non appliqués', 'filters not applied'), 600)
+        : str(d.formats_reason) ? clip(T('chaînes de format dynamiques : ', 'dynamic format strings: ') + str(d.formats_reason), 600) : null;
       // the engine's total row, a matrix's subtotal levels and displayed depth, the full row count
       const subtotals = arr(d.subtotals).slice(0, 64).filter(l => Number.isInteger(obj(l).rows) && Number.isInteger(obj(l).columns) && l.rows >= 0 && l.columns >= 0)
         .map(l => ({ rows: l.rows, cols: l.columns, data: arr(l.data).filter(Array.isArray).slice(0, 5000) }));
       const nat = x => Number.isInteger(x) && x >= 0 ? x : null;
-      return { fake: false, cols, rows, truncated: d.truncated === true, styles, note, totals: Array.isArray(d.totals) ? d.totals.slice(0, 40) : null,
+      const totals = Array.isArray(d.totals) ? d.totals.slice(0, 40) : null;
+      settleFormats(d, cols, rows, totals, subtotals);
+      return { fake: false, cols, rows, truncated: d.truncated === true, styles, note, totals,
         // the highlighted part of each row's values (a selection in another visual highlights this one)
         hl: Array.isArray(d.highlights) ? d.highlights.slice(0, 5000).map(x => Array.isArray(x) ? x : []) : null,
         subtotals, rowLevels: nat(d.row_levels), totalRows: nat(d.total_rows) != null ? Math.min(d.total_rows, 1e6) : null,
         // a matrix's expansion and per-level subtotal switches and labels
         rowExp: expansionOf(d.row_expansion), colExp: expansionOf(d.column_expansion),
-        rowLevelTotals: levelTotals(d.row_level_totals), colLevelTotals: levelTotals(d.column_level_totals) };
+        rowLevelTotals: levelTotals(d.row_level_totals), colLevelTotals: levelTotals(d.column_level_totals),
+        // the analysis lines' values, which the engine reads from every row
+        lines: arr(d.lines).slice(0, 2000).filter(isObj) };
     }
   }
   if (!fields.length) return { empty: true, cols: [], rows: [] };
@@ -2436,64 +2645,92 @@ function cmpRaw(a, b) {
   if (typeof a === 'number' && typeof b === 'number') return a - b;
   return String(a).localeCompare(String(b));
 }
+// The order of a column's values: the model's, which the engine gives (its language's collation
+// and its sort-by column, data.columns[].order: the first row of each value, or "rows" when they
+// come in it). Numbers, dates, made-up values and those in no row go by cmpRaw.
+function byColumn(c) {
+  const o = c && c.own;
+  if (!o) return cmpRaw;
+  if (!o.rank) {
+    const rank = o.rank = new Map(), add = r => { if (r) { const k = keyOf(r[o.i] === undefined ? null : r[o.i]); if (!rank.has(k)) rank.set(k, rank.size); } };
+    for (const i of o.order) add(o.rows[i]);
+    o.rows.forEach(add);
+  }
+  const at = x => { const r = o.rank.get(keyOf(x === undefined ? null : x)); return r === undefined ? o.rank.size : r; };
+  return (a, b) => at(a) - at(b) || cmpRaw(a, b);
+}
 const finite = x => typeof x === 'number' && Number.isFinite(x);
 function addTo(a, i, x) { if (finite(x)) a[i] = (a[i] || 0) + clamp(x, -1e15, 1e15); else if (a[i] === undefined) a[i] = null; }
 
-// Categories × series for charts. Legend splits the first value column into series.
+// Most series a chart draws (data.rs `MAX_SERIES`): a stack that left some out would be too low
+// without a word.
+const MAX_SERIES = 60;
+// Categories × series for charts. Legend splits the first value column into series; a small
+// multiple's panel has the whole visual's (`ds.legend`), so a series keeps its place and colour.
 function chartData(ds, ctx, o) {
   const cols = ds.cols, rows = ds.rows;
   const isN = cols.map((c, i) => isNumCol(c, rows, i));
   let ci = cols.findIndex(c => c.rc === 'cat');
   if (ci < 0) ci = cols.findIndex((c, i) => !isN[i] && c.rc !== 'leg' && c.rc !== 'tip' && c.rc !== 'col');
   const li = cols.findIndex((c, i) => c.rc === 'leg' && i !== ci);
+  // the other category columns, each combination of them a category (`o.details`, data.rs `more`)
+  const more = o.details && ci >= 0 && cols[ci].rc === 'cat' ? cols.map((_, i) => i).filter(i => i !== ci && cols[i].rc === 'cat').slice(0, 3) : [], rawMore = [];
   const vi = cols.map((_, i) => i).filter(i => isN[i] && i !== ci && i !== li && ['val', 'y2', ''].includes(cols[i].rc));
   const cats = [], raw = [], at = new Map();
   const monthCat = ci >= 0 && /date|time/i.test(cols[ci].type);
   let truncated = ds.truncated === true;
   const catOf = r => {
-    const x = ci >= 0 ? r[ci] : null, k = keyOf(x);
+    const x = ci >= 0 ? r[ci] : null, k = more.length ? JSON.stringify([ci, ...more].map(j => keyOf(r[j]))) : keyOf(x);
     let i = at.get(k);
     if (i == null) {
       if (cats.length >= o.maxCats) { truncated = true; return -1; }
-      i = cats.length; at.set(k, i); raw.push(x);
+      i = cats.length; at.set(k, i); raw.push(x); rawMore.push(more.map(j => r[j] === undefined ? null : r[j]));
       // first-of-month dates read as months, like Desktop's date axis ("Jan 2025")
       const mo = monthCat && typeof x === 'string' ? ISO.exec(x) : null;
       cats.push(mo && mo[3] === '01' ? monthName(clamp(+mo[2] - 1, 0, 11), ctx) + ' ' + mo[1] : ci >= 0 ? fmtCell(x, cols[ci], ctx) || U('blank', '(Vide)', '(Blank)') : '');
+      if (more.length) cats[i] = [cats[i], ...more.map(j => fmtCell(r[j], cols[j], ctx) || BLANK())].join(' ');
     }
     return i;
   };
   let series = [];
   const v1 = vi.filter(i => cols[i].rc !== 'y2');
   if (li >= 0 && v1.length) {
-    const sAt = new Map();
+    const sAt = new Map(), start = x => {
+      const s = { name: fmtCell(x, cols[li], ctx) || U('blank', '(Vide)', '(Blank)'), col: cols[v1[0]], vals: [], y2: false, raw: x };
+      sAt.set(keyOf(x), s); series.push(s);
+      return s;
+    };
+    for (const x of arr(ds.legend)) if (sAt.size < MAX_SERIES && !sAt.has(keyOf(x))) start(x);
     rows.forEach((r, ri) => {
       const i = catOf(r);
       if (i < 0) return;
       const k = keyOf(r[li]);
       let s = sAt.get(k);
       if (!s) {
-        if (sAt.size >= 12) return;
-        s = { name: fmtCell(r[li], cols[li], ctx) || U('blank', '(Vide)', '(Blank)'), col: cols[v1[0]], vals: [], y2: false, raw: r[li] };
-        sAt.set(k, s); series.push(s);
+        if (sAt.size >= MAX_SERIES) { truncated = true; return; }
+        s = start(r[li]);
       }
+      serFmt(s, i, r, v1[0]);
       addTo(s.vals, i, r[v1[0]]);
       if (ds.hl) addTo(s.hvals || (s.hvals = []), i, (ds.hl[ri] || [])[v1[0]]);
     });
-    series.sort((a, b) => cmpRaw(a.raw, b.raw));
+    const by = byColumn(cols[li]);
+    series.sort((a, b) => by(a.raw, b.raw));
     const extra = vi.filter(i => cols[i].rc === 'y2').slice(0, 4).map(j => ({ name: cols[j].name, col: cols[j], vals: [], y2: true, j }));
     for (const s of extra) {
       const n = [];
-      for (const r of rows) { const i = catOf(r); if (i >= 0 && finite(r[s.j])) { addTo(s.vals, i, r[s.j]); n[i] = (n[i] || 0) + 1; } }
+      for (const r of rows) { const i = catOf(r); if (i >= 0 && finite(r[s.j])) { serFmt(s, i, r, s.j); addTo(s.vals, i, r[s.j]); n[i] = (n[i] || 0) + 1; } }
       if (fmtParts(s.col.fmt).pct) s.vals = s.vals.map((x, i) => x == null ? x : x / (n[i] || 1));
     }
     series.push(...extra);
   } else {
-    series = vi.slice(0, 12).map(j => ({ name: cols[j].name, col: cols[j], vals: [], y2: cols[j].rc === 'y2', j }));
+    series = vi.slice(0, MAX_SERIES).map(j => ({ name: cols[j].name, col: cols[j], vals: [], y2: cols[j].rc === 'y2', j }));
     const st = ds.styles;
     rows.forEach((r, k) => {
       const i = catOf(r);
       if (i < 0) return;
       for (const s of series) {
+        serFmt(s, i, r, s.j);
         addTo(s.vals, i, r[s.j]);
         if (ds.hl) addTo(s.hvals || (s.hvals = []), i, (ds.hl[k] || [])[s.j]);
         // conditional data colors: one per row (category)
@@ -2507,25 +2744,25 @@ function chartData(ds, ctx, o) {
     if (ds.hl) s.hvals = Array.from({ length: cats.length }, (_, i) => s.hvals && s.hvals[i] != null ? s.hvals[i] : null);
   }
   // Desktop sorts text categories by the measure, descending; dates and numbers stay in order.
-  if (o.sortDesc && ds.fake && ci >= 0 && !isN[ci] && !/date|time/i.test(cols[ci].type) && series.length && cats.length > 1) {
+  if (o.sortDesc && ds.fake && !more.length && ci >= 0 && !isN[ci] && !/date|time/i.test(cols[ci].type) && series.length && cats.length > 1) {
     const weight = i => li >= 0 ? series.reduce((a, s) => a + (s.vals[i] || 0), 0) : series[0].vals[i] || 0;
     const order = cats.map((_, i) => i).sort((a, b) => weight(b) - weight(a) || a - b);
     const c2 = order.map(i => cats[i]);
     cats.length = 0; cats.push(...c2);
     const r2 = order.map(i => raw[i]);
     raw.length = 0; raw.push(...r2);
-    for (const s of series) { s.vals = order.map(i => s.vals[i]); if (s.pts) s.pts = order.map(i => s.pts[i]); if (s.hvals) s.hvals = order.map(i => s.hvals[i]); }
+    for (const s of series) { s.vals = order.map(i => s.vals[i]); if (s.pts) s.pts = order.map(i => s.pts[i]); if (s.fmts) s.fmts = order.map(i => s.fmts[i]); if (s.hvals) s.hvals = order.map(i => s.hvals[i]); }
   }
   // explicit colors (format.series_colors): per legend value, per series column, the default one
   const C = o.F ? o.F.colors : null;
   series.forEach((s, i) => {
     let c = null;
-    if (C) c = li >= 0 && !s.y2 ? C.byVal.get(selKey(s.raw)) : s.j != null ? C.byCol.get(s.j) : null;
+    if (C) c = li >= 0 && !s.y2 ? C.byVal.get(keyOf(s.raw)) : s.j != null ? C.byCol.get(s.j) : null;
     if (!c && C && C.def && (series.length === 1 || i === 0)) c = C.def;
     s.color = c || ctx.colors[i % ctx.colors.length];
   });
   // per-category colors of a single-series chart
-  const catColors = C && C.byVal.size && ci >= 0 ? raw.map(x => C.byVal.get(selKey(x)) || null) : null;
+  const catColors = C && C.byVal.size && ci >= 0 ? raw.map(x => C.byVal.get(keyOf(x)) || null) : null;
   if (catColors && li < 0 && series.length === 1 && catColors.some(Boolean)) {
     const s = series[0];
     s.pts = s.pts || [];
@@ -2533,7 +2770,16 @@ function chartData(ds, ctx, o) {
   }
   // a date category: a continuous axis unless set categorical (contAxis)
   const catDate = ci >= 0 && (/date|time/i.test(cols[ci].type) || (!cols[ci].type && raw.length > 0 && raw.every(x => typeof x === 'string' && ISO.test(x))));
-  return { cats, raw, series, catDate, catName: ci >= 0 ? cols[ci].name : '', legendName: li >= 0 ? cols[li].name : '', truncated, catColors, ci, li, hl: !!ds.hl };
+  // the analysis lines' values, from every row (the renderer's `Lines::is_of`), made without the
+  // categories the axis' ends leave out when it has some
+  if (ds.lines && ds.lines.length) {
+    const cv = o.F ? contValues({ raw, ci, catDate }, cols, o.F, null) : null, cut = !!cv && contBounds(o.F, cv.date).some(x => x != null);
+    for (const s of series) {
+      const byLeg = li >= 0 && !s.y2;
+      s.lines = ds.lines.find(l => l.panel === undefined && (l.clipped === true) === cut && (byLeg ? l.legend !== undefined && keyOf(l.legend) === keyOf(s.raw) : l.legend === undefined && l.column === s.j)) || null;
+    }
+  }
+  return { cats, raw, series, catDate, catName: ci >= 0 ? cols[ci].name : '', legendName: li >= 0 ? cols[li].name : '', truncated, catColors, ci, li, more, rawMore, catBy: byColumn(cols[ci]), hl: !!ds.hl };
 }
 
 // SVG pieces (report pixels).
@@ -2667,7 +2913,7 @@ function contAxis(cd, cols, F, drill) {
     if (keep.some(k => !k)) {
       const f = arr => arr && arr.filter((_, i) => keep[i]);
       cd.cats = f(cd.cats); cd.raw = f(cd.raw); cd.catColors = f(cd.catColors);
-      for (const s of cd.series) { s.vals = f(s.vals); if (s.pts) s.pts = f(s.pts); if (s.hvals) s.hvals = f(s.hvals); }
+      for (const s of cd.series) { s.vals = f(s.vals); if (s.pts) s.pts = f(s.pts); if (s.fmts) s.fmts = f(s.fmts); if (s.hvals) s.hvals = f(s.hvals); }
       v = contValues(cd, cols, F, drill);
       if (!v) return null;
     }
@@ -2777,7 +3023,8 @@ function bandsOf(n, total, step, bar, first, half) {
 // last categories end the axis; a small multiple's panels keep their first categories.
 const scrolledBands = b => { b.from = b.scrolls && !IXB.panel ? scFirst(false, b.total, b.n) : 0; return b; };
 const innerPad = F => F.x.inner != null ? F.x.inner : INNER_PAD;
-const minCat = F => F.x.catW != null ? F.x.catW : MIN_CATEGORY;
+// (none in a small multiple's panel, which does not scroll: it draws every category)
+const minCat = F => IXB.panel ? 0 : F.x.catW != null ? F.x.catW : MIN_CATEGORY;
 // A chart's category scroll bar (the renderer's axes.rs `scroll_bar`): a light track along the
 // plot and the thumb for the categories shown, at the reader's place; `horiz` a bar chart's, down
 // its right side. The chart keeps the bar's place (`s.scSpec`) for liftText, which lays the
@@ -2826,7 +3073,9 @@ function catLabels(cats, step, px, chartH, F) {
 }
 function drawCatLabels(s, cl, cats, n, step, color, xOf, bottom) {
   const px = cl.px, lh = lineH(px), at = { 'font-size': rd(px), fill: color };
-  for (let i = 0; i < Math.min(n, cats.length); i++) {
+  // upright labels closer than their height: one in every few
+  const every = cl.mode === 'turn' && cl.deg >= 90 ? Math.max(1, Math.ceil(px * 0.95 / Math.max(step, 0.1))) : 1;
+  for (let i = 0; i < Math.min(n, cats.length); i += every) {
     const c = cats[i] || '', x = xOf(i);
     if (cl.mode === 'flat') s.append(tx(x, bottom + 2.8 + lh / 2, fitText(c, Math.max(step, px), px), Object.assign({}, MID, at)));
     else if (cl.mode === 'wrap') {
@@ -2835,7 +3084,9 @@ function drawCatLabels(s, cl, cats, n, step, color, xOf, bottom) {
       ls.forEach((l, j) => s.append(tx(x, top + j * lh, l, Object.assign({}, MID, at))));
     } else {
       const y = cl.deg >= 90 ? bottom + 6 : bottom + lh * 0.45;
-      s.append(tx(0, 0, fitText(c, cl.len, px), Object.assign({ 'text-anchor': 'end', 'dominant-baseline': 'central', transform: 'translate(' + rd(x) + ' ' + rd(y) + ') rotate(-' + cl.deg + ')' }, at)));
+      // a 35° label hanging left of the body's edge is cut there
+      const sn = Math.sin(cl.deg * Math.PI / 180), cs = Math.cos(cl.deg * Math.PI / 180), room = cl.deg >= 90 ? cl.len : Math.max((x - lh * 0.5 * sn) / Math.max(cs, 0.1), px);
+      s.append(tx(0, 0, fitText(c, Math.min(cl.len, room), px), Object.assign({ 'text-anchor': 'end', 'dominant-baseline': 'central', transform: 'translate(' + rd(x) + ' ' + rd(y) + ') rotate(-' + cl.deg + ')' }, at)));
     }
   }
 }
@@ -2888,6 +3139,8 @@ function scaledText(n, u, min, max, p, ctx) {
   return withCur(numText(ctx, n / DIV[i], min, Math.max(min, max), true) + UNITS[i - 1], p);
 }
 function fmtLabel(n, col, ctx, units, prec) {
+  const out = writtenOut(n, col, ctx);
+  if (out) return out;
   const p = fmtParts(col && col.fmt);
   if (prec == null) {
     if (units >= 1 && units < 1000) return fmtVal(n, col, ctx, false);
@@ -2897,6 +3150,8 @@ function fmtLabel(n, col, ctx, units, prec) {
   if (!Number.isFinite(n)) return '';
   prec = Math.min(prec, 10);
   if (p.pct) return pctText(ctx, n, prec, prec, p);
+  // no display unit: the whole format string, with the label's decimals
+  if (col && (units >= 1 ? units < 1000 : Math.abs(n) < 1000) && wantsFullFmt(col.fmt)) { const t = fullFmt(n, col.fmt, ctx, prec); if (t) return t; }
   if (units >= 1000) return scaledText(n, units, prec, prec, p, ctx);
   if (units >= 1) return withCur(numText(ctx, n, prec, prec, true), p);
   if (Math.abs(n) >= 1000) return scaledText(n, DIV[unitOf(Math.abs(n))], prec, prec, p, ctx);
@@ -2909,9 +3164,20 @@ function labelText(x, col, st, unit, ctx) {
 }
 // An inside label's colour: the report's when it reads on the bar, else white or black.
 const insideColor = (set, bar) => set && Math.abs(lum(set) - lum(bar)) >= 0.35 ? set : onColor(bar);
-function drawLabels(s, ctx, labels) {
-  const g = svg('g');
-  for (const l of labels) {
+// `apart` (a chart's width): none over another, as the renderer's `draw_labels`: a label whose place
+// is taken goes to its other height (`other`: a line's, under its point) or is left out; one at the
+// visual's side is moved in.
+function drawLabels(s, ctx, labels, apart) {
+  const g = svg('g'), taken = [];
+  for (let l of labels) {
+    if (apart) {
+      const w = tw(l.text, l.px), x = l.anchor === 'middle' && w < apart ? clamp(l.x, w / 2, apart - w / 2) : l.x;
+      const x0 = l.anchor === 'start' ? x : l.anchor === 'end' ? x - w : x - w / 2, k = l.px * 0.4;
+      const y = [l.y, l.other].find(y => y != null && taken.every(q => Math.min(x0 + w, q[2]) - Math.max(x0, q[0]) <= 1 || Math.min(y + k, q[3]) - Math.max(y - k, q[1]) <= 0));
+      if (y == null) continue;
+      taken.push([x0, y - k, x0 + w, y + k]);
+      l = Object.assign({}, l, { x, y });
+    }
     if (l.bg) {
       const w = tw(l.text, l.px) + 16, hh = lineH(l.px) + 2.4;
       const x0 = l.anchor === 'start' ? l.x - 8 : l.anchor === 'end' ? l.x - w + 8 : l.x - w / 2;
@@ -2930,9 +3196,29 @@ function mergeLine(st, l) {
   const c = hexColor(l.marker_color, null);
   if (c) st.markerColor = c;
   if (typeof l.show === 'boolean') st.show = l.show;
+  const curve = str(l.chart_type).toLowerCase();
+  if (['smooth', 'step', 'linear'].includes(curve)) st.curve = curve;
+  if (l.stepped === true) st.curve = 'step';
+}
+// The path of a line through `pts` ([x, y, …], x increasing) as its style joins them (axes.rs
+// `curve_points`): straight, in steps turning half-way, or a monotone cubic (Steffen's tangents).
+function curvePath(pts, curve) {
+  const at = p => rd(p[0]) + ' ' + rd(p[1]), n = pts.length;
+  if (curve === 'step') return pts.map((p, i) => { if (!i) return at(p); const m = (pts[i - 1][0] + p[0]) / 2; return at([m, pts[i - 1][1]]) + ' L' + at([m, p[1]]) + ' L' + at(p); }).join(' L');
+  if (curve !== 'smooth' || n < 3) return pts.map(at).join(' L');
+  const h = [], sec = [], t = new Array(n).fill(0);
+  for (let i = 0; i + 1 < n; i++) { h[i] = pts[i + 1][0] - pts[i][0]; sec[i] = h[i] ? (pts[i + 1][1] - pts[i][1]) / h[i] : 0; }
+  for (let i = 1; i + 1 < n; i++) {
+    const p = h[i - 1] + h[i] ? (sec[i - 1] * h[i] + sec[i] * h[i - 1]) / (h[i - 1] + h[i]) : 0;
+    t[i] = (Math.sign(sec[i - 1]) + Math.sign(sec[i])) * Math.min(Math.abs(sec[i - 1]), Math.abs(sec[i]), Math.abs(p) / 2);
+  }
+  t[0] = (3 * sec[0] - t[1]) / 2; t[n - 1] = (3 * sec[n - 2] - t[n - 2]) / 2;
+  let d = at(pts[0]);
+  for (let i = 0; i + 1 < n; i++) { const k = h[i] / 3, a = pts[i], b = pts[i + 1]; d += ' C' + at([a[0] + k, a[1] + t[i] * k]) + ' ' + at([b[0] - k, b[1] - t[i + 1] * k]) + ' ' + at(b); }
+  return d;
 }
 function lineStyles(F, ser) {
-  const base = { width: 2, style: '', marker: null, markerColor: null, show: true };
+  const base = { width: 2, style: '', marker: null, markerColor: null, show: true, curve: 'linear' };
   mergeLine(base, obj(F.raw.lines));
   const per = arr(F.raw.series_lines).slice(0, 60).map(obj);
   return ser.map(se => {
@@ -2966,25 +3252,137 @@ function annulus(cx, cy, r0, r1, a0, a1) {
   return 'M' + P(r1, a0) + ' A' + rd(r1) + ' ' + rd(r1) + ' 0 ' + large + ' 1 ' + P(r1, a1) + ' L' + P(r0, a1) +
     ' A' + rd(r0) + ' ' + rd(r0) + ' 0 ' + large + ' 0 ' + P(r0, a0) + ' Z';
 }
-// One-row legend (Desktop 2.158, the renderer's place_legend): a row one line plus 12.7 px high,
-// 5 px dots, the legend field's name first unless the report turns the title off; returns [space
-// used at the top, space used at the bottom].
-function placeLegend(s, F, items, title, box, ctx) {
-  const px = ctx.chartPx, lh = lineH(px) + 12.7, bottom = /bottom/.test(F.legend.pos);
-  const cy = bottom ? box.h - lh / 2 : lh / 2 + 0.55;
-  let cx = 0;
-  if (F.legend.text) title = F.legend.text;
-  if (title && F.legend.title !== false) { const t = fitText(title, box.w * 0.4, px); s.append(tx(cx, cy, t, { 'dominant-baseline': 'central', 'font-weight': 600, fill: ctx.classic ? '#666666' : ctx.fg2 })); cx += tw(t, px) + px * 0.7; }
-  for (const it of items) {
-    const label = clip(it.name, 40), need = 12 + tw(label, px) + 4.5;
-    const room = box.w - cx - px * 1.1;
-    if (room < px * 1.5) break;
-    s.append(svg('circle', { cx: rd(cx + 5.5), cy: rd(cy), r: 5, fill: it.color }));
-    s.append(tx(cx + 12, cy, cx + need > box.w ? fitText(label, room, px) : label, { 'dominant-baseline': 'central', fill: ctx.classic ? '#666666' : ctx.muted }));
-    if (cx + need > box.w) break;
-    cx += need;
+// A plot lower or narrower than this gives up what surrounds it (axes.rs `CRAMPED`, `lighter`).
+const CRAMPED = 16;
+// F without the next thing around a plot too low (`low`) or too narrow (`thin`), null when nothing
+// is left: under the plot the axis title, the axis labels, then the legend; beside it the axis
+// title, then the axis labels; last the data labels. `horiz`: the categories run down the side.
+function lighter(F, low, thin, horiz) {
+  const G = Object.assign({}, F, { x: Object.assign({}, F.x), y: Object.assign({}, F.y), y2: Object.assign({}, F.y2), legend: Object.assign({}, F.legend) });
+  const off = under => {
+    const ax = under === !!horiz ? G.y : G.x;
+    if (ax.title) ax.title = false; else if (ax.show) ax.show = false; else if (!under && G.y2.show) G.y2.show = false; else return false;
+    return true;
+  };
+  let changed = low && off(true);
+  if (thin && off(false)) changed = true;
+  if (!changed && low && G.legend.show !== false) { G.legend.show = false; changed = true; }
+  if (!changed && (low || thin) && (F.labels === true || F.raw.series_labels || (F.labels == null && obj(F.raw.labels).show === true))) {
+    G.labels = false; G.raw = Object.assign({}, F.raw, { series_labels: null }); changed = true;
   }
+  return changed ? G : null;
+}
+// One tick label in how many is drawn on a vertical axis `len` px long with `n` ticks.
+const tickEvery = (len, n, px) => Math.max(1, Math.ceil(px * 0.95 / Math.max(len / Math.max(n - 1, 1), 0.1)));
+// A legend (the renderer's charts.rs): a row one line plus 12.7 px high (Desktop 2.158), 5 px dots,
+// the legend field's name first unless the report turns the title off. Entries that do not all fit
+// scroll from the reader's first one (`legendBar`, view state under LEGEND), and "+7" says how many
+// are out of view, its tooltip which.
+const legendPx = (F, ctx) => F.legend.px || ctx.chartPx;
+const legendRow = (F, ctx) => lineH(legendPx(F, ctx)) + 12.7;
+const legendRoom = (F, ctx) => /bottom/.test(F.legend.pos) ? [0, legendRow(F, ctx)] : [legendRow(F, ctx), 0];
+const legendFits = (F, ctx, box) => box.h - legendRow(F, ctx) >= 2 * CRAMPED;
+const legendInk = (F, ctx, own) => F.legend.color || (ctx.classic ? '#666666' : own);
+const LEGEND_BAR = 4, LEGEND_BAR_LEAST = 24, LEGEND_GAP = 10.5, LEGEND_LEAD = 8;
+function legendTip(s, x, y, w, px, names) {
+  s.append(ixHit(svg('rect', { x: rd(x), y: rd(y - lineH(px) / 2), width: rd(w), height: rd(lineH(px)), fill: 'transparent' }), null, names));
+}
+// An entry at (x, y): its dot, its name `t`, the whole name in its tooltip when it was cut.
+function legendEntry(s, it, t, x, y, px, fill) {
+  s.append(svg('circle', { cx: rd(x + 5.5), cy: rd(y), r: 5, fill: it.color }), tx(x + 12, y, t, { 'dominant-baseline': 'central', 'font-size': rd(px), fill }));
+  if (t !== it.name) legendTip(s, x, y, 12 + tw(t, px), px, [['', it.name]]);
+}
+function legendRest(s, rest, x, y, px, fill) {
+  const t = '+' + rest.length, more = rest.length > 12;
+  s.append(tx(x, y, t, { 'dominant-baseline': 'central', 'font-size': rd(px), fill }));
+  legendTip(s, x, y, tw(t, px), px, rest.slice(0, more ? 11 : 12).map(it => ['', it.name]).concat(more ? [['', '…']] : []));
+}
+// The legend's scroll bar along `strip` ({x, y, w, h}), in the legend's own margin so that the plot
+// does not move: `shown` of `n` entries from `first`, `last` at its end; the wheel over `area`, an entry
+// per `step` px (its length).
+function legendBar(s, across, strip, first, last, shown, n, area, step) {
+  const track = across ? strip.w : strip.h;
+  if (IXB.panel || last <= 0 || track < LEGEND_BAR_LEAST) return;
+  const len = clamp(track * shown / n, LEGEND_BAR_LEAST / 2, track), at = (track - len) * first / last;
+  const r = (o, c) => s.append(svg('rect', { x: rd(o.x), y: rd(o.y), width: rd(o.w), height: rd(o.h), fill: c }));
+  r(strip, '#f4f4f4');
+  r(across ? { x: strip.x + at, y: strip.y, w: len, h: strip.h } : { x: strip.x, y: strip.y + at, w: strip.w, h: len }, '#c4c4c4');
+  const sv = obj(snapVisual(IXB.pk, IXB.name));
+  s.scLegend = Object.assign({}, strip, { across, at, len, first, last, shown, count: n, all: n, step, unit: 'entries', key: scKey(false) + LEGEND, area,
+    name: clip(str(sv.title) || autoTitle(sv) || IXB.name, 80) });
+}
+const legendFirst = last => IXB.panel ? 0 : clamp(SCROLLED.get(scKey(false) + LEGEND) || 0, 0, last);
+// The one-row legend, above or under the chart; returns [space used at the top, at the bottom].
+function placeLegend(s, F, items, title, box, ctx) {
+  const px = legendPx(F, ctx), lh = legendRow(F, ctx), pos = F.legend.pos, bottom = /bottom/.test(pos);
+  const cy = bottom ? box.h - lh / 2 : lh / 2 + 0.55, fill = legendInk(F, ctx, ctx.muted);
+  if (F.legend.text) title = F.legend.text;
+  const head = title && F.legend.title !== false ? fitText(title, box.w * 0.4, px, 600) : '', headW = head ? tw(head, px, 600) + px * 0.7 : 0;
+  const needs = items.map(it => 12 + tw(clip(it.name, 40), px) + 4.5);
+  // a row ending right or centred starts where its width puts it
+  const free = Math.max(box.w - headW - needs.reduce((a, w) => a + w, 0), 0);
+  let cx = /right$/.test(pos) ? Math.max(free - 4.5, 0) : /center$/.test(pos) && (/^top/.test(pos) || bottom) ? free / 2 : 0;
+  if (head) { s.append(tx(cx, cy, head, { 'dominant-baseline': 'central', 'font-size': rd(px), 'font-weight': 600, fill: legendInk(F, ctx, ctx.fg2) })); cx += headW; }
+  // the entries drawn from entry `from` in a row `end` wide: each whole one, then one cut
+  const fitted = (from, end) => {
+    let x = cx, k = 0;
+    for (const w of needs.slice(from)) {
+      if (x + w > end) return k + (end - x - px * 1.1 >= px * 1.5 ? 1 : 0);
+      x += w; k++;
+    }
+    return k;
+  };
+  let end = box.w, count = fitted(0, end), first = 0, last = 0;
+  if (count < items.length) {
+    // the mark keeps its place at the row's end
+    const mark = tw('+' + items.length, px) + px * 0.5;
+    if (cx + mark <= box.w) end = box.w - mark;
+    // scrolled to its end, the row shows the last entries whole
+    last = items.length;
+    for (let x = cx; last > 0 && x + needs[last - 1] <= end; last--) x += needs[last - 1];
+    last = Math.min(last, items.length - 1);
+    first = legendFirst(last); count = fitted(first, end);
+  }
+  const x0 = cx;
+  items.slice(first, first + count).forEach((it, k) => {
+    const cut = cx + needs[first + k] > end, t = cut ? fitText(clip(it.name, 40), end - cx - px * 1.1, px) : clip(it.name, 40);
+    legendEntry(s, it, t, cx, cy, px, fill);
+    cx += cut ? 12 + tw(t, px) + 4.5 : needs[first + k];
+  });
+  if (count < items.length && end < box.w) legendRest(s, items.slice(0, first).concat(items.slice(first + count)), cx, cy, px, fill);
+  legendBar(s, true, { x: x0, y: bottom ? box.h - LEGEND_BAR : lh - LEGEND_BAR, w: end - x0, h: LEGEND_BAR }, first, last, Math.max(count, 1), items.length, [0, bottom ? box.h - lh : 0, box.w, lh], needs.reduce((a, w) => a + w, 0) / Math.max(items.length, 1));
   return bottom ? [0, lh] : [lh, 0];
+}
+// A legend at the left or the right, a column of entries (charts.rs `side_legend`), and the rest of
+// the visual drawn by `body(box, F)` beside it, its own legend off; null for another position.
+function sideLegend(F, items, title, box, ctx, centred, body) {
+  const pos = F.legend.pos, left = /^left/.test(pos);
+  if (!(left || /^right/.test(pos)) || !items.length) return null;
+  const off = Object.assign({}, F, { legend: Object.assign({}, F.legend, { show: false }) });
+  const px = legendPx(F, ctx), room = Math.max(box.w * 0.4 - 12 - LEGEND_GAP, 0);
+  // no room for the names: dots alone say nothing and would push the plot away
+  if (room < px * 1.5) return body(box, off);
+  if (F.legend.text) title = F.legend.text;
+  const head = title && F.legend.title !== false ? fitText(title, room + 12, px, 600) : '', labels = items.map(it => fitText(clip(it.name, 40), room, px));
+  const widest = Math.max(head ? tw(head, px, 600) : 0, ...labels.map(t => 12 + tw(t, px)));
+  const lw = Math.min(widest + LEGEND_GAP, box.w * 0.5), pitch = lineH(px) + LEGEND_LEAD, x0 = left ? 0 : box.w - lw + 1;
+  let cy = centred || /center$/.test(pos) ? Math.max((box.h - (labels.length + (head ? 1 : 0)) * pitch) / 2, 0) + pitch / 2 : (lineH(px) + 12.7) / 2 + 0.55;
+  const s = svgRoot(box.w, box.h, ctx), rest = Object.assign({}, box, { w: Math.max(box.w - lw, 1) });
+  const drawn = body(rest, off), g = svg('g', left ? { transform: 'translate(' + rd(lw) + ' 0)' } : null, [...drawn.childNodes]);
+  if (left) for (const t of g.querySelectorAll('text')) t.setAttribute('x', rd(num(Number(t.getAttribute('x')), 0) + lw));
+  if (drawn.scSpec) s.scSpec = Object.assign({}, drawn.scSpec, { x: drawn.scSpec.x + (left ? lw : 0) });
+  // the plots read by the pointer, moved with the chart
+  const dx = left ? lw : 0;
+  for (const p of PLOT.get(drawn) || []) plotAdd(s, Object.assign({}, p, { area: [p.area[0] + dx, p.area[1], p.area[2], p.area[3]], stops: p.stops.map(st => Object.assign({}, st, { x: st.x + dx })) }));
+  s.append(g);
+  if (head) { s.append(tx(x0, cy, head, { 'dominant-baseline': 'central', 'font-size': rd(px), 'font-weight': 600, fill: legendInk(F, ctx, ctx.fg2) })); cy += pitch; }
+  // the entries whose line fits; past them, the last line says how many are out of view
+  const fill = legendInk(F, ctx, ctx.muted), space = box.h - lineH(px) / 2 - cy, lines = space < 0 ? 0 : Math.floor(space / pitch) + 1;
+  const count = lines < items.length ? Math.max(lines - 1, 0) : items.length, last = Math.max(items.length - Math.max(count, 1), 0), first = legendFirst(last), top = cy - pitch / 2;
+  items.slice(first, first + count).forEach((it, k) => { legendEntry(s, it, labels[first + k], x0, cy, px, fill); cy += pitch; });
+  if (lines > 0 && count < items.length) legendRest(s, items.slice(0, first).concat(items.slice(first + count)), x0 + 12, cy, px, fill);
+  if (count > 0) legendBar(s, false, { x: x0 + widest + 4, y: top, w: LEGEND_BAR, h: count * pitch }, first, last, count, items.length, [x0, 0, lw, box.h], pitch);
+  return s;
 }
 const wantLegend = (F, cd) => F.legend.show !== false && (cd.series.length > 1 || !!cd.legendName);
 function blankVisual(box, ctx, v, s) {
@@ -3037,7 +3435,19 @@ function valueScale(lo, hi, n, ax) {
   return tk;
 }
 const tickFmt = (tk, col, ctx, units) => tk.log ? (x => fmtVal(x, col, ctx, true)) : axisFmt(tk, col, ctx, units);
-// Reference lines on the value axis (format.reference_lines): constant, or a statistic of a series.
+// A statistical line's value from every row (data.lines), null when the data gives none.
+function lineValue(e, kind, p) {
+  if (!e) return null;
+  const x = kind === 'percentile' ? (arr(e.percentiles).find(q => Array.isArray(q) && q[0] === p) || [])[1] : e[kind];
+  return finite(x) ? x : null;
+}
+// A trend from every row, against the axis' values or the categories' order: [value at 0, slope].
+function lineTrend(e, axis) {
+  const t = obj(obj(e && e.trend)[axis ? 'axis' : 'order']);
+  return finite(t.at) && finite(t.value) && finite(t.slope) ? [t.value - t.slope * t.at, t.slope] : null;
+}
+// Reference lines on the value axis (format.reference_lines): constant, or a statistic of a series
+// from every row (data.lines), else from the points held.
 function refValues(F, ser) {
   const out = [];
   for (const l of F.lines) {
@@ -3047,15 +3457,17 @@ function refValues(F, ser) {
     if (kind === 'constant') x = num(l.value, NaN);
     else {
       const se = ser.find(s => s.j === l.column) || ser[0];
-      const xs = se ? se.vals.filter(finite).slice().sort((a, b) => a - b) : [];
-      if (!xs.length) continue;
+      if (!['average', 'min', 'max', 'median', 'percentile'].includes(kind)) continue;
+      x = lineValue(se && se.lines, kind, num(l.percentile, 50));
+      const xs = se && x === null ? se.vals.filter(finite).slice().sort((a, b) => a - b) : [];
+      if (x === null && !xs.length) continue;
       const q = p => { const k = clamp(p, 0, 1) * (xs.length - 1), i = Math.floor(k); return xs[i] + ((xs[i + 1] ?? xs[i]) - xs[i]) * (k - i); };
-      if (kind === 'average') x = xs.reduce((a, b) => a + b, 0) / xs.length;
+      if (x !== null) { /* from every row */ }
+      else if (kind === 'average') x = xs.reduce((a, b) => a + b, 0) / xs.length;
       else if (kind === 'min') x = xs[0];
       else if (kind === 'max') x = xs[xs.length - 1];
       else if (kind === 'median') x = q(0.5);
-      else if (kind === 'percentile') { const p = num(l.percentile, 50); x = q(p > 1 ? p / 100 : p); }
-      else continue;
+      else { const p = num(l.percentile, 50); x = q(p > 1 ? p / 100 : p); }
     }
     if (!Number.isFinite(x)) continue;
     const st = str(l.style).toLowerCase();
@@ -3076,11 +3488,12 @@ function drawRefLines(s, lines, at, horiz, a0, a1, px, fmt) {
     }
   }
 }
-// Trend lines (format.reference_lines kind "trend"): the least-squares line of each series over
-// its categories `from`…n-1 (those shown, at their indices), drawn across the plot and clipped
-// to the value axis.
+// Trend lines (format.reference_lines kind "trend"): the least-squares line of each series, from
+// every row (data.lines) else over the categories `from`…n-1 (those shown, at their indices),
+// drawn across the plot and clipped to the value axis.
 function trendFits(F, ser, n, xs, from) {
   // category i at xs(i): its index, or its value on a continuous axis (from the first one)
+  const axis = !!xs;
   xs = xs || (i => i);
   let x0 = Infinity, x1 = -Infinity;
   for (let i = from || 0; i < n; i++) { x0 = Math.min(x0, xs(i)); x1 = Math.max(x1, xs(i)); }
@@ -3089,11 +3502,12 @@ function trendFits(F, ser, n, xs, from) {
     if (str(l.kind) !== 'trend') continue;
     const st = str(l.style).toLowerCase();
     for (const se of ser.slice(0, 12)) {
+      const given = lineTrend(se.lines, axis);
       let k = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
-      for (let i = from || 0; i < n; i++) { const y = se.vals[i]; if (!finite(y)) continue; const x = xs(i) - x0; k++; sx += x; sy += y; sxx += x * x; sxy += x * y; }
+      for (let i = from || 0; i < n && !given; i++) { const y = se.vals[i]; if (!finite(y)) continue; const x = xs(i) - x0; k++; sx += x; sy += y; sxx += x * x; sxy += x * y; }
       const d = k * sxx - sx * sx;
-      if (k < 2 || !d) continue;
-      const b = (k * sxy - sx * sy) / d, a = (sy - b * sx) / k - b * x0;
+      if (!given && (k < 2 || !d)) continue;
+      const b = given ? given[1] : (k * sxy - sx * sy) / d, a = given ? given[0] : (sy - b * sx) / k - b * x0;
       if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
       out.push({ a, b, t0: x0, t1: x1, color: hexColor(l.color, se.color), width: clamp(num(l.width, 1.5), 0.5, 10),
         dash: st === 'solid' ? null : st === 'dotted' ? '1 3' : '5 4' });
@@ -3128,7 +3542,10 @@ function barChart(ds, box, F, ctx, v, o) {
   const ser = cd.series, n = cd.cats.length, m = ser.length;
   if (!m || !n) return blankVisual(box, ctx, v, s);
   const px = ctx.chartPx, cpx = F.x.px || px, vpx = F.y.px || px;
-  const [lt, lb] = wantLegend(F, cd) ? placeLegend(s, F, ser, cd.legendName, box, ctx) : [0, 0];
+  // drawn once the plot has its room
+  const legend = wantLegend(F, cd), beside = legend && sideLegend(F, ser, cd.legendName, box, ctx, false, (b, f) => barChart(ds, b, f, ctx, v, o));
+  if (beside) return beside;
+  const [lt, lb] = legend ? legendRoom(F, ctx) : [0, 0];
   const sumAbs = cd.cats.map((_, i) => ser.reduce((a, se) => a + Math.abs(se.vals[i] || 0), 0));
   const val = (j, i) => { const x = ser[j].vals[i]; return x == null ? null : o.pct ? (sumAbs[i] ? x / sumAbs[i] : 0) : x; };
   let lo = 0, hi = 0;
@@ -3144,6 +3561,8 @@ function barChart(ds, box, F, ctx, v, o) {
   if (o.pct) hi = Math.min(hi, 1);
   const lines = o.pct ? [] : refValues(F, ser);
   for (const l of lines) { hi = Math.max(hi, l.x); lo = Math.min(lo, l.x); }
+  // small multiples share one scale
+  if (!o.pct && F.y.shared) { lo = Math.min(lo, F.y.shared[0]); hi = Math.max(hi, F.y.shared[1]); }
   const vcol = ser[0].col;
   const vtitle = axisTitle(F.y, o.pct ? '' : cd.legendName ? vcol.name : joinAnd(ser.slice(0, 3).map(x => x.name)));
   const ctitle = axisTitle(F.x, cd.catName);
@@ -3152,13 +3571,14 @@ function barChart(ds, box, F, ctx, v, o) {
   const anyOut = ser.some((_, j) => styles[j].show && posOf(j) === 'out');
   const lpxOf = j => styles[j].px || px, lpx = Math.max(px, ...ser.map((_, j) => lpxOf(j)));
   const pctF = x => pctText(ctx, x, 0, 0);
-  const ticksFor = len => o.pct ? axisScale(0, 1, len, !o.horiz, null) : axisScale(lo, hi, len, !o.horiz, F.y);
+  // negative shares run under zero, down to -100 %
+  const ticksFor = len => o.pct ? axisScale(lo < 0 ? Math.max(lo, -1) : 0, lo < 0 ? hi : 1, len, !o.horiz, null) : axisScale(lo, hi, len, !o.horiz, F.y);
   const fmtOf = tk => o.pct ? pctF : tickFmt(tk, vcol, ctx, F.y.units);
   const labelsOf = tk => { const tf = fmtOf(tk); return tk.ticks.map(t => F.y.show ? tf(t) : ''); };
   const labText = (j, i, unit) => {
     const st = styles[j];
     if (o.pct) { const p = st.precision != null ? st.precision : 2; return pctText(ctx, val(j, i) || 0, p, p); }
-    return labelText(ser[j].vals[i] || 0, ser[j].col, st, unit, ctx);
+    return labelText(ser[j].vals[i] || 0, serCol(ser[j], i), st, unit, ctx);
   };
   const vcolor = F.y.color || ctx.muted, ccolor = F.x.color || ctx.muted;
   const ip = innerPad(F), minw = minCat(F), ch = Math.max(1, box.h - lt - lb);
@@ -3192,11 +3612,14 @@ function barChart(ds, box, F, ctx, v, o) {
       reach = c ? firstLabelReach(c, cd.cats[bands.from] || '') : 0;
       cl = c; tk = ticksFor(bb - t0 - reserve); tl = labelsOf(tk);
     }
-    if (r - l < 8 || bb - t0 - reserve < 8) return s;
-    const top = t0 + reserve, Y = x => bb - tk.f(x) * (bb - top);
+    const high = bb - t0 - reserve, wide = r - l, F2 = high < CRAMPED || wide < CRAMPED ? lighter(F, high < CRAMPED, wide < CRAMPED, false) : null;
+    if (F2) return barChart(ds, box, F2, ctx, v, o);
+    if (wide < 8 || high < 8) return s;
+    if (legend) placeLegend(s, F, ser, cd.legendName, box, ctx);
+    const top = t0 + reserve, Y = x => bb - tk.f(x) * (bb - top), everyT = tickEvery(bb - top, tk.ticks.length, vpx);
     tk.ticks.forEach((t, k) => {
       if (F.y.grid) s.append(svg('line', Object.assign({ x1: rd(l), x2: rd(r), y1: rd(Y(t)), y2: rd(Y(t)) }, gridA)));
-      if (tl[k]) s.append(tx(l - 10, Y(t), tl[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(vpx), fill: vcolor }));
+      if (tl[k] && !F.y.bare && k % everyT === 0) s.append(tx(l - 10, Y(t), tl[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(vpx), fill: vcolor }));
     });
     const unit = axisUnit(tk, F.y.units), y0 = Y(tk.base), lh = lineH(lpx);
     const push = (j, i, x, w, ya, yb, c) => {
@@ -3259,6 +3682,8 @@ function barChart(ds, box, F, ctx, v, o) {
     const yTW = ctitle ? px * 1.5 : 0, xTH = vtitle ? px * 1.5 : 0;
     // category labels: never wrapped nor turned, cut to a quarter of the width (maxMarginFactor)
     const t0 = lt + 8, bb = box.h - lb - xTH - (F.y.show ? 22 : 2);
+    const low = bb - t0 < CRAMPED ? lighter(F, true, false, true) : null;
+    if (low) return barChart(ds, box, low, ctx, v, o);
     if (bb - t0 < 8) return s;
     // a continuous axis runs down, its first value on top, labelled at its ticks
     const [hs, hbar] = ca ? contScale(ca, bb - t0, ip) : [0, 0], ha = 0.5 + hbar / 2;
@@ -3280,12 +3705,15 @@ function barChart(ds, box, F, ctx, v, o) {
       tk = ticksFor(r - l - reserveFor(tk)); tl = labelsOf(tk);
     }
     const xr = r - reserveFor(tk);
+    const thin = xr - l < CRAMPED ? lighter(F, false, true, true) : null;
+    if (thin) return barChart(ds, box, thin, ctx, v, o);
     if (xr - l < 8) return s;
+    if (legend) placeLegend(s, F, ser, cd.legendName, box, ctx);
     const X = x => l + tk.f(x) * (xr - l);
     const everyT = Math.max(1, Math.ceil((Math.max(0, ...tl.map(t => tw(t, vpx))) + vpx) / ((xr - l) / (Math.max(2, tl.length) - 1))));
     tk.ticks.forEach((t, k) => {
       if (F.y.grid) s.append(svg('line', Object.assign({ x1: rd(X(t)), x2: rd(X(t)), y1: rd(t0), y2: rd(bb) }, gridA)));
-      if (k % everyT === 0 && tl[k]) s.append(tx(X(t), bb + 2.3 + lineH(vpx) / 2, tl[k], Object.assign({ 'font-size': rd(vpx), fill: vcolor }, MID)));
+      if (k % everyT === 0 && tl[k] && !F.y.bare) s.append(tx(Math.max(X(t), tw(tl[k], vpx) / 2), bb + 2.3 + lineH(vpx) / 2, tl[k], Object.assign({ 'font-size': rd(vpx), fill: vcolor }, MID)));
     });
     const unit = axisUnit(tk, F.y.units), x0 = X(tk.base);
     const push = (j, i, y, hh, xa, xb, c) => {
@@ -3353,6 +3781,127 @@ function barChart(ds, box, F, ctx, v, o) {
   return s;
 }
 
+// Ribbon chart (ribbon.rs): per category a column whose segments are stacked by rank, the largest on
+// top, and between two columns a translucent band per series joining its segments. No value axis
+// unless under Fluent 2; a date category puts its columns at their dates.
+const RIBBON = { fill: 0.35, outer: 0.4, outerDate: 0.25, inner: 0.6 };
+function ribbonColumns(len, n, cont, fluent2) {
+  const k = n - 1;
+  if (fluent2 && !cont) {
+    const step = len / Math.max(k + 1 + 2 * RIBBON.outer - RIBBON.inner, 0.1), cw = len * (1 - RIBBON.inner) / Math.max(k + 1 + 2 * RIBBON.outer, 0.1);
+    return [step, cw, step * RIBBON.outer + cw / 2];
+  }
+  const outer = cont ? RIBBON.outerDate : RIBBON.outer, step = len / Math.max(k + RIBBON.fill + 2 * outer, 0.1), cw = step * RIBBON.fill;
+  return [step, cw, step * outer + cw / 2];
+}
+// The columns' places on 0..1: their dates when they increase, else evenly spaced.
+function ribbonPlaces(cd) {
+  const n = cd.cats.length, even = cd.cats.map((_, i) => n > 1 ? i / (n - 1) : 0.5);
+  if (!cd.catDate || n < 2) return [even, false];
+  const d = cd.raw.map(x => { const m = typeof x === 'string' ? ISO.exec(x) : null; return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : NaN; });
+  if (!d.every(Number.isFinite) || d.some((x, i) => i && x <= d[i - 1])) return [even, false];
+  return [d.map(x => (x - d[0]) / (d[n - 1] - d[0])), true];
+}
+// One column's segments [series, bottom, top], `gap` between two: the smallest next to zero.
+function ribbonStack(vals, gap) {
+  const by = f => vals.map((x, j) => [j, x]).filter(p => p[1] != null && f(p[1])).sort((a, b) => Math.abs(a[1]) - Math.abs(b[1])), out = [];
+  let p = 0, q = 0;
+  by(x => x > 0).forEach(([j, x], k) => { if (k) p += gap; out.push([j, p, p + x]); p += x; });
+  by(x => x < 0).forEach(([j, x], k) => { if (k) q -= gap; out.push([j, q + x, q]); q += x; });
+  return out;
+}
+function ribbonChart(ds, box, F, ctx, v) {
+  const s = svgRoot(box.w, box.h, ctx);
+  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: 60 }), ser = cd.series, n = cd.cats.length;
+  if (!ser.length || !n) return blankVisual(box, ctx, v, s);
+  const px = ctx.chartPx, lpx = px * 0.92, vpx = F.y.px || px;
+  const legend = wantLegend(F, cd), beside = legend && sideLegend(F, ser, cd.legendName, box, ctx, false, (b, f) => ribbonChart(ds, b, f, ctx, v));
+  if (beside) return beside;
+  const [lt, lb] = legend ? legendRoom(F, ctx) : [0, 0];
+  // the Ribbons card (`format.ribbon`) and the total labels (`format.totals`)
+  const rf = obj(F.raw.ribbon), pct = (k, d) => clamp(num(rf[k], d), 0, 100) / 100, tf = obj(F.raw.totals), totals = tf.show === true;
+  const vals = cd.cats.map((_, i) => ser.map(se => se.vals[i]));
+  const tallest = Math.max(0, ...vals.map(l => Math.max(l.reduce((a, x) => x > 0 ? a + x : a, 0), l.reduce((a, x) => x < 0 ? a - x : a, 0))));
+  const cols = vals.map(l => ribbonStack(l, tallest * pct('gap', 0)));
+  let lo = 0, hi = 0;
+  for (const c of cols) for (const [, a, e] of c) { lo = Math.min(lo, a); hi = Math.max(hi, e); }
+  const span = box.h - lt - lb, nt = clamp(Math.floor(span / (px * 6)), 2, 8), axis = ctx.fluent2 && F.y.show;
+  const tk = F.y.min != null || F.y.max != null || F.y.log ? valueScale(lo, hi, nt, F.y) : axis ? axisScale(lo, hi, span, true, null) : valueScale(lo, hi, nt, null);
+  const ctitle = axisTitle(F.x, cd.catName), xTH = ctitle ? px * 1.5 : 0;
+  const tl = axis ? tk.ticks.map(tickFmt(tk, ser[0].col, ctx, F.y.units)) : [], r = box.w;
+  const tpx = totals && Number.isFinite(tf.font_size) ? clamp(tf.font_size, 5, 72) * PT : lpx, showLab = F.labels === true;
+  const t0 = lt + (totals ? tpx * 1.8 : showLab ? px * 1.4 : px), [place, cont] = ribbonPlaces(cd);
+  // the columns of a plot starting at `l`, and the names under them: flat when they fit, else at 45°
+  const TURN = 0.71, widest = Math.min(Math.max(0, ...cd.cats.map(c => tw(c, px))), px * 14);
+  const lay = l => {
+    const [step, cw, first] = ribbonColumns(r - l, n, cont, ctx.fluent2), across = step * (n - 1), band = n > 1 ? across / (n - 1) : step;
+    const flat = widest + px * 0.4 <= band, rot = !flat && !cont && band >= px * 1.1, len = Math.max(Math.min(widest, (span * 0.35 - px) / TURN), 0);
+    return { cw, first: l + first, across, band, rot, len, h: flat || !rot ? px * 1.8 : Math.max(px * 1.8, len * TURN + px),
+      every: Math.max(1, Math.ceil(rot ? px * 1.3 / band : Math.min(widest + px, px * 6) / band)) };
+  };
+  let l = axis ? Math.max(0, ...tl.map(t => tw(t, vpx))) + 10 : 0, G = lay(l);
+  // a narrow visual's plot moves right for its first turned name
+  for (let pass = 0; pass < 4 && F.x.show && G.rot; pass++) {
+    const over = (Math.min(tw(cd.cats[0], px), G.len) + lineH(px) / 2) * TURN - G.first - px * 0.2, to = Math.min(l + over + 0.5, box.w / 2);
+    if (over <= 0 || to <= l) break;
+    l = to; G = lay(l);
+  }
+  const cx = i => G.first + place[i] * G.across, bb = box.h - lb - (F.x.show ? G.h : axis ? vpx * 0.5 + 1 : px * 0.3) - xTH;
+  const high = bb - t0, wide = r - l, F2 = high < CRAMPED || wide < CRAMPED ? lighter(F, high < CRAMPED, wide < CRAMPED, false) : null;
+  if (F2) return ribbonChart(ds, box, F2, ctx, v);
+  if (wide < 8 || high < 8 || G.cw <= 0) return s;
+  if (legend) placeLegend(s, F, ser, cd.legendName, box, ctx);
+  const Y = x => bb - tk.f(x) * (bb - t0), cw = G.cw;
+  if (axis) tk.ticks.forEach((t, k) => {
+    if (F.y.grid) s.append(svg('line', { x1: rd(l), x2: rd(r), y1: rd(Y(t)), y2: rd(Y(t)), stroke: ctx.grid, 'stroke-width': 1 }));
+    if (tl[k]) s.append(tx(l - 10, Y(t), tl[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(vpx), fill: F.y.color || ctx.muted }));
+  });
+  // highlighted by another visual: ribbons join the highlighted parts of two columns only
+  const lit = ser.some(se => se.hvals), part = (i, j, a, e) => { const x = hv(ser[j], i); if (!finite(x) || !x) return null; const d = Math.min(Math.abs(x), Math.abs(e - a)); return a >= 0 ? [a, a + d] : [e - d, e]; };
+  const dim = (i, j) => ptSel(v, cdPoint(cd, i, j)) === false ? IX_DIM : 1;
+  const bands = svg('g'), bars = svg('g'), labels = [];
+  if (rf.show !== false) for (let i = 1; i < n; i++) {
+    const x0 = cx(i - 1) + cw / 2, x1 = cx(i) - cw / 2, xm = rd((x0 + x1) / 2);
+    if (x1 <= x0) continue;
+    for (const [j, a, e] of cols[i - 1]) {
+      const next = cols[i].find(q => q[0] === j), from = lit ? part(i - 1, j, a, e) : [a, e], to = next && (lit ? part(i, j, next[1], next[2]) : [next[1], next[2]]);
+      if (!from || !to) continue;
+      const c = rf.match_color === false ? hexColor(rf.color, '#a0a0a0') : ser[j].color, fade = Math.max(dim(i - 1, j), dim(i, j)), [b0, e0, b1, e1] = [from[0], from[1], to[0], to[1]].map(x => rd(Y(x)));
+      const edge = (p, q) => 'M' + rd(x0) + ' ' + p + ' C' + xm + ' ' + p + ' ' + xm + ' ' + q + ' ' + rd(x1) + ' ' + q;
+      bands.append(svg('path', { d: edge(e0, e1) + ' L' + rd(x1) + ' ' + b1 + ' C' + xm + ' ' + b1 + ' ' + xm + ' ' + b0 + ' ' + rd(x0) + ' ' + b0 + ' Z', fill: c, 'fill-opacity': rd2((1 - pct('transparency', 30)) * fade), 'pointer-events': 'none' }));
+      const bw = clamp(num(rf.border_width, 1), 0, 10);
+      if (rf.border === true && bw > 0) for (const d of [edge(e0, e1), edge(b0, b1)]) bands.append(svg('path', { d, fill: 'none', stroke: rf.border_match === true ? mix(c, '#000000', 0.35) : hexColor(rf.border_color, ctx.fg), 'stroke-width': rd(bw), 'stroke-opacity': rd2((1 - pct('border_transparency', 0)) * fade), 'pointer-events': 'none' }));
+    }
+  }
+  cols.forEach((c, i) => {
+    const x0 = cx(i) - cw / 2;
+    for (const [j, a, e] of c) {
+      const ya = Y(a), ye = Y(e), hh = Math.abs(ya - ye), fill = ptc(ser[j], i);
+      const el = ixMark(svg('rect', { x: rd(x0), y: rd(Math.min(ya, ye)), width: rd(cw), height: rd(Math.max(hh, 0.5)), fill }), v, cdPoint(cd, i, j), cdTip(cd, i, j, ctx));
+      const p = lit ? part(i, j, a, e) : null;
+      if (!lit) bars.append(el);
+      else hlBar(bars, el, p ? svg('rect', { x: rd(x0), y: rd(Math.min(Y(p[0]), Y(p[1]))), width: rd(cw), height: rd(Math.max(Math.abs(Y(p[0]) - Y(p[1])), 0.5)), fill }) : null);
+      if (!showLab || hh <= lpx * 1.2) continue;
+      const t = fmtVal(e <= 0 ? a - e : e - a, ser[j].col, ctx, true);
+      // on its segment whole, or not at all
+      if (tw(t, lpx) <= cw) labels.push(tx(cx(i), (ya + ye) / 2, t, Object.assign({ 'font-size': rd(lpx), fill: onColor(fill) }, MID)));
+    }
+  });
+  s.append(bands, bars, ...labels);
+  if (totals) vals.forEach((l, i) => {
+    if (l.every(x => x == null)) return;
+    const t = fmtLabel(l.reduce((a, x) => a + (x || 0), 0), ser[0].col, ctx, tf.display_units > 0 ? tf.display_units : null, Number.isFinite(tf.precision) ? Math.floor(clamp(tf.precision, 0, 10)) : null);
+    s.append(tx(cx(i), Y(Math.max(0, ...cols[i].map(q => q[2]))) - tpx * 0.75, t, Object.assign({ 'font-size': rd(tpx), fill: hexColor(tf.color, ctx.fg) }, MID)));
+  });
+  if (F.x.show) for (let i = 0; i < n; i += G.every) {
+    const c = cd.cats[i], x = cx(i);
+    if (G.rot) s.append(tx(0, 0, fitText(c, Math.min(G.len, Math.max((x + px * 0.2) / TURN - lineH(px) / 2, px)), px), { 'text-anchor': 'end', 'dominant-baseline': 'central', transform: 'translate(' + rd(x + px * 0.2) + ' ' + rd(bb + px * 0.6) + ') rotate(-45)' }));
+    else { const t = fitText(c, G.band * G.every - 2, px); s.append(tx(Math.max(x, tw(t, px) / 2), bb + px * 0.85, t, MID)); }
+  }
+  if (xTH) s.append(tx((l + r) / 2, box.h - lb - px * 0.55, fitText(ctitle, r - l, px), Object.assign({ fill: ctx.fg2 }, MID)));
+  return s;
+}
+
 // Lines, areas and combos, laid out as the renderer's line_chart (Desktop 2.158): a mostly positive
 // line axis starts at zero, a combo's line shares the columns' axis when the ranges overlap, a
 // continuous axis (dates, numbers) puts its points at their values, from edge to edge 10.5 px in
@@ -3386,7 +3935,11 @@ function lineChart(ds, box, F, ctx, v, o) {
     if (!lineS.length && colS.length > 1 && !cd.legendName) lineS = [colS.pop()];
   }
   const px = ctx.chartPx, cpx = F.x.px || px, vpx = F.y.px || px, rpx = F.y2.px || vpx;
-  const [lt, lb] = wantLegend(F, cd) ? placeLegend(s, F, cd.series, cd.legendName, box, ctx) : [0, 0];
+  const legend = wantLegend(F, cd), beside = legend && sideLegend(F, cd.series, cd.legendName, box, ctx, false, (b, f) => lineChart(ds, b, f, ctx, v, o));
+  if (beside) return beside;
+  const [lt, lb] = legend ? legendRoom(F, ctx) : [0, 0];
+  // the tooltips' values: the series' own, stacked or not
+  const said = new Map(cd.series.map(se => [se, se.vals]));
   // stacked areas: each series between the running totals (100 %: shares of the total)
   if (o.area && o.stacked) {
     const tot = cd.cats.map((_, i) => lineS.reduce((a, se) => a + Math.abs(se.vals[i] || 0), 0));
@@ -3403,6 +3956,7 @@ function lineChart(ds, box, F, ctx, v, o) {
   const lines = o.pct ? [] : refValues(F, leftS);
   let [l0, h0] = o.pct ? [0, 1] : lineRange(leftS, n, !!o.stacked && colS.length > 0 && !o.area, colS.length > 0);
   for (const l of lines) { l0 = Math.min(l0, l.x); h0 = Math.max(h0, l.x); }
+  if (!o.pct && F.y.shared) { l0 = Math.min(l0, F.y.shared[0]); h0 = Math.max(h0, F.y.shared[1]); }
   const [r0, r1] = lineRange(lineS, n, false, false);
   if (dual && !o.pct && mergeAxes(F, [l0, h0], [r0, r1])) { dual = false; l0 = Math.min(l0, r0); h0 = Math.max(h0, r1); }
   const lcol = leftS[0].col, rcol = lineS.length ? lineS[0].col : lcol;
@@ -3450,15 +4004,18 @@ function lineChart(ds, box, F, ctx, v, o) {
     tkL = leftTicks(bb - t0 - reserve); tlL = leftLabels(tkL);
     tkR = dual ? rightTicks(bb - t0) : null; tlR = tkR ? rightLabels(tkR) : [];
   }
-  if (r - l < 8 || bb - t0 - reserve < 8) return s;
+  const high = bb - t0 - reserve, wide = r - l, F2 = high < CRAMPED || wide < CRAMPED ? lighter(F, high < CRAMPED, wide < CRAMPED, false) : null;
+  if (F2) return lineChart(ds, box, F2, ctx, v, o);
+  if (wide < 8 || high < 8) return s;
+  if (legend) placeLegend(s, F, cd.series, cd.legendName, box, ctx);
   const tm = ca ? tmap(l, r) : null;
   // the categories drawn: s0 (the reader's first, #35) up to s1
   const s0 = cont ? 0 : bands.from, s1 = cont ? n : bands.end(), band = cont ? Math.max(0.1, ca.gap * tm[1]) : bands.step;
   const topL = t0 + reserve, YL = x => bb - tkL.f(x) * (bb - topL), YR = tkR ? x => bb - tkR.f(x) * (bb - t0) : YL;
-  const vcolor = F.y.color || ctx.muted;
+  const vcolor = F.y.color || ctx.muted, everyT = tickEvery(bb - topL, tkL.ticks.length, vpx);
   tkL.ticks.forEach((t, k) => {
     if (F.y.grid) s.append(svg('line', { x1: rd(l), x2: rd(r), y1: rd(YL(t)), y2: rd(YL(t)), stroke: ctx.grid, 'stroke-width': 1 }));
-    if (tlL[k]) s.append(tx(l - 10, YL(t), tlL[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(vpx), fill: vcolor }));
+    if (tlL[k] && !F.y.bare && k % everyT === 0) s.append(tx(l - 10, YL(t), tlL[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(vpx), fill: vcolor }));
   });
   if (tkR) tkR.ticks.forEach((t, k) => {
     if (!tlR[k]) return;
@@ -3492,7 +4049,7 @@ function lineChart(ds, box, F, ctx, v, o) {
         if (!st || !st.show) return;
         const topY = Math.min(ya, yb), baseY = Math.max(ya, yb), pos = st.pos || (o.stacked ? 'inCenter' : 'out'), inside = pos !== 'out';
         if (inside && baseY - topY < lh * 0.85) return;
-        let t = labelText(x, se.col, st, unitL, ctx);
+        let t = labelText(x, serCol(se, i), st, unitL, ctx);
         if (inside) t = fitText(t, bw - 2, lpx);
         const ly = pos === 'out' ? topY - 9 : pos === 'inEnd' ? topY + lh / 2 + 5.4 : pos === 'inCenter' ? (topY + baseY) / 2 : baseY - 12.5;
         labels.push({ x: bx + bw / 2, y: ly, text: t, anchor: 'middle', bg: st.bg, px: lpx, color: inside ? insideColor(st.color, ptc(se, i)) : st.color || ctx.muted });
@@ -3501,6 +4058,8 @@ function lineChart(ds, box, F, ctx, v, o) {
     s.append(g);
   }
   const areas = svg('g'), linesG = svg('g', { fill: 'none', 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }), marks = svg('g');
+  // the plot's categories, read from any height of it (G332)
+  const stops = new Map();
   for (const se of lineS) {
     const j = all.indexOf(se), ls = lstyles[j], st = styles[j];
     const Y = dual ? YR : YL, base = Y(dual ? tkR.base : tkL.base);
@@ -3512,7 +4071,7 @@ function lineChart(ds, box, F, ctx, v, o) {
     }
     if (cur.length) segs.push(cur);
     for (const sg of segs) {
-      const d = 'M' + sg.map(p => rd(p[0]) + ' ' + rd(p[1])).join(' L');
+      const d = 'M' + curvePath(sg, ls.curve);
       if (o.area && se.base) {
         const lo = sg.map(p => [p[0], Y(se.base[p[2]] || 0)]).reverse();
         areas.append(svg('path', { d: d + ' L' + lo.map(p => rd(p[0]) + ' ' + rd(p[1])).join(' L') + ' Z', fill: se.color, 'fill-opacity': 0.4 }));
@@ -3524,13 +4083,25 @@ function lineChart(ds, box, F, ctx, v, o) {
       if (ls.marker != null) for (const p of sg) marks.append(svg('circle', { cx: rd(p[0]), cy: rd(p[1]), r: rd(ls.marker * 0.8), fill: ls.markerColor || se.color, opacity: ptSel(v, cdPoint(cd, p[2], cd.series.indexOf(se))) === false ? IX_DIM : null }));
       // every point is clickable and has its tooltip (a transparent disc around it)
       const sj = cd.series.indexOf(se);
-      for (const p of sg) marks.append(ixHit(svg('circle', { cx: rd(p[0]), cy: rd(p[1]), r: 7, fill: 'transparent' }), ptAct(cdPoint(cd, p[2], sj)), cdTip(cd, p[2], sj, ctx)));
+      for (const p of sg) {
+        const act = ptAct(cdPoint(cd, p[2], sj)), disc = ixHit(svg('circle', { cx: rd(p[0]), cy: rd(p[1]), r: 7, fill: 'transparent' }), act, cdTip(cd, p[2], sj, ctx));
+        PLOTPT.add(disc);
+        marks.append(disc);
+        const st = stops.get(p[2]) || { x: p[0], head: cd.ci >= 0 ? cd.cats[p[2]] : null, rows: [], marks: [], dots: [] };
+        stops.set(p[2], st);
+        if (p[1] >= topL - 1 && p[1] <= bb + 1) st.dots.push([p[1], se.color, act]);
+        if (st.rows.length < 12) { st.rows.push([se.name, fmtCell(said.get(se)[p[2]], serCol(se, p[2]), ctx)]); st.marks.push(se.color); }
+        const hl = hv(se, p[2]);
+        if (hl !== undefined && st.rows.length < 12) { st.rows.push([T('Surligné', 'Highlighted'), hl == null ? U('blank', '(Vide)', '(Blank)') : fmtCell(hl, serCol(se, p[2]), ctx)]); st.marks.push(null); }
+      }
     }
     if (st.show && !o.stacked && band > lpx * 2) {
       const unit = dual ? unitR : unitL;
       for (let i = s0; i < s1; i++) {
         const x = se.vals[i];
-        if (x != null) labels.push({ x: X(i), y: Y(x) - 9 - (ls.marker || 0) * 0.5, text: labelText(x, se.col, st, unit, ctx), anchor: 'middle', bg: st.bg, px: lpx, color: st.color || ctx.muted });
+        if (x != null) labels.push({ x: X(i), y: Y(x) - 9 - (ls.marker || 0) * 0.5, text: labelText(x, serCol(se, i), st, unit, ctx), anchor: 'middle', bg: st.bg, px: lpx, color: st.color || ctx.muted,
+          // under its point when another label is above it (a combo's columns are there)
+          other: !colS.length && Y(x) + 9 + (ls.marker || 0) * 0.5 + lh / 2 <= bb ? Y(x) + 9 + (ls.marker || 0) * 0.5 : null });
       }
     }
   }
@@ -3541,7 +4112,8 @@ function lineChart(ds, box, F, ctx, v, o) {
     else drawTrends(refs, trendFits(F, leftS, s1, null, s0), (t, y) => [X(0) + t * band, YL(y)], tkL.lo, tkL.hi);
   }
   s.append(areas, linesG, marks, refs);
-  drawLabels(s, ctx, labels);
+  plotAdd(s, { area: [l, topL, r - l, bb - topL], guide: ctx.muted, stops: [...stops.values()] });
+  drawLabels(s, ctx, labels, box.w);
   if (cl && ca) drawCatLabels(s, cl, ticks.map(t => t[1]), ticks.length, Math.min(tickRoom(ticks), r - l), F.x.color || ctx.muted, k => l + ticks[k][0], bb);
   else if (cl) drawCatLabels(s, cl, cd.cats.slice(s0, s1), s1 - s0, band, F.x.color || ctx.muted, k => X(s0 + k), bb);
   if (!cont && bands.scrolls) scrollBar(s, false, l, r, box.h - lb - xTH - SCROLL, bands);
@@ -3586,22 +4158,25 @@ function sliceText(x, share, style, F, ctx) {
 // Pie and donut (parts.rs `pie_chart`): Desktop's radius, slices from 12 o'clock plus the start
 // angle, coloured in category order; labels outside with leader lines (pushed apart per side, the
 // smallest slices' dropped when a side is full) or inside on dark boxes.
+const DONUT_TOTAL_PX = 28;
 function pieChart(ds, box, F, ctx, v, o) {
   const s = svgRoot(box.w, box.h, ctx);
   const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: 60 });
   const bySeries = cd.cats.length <= 1 && cd.series.length > 1;
   let sl;
-  if (bySeries) sl = cd.series.map((se, j) => ({ name: se.name, v: se.vals[0], col: se.col, color: se.color, pt: cdPoint(cd, null, j), tip: cdTip(cd, 0, j, ctx) }));
+  if (bySeries) sl = cd.series.map((se, j) => ({ name: se.name, v: se.vals[0], col: serCol(se, 0), color: se.color, pt: cdPoint(cd, null, j), tip: cdTip(cd, 0, j, ctx) }));
   else if (cd.series.length) {
     // Desktop colours slices in the categories' own order, whatever the sort that lays them out
-    const s0 = cd.series[0], order = cd.cats.map((_, i) => i).sort((a, b) => cmpRaw(cd.raw[a], cd.raw[b]) || a - b), rank = [];
+    const s0 = cd.series[0], order = cd.cats.map((_, i) => i).sort((a, b) => cd.catBy(cd.raw[a], cd.raw[b]) || a - b), rank = [];
     order.forEach((i, k) => { rank[i] = k; });
-    sl = cd.cats.map((c, i) => ({ name: c, v: s0.vals[i], col: s0.col, color: (s0.pts && s0.pts[i]) || ctx.colors[(rank[i] != null ? rank[i] : i) % ctx.colors.length], pt: cdPoint(cd, i, null), tip: cdTip(cd, i, 0, ctx), h: hv(s0, i) }));
+    sl = cd.cats.map((c, i) => ({ name: c, v: s0.vals[i], col: serCol(s0, i), color: (s0.pts && s0.pts[i]) || ctx.colors[(rank[i] != null ? rank[i] : i) % ctx.colors.length], pt: cdPoint(cd, i, null), tip: cdTip(cd, i, 0, ctx), h: hv(s0, i) }));
   } else sl = [];
   sl = sl.filter(x => finite(x.v) && x.v > 0);
   if (!sl.length) return blankVisual(box, ctx, v, s);
   // Desktop 2.158: no legend unless the report turns it on; the labels name the slices
-  const [lt, lb] = F.legend.show === true ? placeLegend(s, F, sl, cd.catName, box, ctx) : [0, 0];
+  const beside = F.legend.show === true && sideLegend(F, sl, cd.catName, box, ctx, true, (b, f) => pieChart(ds, b, f, ctx, v, o));
+  if (beside) return beside;
+  const [lt, lb] = F.legend.show === true && legendFits(F, ctx, box) ? placeLegend(s, F, sl, cd.catName, box, ctx) : [0, 0];
   const total = sl.reduce((a, x) => a + x.v, 0);
   const vy = lt > 0 ? lt : 0, vw = box.w, vh = Math.max(1, box.h - lb - vy);
   const showLab = F.labels !== false && vw > 40 && vh > 30;
@@ -3631,6 +4206,11 @@ function pieChart(ds, box, F, ctx, v, o) {
     a += da;
   }
   s.append(g);
+  // the total in a donut's hole under Fluent 2 (parts.rs `donut_total`), unless the hole is too narrow
+  if (o.donut && ctx.fluent2) {
+    const t = lblText(total, sl[0].col, F, ctx);
+    if (t && DONUT_TOTAL_PX <= ri && tw(t, DONUT_TOTAL_PX, 600) <= ri * 1.8) s.append(tx(cx, cy, t, Object.assign({ 'font-size': DONUT_TOTAL_PX, 'font-weight': 600, fill: ctx.fg }, MID)));
+  }
   if (!showLab) return s;
   const lab = obj(F.raw.labels);
   const style = str(lab.label_style) || (ctx.classic ? '' : 'Category, percent of total');
@@ -3661,7 +4241,7 @@ function pieChart(ds, box, F, ctx, v, o) {
     const room = Math.max(0, right ? box.w + 5 - tx0 : tx0 + 5);
     const [l1, l2] = sliceText(x, x.v / total, style, F, ctx), one = l2 ? l1 + ' ' + l2 : l1;
     const lines = faceW(one, lpx, face, lf.wt) <= room || !l2 ? [faceFit(one, room, lpx, face, lf.wt)] : [faceFit(l1, room, lpx, face, lf.wt), faceFit(l2, room, lpx, face, lf.wt)];
-    if (lines.every(t => !t)) return;
+    if (lines.every(t => !t || t === '…')) return;
     labels.push({ p1, p2, right, lines, y: p2[1], h: lines.length * lineHt, v: x.v });
   });
   // collision avoidance per side: drop the smallest slices' labels until they fit, then spread
@@ -3715,7 +4295,7 @@ function gaugeChart(ds, box, F, ctx, v) {
   // a bound is a literal, or `{field, column}` (Desktop's fx binding) read from the data
   const bound = k => { const x = g[k]; if (finite(x)) return x; const c = obj(x).column; return finite(c) ? cell(Math.floor(clamp(c, 0, 4096))) : null; };
   const nn = (a, b) => a != null ? a : b;
-  const col = cols[vi], value = nn(cell(vi), 0), lo = nn(nn(bound('min'), cell(at('min'))), 0);
+  const col = cellCol(r0, vi, cols[vi]), blank = cell(vi) == null, value = nn(cell(vi), 0), lo = nn(nn(bound('min'), cell(at('min'))), 0);
   let hi = nn(nn(bound('max'), cell(at('max'))), NaN);
   const pct = fmtParts(col.fmt).pct;
   // a percentage gauge without a maximum runs to 100 % (Desktop 2.158)
@@ -3743,6 +4323,8 @@ function gaugeChart(ds, box, F, ctx, v) {
   P.s.append(svg('path', { d: annulus(cx, cy, inner, R, PI, PI * 2), fill: ctx.track }));
   if (ang(value) > PI + 1e-3) P.s.append(svg('path', { d: annulus(cx, cy, inner, R, PI, ang(value)), fill: ctx.colors[0] }));
   const spx = 10.67 * 0.92, lab = obj(F.raw.labels), lcolor = hexColor(lab.color, ctx.muted), scale = Math.max(Math.abs(lo), Math.abs(hi));
+  // the target label's box: an end's label under it is left out
+  let over = null;
   if (target != null) {
     const a = ang(target), c = Math.cos(a), si = Math.sin(a);
     P.s.append(svg('line', { x1: rd(cx + inner * c), y1: rd(cy + inner * si), x2: rd(cx + R * c), y2: rd(cy + R * si),
@@ -3750,12 +4332,15 @@ function gaugeChart(ds, box, F, ctx, v) {
     if (showTL) {
       const tpx = Number.isFinite(tl.font_size) ? clamp(tl.font_size, 5, 40) * PT : spx;
       const ox = cx + R * c, oy = cy + R * si;
-      pText(P, c > 0.1 ? ox + 5 : ox + 2, oy - (Math.abs(si) > 0.5 ? 8 : 5), gaugeNum(target, scale, col, tl, ctx), tpx, hexColor(tl.color, lcolor), { anchor: c > 0.1 ? 'start' : 'end' });
+      const x = c > 0.1 ? ox + 5 : ox + 2, y = oy - (Math.abs(si) > 0.5 ? 8 : 5), t = gaugeNum(target, scale, col, tl, ctx), w = tw(t, tpx), x0 = c > 0.1 ? x : x - w;
+      pText(P, x, y, t, tpx, hexColor(tl.color, lcolor), { anchor: c > 0.1 ? 'start' : 'end' });
+      over = [x0, y - tpx / 2, x0 + w, y + tpx / 2];
     }
   }
   // the callout: light digits in the hole, sized by the hole
   if (callout.show !== false) {
-    const text = own(callout, 'display_units') || own(callout, 'precision') ? gaugeNum(value, value, col, callout, ctx) : fmtVal(value, col, ctx, true);
+    // no value is not zero: the word the cards write
+    const text = blank ? BLANK() : own(callout, 'display_units') || own(callout, 'precision') ? gaugeNum(value, value, col, callout, ctx) : fmtVal(value, col, ctx, true);
     const gw = callout.bold === true ? 700 : ctx.classic ? 300 : 600;
     const per = Math.max(tw(text, 10, gw), 1) / 10;
     const want = Number.isFinite(callout.font_size) ? clamp(callout.font_size, 5, 200) * PT : null;
@@ -3765,12 +4350,9 @@ function gaugeChart(ds, box, F, ctx, v) {
   if (lab.show !== false) {
     const lpx = Number.isFinite(lab.font_size) ? clamp(lab.font_size, 5, 40) * PT : spx;
     const lt = gaugeNum(lo, scale, col, lab, ctx), ht = gaugeNum(hi, scale, col, lab, ctx);
-    if (beside) {
-      pText(P, cx - R - 4, cy - 3.4, lt, lpx, lcolor, { anchor: 'end' });
-      pText(P, cx + R + 4, cy - 3.4, ht, lpx, lcolor, { anchor: 'start' });
-    } else {
-      pText(P, cx - R, cy + 13.3, lt, lpx, lcolor, { anchor: 'start' });
-      pText(P, cx + R, cy + 13.3, ht, lpx, lcolor, { anchor: 'end' });
+    for (const [t, x, y, anchor] of beside ? [[lt, cx - R - 4, cy - 3.4, 'end'], [ht, cx + R + 4, cy - 3.4, 'start']] : [[lt, cx - R, cy + 13.3, 'start'], [ht, cx + R, cy + 13.3, 'end']]) {
+      const w = tw(t, lpx), x0 = anchor === 'start' ? x : x - w;
+      if (!over || x0 >= over[2] || x0 + w <= over[0] || y - lpx * 0.4 >= over[3] || y + lpx * 0.4 <= over[1]) pText(P, x, y, t, lpx, lcolor, { anchor });
     }
   }
   return P.el;
@@ -3807,10 +4389,14 @@ function fmtKpi(n, col, ctx, units, precision) {
   if (u == null) return general && !Number.isInteger(n) ? numText(ctx, n, 2, 2, true) : fmtVal(n, col, ctx, false);
   const [min, max] = precision != null ? [precision, precision] : !general && (p.max || 0) >= 2 ? [p.min || 0, p.max] : [2, 2];
   const i = Math.max(unitOf(u), 1), [pre, post] = literalEnds(fs);
-  return pre + numText(ctx, n / DIV[i], min, Math.max(min, max), general || p.group) + UNITS[i - 1] + post;
+  // the sign before the literal text: "-$1.23M"
+  const t = numText(ctx, n / DIV[i], min, Math.max(min, max), general || p.group), sign = pre && /^[-\u2212]/.test(t) ? t[0] : '';
+  return sign + pre + t.slice(sign.length) + UNITS[i - 1] + post;
 }
 // A classic KPI's value size without `indicator.fontSize` (page px).
 const KPI_VALUE_PX = 59.7;
+// Under Fluent 2: the value, the goal, and how far the goal's centre is under the value's line box's.
+const KPI_FLUENT2 = { value: 28, goal: 16.8, dy: 23 };
 // KPI (parts.rs `kpi_chart`): the trend area (none when flat), the value (classic: a fixed
 // 59.7 px centred at 0.519 of the height, raised above a goal, moved left by half the status
 // icon), a check mark or "!" after it, and the goal as two runs centred together.
@@ -3821,14 +4407,14 @@ function kpiChart(ds, box, F, ctx, v) {
   const P = plane(box.w, box.h);
   // Desktop draws nothing without a trend axis
   if (!ds.cols.some(c => c.rc === 'cat') && cd.cats.length <= 1) return P.el;
-  let value = null;
-  for (let i = se.vals.length - 1; i >= 0; i--) if (se.vals[i] != null) { value = se.vals[i]; break; }
+  let value = null, vcol = se.col, goalRow = null;
+  for (let i = se.vals.length - 1; i >= 0; i--) if (se.vals[i] != null) { value = se.vals[i]; vcol = serCol(se, i); break; }
   const gi = ds.cols.findIndex(c => c.rc === 'goal');
   let goal = null;
-  if (gi >= 0) for (let k = ds.rows.length - 1; k >= 0; k--) { const x = ds.rows[k][gi]; if (finite(x)) { goal = x; break; } }
+  if (gi >= 0) for (let k = ds.rows.length - 1; k >= 0; k--) { const x = ds.rows[k][gi]; if (finite(x)) { goal = x; goalRow = ds.rows[k]; break; } }
   const status = goal != null && value != null ? value >= goal : null;
   const color = status === true ? ctx.good : status === false ? ctx.kpiBad : ctx.fg, alpha = status == null ? 0.15 : 0.2;
-  const px = 10.67, n = se.vals.length;
+  const px = ctx.fluent2 ? KPI_FLUENT2.goal : 10.67, gwt = ctx.fluent2 ? 400 : 600, n = se.vals.length;
   const pts = se.vals.map((x, i) => [i, x]).filter(p => p[1] != null);
   let lo = Infinity, hi = -Infinity;
   for (const p of pts) { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
@@ -3841,10 +4427,10 @@ function kpiChart(ds, box, F, ctx, v) {
   // the indicator's display units, precision and font size (`format.kpi`)
   const ind = obj(F.raw.kpi);
   const prec = finite(ind.precision) && ind.precision >= 0 ? Math.floor(Math.min(ind.precision, 10)) : null;
-  const text = value == null ? BLANK() : fmtKpi(value, se.col, ctx, finite(ind.display_units) ? ind.display_units : null, prec);
+  const text = value == null ? BLANK() : fmtKpi(value, vcol, ctx, finite(ind.display_units) ? ind.display_units : null, prec);
   const wt = ctx.classic ? 300 : 600, per = Math.max(tw(text, 10, wt), 1) / 10;
   const sizePt = finite(ind.font_size) ? ind.font_size : null;
-  const vpx = sizePt != null ? clamp(sizePt * PT, 6, 200) : ctx.classic ? KPI_VALUE_PX : clamp(Math.min(box.h * 0.19, box.w * 0.8 / per), 6, 72);
+  const vpx = sizePt != null ? clamp(sizePt * PT, 6, 200) : ctx.classic ? KPI_VALUE_PX : ctx.fluent2 ? Math.max(Math.min(KPI_FLUENT2.value, box.w * 0.8 / per), 6) : clamp(Math.min(box.h * 0.19, box.w * 0.8 / per), 6, 72);
   const mid = ctx.classic && sizePt == null ? box.h * 0.519 - 1.7 : box.h / 2;
   const vc = goal != null ? mid - vpx * 0.12 : mid;
   const cx = ctx.classic && status != null ? box.w / 2 - vpx * 0.097 : box.w / 2;
@@ -3859,9 +4445,10 @@ function kpiChart(ds, box, F, ctx, v) {
       pRect(P, bx - bw / 2, iy + gh * 0.32, bw, bw, color);
     }
   }
-  if (goal != null && box.h > vpx + px * 2.4) {
+  // none where the goal would run into the value (a value drawn small)
+  if (goal != null && box.h > vpx + px * 2.4 && (ctx.fluent2 || vpx * 0.57 - px * 0.4 >= vpx * 0.35 - 1)) {
     // the goal in its own format string ("Goal: 74 360" for a `#,0` goal beside a `#,0.00` value)
-    const gcol = ds.cols[gi] || se.col;
+    const gcol = cellCol(goalRow, gi, ds.cols[gi]) || se.col;
     const head = U('goal', 'Objectif', 'Goal') + ': ' + fmtVal(goal, gcol, ctx, !gcol.fmt);
     let dist = '';
     // the distance: the culture's digits in the UI language's percent pattern (French UI
@@ -3871,51 +4458,74 @@ function kpiChart(ds, box, F, ctx, v) {
       dist = '(' + (d >= 0 ? '+' : '') + (en ? numText(ctx, d * 100, 2, 2, true) + '%' : cultPct(ctx, d)) + ')';
     }
     // two runs, "Goal: …" and "(±x %)", centred together (Desktop's two text nodes)
-    const whole = dist ? head + ' ' + dist : head, y = vc + vpx * 0.57, fullW = tw(whole, px, 600);
-    if (!dist || fullW > box.w - 4) pText(P, box.w / 2, y, fitText(whole, box.w - 4, px, 600), px, ctx.fg, { anchor: 'middle', wt: 600 });
+    const whole = dist ? head + ' ' + dist : head, y = ctx.fluent2 ? vc + vpx * (0.35 - SEGOE_MID) + KPI_FLUENT2.dy : vc + vpx * 0.57, fullW = tw(whole, px, gwt);
+    if (!dist || fullW > box.w - 4) pText(P, box.w / 2, y, fitText(whole, box.w - 4, px, gwt), px, ctx.fg, { anchor: 'middle', wt: gwt });
     else {
       const x0 = box.w / 2 - fullW / 2;
-      pText(P, x0, y, head, px, ctx.fg, { wt: 600 });
-      pText(P, x0 + tw(head + ' ', px, 600), y, dist, px, ctx.fg, { wt: 600 });
+      pText(P, x0, y, head, px, ctx.fg, { wt: gwt });
+      pText(P, x0 + tw(head + ' ', px, gwt), y, dist, px, ctx.fg, { wt: gwt });
     }
   }
   return P.el;
 }
 
+// A pie, donut, funnel or treemap has no negative part: under the chart, how many values that leaves
+// out (parts.rs `negatives_line`), when there is room for the words and a chart over them.
+const saysNegatives = body => (ds, box, F, ctx, v) => {
+  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: MAX_SCROLLED_CATEGORIES }), below = se => se.vals.filter(x => x < 0).length;
+  const n = ds.fake ? 0 : (cd.cats.length <= 1 ? cd.series : cd.series.slice(0, 1)).reduce((a, se) => a + below(se), 0);
+  const px = ctx.chartPx, line = lineH(px) + 2;
+  if (!n || box.h < line + 2 * CRAMPED) return body(ds, box, F, ctx, v);
+  const s = body(ds, Object.assign({}, box, { h: box.h - line }), F, ctx, v), t = U('negatives_not_drawn', 'Valeurs négatives non dessinées', 'Negative values not drawn') + ': ' + n;
+  s.setAttribute('height', rd(box.h)); s.setAttribute('viewBox', '0 0 ' + rd(box.w) + ' ' + rd(box.h));
+  s.append(tx(0, box.h - line / 2 + 1, tw(t, px) > box.w ? '< 0: ' + n : t, { 'dominant-baseline': 'central', 'font-size': rd(px), fill: ctx.muted }));
+  return s;
+};
 // Funnel (parts.rs `funnel_chart`): category labels on the left, centred bars with value labels
 // (after a bar too thin for them), and the conversion rates (first stage = 100 %, last / first)
-// in brackets above and below, each taking one stage's height (at least 22.7 px).
+// in brackets above and below, each taking one stage's height (at least 22.7 px). Stages too many to
+// keep each its name and value scroll from the reader's first one; a negative value has its name and
+// its value, no bar.
+const FUNNEL_BAR = 0.89;
 function funnelChart(ds, box, F, ctx, v) {
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: 60 });
+  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: MAX_SCROLLED_CATEGORIES });
   const se = cd.series[0], n = cd.cats.length;
   if (!se || !n) return blankVisual(box, ctx, v, s);
   const face = labelFace(ctx), cpx = LABEL_PX, vw = box.w, vh = box.h;
   const catW = Math.min(vw * 0.3, Math.max(0, ...cd.cats.map(c => faceW(c, cpx, face))) + 18);
-  const x0 = catW, wAll = Math.max(1, vw - catW - 4);
+  const x0 = catW;
+  let wAll = Math.max(1, vw - catW - 4);
   const rates = vh > 12 * 6 && n > 1;
   const reg = rates ? Math.max(vh / (n + 2), 22.7) : 0;
-  const band = (vh - 2 * reg) / n, gh = band * 0.89;
+  // the digits' height is what must fit in a stage's bar, not the whole line box
+  const digits = cpx * 0.85, all = vh - 2 * reg, scrolls = all / n * FUNNEL_BAR < digits && vw > SCROLL * 4;
+  const shown = scrolls ? clamp(Math.floor(all * FUNNEL_BAR / digits), 1, n) : n, from = scrolls ? scFirst(false, n, shown) : 0;
+  const band = all / shown, gh = band * FUNNEL_BAR;
+  if (scrolls) {
+    wAll = Math.max(1, wAll - SCROLL);
+    scrollBar(s, true, reg, reg + all, vw - SCROLL, { n: shown, total: n, from, step: band });
+  }
   const max = Math.max(1e-9, ...se.vals.map(x => Math.abs(x || 0)));
   const width = i => Math.max(1, Math.abs(se.vals[i] || 0) / max * wAll);
   // value labels at the label weight (Desktop 2.158: 400 unless `labels.bold`)
-  const wt = labelFont(F, cpx, ctx.muted).wt, lh = cpx * 1.2, l = obj(F.raw.labels);
+  const wt = labelFont(F, cpx, ctx.muted).wt, l = obj(F.raw.labels);
   // auto display units are the visual's (from the largest stage: "0K" next to "78K")
   const autoU = [1e12, 1e9, 1e6, 1e3].find(u => max >= u) || 1;
   const prec = Number.isFinite(l.precision) ? Math.floor(clamp(l.precision, 0, 10)) : null;
-  cd.cats.forEach((c, i) => {
-    const x = se.vals[i] || 0, w = width(i), y = reg + i * band + (band - gh) / 2, fillC = ptc(se, i);
+  cd.cats.slice(from, from + shown).forEach((c, k) => {
+    const i = from + k, x = se.vals[i] || 0, w = x < 0 ? 0 : width(i), y = reg + k * band + (band - gh) / 2, fillC = ptc(se, i);
     const el = ixMark(svg('rect', { x: rd(x0 + (wAll - w) / 2), y: rd(y), width: rd(w), height: rd(gh), fill: fillC }), v, cdPoint(cd, i, null), cdTip(cd, i, 0, ctx));
     const fh = hv(se, i);
-    if (fh === undefined) s.append(el);
+    if (x < 0) { /* no bar */ } else if (fh === undefined) s.append(el);
     else { const hw = fh ? Math.max(1, Math.abs(fh) / max * wAll) : 0; hlBar(s, el, hw ? svg('rect', { x: rd(x0 + (wAll - hw) / 2), y: rd(y), width: rd(hw), height: rd(gh), fill: fillC }) : null); }
     if (band > cpx * 0.8) s.append(tx(0, y + gh / 2, faceFit(c, Math.max(0, catW - 4), cpx, face), faceAttrs(face, cpx, 400, { fill: ctx.muted, 'dominant-baseline': 'central' })));
     if (F.labels === false) return;
-    const t = Number.isFinite(l.display_units) && l.display_units !== 0 ? lblText(x, se.col, F, ctx) : fmtLabel(x, se.col, ctx, autoU, prec);
+    const t = Number.isFinite(l.display_units) && l.display_units !== 0 ? lblText(x, serCol(se, i), F, ctx) : fmtLabel(x, serCol(se, i), ctx, autoU, prec);
     const lw = faceW(t, cpx, face, wt);
-    if (gh >= lh && lw + 6 < w) s.append(tx(x0 + wAll / 2, y + gh / 2, t, faceAttrs(face, cpx, wt, Object.assign({ fill: onColor(fillC) }, MID))));
+    if (gh >= digits && lw + 6 < w) s.append(tx(x0 + wAll / 2, y + gh / 2, t, faceAttrs(face, cpx, wt, Object.assign({ fill: onColor(fillC) }, MID))));
     // a bar too thin for its label: the label after it
-    else if (band >= cpx && x0 + (wAll + w) / 2 + 8 + lw < vw)
+    else if (gh >= digits && x0 + (wAll + w) / 2 + 8 + lw < x0 + wAll + 4)
       s.append(tx(x0 + (wAll + w) / 2 + 8, y + gh / 2, t, faceAttrs(face, cpx, 400, { fill: ctx.muted, 'dominant-baseline': 'central' })));
   });
   if (rates) {
@@ -3923,9 +4533,9 @@ function funnelChart(ds, box, F, ctx, v) {
     const ln = (x1, y1, x2, y2) => svg('line', { x1: rd(x1), y1: rd(y1), x2: rd(x2), y2: rd(y2), stroke: ctx.faint, 'stroke-width': 1 });
     const bracket = (w, y) => s.append(ln(cx - w / 2, y, cx + w / 2, y), ln(cx - w / 2, y - tick, cx - w / 2, y + tick), ln(cx + w / 2, y - tick, cx + w / 2, y + tick));
     const rate = (y, t) => s.append(tx(cx, y, t, faceAttrs(face, cpx, 400, Object.assign({ fill: ctx.muted }, MID))));
-    bracket(width(0), reg * 0.62);
+    bracket(first < 0 ? 1 : width(0), reg * 0.62);
     rate(reg * 0.28, pctText(ctx, 1, 0, 1));
-    bracket(width(n - 1), vh - reg * 0.62);
+    bracket(last < 0 ? 1 : width(n - 1), vh - reg * 0.62);
     if (first !== 0) rate(vh - reg * 0.28, pctText(ctx, last / first, 0, 1));
   }
   return s;
@@ -4021,11 +4631,15 @@ function waterfallChart(ds, box, F, ctx, v) {
   // Desktop's waterfall legend: increase, decrease, total (and Other with a breakdown)
   const legend = [{ name: U('increase', 'Augmentation', 'Increase'), color: ctx.good }, { name: U('decrease', 'Diminution', 'Decrease'), color: BAD }, { name: total, color: ctx.colors[0] }];
   if (broken) legend.push({ name: U('other', 'Autre', 'Other'), color: WATERFALL_OTHER });
-  const [lt] = F.legend.show !== false ? placeLegend(s, F, legend, '', box, ctx) : [0, 0];
+  const showLegend = F.legend.show !== false, beside = showLegend && sideLegend(F, legend, '', box, ctx, false, (b, f) => waterfallChart(ds, b, f, ctx, v));
+  if (beside) return beside;
+  const [lt, lb] = showLegend ? legendRoom(F, ctx) : [0, 0];
+  // the steps' data labels (charts.rs `waterfall_chart`): past the step's end unless placed inside
+  const lab = labelStyles(F, [se])[0], lpx = lab.px || px, outside = lab.pos == null || lab.pos === 'out', reserve = lab.show && outside ? lineH(lpx) + 4 : 0;
   // the renderer's waterfall_chart: the visual's own axis font sizes, catLabels, axisScale
   const vpx = F.y.px || px, cpx = F.x.px || px, names = steps.map(st => st.name);
-  const t0 = lt + (F.y.show ? lineH(vpx) / 2 + 2.5 : 4), ch = Math.max(1, box.h - lt), ip = innerPad(F), r = box.w;
-  let bb = box.h - 22.5, tk = axisScale(lo, hi, bb - t0, true, F.y), l = 0, bands = mkBands(n, 1, ip, 0), cl = null;
+  const t0 = lt + (F.y.show ? lineH(vpx) / 2 + 2.5 : 4) + reserve, ch = Math.max(1, box.h - lt - lb), ip = innerPad(F), r = box.w;
+  let bb = box.h - lb - 22.5, tk = axisScale(lo, hi, bb - t0, true, F.y), l = 0, bands = mkBands(n, 1, ip, 0), cl = null;
   const labelsOf = t => { const af = tickFmt(t, se.col, ctx, F.y.units); return t.ticks.map(x => F.y.show ? af(x) : ''); };
   // a breakdown's steps scroll over Desktop 2.161.732.0's thinner, translucent bar under Fluent 2
   const stepped = broken && ctx.fluent2;
@@ -4037,16 +4651,21 @@ function waterfallChart(ds, box, F, ctx, v) {
     // a breakdown's steps from the reader's first one (#35)
     bands = broken ? scrolledBands(steppedBands(n, r - l, ip, minCat(F))) : mkBands(n, r - l, ip, 0);
     cl = !F.x.show ? null : broken ? stepLabels(names, bands, cpx, ch) : catLabels(names, bands.step, cpx, ch, F);
-    bb = box.h - (bands.scrolls ? (stepped ? SCROLL_STEPS : SCROLL) : 0) - (cl ? cl.h : 4);
+    // without category labels, the lowest tick label keeps its lower half
+    bb = box.h - lb - (bands.scrolls ? (stepped ? SCROLL_STEPS : SCROLL) : 0) - (cl ? cl.h : F.y.show ? vpx * 0.5 + 1 : 4);
     tk = axisScale(lo, hi, bb - t0, true, F.y);
   }
   const tl = labelsOf(tk);
-  if (r - l < 8 || bb - t0 < 8) return s;
+  const high = bb - t0, wide = r - l, F2 = high < CRAMPED || wide < CRAMPED ? lighter(F, high < CRAMPED, wide < CRAMPED, false) : null;
+  if (F2) return waterfallChart(ds, box, F2, ctx, v);
+  if (wide < 8 || high < 8) return s;
+  if (showLegend) placeLegend(s, F, legend, '', box, ctx);
+  const everyT = tickEvery(bb - t0, tk.ticks.length, vpx), labels = [];
   // a column whose base is under the axis' start is cut at the plot's bottom (axisScale clamps)
   const Y = x => bb - tk.f(x) * (bb - t0);
   tk.ticks.forEach((t, k) => {
     if (F.y.grid) s.append(svg('line', { x1: rd(l), x2: rd(r), y1: rd(Y(t)), y2: rd(Y(t)), stroke: ctx.grid, 'stroke-width': 1 }));
-    if (tl[k]) s.append(tx(l - 10, Y(t), tl[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(vpx), fill: F.y.color || ctx.muted }));
+    if (tl[k] && !F.y.bare && k % everyT === 0) s.append(tx(l - 10, Y(t), tl[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(vpx), fill: F.y.color || ctx.muted }));
   });
   const gw = bands.bar, bcol = ds.cols.find(c => /^breakdown$/i.test(c.role));
   for (let i = bands.from; i < bands.end(); i++) {
@@ -4059,18 +4678,44 @@ function waterfallChart(ds, box, F, ctx, v) {
     s.append(st.kind === 'total' ? bar : ixMark(bar, v, cdPoint(cd, st.cat, null), tip));
     // connector from this bar to the next one, at this bar's end
     if (i + 1 < bands.end()) s.append(svg('line', { x1: rd(x0), x2: rd(x0 + bands.step + gw), y1: rd(yb), y2: rd(yb), stroke: '#a6a6a6', 'stroke-width': 1 }));
+    if (!lab.show) continue;
+    // each in its own unit: a small change beside a large total is not "0.0K"
+    const unit = F.y.units || [1e12, 1e9, 1e6, 1e3].find(u => Math.abs(st.x) >= u) || 1, half = lineH(lpx) / 2, up = yb <= ya, top = Math.min(ya, yb), base = Math.max(ya, yb);
+    let t = labelText(st.x, st.kind === 'total' ? totalCol(se.col) : st.kind === 'column' || !broken ? serCol(se, st.cat) : se.col, lab, unit, ctx);
+    if (!outside) t = fitText(t, gw - 2, lpx);
+    if (!t || t === '…' || (!outside && base - top < half * 1.7)) continue;
+    const ly = lab.pos === 'inEnd' ? (up ? top + half + 5.4 : base - half - 5.4) : lab.pos === 'inCenter' ? (top + base) / 2 : lab.pos === 'inBase' ? (up ? base - 12.5 : top + 12.5)
+      // under a falling step, over it when the category names are there
+      : up || base + 9 + half > bb ? top - 9 : base + 9;
+    labels.push({ x: x0 + gw / 2, y: ly, text: t, anchor: 'middle', bg: lab.bg, px: lpx, color: outside || lab.bg ? lab.color || ctx.muted : insideColor(lab.color, fill) });
   }
+  drawLabels(s, ctx, labels, box.w);
   if (cl) drawCatLabels(s, cl, names.slice(bands.from, bands.end()), bands.end() - bands.from, bands.step, F.x.color || ctx.muted, k => l + bands.mid(bands.from + k), bb);
-  if (bands.scrolls) scrollBar(s, false, l, r, box.h - (stepped ? SCROLL_STEPS : SCROLL), bands, stepped ? STEP_BAR : null);
+  if (bands.scrolls) scrollBar(s, false, l, r, box.h - lb - (stepped ? SCROLL_STEPS : SCROLL), bands, stepped ? STEP_BAR : null);
   return s;
 }
 // Treemap (parts.rs `treemap_chart`): d3's squarified layout (golden-ratio aspect target, rows
 // along the shorter side, largest first), as Desktop lays it out; colours follow the data's
-// order; white category labels (medium in the classic look, semibold themed), values only when
-// the report turns data labels on.
+// order; category labels (medium in the classic look, regular under Fluent 2, else semibold), values
+// only when the report turns data labels on. With details (a second category column) each tile sits
+// in its group's block and takes its colour, the groups largest first, as the legend lists them.
+const TREEMAP_FLUENT2 = { px: 14, detail: 12.67, at: [5, 3.66] };
+function treemapGroups(ds, cd, items, ctx) {
+  if (!cd.more.length) return null;
+  const groups = new Map();
+  items.forEach((it, k) => {
+    const x = cd.raw[it.i], key = keyOf(x);
+    if (!groups.has(key)) groups.set(key, { name: fmtCell(x, ds.cols[cd.ci], ctx) || BLANK(), v: 0, at: [] });
+    const g = groups.get(key);
+    g.v += it.v; g.at.push(k);
+  });
+  const list = [...groups.values()].sort((a, b) => b.v - a.v);
+  list.forEach((g, i) => { g.color = ctx.colors[i % ctx.colors.length]; for (const k of g.at) items[k].color = g.color; });
+  return list;
+}
 function treemapChart(ds, box, F, ctx, v) {
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: 80 });
+  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: 80, details: true });
   const se = cd.series[0];
   if (!se) return blankVisual(box, ctx, v, s);
   const items = cd.cats.map((c, i) => ({ name: c, v: se.vals[i], i, color: (se.pts && se.pts[i]) || ctx.colors[i % ctx.colors.length] })).filter(x => finite(x.v) && x.v > 0);
@@ -4078,24 +4723,45 @@ function treemapChart(ds, box, F, ctx, v) {
   if (!items.length || !(total > 0)) return blankVisual(box, ctx, v, s);
   // stable descending sort (d3 pops the largest of an ascending sort)
   items.sort((a, b) => b.v - a.v);
-  const rects = squarify(items.map(it => it.v / total * box.w * box.h), 0, 0, box.w, box.h);
+  const groups = treemapGroups(ds, cd, items, ctx), named = groups || items;
+  const beside = F.legend.show === true && sideLegend(F, named, cd.catName, box, ctx, false, (b, f) => treemapChart(ds, b, f, ctx, v));
+  if (beside) return beside;
+  const [lt, lb] = F.legend.show === true && legendFits(F, ctx, box) ? placeLegend(s, F, named, cd.catName, box, ctx) : [0, 0], th = Math.max(1, box.h - lt - lb);
+  const areas = l => l.map(it => it.v / total * box.w * th);
+  // the tiles; with details, each group's block and the tiles that start under its name
+  const blocks = [], underName = new Set();
+  let rects = [];
+  if (groups) for (const [gk, gx, gy, gw, gh] of squarify(areas(groups), 0, lt, box.w, th)) {
+    const g = groups[gk];
+    if (!g) continue;
+    for (const [j, x, y, w, hh] of squarify(areas(g.at.map(k => items[k])), gx, gy, gw, gh)) { rects.push([g.at[j], x, y, w, hh]); if (Math.abs(y - gy) < 0.5) underName.add(g.at[j]); }
+    blocks.push([g.name, gx, gy, gw, gh]);
+  } else rects = squarify(areas(items), 0, lt, box.w, th);
   // (500 has no Segoe UI face: the browser would fall back to regular, the renderer to semibold)
-  const px = 12, lw = 600, vcolor = hexColor(obj(F.raw.labels).color, null);
+  const px = ctx.fluent2 ? TREEMAP_FLUENT2.px : 12, dpx = ctx.fluent2 ? TREEMAP_FLUENT2.detail : px, lw = ctx.fluent2 ? 400 : 600, vcolor = hexColor(obj(F.raw.labels).color, null);
+  const say = (x, y, t, size, wt, fill) => s.append(tx(x, y, t, { 'font-size': rd(size), 'font-weight': wt === 400 ? null : wt, fill, 'dominant-baseline': 'central' }));
   for (const [k, rx, ry, rw, rh] of rects) {
     const it = items[k];
     if (!it) continue;
     const el = ixMark(svg('rect', { x: rd(rx), y: rd(ry), width: rd(Math.max(rw - 1.5, 0.5)), height: rd(Math.max(rh - 1.5, 0.5)), fill: it.color }), v, cdPoint(cd, it.i, null), cdTip(cd, it.i, 0, ctx));
-    const th = hv(se, it.i);
-    if (th === undefined) s.append(el);
-    else { const f = finite(th) && it.v > 0 ? clamp(th / it.v, 0, 1) : 0, hh2 = Math.max(rh - 1.5, 0.5) * f; hlBar(s, el, f > 0 ? svg('rect', { x: rd(rx), y: rd(ry + Math.max(rh - 1.5, 0.5) - hh2), width: rd(Math.max(rw - 1.5, 0.5)), height: rd(hh2), fill: it.color }) : null); }
-    if (rw > px * 3 && rh > px * 1.6) {
-      s.append(tx(rx + px * 0.55, ry + px * 1.05, fitText(it.name, rw - px * 1.1, px, lw), { 'font-size': px, 'font-weight': lw, fill: '#ffffff', 'dominant-baseline': 'central' }));
-      if (rh > px * 3 && F.labels === true) {
-        const vpx = px * 0.85;
-        s.append(tx(rx + px * 0.55, ry + rh - 9, fitText(lblText(it.v, se.col, F, ctx), rw - px * 1.1, vpx), { 'font-size': rd(vpx), fill: vcolor || '#ffffff', 'dominant-baseline': 'central' }));
+    const hx = hv(se, it.i);
+    if (hx === undefined) s.append(el);
+    else { const f = finite(hx) && it.v > 0 ? clamp(hx / it.v, 0, 1) : 0, hh2 = Math.max(rh - 1.5, 0.5) * f; hlBar(s, el, f > 0 ? svg('rect', { x: rd(rx), y: rd(ry + Math.max(rh - 1.5, 0.5) - hh2), width: rd(Math.max(rw - 1.5, 0.5)), height: rd(hh2), fill: it.color }) : null); }
+    const value = (y, size) => say(rx + px * 0.55, y, fitText(lblText(it.v, serCol(se, it.i), F, ctx), rw - size / 0.85 * 1.1, size), size, 400, vcolor || ctx.bg);
+    if (groups) {
+      // a detail's name at its tile's bottom left, its value above it, both under its group's name
+      const room = rh - (underName.has(k) ? px * 2.1 : 0), base = ry + rh - dpx * 0.9;
+      if (rw > dpx * 3 && room > dpx * 1.6) {
+        say(rx + px * 0.55, base, fitText(cd.more.map((c, j) => fmtCell(cd.rawMore[it.i][j], ds.cols[c], ctx) || BLANK()).join(' '), rw - dpx * 1.1, dpx), dpx, 400, ctx.bg);
+        if (room > dpx * 4 && F.labels === true) value(base - dpx * 1.2, dpx * 0.85);
       }
+    } else if (rw > px * 3 && rh > px * 1.6) {
+      say(rx + px * 0.55, ry + px * 1.05, fitText(it.name, rw - px * 1.1, px, lw), px, lw, ctx.bg);
+      if (rh > px * 3 && F.labels === true) value(ry + rh - 9, px * 0.85);
     }
   }
+  const [dx, dy] = ctx.fluent2 ? [TREEMAP_FLUENT2.at[0], TREEMAP_FLUENT2.at[1] + px * 2 / 3] : [px * 0.55, px * 1.05];
+  for (const [name, gx, gy, gw, gh] of blocks) if (gw > px * 3 && gh > px * 1.6) say(gx + dx, gy + dy, fitText(name, gw - px * 1.1, px, lw), px, lw, ctx.bg);
   return s;
 }
 // d3.layout.treemap's squarify (v3): `areas` sorted largest first, already scaled to the
@@ -4145,10 +4811,12 @@ function scatterChart(ds, box, F, ctx, v) {
   for (const r of rows) { if (pts.length >= 3000) break; if (finite(r[xi]) && finite(r[yi])) pts.push({ x: r[xi], y: r[yi], z: si >= 0 && finite(r[si]) ? r[si] : null, l: li >= 0 ? r[li] : null, r }); }
   if (!pts.length) return blankVisual(box, ctx, v, s);
   const px = ctx.chartPx;
-  const legs = li >= 0 ? [...new Map(pts.map(p => [keyOf(p.l), p.l])).values()].sort(cmpRaw).slice(0, 12) : [];
+  const legs = li >= 0 ? [...new Map(pts.map(p => [keyOf(p.l), p.l])).values()].sort(byColumn(cols[li])).slice(0, MAX_SERIES) : [];
   const legAt = new Map(legs.map((l, i) => [keyOf(l), i]));
   const items = legs.map((l, i) => ({ name: fmtCell(l, cols[li], ctx) || BLANK(), color: ctx.colors[i % ctx.colors.length] }));
-  const [lt, lb] = items.length && F.legend.show !== false ? placeLegend(s, F, items, '', box, ctx) : [0, 0];
+  const legend = items.length > 0 && F.legend.show !== false, beside = legend && sideLegend(F, items, '', box, ctx, false, (b, f) => scatterChart(ds, b, f, ctx, v));
+  if (beside) return beside;
+  const [lt, lb] = legend ? legendRoom(F, ctx) : [0, 0];
   // the renderer's scatter_chart: axes hug the data (from half a step under the smallest value to
   // the largest), axis titles under and beside them; the visual's own axis font sizes
   const ext = k => { let lo = Infinity, hi = -Infinity; for (const p of pts) { lo = Math.min(lo, p[k]); hi = Math.max(hi, p[k]); } return [lo, hi]; };
@@ -4157,12 +4825,18 @@ function scatterChart(ds, box, F, ctx, v) {
     const ticks = t.ticks.filter(x => x >= a - t.step * 1e-6 && x <= z + t.step * 1e-6);
     return { lo: a, hi: z > a ? z : a + 1, step: t.step, ticks };
   };
-  const xpx = F.x.px || px, ypx = F.y.px || px, titles = F.x.show && F.y.show, xTH = titles ? px * 1.5 : 0, yTW = titles ? px * 1.5 : 0;
-  const tkY = tight(...ext('y'), clamp(Math.floor((box.h - lt - lb) / (px * 6)), 2, 8)), tlY = tkY.ticks.map(axisFmt(tkY, cols[yi], ctx, F.y.units));
+  const xpx = F.x.px || px, ypx = F.y.px || px, titles = F.x.show && F.y.show && !F.bare, xTH = titles ? px * 1.5 : 0, yTW = titles ? px * 1.5 : 0;
+  const tkY = tight(...ext('y'), clamp(Math.floor((box.h - lt - lb) / (px * 6)), 2, 8)), tlY = F.y.show ? tkY.ticks.map(axisFmt(tkY, cols[yi], ctx, F.y.units)) : [];
   const L = yTW + Math.max(0, ...tlY.map(t => tw(t, ypx))) + px * 0.5;
   const tkX = tight(...ext('x'), clamp(Math.floor((box.w - L) / (px * 7)), 2, 8)), tlX = tkX.ticks.map(axisFmt(tkX, cols[xi], ctx, F.x.units));
-  const R = box.w - px, T0 = lt + px * 0.6, B = box.h - lb - px * 1.5 - xTH;
-  if (R - L < 8 || B - T0 < 8) return s;
+  const R = box.w - Math.max(px, F.x.show ? tw(tlX[tlX.length - 1] || '', xpx) / 2 : 0), T0 = lt + px * 0.6, B = box.h - lb - (F.x.show ? px * 1.5 : ypx * 0.5 + 1) - xTH;
+  // a scatter's titles go first, both at once, then its axes' labels and its legend
+  const high = B - T0, wide = R - L, cramped = high < CRAMPED || wide < CRAMPED;
+  const F2 = !cramped ? null : titles ? Object.assign({}, F, { bare: true }) : lighter(Object.assign({}, F, { x: Object.assign({}, F.x, { title: false }), y: Object.assign({}, F.y, { title: false }) }), high < CRAMPED, wide < CRAMPED, false);
+  if (F2) return scatterChart(ds, box, F2, ctx, v);
+  if (wide < 8 || high < 8) return s;
+  if (legend) placeLegend(s, F, items, '', box, ctx);
+  const everyX = Math.max(1, Math.ceil((Math.max(0, ...tlX.map(t => tw(t, xpx))) + xpx * 0.4) / Math.max((R - L) / Math.max(tlX.length - 1, 1), 0.1))), everyY = tickEvery(B - T0, tkY.ticks.length, ypx);
   if (titles) {
     s.append(tx((L + R) / 2, box.h - lb - px * 0.55, fitText(cols[xi].name, R - L, px), Object.assign({ fill: ctx.fg2 }, MID)));
     s.append(tx(0, 0, fitText(cols[yi].name, B - T0, px), Object.assign({ fill: ctx.fg2, transform: 'translate(' + rd(px * 0.7) + ' ' + rd((T0 + B) / 2) + ') rotate(-90)' }, MID)));
@@ -4170,25 +4844,42 @@ function scatterChart(ds, box, F, ctx, v) {
   const X = x => L + (clamp(x, tkX.lo, tkX.hi) - tkX.lo) / (tkX.hi - tkX.lo) * (R - L);
   const Y = y => B - (clamp(y, tkY.lo, tkY.hi) - tkY.lo) / (tkY.hi - tkY.lo) * (B - T0);
   const gridA = { stroke: ctx.grid, 'stroke-width': 1 };
-  tkY.ticks.forEach((t, k) => { if (F.y.grid) s.append(svg('line', Object.assign({ x1: rd(L), x2: rd(R), y1: rd(Y(t)), y2: rd(Y(t)) }, gridA))); s.append(tx(L - px * 0.4, Y(t), tlY[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(ypx) })); });
-  tkX.ticks.forEach((t, k) => { if (F.y.grid) s.append(svg('line', Object.assign({ x1: rd(X(t)), x2: rd(X(t)), y1: rd(T0), y2: rd(B) }, gridA))); s.append(tx(X(t), B + px * 0.85, tlX[k], Object.assign({ 'font-size': rd(xpx) }, MID))); });
+  tkY.ticks.forEach((t, k) => { if (F.y.grid) s.append(svg('line', Object.assign({ x1: rd(L), x2: rd(R), y1: rd(Y(t)), y2: rd(Y(t)) }, gridA))); if (tlY[k] && k % everyY === 0) s.append(tx(L - px * 0.4, Y(t), tlY[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(ypx) })); });
+  tkX.ticks.forEach((t, k) => { if (F.y.grid) s.append(svg('line', Object.assign({ x1: rd(X(t)), x2: rd(X(t)), y1: rd(T0), y2: rd(B) }, gridA))); if (F.x.show && k % everyX === 0) s.append(tx(X(t), B + px * 0.85, tlX[k], Object.assign({ 'font-size': rd(xpx) }, MID))); });
   const zmax = Math.max(0, ...pts.map(p => Math.abs(p.z || 0)));
   const g = svg('g', { 'fill-opacity': 0.85 });
+  // `categoryLabels`: each point's category beside it
+  const cl = obj(obj(F.raw.scatter).category_labels), cat = cols.findIndex(c => c.rc === 'cat');
+  const nameCol = cl.show !== true ? -1 : cat >= 0 ? cat : cols.findIndex((c, i) => c.kind === 'column' && i !== xi && i !== yi && i !== si), named = [];
   for (const p of pts) {
     const r = p.z != null && zmax > 0 ? 3 + Math.sqrt(Math.abs(p.z) / zmax) * Math.min(18, box.h / 12) : 6.5;
     const li2 = li >= 0 ? legAt.get(keyOf(p.l)) : 0;
     // a point is its row's grouping columns (details, legend; not the X, Y and size values)
     const pt = cols.map((c, i) => c.kind === 'column' && i !== xi && i !== yi && i !== si ? { c: i, v: p.r[i] === undefined ? null : p.r[i] } : null).filter(Boolean);
-    g.append(ixMark(svg('circle', { cx: rd(X(p.x)), cy: rd(Y(p.y)), r: rd(r), fill: ctx.colors[(li2 || 0) % ctx.colors.length] }), v, pt, cols.map((c, i) => [c.name, fmtCell(p.r[i], c, ctx, false) || ''])));
+    g.append(ixMark(svg('circle', { cx: rd(X(p.x)), cy: rd(Y(p.y)), r: rd(r), fill: ctx.colors[(li2 || 0) % ctx.colors.length] }), v, pt, cols.map((c, i) => [c.name, fmtCell(p.r[i], cellCol(p.r, i, c), ctx, false) || ''])));
+    const name = nameCol >= 0 ? fmtCell(p.r[nameCol], cellCol(p.r, nameCol, cols[nameCol]), ctx) : '';
+    if (name) named.push([X(p.x), Y(p.y), r, name]);
   }
   s.append(g);
-  // trend line: least squares of y on x over every point
+  // the names over the dots, none over another nor out of the plot: right of its dot, left, above or
+  // under it, the first that is free; else left out (charts.rs `scatter_chart`)
+  const cpx = Number.isFinite(cl.font_size) ? clamp(cl.font_size, 6, 40) * PT : px, half = cpx / 2, taken = [];
+  for (const [cx, cy, rad, name] of named) {
+    const off = rad + 3, t = fitText(name, Math.max(box.w - cx - off, cx - off - L), cpx), w = tw(t, cpx), mid = Math.max(Math.min(cx - w / 2, box.w - w), L);
+    if (!t || t === '…') continue;
+    const q = [[cx + off, cy], [cx - off - w, cy], [mid, cy - rad - half - 1], [mid, cy + rad + half + 1]].map(([x, y]) => [x, y - half, x + w, y + half])
+      .find(q => q[0] >= L - 0.5 && q[2] <= box.w + 0.5 && q[1] >= lt - 0.5 && q[3] <= B + half && taken.every(p => q[2] <= p[0] || q[0] >= p[2] || q[3] <= p[1] || q[1] >= p[3]));
+    if (!q) continue;
+    taken.push(q);
+    s.append(tx(q[0], q[1] + half, t, { 'dominant-baseline': 'central', 'font-size': rd(cpx), fill: hexColor(cl.color, ctx.muted) }));
+  }
+  // trend line: least squares of y on x, from every row (data.lines) else over the points held
   if (F.lines.some(l => str(l.kind) === 'trend')) {
     let k = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
     for (const p of pts) { k++; sx += p.x; sy += p.y; sxx += p.x * p.x; sxy += p.x * p.y; }
-    const d = k * sxx - sx * sx;
-    if (k >= 2 && d) {
-      const b = (k * sxy - sx * sy) / d, a = (sy - b * sx) / k;
+    const d = k * sxx - sx * sx, given = lineTrend((ds.lines || []).find(l => l.panel === undefined && l.column === yi), true);
+    if (given || (k >= 2 && d)) {
+      const b = given ? given[1] : (k * sxy - sx * sy) / d, a = given ? given[0] : (sy - b * sx) / k;
       const l = F.lines.find(x => str(x.kind) === 'trend'), st = str(l.style).toLowerCase();
       if (Number.isFinite(a) && Number.isFinite(b)) drawTrends(s, [{ a, b, t0: tkX.lo, t1: tkX.hi, color: hexColor(l.color, ctx.fg2), width: clamp(num(l.width, 1.5), 0.5, 10),
         dash: st === 'solid' ? null : st === 'dotted' ? '1 3' : '5 4' }], (t, y) => [X(t), Y(y)], tkY.lo, tkY.hi);
@@ -4222,7 +4913,7 @@ function plane(w, hh, x, y) {
 }
 const pRect = (P, x, y, w, hh, color, alpha) => { if (w > 0 && hh > 0) P.s.append(svg('rect', { x: rd(x), y: rd(y), width: rd(w), height: rd(hh), fill: color, 'fill-opacity': alpha == null || alpha >= 1 ? null : rd(alpha * 100) / 100 })); };
 // a 1 px outline (the renderer's round_rect with a stroke and no radius)
-const pFrame = (P, x, y, w, hh, color, fillC) => { if (w > 0 && hh > 0) P.s.append(svg('rect', { x: rd(x), y: rd(y), width: rd(w), height: rd(hh), fill: fillC || 'none', stroke: color, 'stroke-width': 1 })); };
+const pFrame = (P, x, y, w, hh, color, fillC, radius) => { if (w > 0 && hh > 0) P.s.append(svg('rect', { x: rd(x), y: rd(y), width: rd(w), height: rd(hh), fill: fillC || 'none', stroke: color, 'stroke-width': 1, rx: radius || null })); };
 const pPoly = (P, pts, color, alpha) => P.s.append(svg('path', { d: 'M' + pts.map(p => rd(p[0]) + ' ' + rd(p[1])).join(' L') + ' Z', fill: color, 'fill-opacity': alpha == null || alpha >= 1 ? null : rd(alpha * 100) / 100 }));
 const pLine = (P, pts, color, width) => P.s.append(svg('path', { d: 'M' + pts.map(p => rd(p[0]) + ' ' + rd(p[1])).join(' L'), fill: 'none', stroke: color, 'stroke-width': rd(width) }));
 // Text at (x, y): x the anchor, y the centre of the line box (Base::Central: the baseline
@@ -4273,7 +4964,7 @@ function cardBody(ds, box, F, ctx) {
   let vi = cols.findIndex((c, i) => isNumCol(c, rows, i) && c.rc !== 'tip');
   if (vi < 0) vi = 0;
   const cf = ds.styles && ds.styles.get('0:' + vi);
-  const col = cols[vi], raw = rows.length ? rows[0][vi] : null;
+  const col = cellCol(rows[0], vi, cols[vi]), raw = rows.length ? rows[0][vi] : null;
   const text = raw == null ? BLANK() : fmtCell(raw, col, ctx, true) || BLANK();
   const label = col ? col.name : '';
   // Desktop's defaults: callout 27 pt (36 px), category label 12 pt (16 px)
@@ -4286,10 +4977,12 @@ function cardBody(ds, box, F, ctx) {
   if (showL) pText(P, box.w / 2, top + vpx * 1.1 + lpx * 0.25 + lpx * 0.625, fitText(label, box.w, lpx), lpx, ctx.muted, { anchor: 'middle' });
   return P.el;
 }
+// The new card under Fluent 2 (bodies.rs `FLUENT2_TILE_*`): framed tiles side by side.
+const FLUENT2_TILE = { label: 16, value: 28, inset: 17, gap: 8, radius: 8, border: '#e6e6e6' };
 // One new-card tile (bodies.rs `card_tile`): label and value as two Segoe UI line boxes
 // (1.33 em, baseline 1.06 em down) 8 px apart (classic) or 2 px (themed), centred in the tile.
 function cardTile(P, ctx, t, x, y, w, hh) {
-  const inner = Math.max(w - 26.6, 4);
+  const inset = ctx.fluent2 ? FLUENT2_TILE.inset : 13.3, inner = Math.max(w - 2 * inset, 4);
   const [first, second] = t.below ? [t.vpx, t.lpx] : [t.lpx, t.vpx];
   const [firstOn, secondOn] = t.below ? [t.showV, t.showL] : [t.showL, t.showV];
   const gap = ctx.classic ? 8 : 2;
@@ -4297,7 +4990,7 @@ function cardTile(P, ctx, t, x, y, w, hh) {
   const top = y + (hh - block) / 2 + (ctx.classic ? 2 : 0);
   const b1 = top + 1.06 * first, b2 = firstOn ? top + 1.33 * first + gap + 1.06 * second : top + 1.06 * second;
   const [lb, vb] = t.below ? [b2, b1] : [b1, b2];
-  const place = a => a === 'center' ? [x + w / 2, 'middle'] : a === 'right' ? [x + w - 13.3, 'end'] : [x + 13.3, 'start'];
+  const place = a => a === 'center' ? [x + w / 2, 'middle'] : a === 'right' ? [x + w - inset, 'end'] : [x + inset, 'start'];
   if (t.showL) { const [lx, la] = place(t.lalign); pText(P, lx, lb, fitText(t.label, inner, t.lpx), t.lpx, t.lcolor, { anchor: la, base: true }); }
   if (t.showV) { const [vx, va] = place(t.valign); pText(P, vx, vb, fitText(t.value, inner, t.vpx, t.vwt), t.vpx, t.vcolor, { anchor: va, wt: t.vwt, base: true }); }
 }
@@ -4319,8 +5012,8 @@ function cardNewBody(ds, box, F, ctx) {
     : typeof raw === 'number' && (units != null || prec != null) ? fmtLabel(raw, c, ctx, units, prec) : fmtCell(raw, c, ctx, true);
   const labelText = clip(str(lo.text), 200);
   const tile = {
-    lpx: pt(lo, ctx.classic ? 24 : 16), vpx: pt(vo, ctx.classic ? 24 : 28 * PT),
-    lcolor: hexColor(lo.color, ctx.classic ? '#666666' : ctx.muted), vcolor: hexColor(vo.color, ctx.fg),
+    lpx: pt(lo, ctx.classic ? 24 : FLUENT2_TILE.label), vpx: pt(vo, ctx.classic ? 24 : ctx.fluent2 ? FLUENT2_TILE.value : 28 * PT),
+    lcolor: hexColor(lo.color, ctx.classic ? '#666666' : ctx.fluent2 ? ctx.secondary : ctx.muted), vcolor: hexColor(vo.color, ctx.fg),
     vwt: vo.bold === false ? 400 : ctx.classic ? 700 : 600, below: str(lo.position).toLowerCase() === 'belowvalue',
     showL: lo.show !== false, showV: vo.show !== false, lalign: str(lo.alignment).toLowerCase(), valign: str(vo.alignment).toLowerCase(),
   };
@@ -4352,14 +5045,14 @@ function cardNewBody(ds, box, F, ctx) {
         accent(P, x, y, tW, rh);
         // the tile's text is clipped to its row (Desktop cuts an overflowing value)
         const sub = plane(tW, rh, x, y);
-        draw(sub, nameOf(i), fmtV(r[i], cols[i]), 0, 0, tW, rh);
+        draw(sub, nameOf(i), fmtV(r[i], cellCol(r, i, cols[i])), 0, 0, tW, rh);
         P.el.append(sub.el);
       });
     });
     if (n > shown) { const cx = box.w / 2 + 2.5, cy = top + area + 10.7; pLine(P, [[cx - 7.5, cy - 3.5], [cx, cy + 3.5], [cx + 7.5, cy - 3.5]], ctx.fg, 1); }
     return P.el;
   }
-  const r = rows[0] || [], n = vi.length, gap = 8.7, o = Number.isFinite(lay.orientation) ? Math.round(lay.orientation) : null;
+  const r = rows[0] || [], n = vi.length, gap = ctx.fluent2 ? FLUENT2_TILE.gap : 8.7, o = Number.isFinite(lay.orientation) ? Math.round(lay.orientation) : ctx.fluent2 ? 1 : null;
   const wf = Math.max(box.w, 1), hf = Math.max(box.h, 1);
   const rowAspect = Math.max((wf - gap * (n - 1)) / n, 1) / hf, colAspect = wf / Math.max((hf - gap * (n - 1)) / n, 1);
   let ncol, nrow;
@@ -4370,12 +5063,12 @@ function cardNewBody(ds, box, F, ctx) {
     c = clamp(c || Math.ceil(Math.sqrt(n)), 1, n);
     [ncol, nrow] = [c, Math.ceil(n / c)];
   } else [ncol, nrow] = n === 1 || Math.sqrt(rowAspect * colAspect) >= 1.5 ? [n, 1] : [1, n];
-  const tW = (box.w - gap * (ncol - 1)) / ncol, tH = (box.h - gap * (nrow - 1)) / nrow, border = mix(ctx.fg, ctx.bg, 0.7);
+  const wide = (box.w - gap * (ncol - 1)) / ncol, tW = ctx.fluent2 ? Math.max(Math.floor(wide), 1) : wide, tH = (box.h - gap * (nrow - 1)) / nrow, border = ctx.fluent2 ? FLUENT2_TILE.border : mix(ctx.fg, ctx.bg, 0.7);
   vi.forEach((i, k) => {
     const x = (k % ncol) * (tW + gap), y = Math.floor(k / ncol) * (tH + gap);
-    pFrame(P, x + 0.5, y + 0.5, tW - 1, tH - 1, border, ctx.bg);
+    pFrame(P, x + 0.5, y + 0.5, tW - 1, tH - 1, border, ctx.bg, ctx.fluent2 ? FLUENT2_TILE.radius : null);
     accent(P, x, y, tW, tH);
-    draw(P, nameOf(i), fmtV(r[i], cols[i]), x, y, tW, tH);
+    draw(P, nameOf(i), fmtV(r[i], cellCol(r, i, cols[i])), x, y, tW, tH);
   });
   return P.el;
 }
@@ -4405,7 +5098,7 @@ function multiRowBody(ds, box, F, ctx) {
     if (ti >= 0) pText(P, x0, c0, fitText(fmtCell(r[ti], cols[ti], ctx, false) || BLANK(), wText - x0, tpx, 600), tpx, ctx.muted, { wt: 600 });
     let last = c0;
     items.forEach((i, k) => {
-      const c = cols[i], vy = c0 + head + Math.floor(k / perRow) * 41.3, x = x0 + (k % perRow) * colW;
+      const c = cellCol(r, i, cols[i]), vy = c0 + head + Math.floor(k / perRow) * 41.3, x = x0 + (k % perRow) * colW;
       pText(P, x, vy, fitText(fmtCell(r[i], c, ctx, !c.fmt) || BLANK(), colW - 6, vpx), vpx, ctx.fg);
       pText(P, x, vy + 16, fitText(c.name, colW - 6, lpx), lpx, labelC);
       last = vy + 16;
@@ -4481,7 +5174,8 @@ const thumbLen = (len, view, content) => { const track = Math.max(len - 4, THUMB
 const pPill = (P, x, y, w, hh) => P.s.append(svg('rect', { x: rd(x), y: rd(y), width: rd(w), height: rd(hh), rx: THUMB_W / 2, fill: THUMB_C }));
 // Scrolling (G165, issue #35), as the app does it (crates/ui/src/visual_scroll.rs): a visual whose
 // items overflow it is drawn from the reader's first item, view state only, kept by page/visual
-// (down, or along a visual's only bar) and page/visual + ACROSS (a grid's columns). Over the
+// (down, or along a visual's only bar), page/visual + ACROSS (a grid's columns) and page/visual +
+// LEGEND (a legend's entries, which the wheel over the legend scrolls). Over the
 // thumb's strip lies a scroll bar (`scBar`): role scrollbar with its orientation and position, a
 // label naming what it scrolls; the thumb drags, the track pages, the wheel over the visual
 // scrolls (Shift or a sideways wheel for a bar that runs sideways; the plain wheel too when the
@@ -4489,14 +5183,14 @@ const pPill = (P, x, y, w, hh) => P.s.append(svg('rect', { x: rd(x), y: rd(y), w
 // the server draws (high contrast) gets the positions with its request (`scQuery`). Every move counts
 // from the position held, not from the one drawn: the server's image shows an older one until the
 // next comes.
-const SCROLLED = new Map(), ACROSS = '\u001facross';
+const SCROLLED = new Map(), ACROSS = '\u001facross', LEGEND = '\u001flegend';
 let SC_FOCUS = null, SC_DRAG = null;
 const scKey = across => IXB.pk + '/' + IXB.name + (across ? ACROSS : '');
 // The first item drawn when the reader asked for one: the last items end the view.
 const scFirst = (across, count, shown) => clamp(SCROLLED.get(scKey(across)) || 0, 0, Math.max(count - shown, 0));
 // A thumb `len` long on a track `track` long, `first` of `count` items scrolled past, `shown` in view.
 const scThumbAt = (track, len, first, count, shown) => { const free = Math.max(track - len, 0); return clamp(free * first / Math.max(count - shown, 1), 0, free); };
-const scSig = key => (SCROLLED.get(key) || 0) + '.' + (SCROLLED.get(key + ACROSS) || 0);
+const scSig = key => [key, key + ACROSS, key + LEGEND].map(k => SCROLLED.get(k) || 0).join('.');
 function scSet(key, n) {
   n = Math.max(0, Math.round(n) || 0);
   if ((SCROLLED.get(key) || 0) === n) return false;
@@ -4510,6 +5204,7 @@ function scLabel(o, all) {
       : o.unit === 'columns' ? T('Faire défiler les colonnes : colonnes', 'Scroll the columns: columns')
         : o.unit === 'categories' && o.name ? T('Faire défiler', 'Scroll') + ' ' + clip(o.name, 80) + T(' : ', ': ') + T('catégories', 'categories')
         : o.unit === 'categories' ? T('Faire défiler les catégories : catégories', 'Scroll the categories: categories')
+        : o.unit === 'entries' ? T('Faire défiler la légende de ', 'Scroll the legend of ') + clip(o.name || '', 80) + T(' : entrées', ': entries')
         : o.unit === 'multiples' ? T('Faire défiler les multiples : multiples', 'Scroll the small multiples: small multiples')
           : T('Faire défiler les lignes : lignes', 'Scroll the rows: rows');
   return what + ' ' + (o.first + 1) + '–' + Math.min(o.first + o.shown, all) + ' / ' + all;
@@ -4518,23 +5213,25 @@ function scLabel(o, all) {
 // scroll range), all (the result's items), step: an item's length (the wheel's step), unit, name;
 // key: where the position is kept (default scKey(across)); per: the items one step scrolls (a row
 // of small multiples, as the app's `per`; default 1); image: the thumb is in the server's image, so
-// it is drawn here while that image shows an older position}.
+// it is drawn here while that image shows an older position; reversed: a sideways bar whose first
+// item is at the right (a visual read from right to left); last: a legend's first entry at its end,
+// its entries in view changing with their names' widths}.
 function scBar(P, o) {
   const per = Math.max(Math.floor(o.per) || 1, 1);
-  const key = o.key || scKey(o.across), max = Math.ceil(Math.max(o.count - o.shown, 0) / per) * per, all = Math.max(o.all || 0, o.count);
+  const key = o.key || scKey(o.across), max = o.last != null ? o.last : Math.ceil(Math.max(o.count - o.shown, 0) / per) * per, all = Math.max(o.all || 0, o.count);
   if (!(o.w > 0 && o.h > 0) || max <= 0) return null;
   // the position held (moves made before the visual is drawn again add up), and the thumb there
   const cur = () => Math.floor(clamp(SCROLLED.get(key) || 0, 0, max) / per) * per;
-  const free = Math.max((o.across ? o.w : o.h) - o.len, 1), beyond = Math.max(all - o.shown, 1), first = cur();
-  const thumb = clamp(o.at + (first - o.first) * free / beyond, 0, free);
+  const free = Math.max((o.across ? o.w : o.h) - o.len, 1), beyond = Math.max(o.last != null ? o.last : all - o.shown, 1), first = cur();
+  const ahead = o.reversed ? -1 : 1, thumb = clamp(o.at + ahead * (first - o.first) * free / beyond, 0, free);
   o = Object.assign({}, o, { first });
-  const el = h('div', { class: 'scb', tabindex: '0', role: 'scrollbar', 'aria-orientation': o.across ? 'horizontal' : 'vertical',
+  const el = h('div', { class: cls('scb', o.unit === 'entries' && 'thin'), tabindex: '0', role: 'scrollbar', 'aria-orientation': o.across ? 'horizontal' : 'vertical',
     'aria-valuemin': '0', 'aria-valuemax': String(max), 'aria-valuenow': String(clamp(o.first, 0, max)), 'aria-label': scLabel(o, all),
     title: scLabel(o, all), style: { left: rd(o.x) + 'px', top: rd(o.y) + 'px', width: rd(o.w) + 'px', height: rd(o.h) + 'px' } });
   const go = n => { if (document.activeElement === el) SC_FOCUS = { key, at: Date.now() }; scSet(key, clamp(n, 0, max)); };
   const page = Math.max(Math.floor(o.shown / per), 1) * per;
   el.onkeydown = e => {
-    const back = o.across ? 'ArrowLeft' : 'ArrowUp', forth = o.across ? 'ArrowRight' : 'ArrowDown', at = cur();
+    const sides = o.reversed ? ['ArrowRight', 'ArrowLeft'] : o.across ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'], [back, forth] = sides, at = cur();
     const to = { [back]: at - per, [forth]: at + per, PageUp: at - page, PageDown: at + page, Home: 0, End: max }[e.key];
     if (to === undefined || e.ctrlKey || e.altKey || e.metaKey) return;
     e.preventDefault(); e.stopPropagation();
@@ -4547,11 +5244,11 @@ function scBar(P, o) {
     e.preventDefault(); e.stopPropagation();
     el.focus();
     const r = el.getBoundingClientRect(), k = zoom(), at = (o.across ? e.clientX - r.left : e.clientY - r.top) / k;
-    if (at < thumb) go(cur() - page);
-    else if (at > thumb + o.len) go(cur() + page);
+    if (at < thumb) go(cur() - ahead * page);
+    else if (at > thumb + o.len) go(cur() + ahead * page);
     else {
       // the thumb follows the pointer: an item per (free track / items beyond the view) px
-      const per = Math.max((free / beyond) * k, 1e-3);
+      const per = ahead * Math.max((free / beyond) * k, 1e-3);
       SC_DRAG = { key, across: !!o.across, from: o.across ? e.clientX : e.clientY, first: cur(), per, max };
     }
   };
@@ -4567,7 +5264,7 @@ function scBar(P, o) {
   P.tl.append(el);
   // the wheel over the visual (its plane)
   const bars = P.el.scBars || (P.el.scBars = []);
-  bars.push({ key, across: !!o.across, cur, max, per, step: Math.max(o.step || 1, 1e-3), area: o.area || null });
+  bars.push({ key, across: !!o.across, ahead, cur, max, per, step: Math.max(o.step || 1, 1e-3), area: o.area || null, legend: o.unit === 'entries' });
   if (!P.el.onwheel) P.el.onwheel = scWheel;
   return el;
 }
@@ -4577,11 +5274,12 @@ function scWheel(e) {
   const r = this.getBoundingClientRect(), k = r.width / Math.max(this.offsetWidth || 1, 1) || 1;
   const px = (e.clientX - r.left) / k, py = (e.clientY - r.top) / k;
   const inside = b => !b.area || (px >= b.area[0] && px <= b.area[0] + b.area[2] && py >= b.area[1] && py <= b.area[1] + b.area[3]);
-  const bars = (this.scBars || []).filter(inside), down = bars.find(b => !b.across), side = bars.find(b => b.across);
+  // over a legend that scrolls, the wheel is the legend's
+  const under = (this.scBars || []).filter(inside), own = under.filter(b => b.legend), bars = own.length ? own : under, down = bars.find(b => !b.across), side = bars.find(b => b.across);
   const sideways = e.shiftKey || (Math.abs(e.deltaX) > Math.abs(e.deltaY));
   const b = sideways ? side || null : down || side;
   if (!b) return;
-  const d = sideways ? (e.deltaX || e.deltaY) : e.deltaY;
+  const d = sideways ? (e.deltaX * b.ahead || e.deltaY) : e.deltaY;
   if (!d) return;
   // lines and pages count as items; pixels as the item's length on screen
   const items = e.deltaMode === 1 ? d : e.deltaMode === 2 ? d * 5 : d / (b.step * k);
@@ -4787,13 +5485,13 @@ function tableBody(ds, box, F, ctx, v) {
   const heads = cols.map((c, i) => ({ t: c.name, num: isN[i], bold: false }));
   const sty = ds.styles && ds.styles.size ? ds.styles : null, cst = F.colStyles;
   // the rows the reader scrolls through: those the snapshot gives (#35)
-  const body = rows.slice(0, 1000).map((r, k) => cols.map((c, i) => styled(fmtCell(r[i], c, ctx, false), sty && sty.get(k + ':' + i), cst.get(i))));
+  const body = rows.slice(0, 1000).map((r, k) => cols.map((c, i) => styled(fmtCell(r[i], cellCol(r, i, c), ctx, false), sty && sty.get(k + ':' + i), cst.get(i))));
   const sums = cols.map((c, i) => isN[i] && additive(c, ds));
   const word = U('total', 'Total', 'Total');
   // the engine's total row (evaluated like Desktop's, not added up) when it has one
   const et = !ds.fake && Array.isArray(ds.totals) && ds.totals.some(x => x != null) ? ds.totals : null;
   let total = null;
-  if (et) { if (rows.length > 1) total = cols.map((c, i) => ({ t: et[i] != null ? fmtCell(et[i], c, ctx, false) : i === 0 ? word : '' })); }
+  if (et) { if (rows.length > 1) total = cols.map((c, i) => ({ t: et[i] != null ? fmtCell(et[i], cellCol(et, i, c), ctx, false) : i === 0 ? word : '' })); }
   else if (rows.length > 1 && sums.some(Boolean)) total = cols.map((c, i) => ({ t: sums[i] ? fmtVal(sumCol(rows, i), c, ctx, false) : i === 0 ? word : '' }));
   const lay = gridLayout(F, c => c < cols.length ? c : null);
   lay.rows = ds.totalRows;
@@ -4805,7 +5503,7 @@ function tableBody(ds, box, F, ctx, v) {
       if (!r) return;
       const pt = pointOf(r);
       if (ptSel(v, pt) === false) pRect(P, 0, y, w, hh, '#ffffff', 1 - IX_DIM);
-      ixRect(P, 0, y, w, hh, ptAct(pt), cols.map((c, i) => [c.name, fmtCell(r[i], c, ctx, false) || '']));
+      ixRect(P, 0, y, w, hh, ptAct(pt), cols.map((c, i) => [c.name, fmtCell(r[i], cellCol(r, i, c), ctx, false) || '']));
     };
   }
   return gridTable(box, ctx, heads, body, total, null, false, lay);
@@ -4875,7 +5573,7 @@ function matrixBody(ds, box, F, ctx, v) {
       if (!s) { s = new Array(row.length).fill(null); for (const i of rI.slice(0, r).concat(cI.slice(0, c))) s[i] = row[i] === undefined ? null : row[i]; sums.set(pk, s); }
       for (const vi of vI) if (additive(cols[vi], ds) && finite(row[vi])) s[vi] = (finite(s[vi]) ? s[vi] : 0) + row[vi];
     }
-    for (const [pk, s] of sums) cells.set(ck3(r, c, pk), [s, null]);
+    for (const [pk, s] of sums) { cells.set(ck3(r, c, pk), [s, null]); OWN_FMTS.set(s, Object.fromEntries(vI.map(i => [i, cols[i].fmt]))); }
   }
   const engine = arr(ds.subtotals).length > 0 && !ds.fake, nV = Math.max(vI.length, 1);
   // column member paths per depth, ascending
@@ -4885,7 +5583,8 @@ function matrixBody(ds, box, F, ctx, v) {
       const p = prefix(r, cI, d), kk = pathKey(p);
       if (!seen.has(kk)) { seen.add(kk); out.push(p); if (out.length >= MAX_MATRIX_COLUMNS * 4) break; }
     }
-    return out.sort((a, b) => { for (let i = 0; i < a.length && i < b.length; i++) { const o = cmpRaw(a[i], b[i]); if (o) return o; } return 0; });
+    const by = cI.map(i => byColumn(cols[i]));
+    return out.sort((a, b) => { for (let i = 0; i < a.length && i < b.length; i++) { const o = by[i](a[i], b[i]); if (o) return o; } return 0; });
   };
   const colLevels = [];
   for (let d = 1; d <= nc; d++) colLevels.push(colPaths(d));
@@ -4946,7 +5645,7 @@ function matrixBody(ds, box, F, ctx, v) {
     const hit = cells.get(ck3(p.length, sl.p.length, pathKey(p.concat(sl.p))));
     const x = hit && vi != null ? hit[0][vi] : null;
     const st = hit && hit[1] != null && vi != null && sty ? sty.get(hit[1] + ':' + vi) : null;
-    const cell = styled(x == null ? '' : fmtCell(x, cols[vi], ctx, false), leaf ? st : null, vi != null ? F.colStyles.get(vi) : null);
+    const cell = styled(x == null ? '' : fmtCell(x, cellCol(hit[0], vi, cols[vi]), ctx, false), leaf ? st : null, vi != null ? F.colStyles.get(vi) : null);
     cell.bold = bold || !leaf;
     return cell;
   });
@@ -5169,13 +5868,13 @@ function searchGlass(P, x, y, size, c) {
 // The slicer state the snapshot gives (docs/view-snapshot.md, "slicer").
 function slState(v, dmode) {
   const sl = obj(v.slicer), sm = str(sl.mode).toLowerCase();
-  const selRaw = arr(sl.selected).slice(0, 1000), sel = new Set(selRaw.map(selKey)), inverted = sl.inverted === true;
+  const selRaw = arr(sl.selected).slice(0, 1000), sel = new Set(selRaw.map(keyOf)), inverted = sl.inverted === true;
   return {
     mode: !sm ? dmode : sm === 'tile' || sm === 'tiles' ? 'tiles' : sm, explicit: !!sm, sel, selRaw, inverted,
     search: Array.from(str(sl.search)).slice(0, 200).join(''), single: typeof sl.single_select === 'boolean' ? sl.single_select : null,
     selectAll: sl.select_all === true, searchBox: sl.search_box === true, headerShow: typeof sl.header_show === 'boolean' ? sl.header_show : null,
     range: sl.range, domain: obj(sl.domain), relative: sl.relative, headerText: str(sl.header_text), def: sl.default,
-    isOn: x => sel.size > 0 && sel.has(selKey(x)) !== inverted,
+    isOn: x => sel.size > 0 && sel.has(keyOf(x)) !== inverted,
   };
 }
 // The gap above a dropdown, range or relative-date input: 6.7 px under the header, 5.7 px without it.
@@ -5188,8 +5887,15 @@ function slicerBody(ds, box, F, ctx, v, dmode) {
   for (const r of ds.rows) { const k = keyOf(r[0]); if (!seen.has(k)) { seen.add(k); vals.push(r[0]); if (vals.length >= MAX_SL_ITEMS) break; } }
   // a selected value the other filters leave out is still listed and ticked (oracle rule 4)
   if (!st.inverted && !ds.fake) {
-    const missing = st.selRaw.filter(x => !vals.some(y => keyOf(y) === keyOf(x) || (typeof x === 'string' && typeof y === 'string' && x.toLowerCase() === y.toLowerCase())));
-    if (missing.length) { vals.push(...missing.slice(0, Math.max(MAX_SL_ITEMS - vals.length, 0))); vals.sort(cmpRaw); }
+    const missing = st.selRaw.filter(x => !seen.has(keyOf(x)));
+    if (missing.length) {
+      // the engine says before which row's value each goes (slicer.missing: [value, place])
+      const at = new Map(arr(obj(v.slicer).missing).filter(Array.isArray).map((m, i) => [keyOf(m[0]), [num(m[1], vals.length), 0, i]]));
+      const all = vals.sort(byColumn(col)).map((x, i) => [x, [i, 1, 0]]);
+      for (const x of missing.slice(0, Math.max(MAX_SL_ITEMS - vals.length, 0))) all.push([x, at.get(keyOf(x)) || [vals.length, 0, 0]]);
+      all.sort(([, a], [, b]) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+      vals.splice(0, vals.length, ...all.map(x => x[0]));
+    }
   }
   const labels = vals.map(x => fmtCell(x, col, ctx) || BLANK());
   // the name of its scroll bar and of its items' group
@@ -5230,7 +5936,7 @@ function slicerBody(ds, box, F, ctx, v, dmode) {
       if (lower.endsWith(' date') || lower.endsWith(' time') || isDateFmt(rc.fmt)) rc.fmt = '';
       if (!rc.fmt && /double|decimal|currency/i.test(rc.type)) rc.fmt = '#,0.00';
     }
-    slRange(P, ctx, b, top, st, mode, vals, x => fmtCell(x, rc, ctx));
+    slRange(P, ctx, b, top, st, mode, vals.slice().sort(byColumn(col)), x => fmtCell(x, rc, ctx));
   } else if (mode === 'single') {
     slSingle(P, ctx, b, top, st, ds.rows, x => fmtCell(x, col, ctx), col ? col.name : '');
   } else if (mode === 'relative') {
@@ -5326,8 +6032,8 @@ function slDropdown(P, ctx, b, top, st, vals, labels) {
 }
 // Between / before / after: two inputs side by side (sized to their text, at least 73 px), then
 // the slider (a 3 px track between 4 x 14 px handles).
-function slRange(P, ctx, b, top, st, mode, vals, fmt) {
-  const p = slPal(ctx), sorted = vals.slice().sort(cmpRaw), dom = st.domain, rg = obj(st.range);
+function slRange(P, ctx, b, top, st, mode, sorted, fmt) {
+  const p = slPal(ctx), dom = st.domain, rg = obj(st.range);
   // the column's exact bounds when the snapshot gives them, else those of the rows
   const loV = own(dom, 'min') && dom.min != null ? dom.min : sorted.length ? sorted[0] : null;
   const hiV = own(dom, 'max') && dom.max != null ? dom.max : sorted.length ? sorted[sorted.length - 1] : null;
@@ -5343,8 +6049,8 @@ function slRange(P, ctx, b, top, st, mode, vals, fmt) {
     pFrame(P, x + 0.5, y0 + 0.5, iw - 1, ih - 1, SLC.input);
     slText(P, x + 6.7, y0 + 18, fitText(t, Math.max(iw - 10, 0), px), px, off ? SLC.disabled : p.value);
   });
-  const isDate = vals.some(x => typeof x === 'string' && ISO.test(x)) || (typeof loV === 'string' && ISO.test(loV));
-  ixRect(P, 9, y0, Math.max(b.w - 9, 1), Math.min(Math.max(b.h - y0, 1), 60), slRangePopup(st, vals, mode, isDate), null);
+  const isDate = sorted.some(x => typeof x === 'string' && ISO.test(x)) || (typeof loV === 'string' && ISO.test(loV));
+  ixRect(P, 9, y0, Math.max(b.w - 9, 1), Math.min(Math.max(b.h - y0, 1), 60), slRangePopup(st, sorted, mode, isDate), null);
   const ty = top + (top > 0 ? 48 : 46.3);
   if (ty + 7 > b.h) return;
   const nv = x => typeof x === 'number' ? x : typeof x === 'string' && ISO.test(x) ? Date.parse(x.slice(0, 10)) / 864e5 : NaN;
@@ -5651,9 +6357,9 @@ const BODY = {
   combo: (d, b, F, c, v) => lineChart(d, b, F, c, v, { combo: true }), comboS: (d, b, F, c, v) => lineChart(d, b, F, c, v, { combo: true, stacked: true }),
   areaS: (d, b, F, c, v) => lineChart(d, b, F, c, v, { area: true, stacked: true }),
   areaP: (d, b, F, c, v) => lineChart(d, b, F, c, v, { area: true, stacked: true, pct: true }),
-  funnel: funnelChart, treemap: treemapChart, scatter: scatterChart,
-  pie: (d, b, F, c, v) => pieChart(d, b, F, c, v, {}), donut: (d, b, F, c, v) => pieChart(d, b, F, c, v, { donut: true }),
-  gauge: gaugeChart, kpi: kpiChart,
+  funnel: saysNegatives(funnelChart), treemap: saysNegatives(treemapChart), scatter: scatterChart,
+  pie: saysNegatives((d, b, F, c, v) => pieChart(d, b, F, c, v, {})), donut: saysNegatives((d, b, F, c, v) => pieChart(d, b, F, c, v, { donut: true })),
+  gauge: gaugeChart, kpi: kpiChart, ribbon: ribbonChart,
 };
 
 // Chromium applies the minimum font size to SVG text *after* the canvas scale, which blew chart
@@ -5661,7 +6367,7 @@ const BODY = {
 // (same coordinates and inherited attributes) and then moved into HTML spans over the SVG.
 function liftText(s) {
   const texts = s.querySelectorAll('text');
-  if (!texts.length && !s.scSpec) return s;
+  if (!texts.length && !s.scSpec && !s.scLegend) return s;
   const layer = h('div', { class: 'tl' });
   for (const t of texts) {
     const attr = k => { for (let e = t; e && e.getAttribute; e = e.parentNode) { const x = e.getAttribute(k); if (x != null) return x; } return null; };
@@ -5686,6 +6392,7 @@ function liftText(s) {
   const el = h('div', { class: 'svw' }, s, layer);
   // a chart's category scroll bar (#35), named after the chart
   if (s.scSpec) scBar({ el, tl: layer }, s.scSpec);
+  if (s.scLegend) scBar({ el, tl: layer }, s.scLegend);
   return el;
 }
 
@@ -5719,7 +6426,45 @@ function smAsk(pk, v, offset) {
     scheduleRender();
   });
 }
+// A panel's format: the visual's without its legend, its settings by data column moved with the
+// columns (the split one, `ci`, is left out of a panel's).
+function panelFormat(F, ci) {
+  const at = c => c > ci ? c - 1 : c, shift = m => new Map([...m].filter(([c]) => c !== ci).map(([c, x]) => [at(c), x]));
+  const reCol = list => arr(list).slice(0, 60).filter(e => isObj(e) && e.column !== ci).map(e => Number.isInteger(e.column) ? Object.assign({}, e, { column: at(e.column) }) : e);
+  return Object.assign({}, F, { sm: null, legend: Object.assign({}, F.legend, { show: false }),
+    colors: Object.assign({}, F.colors, { byCol: shift(F.colors.byCol) }), colStyles: shift(F.colStyles),
+    lines: F.lines.map(l => Number.isInteger(l.column) ? Object.assign({}, l, { column: at(l.column) }) : l),
+    // per-series label and line settings name data columns too
+    raw: Object.assign({}, F.raw, { series_labels: reCol(F.raw.series_labels), series_lines: reCol(F.raw.series_lines) }) });
+}
+// The value range of a panel (charts.rs `panel_range`), null for a chart whose panels keep their own.
+function panelRange(ds, F, ctx, k) {
+  const bars = /^(col|bar)S?$/.test(k), stacked = /S$/.test(k);
+  if (!bars && !['line', 'area', 'areaS'].includes(k)) return null;
+  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: MAX_SCROLLED_CATEGORIES }), list = cd.series.filter(se => !se.y2);
+  return list.length && cd.cats.length ? lineRange(list, cd.cats.length, stacked, bars) : null;
+}
+// Small multiples with their one legend, for all the panels (lib.rs `small_multiples`).
 function smallMultiples(ds, box, F, ctx, v, kind) {
+  const ci = F.sm.column;
+  if (ci < 0 || ci >= ds.cols.length) return BODY[kind](ds, box, F, ctx, v);
+  const without = r => r.filter((_, i) => i !== ci);
+  // the visual without its split column: the series of every panel
+  const cd = chartData({ cols: without(ds.cols), rows: ds.rows.map(without), truncated: ds.truncated }, ctx, { F: panelFormat(F, ci), sortDesc: false, maxCats: MAX_SCROLLED_CATEGORIES });
+  const legend = cd.legendName ? cd.series.filter(se => !se.y2).map(se => se.raw) : [];
+  if (!wantLegend(F, cd)) return multiplesGrid(ds, box, F, ctx, v, kind, legend);
+  let at = null;
+  const s = sideLegend(F, cd.series, cd.legendName, box, ctx, false, b => { at = { x: /^left/.test(F.legend.pos) ? box.w - b.w : 0, y: 0, w: b.w, h: box.h }; return svgRoot(b.w, b.h, ctx); }) || svgRoot(box.w, box.h, ctx);
+  if (!at) {
+    const [lt, lb] = placeLegend(s, F, cd.series, cd.legendName, box, ctx);
+    at = { x: 0, y: lt, w: box.w, h: Math.max(1, box.h - lt - lb) };
+  }
+  const el = h('div', { class: 'svw' }, liftText(s));
+  el.append(h('div', { style: { position: 'absolute', left: rd(at.x) + 'px', top: rd(at.y) + 'px', width: rd(at.w) + 'px', height: rd(at.h) + 'px' } },
+    multiplesGrid(ds, Object.assign({}, box, { w: at.w, h: at.h }), F, ctx, v, kind, legend)));
+  return el;
+}
+function multiplesGrid(ds, box, F, ctx, v, kind, legend) {
   const ci = F.sm.column;
   if (ci < 0 || ci >= ds.cols.length) return BODY[kind](ds, box, F, ctx, v);
   const pk = IXB.pk, held = IXB.panel ? null : smHeld(pk, v);
@@ -5732,7 +6477,7 @@ function smallMultiples(ds, box, F, ctx, v, kind) {
     if (!g) { g = { value: r[ci], key, rows: [], at: [] }; groups.set(key, g); keys.push(key); }
     g.rows.push(r.filter((_, i) => i !== ci)); g.at.push(k);
   });
-  const list = keys.map(k => groups.get(k)).sort((a, b) => cmpRaw(a.value, b.value) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const multiple = byColumn(ds.cols[ci]), list = keys.map(k => groups.get(k)).sort((a, b) => multiple(a.value, b.value) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   // a window of them lies from multiple `base` of the `all` the whole result has
   const nat = x => Number.isInteger(x) && x >= 0 ? x : null;
   const base = nat(win.offset) || 0, all = Math.max(nat(win.all) || list.length, base + list.length);
@@ -5758,15 +6503,16 @@ function smallMultiples(ds, box, F, ctx, v, kind) {
   const gw = scrolls ? box.w - SCROLL : box.w, gap = 6, px = ctx.px;
   const pw = (gw - gap * (cols - 1)) / cols, ph = (box.h - gap * (rowsN - 1)) / rowsN, th = px * 1.5;
   const cols2 = ds.cols.filter((_, i) => i !== ci);
-  // column indices after the split column shift down by one
-  const at = c => c > ci ? c - 1 : c, shift = m => new Map([...m].filter(([c]) => c !== ci).map(([c, x]) => [at(c), x]));
-  const reCol = list => arr(list).slice(0, 60).filter(e => isObj(e) && e.column !== ci).map(e => Number.isInteger(e.column) ? Object.assign({}, e, { column: at(e.column) }) : e);
-  const sub = Object.assign({}, F, { sm: null, legend: Object.assign({}, F.legend, { show: false }),
-    colors: Object.assign({}, F.colors, { byCol: shift(F.colors.byCol) }), colStyles: shift(F.colStyles),
-    lines: F.lines.map(l => Number.isInteger(l.column) ? Object.assign({}, l, { column: at(l.column) }) : l),
-    // per-series label and line settings name data columns too
-    raw: Object.assign({}, F.raw, { series_labels: reCol(F.raw.series_labels), series_lines: reCol(F.raw.series_lines) }) });
-  const panels = shown.map(g => {
+  const sub = panelFormat(F, ci);
+  const at = c => c > ci ? c - 1 : c;
+  // a panel's analysis lines, their columns without the split one
+  const panelLines = key => (ds.lines || []).filter(l => l.panel !== undefined && keyOf(l.panel) === key && Number.isInteger(l.column) && l.column !== ci).map(l => Object.assign({}, l, { panel: undefined, column: at(l.column) }));
+  // the panels share one value scale and draw its labels once: beside each row's first panel, or under
+  // the last row for bars; 100 % panels end alike unless a negative share stretches one of them
+  const ranges = shown.filter(Boolean).map(g => panelRange({ cols: cols2, rows: g.rows, legend }, sub, ctx, kind)).filter(Boolean);
+  sub.y = Object.assign({}, F.y, { shared: ranges.length ? [Math.min(...ranges.map(r => r[0])), Math.max(...ranges.map(r => r[1]))] : null });
+  const oneAxis = ranges.length > 0 || (/^(col|bar|area)P$/.test(kind) && !ds.rows.some(r => r.some(x => x < 0))), horiz = /^bar/.test(kind);
+  const panels = shown.map((g, i) => {
       if (!g) return h('div', { class: 'smp' });
       // the panel's own cell styles, re-indexed (the split column is removed)
       const styles = new Map();
@@ -5777,7 +6523,7 @@ function smallMultiples(ds, box, F, ctx, v, kind) {
       const hl = ds.hl ? g.at.map(k => (ds.hl[k] || []).filter((_, i) => i !== ci)) : null;
       IXB.panel = { c: ci, v: g.value };
       let body;
-      try { body = BODY[kind]({ fake: false, cols: cols2, rows: g.rows, truncated: ds.truncated, styles, hl }, pbox, sub, ctx, v); } finally { IXB.panel = null; }
+      try { body = BODY[kind]({ fake: false, cols: cols2, rows: g.rows, truncated: ds.truncated, styles, hl, legend, lines: panelLines(g.key) }, pbox, Object.assign({}, sub, { y: Object.assign({}, sub.y, { bare: oneAxis && (horiz ? i + cols < shown.length : i % cols !== 0) }) }), ctx, v); } finally { IXB.panel = null; }
       if (body instanceof SVGElement) body = liftText(body);
       return h('div', { class: 'smp' }, h('div', { class: 'smt', style: { fontSize: rd(px) + 'px', color: ctx.fg2, height: rd(th) + 'px', lineHeight: rd(th) + 'px' } },
         fmtCell(g.value, ds.cols[ci], ctx) || BLANK()), h('div', { style: { position: 'absolute', left: 0, top: rd(th) + 'px', width: rd(pbox.w) + 'px', height: rd(pbox.h) + 'px' } }, body));
@@ -5810,21 +6556,25 @@ function buildRendered(v, kind, ctx, pk) {
   const pt = hasPad ? side('top') : F.title.show ? 0 : dp, pb = side('bottom'), pl = side('left'), pr = side('right');
   const hpad = '0 ' + pr + 'px 0 ' + pl + 'px';
   let top = 0, hy = pt;
+  // an automatic title over an empty subtitle, on a chart: the title keeps the values and the subtitle
+  // takes "by Region"; without a "by" part there is no subtitle (lib.rs, Fluent 2's base theme)
+  const parts = F.title.show && F.sub.show && !F.sub.text && !str(v.title) && CHARTS.has(kind) ? titleParts(autoTitle(v)) : null, split = parts && parts[0] && parts[1] ? parts : null;
   if (F.title.show) {
-    const t = str(v.title) || autoTitle(v);
+    const t = split ? split[0] : str(v.title) || autoTitle(v);
     if (t) {
-      const th = Math.round(F.title.size * 1.42);
+      const th = ctx.fluent2 && kind === 'kpi' ? kpiTitleLine(F.title.size) : Math.round(F.title.size * 1.42);
       root.append(h('div', { class: 'rt', style: Object.assign({ top: hy + 'px', padding: hpad, fontSize: rd(F.title.size) + 'px', color: F.title.color, textAlign: F.title.align, height: th + 'px', lineHeight: th + 'px' }, F.title.font) }, clip(t, 300)));
       hy += th; top = hy;
     }
   }
   // the subtitle, under the title (none when the title is off); an empty one shows the
   // automatic title on charts (Desktop)
-  const subText = F.sub.text || (CHARTS.has(kind) ? autoTitle(v) : '');
+  const subText = F.sub.text || (parts ? parts[1] : CHARTS.has(kind) ? autoTitle(v) : '');
   if (F.title.show && F.sub.show && subText) {
     const sh = Math.round(F.sub.size * 1.4 + 2);
-    root.append(h('div', { class: 'rst', style: Object.assign({ top: hy + 'px', padding: hpad, fontSize: rd(F.sub.size) + 'px', color: F.sub.color, textAlign: F.sub.align, height: sh + 'px', lineHeight: sh + 'px' }, F.sub.font) }, clip(subText, 300)));
-    hy += sh; top = hy;
+    // a visual too low for the subtitle's line leaves it out rather than cut it
+    if (hy + sh <= H) root.append(h('div', { class: 'rst', style: Object.assign({ top: hy + 'px', padding: hpad, fontSize: rd(F.sub.size) + 'px', color: F.sub.color, textAlign: F.sub.align, height: sh + 'px', lineHeight: sh + 'px' }, F.sub.font) }, clip(subText, 300)));
+    if (hy + sh <= H) { hy += sh; top = hy; }
   }
   // the divider, a line under the title and subtitle
   if (F.divider.show && top > 0) {
@@ -5915,8 +6665,8 @@ function ownDrawing(v, pk) {
     if (str(m.visual) && str(m.key)) {
       const num0 = k => Math.max(Math.round(num(m[k], 0)), 0);
       IXB = { pk, name: str(m.visual) };
-      scBar(P, { across: m.across === true, x: r[0], y: r[1], w: r[2], h: r[3], at: num(m.thumb_at, 0), len: num(m.thumb_len, 0), first: num0('first'),
-        shown: num0('shown'), count: num0('count'), all: num0('all'), step: num(m.step, 1), unit: str(m.unit), image: true, key: pk + '/' + str(m.key),
+      scBar(P, { across: m.across === true, reversed: m.reversed === true, x: r[0], y: r[1], w: r[2], h: r[3], at: num(m.thumb_at, 0), len: num(m.thumb_len, 0), first: num0('first'),
+        shown: num0('shown'), count: num0('count'), all: num0('all'), step: num(m.step, 1), unit: str(m.unit), image: true, last: m.last != null ? num0('last') : null, key: pk + '/' + str(m.key),
         name: clip(str(obj(snapVisual(pk, str(m.visual))).title) || str(m.visual), 80),
         area: [r[0] + num(m.area_x, 0), r[1] + num(m.area_y, 0), num(m.area_w, 0), num(m.area_h, 0)] });
       continue;
@@ -5949,6 +6699,15 @@ function ownDrawing(v, pk) {
     s.append(el);
     const act = isObj(a) ? (o.ctrl === true ? e => Object.assign({}, a, { ctrl: !!(e.ctrlKey || e.metaKey) }) : () => a) : null;
     ixHit(el, act, tip.length ? tip.map(r => [str(r[0]), str(r[1])]) : null);
+    if (o.stop === true) PLOTPT.add(el);
+  }
+  for (const x of arr(d.plots).slice(0, 500)) {
+    const area = arr(obj(x).area).map(Number);
+    if (area.length !== 4 || !area.every(Number.isFinite)) continue;
+    const stops = arr(obj(x).stops).slice(0, 5000).map(obj).filter(t => Number.isFinite(t.x)).map(t => ({ x: t.x, head: t.head == null ? null : str(t.head),
+      rows: arr(t.rows).filter(Array.isArray).map(r => [str(r[0]), str(r[1])]), marks: arr(t.marks).map(c => hexColor(c, null)),
+      dots: arr(t.dots).filter(q => Array.isArray(q) && Number.isFinite(q[0])).map(q => [q[0], hexColor(q[1], '#605e5c'), null]) }));
+    plotAdd(s, { area, guide: hexColor(obj(x).guide, '#605e5c'), stops });
   }
   root.append(s, tl);
   return root;
@@ -6239,7 +6998,8 @@ function tipAsk(pk, name, point, key, tipPage) {
 document.addEventListener('mousemove', e => {
   if (!ixOn() || TT.off) { tipHide(); return; }
   TT.x = e.clientX; TT.y = e.clientY;
-  const at = ixPointAt(e.target), pt = at && at.pt;
+  // the point the default tooltip reads (ixRead)
+  const read = ixRead(e), at = read && read.stop ? null : ixPointAt(read ? read.el : e.target), pt = read && read.stop ? (read.act ? read.act.ixPoint : null) : at && at.pt;
   const v = pt ? snapVisual(pt.page, pt.visual) : null, tipPage = v ? str(obj(v.interaction).tooltip_page) : '';
   if (!pt || !tipPage) {
     clearTimeout(TT.timer); TT.key = ''; tipHide();

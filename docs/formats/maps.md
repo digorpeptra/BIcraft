@@ -93,6 +93,27 @@ points quantized to 0.01°, the ISO codes (`ISO_A2_EH` / `ISO_A3_EH`, which fill
 (bounded reads, a damaged asset gives no countries) and matches a location without case,
 accents or repeated spaces.
 
+### Regions and states (2026-12-23)
+
+`crates/render/geo/ne_10m_regions.bin` (about 1.2 MB, 0.8 MB in gzip; provenance and SHA-256 in
+`crates/render/geo/SOURCE-regions.txt`) holds Natural Earth's 1:10m admin-1 areas (public domain),
+cut at the large lakes, made by `cargo xtask geo-bundle --regions DIR` from the shapefiles, each
+SHA-256 checked (format in xtask/src/geo_regions.rs, read by `crates/render/src/regions.rs`):
+
+- **Regions**: ISO 3166-2 code (left out when several areas share it and none is far larger), the
+  local name, those in English, French, German, Spanish, Japanese, Portuguese and Chinese,
+  abbreviations (`TX`, `Tex.`), label point, outline. 4,583 areas of Natural Earth, and 56 regions
+  that group them where people name those: the regions of France and Italy, the autonomous
+  communities of Spain, Flanders and Wallonia, the four countries of the United Kingdom. The groups' codes
+  and names are our own table (no Japanese or Chinese names).
+- **Borders** are kept once and shared by the regions on both sides, so simplifying them (by at
+  most 0.014°) leaves no gap between neighbours; islands under 0.0012 square degree are left out.
+- **Countries**: the 258 of the 1:10m Admin 0 table with their names in the same languages, so
+  that small ones (Singapore, Malta) are placed and filled too.
+
+The browser app asks its server for this file and for the 1:50m layers when a map first needs
+them ([webui.md](../webui.md#parts-loaded-when-asked-for)); until then the map says that it is loading.
+
 ### The open basemap's detailed layers (2026-11-24)
 
 By the maintainers' decision of 2026-11-24, BIcraft draws maps on a free, open basemap instead
@@ -112,7 +133,7 @@ documented in xtask/src/geo_bundle.rs), coordinates quantized to 0.01°:
 (estimated: `include_bytes!`; the 1:110m file stays, 41 KB). `crates/render/src/geo.rs` decodes
 it once (bounded reads; a damaged asset gives empty layers, test-checked), maps each 1:50m
 country to its 1:110m country (ISO alpha-3, else name) so a filled country is filled at both
-scales, and places cities (`find_city`, below).
+scales, and finds cities by name (`cities_named`; which one is meant is settled [below](#which-place-a-name-means)).
 
 **Online tiles: not done.** An opt-in tile server (an OpenStreetMap-style URL template) was
 considered and left out: the renderer is synchronous and below the layers that may use the
@@ -140,28 +161,21 @@ section writes to the file.
     or a data bubble.
   - With Latitude and Longitude: bubbles, the view 15 % around the points (at least 6° across),
     sized by the square root of Size, coloured by Legend (legend at the top).
-  - With Location only, **offline geocoding of countries**: a location holding a country's name
-    (English, Natural Earth's French name, long or formal name) or ISO alpha-2 / alpha-3 code
-    puts its bubble at the country's label point; the view is 5 % around the main land of the
-    countries named (the widest polygon: mainland France without French Guiana).
-  - **Offline geocoding of major cities** (2026-11-24, BIcraft's own rule): a location that is
-    not a country but the name (or ASCII name) of one of Natural Earth's 1,251 populated places
-    puts its bubble there; among places of one name the most populous wins (`Portland` is
-    Oregon's), unless the text adds `, ` and the country (name or ISO code) or the state or
-    province (`Portland, Victoria`, `Córdoba, Espagne`). Cities alone: the view is 15 % around
-    them, at least 6° across; with countries, 5 % around both.
-  - **Filled map** whose locations are countries: the countries filled with their Legend colour
-    (else the first data colour), each a polygon hit; Learn's colour saturation by conditional
-    formatting (Fill colours fx) is not applied. A filled map whose locations are not countries
-    draws bubbles as above.
-  - Locations that are neither countries nor bundled cities are counted in the render note (they
-    need geocoding).
-- **Place names other than countries and major cities only**: a placeholder saying that offline
-  only countries and major cities are placed and other places need the online map service (Bing
-  or Azure Maps), status `placeholder`. With no rows at all, the world's outlines.
+  - With Location only, each location is placed as [below](#which-place-a-name-means): its bubble
+    goes to the label point of the country or region, or to the city. The view is 5 % around the
+    main land of the countries and regions named (mainland France without French Guiana), 15 %
+    around cities alone and at least 6° across.
+  - **Filled map**: the countries and regions its locations name are filled with their Legend
+    colour (else the first data colour), each a polygon hit; the other regions of the same country
+    and level are outlined. Locations that are cities are bubbles.
+  - **Places not found**: the bottom left of the map counts the locations that are on no place and
+    those to check; its tooltip and the render note name them (10 of each, then how many more) and
+    say why.
+- **No location placed**: a placeholder says that only countries, regions and major cities are
+  placed offline, with the same count (status `placeholder`). With no rows at all, the world's outlines.
 - **Shape map**: the custom map's areas in its projection (`shape.projectionEnum`: Mercator by
-  default, equirectangular, orthographic around the map's centre, Albers USA as one conic without
-  insets); a map whose coordinates are not longitudes and latitudes (floor plans) is drawn as it
+  default, equirectangular, orthographic around the map's centre, Albers USA with Alaska at a third of its
+  size and Hawaii in insets under the south-west, their place our own choice); a map whose coordinates are not longitudes and latitudes (floor plans) is drawn as it
   is. Locations match a shape's keys without case. Colours: Legend → the theme's data colours and
   a legend; otherwise every matched area takes the first data colour: a Color saturation field
   alone does not shade the areas, as Desktop draws it (below; the shading set in Colors › Color
@@ -171,11 +185,54 @@ section writes to the file.
   Zoom › Auto zoom (`zoom.autoZoom`, theme schema: "zoom in on shapes with available data") fits
   the matched areas; off or unset, the whole map (as Desktop draws a map without the property). Without a
   custom map (Desktop's built-in maps are Microsoft's data) and for maps from a URL: placeholders;
-  the built-in placeholder points to World countries (Natural Earth).
+  the built-in placeholder points to World countries (Natural Earth). The locations on no area are
+  counted at the bottom left, as on the other maps.
 
 Each bubble and matched area is a hit: a click sends `view.interact select` with its location
 (and legend) values, which cross-filters the page as other visuals do; the tooltip lists the
 row's fields. Unmatched areas show their first key.
+
+## Which place a name means
+
+BIcraft's own rules (`crates/render/src/places.rs`), without any online service. Names and codes
+are matched without case, Latin accents or repeated spaces.
+
+1. **The data category** of the column (TMSL `dataCategory`) says what its texts are: `Country`
+   only countries; `StateOrProvince` and `County` only regions; `City` only cities; `Address` and
+   `PostalCode` nothing that can be placed offline; `Continent` nothing (no outline is bundled).
+   Columns of category `Latitude` and `Longitude` place the points when the wells of those names
+   are empty.
+2. **What stands beside the name** must hold it: the upper levels of a hierarchy shown together (the
+   lowest one is the location), the members drilled into, a legend that is a country or a state
+   (by its category, or because every value is a country), and the parts after a comma (`Portland,
+   Oregon`, `Paris, TX, USA`). A code of the country alone is read too (`75` in France).
+   A text beside it that is no known place is not taken into account, and the location is marked to check.
+3. **The rest of the column**, without a category: the kind (country, city, region) that explains
+   the most names; for regions, the names of one country count together, so `Georgia` is the state
+   among `Texas` and `Ohio`. Alone it is the country, marked to check.
+4. **Namesakes**: the country where most of the column's names are. If none leads, a city is the most
+   populous one and marked to check, and a region is not placed (`Punjab` alone). In one country, the
+   level most names are of (Madrid the province among provinces), else the wider one.
+
+A name found nowhere is counted as not found: `Paris` beside `Texas` is not put in France.
+
+## Map keys
+
+`shape_map.set_map` answers what the map can be matched by, and what matches:
+
+- `properties`: `id` and the properties of the areas that hold text or numbers, with how many
+  areas have each, how many values it takes and three of them (40 properties at most);
+- `matching`: the visual's distinct locations, how many match an area, those that do not and those that
+  several areas have (20 of each), the areas and how many have data; null without data.
+
+`key` chooses one: the file is stored with it as the `id` and only property of each area, so no
+other property matches by accident. That is an ordinary TopoJSON or GeoJSON file, with no BIcraft
+setting in it. A map stored without `key` keeps every property, as before.
+
+`builtin: "country_regions"` with `country` (a name or ISO code) writes the regions of one country
+as a custom TopoJSON map (`id` the ISO 3166-2 code, else the name; `name`, `iso_3166_2`, `name_en`,
+`name_fr`, `postal`), borders shared, enclaves as holes (Berlin in Brandenburg). `level` 1 is the regions that group others,
+the default where there are some; 2 the others (French departments). Not opened in Desktop.
 
 ## Checked in Desktop
 
@@ -207,6 +264,8 @@ Longitude (averages) and Size. Desktop opened the file, the pages were shown and
 
 ## Unknowns
 
+- Whether Desktop reads the maps of a country's regions and the keyed maps as it does World
+  countries, and where its own Albers USA puts Alaska and Hawaii.
 - What Desktop writes when Colors › Color saturation is set, and how it then shades; the legacy
   item type code of `ShapeMap`; Auto zoom's effect in Desktop (unset, the whole map is shown).
 - Map and filled map drawing in Desktop (switched off in the security options of the Desktop

@@ -291,7 +291,7 @@ mod tests {
     fn readers_behind_the_gateway_see_their_model_roles() {
         use bicraft_auth::tokens;
         use bicraft_controller::{FakeKube, Resource, config, render, spec};
-        let dir = std::env::temp_dir().join(format!("bicraft-ctl-roles-{}", std::process::id()));
+        let dir = crate::tempdir::TempDir::new("ctl-roles");
         std::fs::create_dir_all(dir.join("sales")).unwrap();
         let cfg = Config::from_json(CONFIG).unwrap();
         let object = json!({"metadata": {"name": "sales"}, "spec": {"grants": ["token:ed"], "readers": ["token:all"]}});
@@ -319,7 +319,7 @@ mod tests {
                 auth: Some(Arc::new(auth)),
                 ..bicraft_mcp::HttpConfig::default()
             };
-            bicraft_mcp::HttpServer::start("127.0.0.1:0".parse().unwrap(), dir.clone(), http).unwrap()
+            bicraft_mcp::HttpServer::start("127.0.0.1:0".parse().unwrap(), dir.to_path_buf(), http).unwrap()
         };
         let (new, old) = (pod(true), pod(false));
         let current = Arc::new(std::sync::Mutex::new(new.addr()));
@@ -462,7 +462,6 @@ mod tests {
         assert_eq!(seen("w"), 12.0);
 
         drop((gw, new, old));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn args(a: &[&str]) -> Vec<String> {

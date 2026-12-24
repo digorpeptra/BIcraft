@@ -104,7 +104,8 @@ is refused ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)
 
 CCSIDs read: 1208 (UTF-8), 1200, 13488 and 17584 (UTF-16), 367 (ASCII), 819 (Latin-1), 1252,
 and EBCDIC 37 and 500 for printable ASCII characters. Large objects (`BLOB`, `CLOB`, `DBCLOB`),
-`XML` and `DECFLOAT` are refused with an error that advises a `CAST` in the query.
+`XML` and `DECFLOAT` are refused with an error that advises a `CAST` in the query. A load leaves a
+`BLOB` column out (2026-12-23, [data-sources.md](data-sources.md#binary-columns)).
 
 ## SQL and folding
 

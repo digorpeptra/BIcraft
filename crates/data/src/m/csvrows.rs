@@ -181,7 +181,7 @@ fn amount(b: &[u8], sep: u8) -> Option<(i64, usize)> {
     Some((if neg { -v } else { v }, end))
 }
 
-const POW10_F: [f64; 16] = [
+pub(super) const POW10_F: [f64; 16] = [
     1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
 ];
 
@@ -250,9 +250,9 @@ impl Months {
 /// text per row.
 const MANY_ROWS: usize = if cfg!(test) { 4 } else { 4096 };
 
-fn blank_values(spec: &Spec, packed: bool) -> Values {
+fn blank_values(data_type: DataType, packed: bool) -> Values {
     let (values, blank) = (Vec::new(), Vec::new());
-    match spec.declared {
+    match data_type {
         DataType::Int64 => Values::Int { values, blank },
         DataType::Decimal => Values::Decimal { values, blank },
         DataType::Double => Values::Real {
@@ -263,18 +263,25 @@ fn blank_values(spec: &Spec, packed: bool) -> Values {
             values: Vec::new(),
             blank,
         },
-        DataType::String if packed => Values::Coded(CodedColumn::default()),
+        DataType::String | DataType::Boolean if packed => Values::Coded(CodedColumn::default()),
         _ => Values::Cells(Vec::new()),
     }
 }
 
 /// A column while it is read. The blank flags of a number column stop at its last blank row until
 /// [`Column::finish`].
-struct Column {
-    values: Values,
+pub(super) struct Column {
+    pub(super) values: Values,
 }
 
 impl Column {
+    /// An empty column of type `data_type`; `packed`: texts are kept as distinct values and codes.
+    pub(super) fn new(data_type: DataType, packed: bool) -> Self {
+        Self {
+            values: blank_values(data_type, packed),
+        }
+    }
+
     /// Adds a blank to a number column.
     fn number_blank<T: Default>(values: &mut Vec<T>, blank: &mut Vec<bool>) {
         blank.resize(values.len(), false);
@@ -282,7 +289,7 @@ impl Column {
         values.push(T::default());
     }
 
-    fn push(&mut self, v: CellValue) {
+    pub(super) fn push(&mut self, v: CellValue) {
         match (&mut self.values, v) {
             (Values::Int { values, .. }, CellValue::Int(v)) => values.push(v),
             (Values::Decimal { values, .. }, CellValue::Decimal(v)) => values.push(v),
@@ -295,6 +302,12 @@ impl Column {
                 Self::number_blank(values, blank);
             }
             (Values::Coded(_), CellValue::Text(t)) => self.push_text(&t),
+            (Values::Coded(c), v @ (CellValue::Bool(_) | CellValue::Null)) => {
+                if c.push(v.clone()).is_err() {
+                    self.spill();
+                    self.push(v);
+                }
+            }
             (Values::Cells(cells), v) => cells.push(v),
             // a value of another type than its column's: one cell per row
             (_, v) => {
@@ -305,7 +318,7 @@ impl Column {
     }
 
     #[inline]
-    fn push_text(&mut self, t: &str) {
+    pub(super) fn push_text(&mut self, t: &str) {
         match &mut self.values {
             Values::Coded(c) => {
                 let many = c.len() >= MANY_ROWS && c.distinct().len() > c.len() / 2;
@@ -321,14 +334,15 @@ impl Column {
         }
     }
 
-    fn spill(&mut self) {
+    /// Turned into one cell per row.
+    pub(super) fn spill(&mut self) {
         self.finish();
         let values = std::mem::replace(&mut self.values, Values::Cells(Vec::new()));
         self.values = Values::Cells(values.into_cells());
     }
 
     /// Pads the blank flags to the rows.
-    fn finish(&mut self) {
+    pub(super) fn finish(&mut self) {
         let (rows, blank) = match &mut self.values {
             Values::Int { values, blank } | Values::Decimal { values, blank } => (values.len(), blank),
             Values::Real { values, blank } | Values::DateTime { values, blank } => (values.len(), blank),
@@ -500,9 +514,7 @@ impl Shape<'_> {
         let mut cols: Vec<Column> = self
             .specs
             .iter()
-            .map(|s| Column {
-                values: blank_values(s, self.packed),
-            })
+            .map(|s| Column::new(s.declared, self.packed))
             .collect();
         let mut part = Part {
             cols: Vec::new(),

@@ -22,8 +22,8 @@ use bicraft_report::{FieldBinding, FieldRef, Visual};
 use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
-use super::filters::{Cond, Item, Operand, Val};
-use super::{Ctx, Fail, Miss, Plan, Query, data_type_name, finish_data, format, grid};
+use super::filters::{self, Cond, Item, Operand, Val};
+use super::{Ctx, Fail, Miss, Plan, Query, data_type_name, finish_data, format, grid, whole};
 
 /// Most levels shown (Desktop takes one per Explain-by field).
 const MAX_LEVELS: usize = 16;
@@ -353,7 +353,7 @@ fn val_of(x: &Value, data_type: &str) -> Val {
     match x {
         Value::Null => Val::Null,
         Value::Bool(b) => Val::Bool(*b),
-        Value::Number(n) => Val::Num(n.as_f64().unwrap_or(0.0)),
+        Value::Number(n) => filters::number_val(n).unwrap_or(Val::Num(0.0)),
         Value::String(s) if data_type.eq_ignore_ascii_case("dateTime") => {
             crate::interact::iso_serial(s).map_or_else(|| Val::Text(s.clone()), Val::Date)
         }
@@ -366,7 +366,7 @@ fn val_of(x: &Value, data_type: &str) -> Val {
 pub(super) fn same_member(a: &Value, b: &Value, keys: &TextStorage) -> bool {
     match (a, b) {
         (Value::String(x), Value::String(y)) => x == y || keys.equivalent(x, y),
-        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::Number(x), Value::Number(y)) => whole::same_number(x, y),
         // a blank member: null in the rows, `null` or an empty text in the files
         (Value::Null, Value::String(s)) | (Value::String(s), Value::Null) => s.is_empty(),
         _ => a == b,
@@ -762,6 +762,7 @@ fn decode(x: &Value) -> Option<Value> {
             crate::visual_props::Lit::Null => Value::Null,
             crate::visual_props::Lit::Bool(b) => json!(b),
             crate::visual_props::Lit::Num(n, _) => json!(n),
+            crate::visual_props::Lit::Whole(n) => json!(n),
             crate::visual_props::Lit::Text(t) | crate::visual_props::Lit::Date(t) => json!(t),
             crate::visual_props::Lit::Other(t) => json!(t),
         });

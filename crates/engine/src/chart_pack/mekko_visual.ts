@@ -6,8 +6,8 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, lineOptions, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
-import { Hit, Out, optNum } from "./kit";
+import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, lineOptions, namesOfColumns, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
+import { Hit, Out, cellText, optNum } from "./kit";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_ROWS, SERIES_COLORS, layoutMekko } from "./mekko";
 import { objectValue } from "./runtime/data";
@@ -15,9 +15,9 @@ import { formatNumber } from "./runtime/format";
 import { card, color, colorRule, group, number, toggle } from "./runtime/formatting";
 import { fillsOfView } from "./runtime/fills";
 import { Look, color as colorOf } from "./runtime/style";
-import { pick } from "./runtime/strings";
+import { word } from "./runtime/strings";
 
-const SHARE = { en: "Share of the category", fr: "Part de la catégorie" };
+const SHARE = "Share of the category";
 
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
@@ -37,8 +37,8 @@ export class Visual extends PackVisual implements IVisual {
 
     protected required() {
         return [
-            { role: "category", en: "Category", fr: "Catégorie" },
-            { role: "value", en: "Value", fr: "Valeur" },
+            { role: "category", label: "Category" },
+            { role: "value", label: "Value" },
         ];
     }
 
@@ -60,7 +60,13 @@ export class Visual extends PackVisual implements IVisual {
         }
         options.segmentFill = objectValue(dv, "colors", "default", "");
         // the colours a measure sets row by row (the format pane's fx)
-        return { rows: rowsOf(this.cols), formats: formatsOf(this.cols), options, fills: fillsOfView(dv, MAX_ROWS) };
+        return { rows: rowsOf(this.cols), formats: formatsOf(this.cols), names: namesOfColumns(this.cols), options, fills: fillsOfView(dv, MAX_ROWS) };
+    }
+
+    /** The series the chart draws, those with a colour option at most. */
+    private seriesCount(): number {
+        const c = roleColumn(this.dataView, "series");
+        return c ? Math.min(new Set(c.values.slice(0, MAX_ROWS).map((v) => cellText(cellOf(v)))).size, SERIES_COLORS) : 1;
     }
 
     protected layout(input: any, w: number, h: number): Out {
@@ -69,7 +75,7 @@ export class Visual extends PackVisual implements IVisual {
 
     protected point(hit: Hit): Point | null {
         const [category, series, value] = this.cols;
-        const share = { displayName: pick(this.locale, SHARE), value: formatNumber(hit.share, "0.0%", this.locale) };
+        const share = { displayName: word(this.locale, SHARE), value: formatNumber(hit.share, "0.0%", this.locale) };
         return {
             id: idOf(this.host, [category, series], hit.row),
             tip: tipLine(category, hit.row, this.locale).concat(tipLine(series, hit.row, this.locale), tipLine(value, hit.row, this.locale), [share], tooltipLines(this.tips, hit.row, this.locale)),
@@ -83,36 +89,39 @@ export class Visual extends PackVisual implements IVisual {
             labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 20, k.value), k.label, o.showLabels !== false),
             x: this.shownText(text, "x", k.tick, k.text, true),
             y: this.shownText(text, "y", k.tick, k.text, true),
+            xTitle: this.shownText(text, "xTitle", k.tick, k.text, false, false),
+            yTitle: this.shownText(text, "yTitle", k.tick, k.text, false, false),
             legend: this.shownText(text, "legend", k.name, k.label, o.showLegend !== false),
         };
     }
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
-        const fr = this.locale.toLowerCase().startsWith("fr");
-        const labels = card("labels", fr ? "Étiquettes de données" : "Data labels", [
-            group("labels_group", fr ? "Étiquettes" : "Labels", [
-                toggle("labels", "show", fr ? "Afficher" : "Show", objectValue(dv, "labels", "show", true)),
-                number("labels", "fontSize", fr ? "Taille du texte" : "Text size", objectValue(dv, "labels", "fontSize", this.look().value), 8, 20),
+        const L = (text: string) => word(this.locale, text);
+        const labels = card("labels", L("Data labels"), [
+            group("labels_group", L("Labels"), [
+                toggle("labels", "show", L("Show"), objectValue(dv, "labels", "show", true)),
+                number("labels", "fontSize", L("Text size"), objectValue(dv, "labels", "fontSize", this.look().value), 8, 20),
             ]),
         ]);
-        const legend = card("legend", fr ? "Légende" : "Legend", [
-            group("legend_group", fr ? "Légende" : "Legend", [toggle("legend", "show", fr ? "Afficher" : "Show", objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
+        const legend = card("legend", L("Legend"), [
+            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
         ]);
-        const columns = card("columns", fr ? "Colonnes" : "Columns", [
-            group("columns_group", fr ? "Colonnes" : "Columns", [
-                toggle("columns", "sort", fr ? "Les plus larges d'abord" : "Widest first", objectValue(dv, "columns", "sort", false)),
-                toggle("columns", "widthAxis", fr ? "Axe des largeurs" : "Width axis", objectValue(dv, "columns", "widthAxis", false)),
+        const columns = card("columns", L("Columns"), [
+            group("columns_group", L("Columns"), [
+                toggle("columns", "sort", L("Widest first"), objectValue(dv, "columns", "sort", false)),
+                toggle("columns", "widthAxis", L("Width axis"), objectValue(dv, "columns", "widthAxis", false)),
             ]),
         ]);
         const k = this.look();
         const swatches: any[] = [];
-        for (let i = 1; i <= SERIES_COLORS; i++) {
-            swatches.push(color("colors", "series" + i, (fr ? "Série " : "Series ") + i, objectValue(dv, "colors", "series" + i, colorOf(k, i - 1))));
+        // a swatch for each series drawn, six at least
+        for (let i = 1; i <= Math.max(6, this.seriesCount()); i++) {
+            swatches.push(color("colors", "series" + i, word(this.locale, "Series {0}", i), objectValue(dv, "colors", "series" + i, colorOf(k, i - 1))));
         }
-        swatches.push(colorRule("colors", "default", fr ? "Couleur par défaut" : "Default color", objectValue(dv, "colors", "default", colorOf(k, 0))));
-        const colors = card("colors", fr ? "Couleurs" : "Colors", [group("colors_group", fr ? "Couleurs" : "Colors", swatches)]);
-        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [group("valueAxis_grid", fr ? "Quadrillage" : "Gridlines", this.gridRows())]);
+        swatches.push(colorRule("colors", "default", L("Default color"), objectValue(dv, "colors", "default", colorOf(k, 0))));
+        const colors = card("colors", L("Colors"), [group("colors_group", L("Colors"), swatches)]);
+        const valueAxis = card("valueAxis", L("Y axis"), [group("valueAxis_grid", L("Gridlines"), this.gridRows())]);
         return this.pane([colors, labels, legend, columns, valueAxis], [this.plotAreaCard(), this.outlineCard()]) as any;
     }
 }

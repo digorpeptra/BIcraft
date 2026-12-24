@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn verify_reports_missing_wrong_size_and_wrong_hash() {
-        let dir = std::env::temp_dir().join(format!("bicraft-corpus-test-{}", std::process::id()));
+        let dir = crate::tempdir::TempDir::new("corpus-test");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let m = parse(&manifest("sub/abc.txt", 3, SHA_ABC)).unwrap();
         let f = &m.files[0];
@@ -621,7 +621,6 @@ mod tests {
         std::fs::write(dir.join("sub").join("abc.txt"), b"abc").unwrap();
         assert_eq!(check(&dir, f).unwrap(), State::Ok);
         assert!(verify(&dir, &m).is_ok());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -698,7 +697,7 @@ mod tests {
 
     #[test]
     fn stage_copies_a_verified_corpus_under_asset_names() {
-        let root = std::env::temp_dir().join(format!("bicraft-corpus-stage-{}", std::process::id()));
+        let root = crate::tempdir::TempDir::new("corpus-stage");
         let (dir, out) = (root.join("c"), root.join("out"));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let m = parse(&manifest("sub/abc.txt", 3, SHA_ABC)).unwrap();
@@ -710,7 +709,6 @@ mod tests {
             stage(&dir, &out, &m).is_err(),
             "a folder that is not empty is refused"
         );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

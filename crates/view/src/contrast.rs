@@ -77,10 +77,11 @@ fn asset_id(seq: u64, page: usize, scroll: &str) -> String {
 }
 
 /// The reader's scroll positions on page `page` of `snap` from the query's `s` value (#35):
-/// entries `<visual>.<first>` or `<visual>.<first>.<across>` joined by `-`, where `<visual>` is
+/// entries `<visual>.<first>[.<across>[.<legend>]]` joined by `-`, where `<visual>` is
 /// the visual's index in the page's `visuals`, `<first>` the first item shown down (or along a
-/// visual's only bar) and `<across>` a grid's first column shown sideways. They become
-/// `RenderOptions::scroll` (by the visual's name, the second under `hits::across_key`). `Err`
+/// visual's only bar), `<across>` a grid's first column shown sideways and `<legend>` a legend's
+/// first entry shown. They become `RenderOptions::scroll` (by the visual's name, the second under
+/// `hits::across_key`, the third under `hits::legend_key`). `Err`
 /// for anything else: a malformed entry, an index past the page's visuals or a visual without a
 /// name, a position past [`MAX_SCROLL`], more than [`MAX_SCROLLED`] entries.
 fn scroll_of(snap: &Value, page: usize, raw: Option<&str>) -> Result<HashMap<String, usize>, String> {
@@ -106,8 +107,13 @@ fn scroll_of(snap: &Value, page: usize, raw: Option<&str>) -> Result<HashMap<Str
             return Err(format!("more than {MAX_SCROLLED} scroll positions"));
         }
         let mut parts = entry.split('.');
-        let (Some(vi), Some(first), across, None) = (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        let (Some(vi), Some(first), across, legend, None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             return Err(format!(
                 "malformed scroll entry {:?}",
                 entry.chars().take(40).collect::<String>()
@@ -128,6 +134,12 @@ fn scroll_of(snap: &Value, page: usize, raw: Option<&str>) -> Result<HashMap<Str
             let across = number(across, MAX_SCROLL)?;
             if across > 0 {
                 out.insert(bicraft_render::hits::across_key(name), across);
+            }
+        }
+        if let Some(legend) = legend {
+            let legend = number(legend, MAX_SCROLL)?;
+            if legend > 0 {
+                out.insert(bicraft_render::hits::legend_key(name), legend);
             }
         }
     }
@@ -164,6 +176,7 @@ pub(crate) fn draw(
         scale: SCALE,
         system_fonts: true,
         hits: true,
+        whole_trees: true,
         high_contrast,
         scroll: positions,
         ..RenderOptions::default()
@@ -187,6 +200,7 @@ pub(crate) fn draw(
         "width": f64::from(img.width) / scale,
         "height": f64::from(img.height) / scale,
         "hits": hits,
+        "plots": bicraft_render::hover::plots_json(&img.plots),
     });
     Ok((body, img.png))
 }

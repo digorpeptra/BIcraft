@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn spellings_cover_verbatim_and_separators() {
-        let dir = std::env::temp_dir();
+        let dir = crate::tempdir::TempDir::new("mcp-paths");
         let p = prefixes(&dir);
         assert!(p.iter().any(|s| s.contains('/')) || !cfg!(windows));
         assert!(p.windows(2).all(|w| w[0].len() >= w[1].len()));

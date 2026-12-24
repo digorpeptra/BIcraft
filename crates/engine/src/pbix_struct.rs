@@ -616,14 +616,18 @@ pub(crate) fn gather(
 enum CellKey {
     Blank,
     Num(u64),
+    /// A whole number no double holds: two of them can have the same nearest double.
+    Whole(i64),
     Bool(bool),
     Text(bicraft_vertipaq::system::EquivalenceKey),
 }
 
-fn cell_key(v: &CellValue, keys: &bicraft_vertipaq::system::TextStorage) -> CellKey {
+/// `whole`: the column stores whole numbers (one of doubles stores the nearest double).
+fn cell_key(v: &CellValue, keys: &bicraft_vertipaq::system::TextStorage, whole: bool) -> CellKey {
     let num = |x: f64| CellKey::Num(if x == 0.0 { 0 } else { x.to_bits() });
     match v {
         CellValue::Null => CellKey::Blank,
+        CellValue::Int(i) if whole && (*i as f64) as i128 != i128::from(*i) => CellKey::Whole(*i),
         CellValue::Int(i) => num(*i as f64),
         CellValue::Real(x) | CellValue::DateTime(x) => num(*x),
         CellValue::Decimal(d) => num(*d as f64 / 10_000.0),
@@ -691,11 +695,12 @@ fn added_data_columns(
         if stored_keys.is_empty() {
             stored_keys = (0..stored.len()).map(|_| Vec::new()).collect();
         }
+        let whole = !stored.iter().any(|v| matches!(v, CellValue::Real(_)));
         for (k, v) in stored_keys.iter_mut().zip(&stored) {
-            k.push(cell_key(v, &keys));
+            k.push(cell_key(v, &keys, whole));
         }
         for (k, v) in evaluated_keys.iter_mut().zip(values.iter()) {
-            k.push(cell_key(v, &keys));
+            k.push(cell_key(v, &keys, whole));
         }
         compared = compared.saturating_add(1);
     }
@@ -987,6 +992,33 @@ fn literal_data(
     Ok(Some((rows, stored_cols(m, false, coded(cols)?)?, Vec::new())))
 }
 
+/// What a refresh of the tables `loaded` names says of the binary columns `m` declares there: a
+/// model does not hold their values, so they are blank.
+pub(crate) fn binary_columns_blank<'n>(
+    m: &SemanticModel,
+    loaded: impl Iterator<Item = &'n str>,
+) -> Vec<String> {
+    loaded
+        .filter_map(|n| find_table(m, n))
+        .filter_map(|t| {
+            let names: Vec<&str> = t
+                .columns
+                .iter()
+                .filter(|c| c.data_type == DataType::Binary && c.expression.is_none() && !is_row_number(c))
+                .map(|c| c.name.as_str())
+                .collect();
+            (!names.is_empty()).then(|| {
+                format!(
+                    "table '{}': the binary columns {} are blank, a Power BI model does not hold their \
+                     values: remove them, or convert them in the query",
+                    t.name,
+                    names.join(", ")
+                )
+            })
+        })
+        .collect()
+}
+
 /// Why [`load_m_coded`] failed: the query, or mapping its rows onto the table's columns.
 enum LoadError {
     Source(bicraft_data::Error),
@@ -1045,17 +1077,21 @@ fn load_m_coded(
     let mut all: Cols = Vec::new();
     let mut rows = 0usize;
     let mut failed: Option<String> = None;
+    let refused = || bicraft_data::Error::LimitExceeded("the rows could not be stored".into());
     let outcome = {
         let mut sink = |data: Chunk| -> Result<(), bicraft_data::Error> {
             chunk_of(m, data, &mut all, &mut rows).map_err(|e| {
                 failed = Some(e);
-                bicraft_data::Error::LimitExceeded("the rows could not be stored".into())
+                refused()
             })
         };
         bicraft_data::m::load_m_chunks(expr, opts, &mut sink)
     };
-    if let Some(e) = failed {
-        return Err(LoadError::Rows(e));
+    // (rows refused before the query was evaluated whole are void)
+    if let (Err(e), Some(why)) = (&outcome, failed)
+        && *e == refused()
+    {
+        return Err(LoadError::Rows(why));
     }
     match outcome.map_err(LoadError::Source)? {
         bicraft_data::m::Chunked::Streamed { columns, .. } => {
@@ -1708,11 +1744,13 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
     let mut m = model(s)?.clone();
     let existing = m.tables.iter().position(|t| t.name.eq_ignore_ascii_case(&name));
     let mut warnings: Vec<String> = Vec::new();
-    if !data.left_out().is_empty() {
+    let left_out = data.left_out().to_vec();
+    if !left_out.is_empty() {
         warnings.push(format!(
-            "columns left out of the load, unread: {} (OData navigation, complex, collection and \
-             duration properties; expand them in the query to load their values). This is \
-             BIcraft's choice: what Power BI Desktop does with them was not observed",
+            "columns left out of the load, unread: {} (binary columns, which a Power BI model does \
+             not hold: convert them in the query to load their values; OData navigation, complex \
+             and collection properties: expand them). This is BIcraft's choice: what Power BI \
+             Desktop does with them was not observed",
             data.left_out().join(", ")
         ));
     }
@@ -1819,6 +1857,7 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
         "source_type": if calculated { "calculated" } else { "m" },
         "replaced": replaced,
         "warnings": warnings,
+        "left_out": left_out,
         "data_root": root.map(|r| r.display().to_string()),
     }))
 }

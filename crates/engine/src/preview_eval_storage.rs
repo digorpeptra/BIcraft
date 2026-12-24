@@ -38,6 +38,8 @@ use bicraft_dax::ast::Expr;
 #[path = "preview_eval_aggs.rs"]
 pub(in crate::preview) mod aggs;
 
+#[path = "preview_eval_blocks.rs"]
+pub(super) mod blocks;
 #[path = "preview_eval_cells.rs"]
 pub(in crate::preview) mod cells;
 #[path = "preview_eval_iterx.rs"]
@@ -47,12 +49,20 @@ pub(super) mod linear;
 #[path = "preview_eval_refold.rs"]
 pub(in crate::preview) mod refold;
 
+use super::factrows::CondRows;
 use super::trace;
 use super::tuples::{Held, Tuples};
 use super::{
     Agg, ColId, Combos, Dir, Engine, Env, FCtx, FKind, Fail, Filter, MAX_FILTER_HOPS, MeasureDef, NONE,
-    RelOverride, Scope, Tab, TabId, V, agg_function, as_num, currency, internal, overflow,
+    RelOverride, Scope, Tab, TabId, V, agg_function, as_num, currency, internal, overflow, whole,
 };
+
+/// Values of a column per row that make ranking only the values the rows hold worth it
+/// ([`Engine::few_ranks`]).
+const FEW_ROWS: u64 = 4;
+
+/// The rank of each code of a column that some rows hold, and those codes by rank.
+type FewRanks = (Arc<Vec<u32>>, Arc<Vec<u32>>);
 
 /// Cells of the `SUMMARIZECOLUMNS` tables kept between queries.
 const MAX_TABLE_CELLS: usize = 40_000_000;
@@ -88,7 +98,7 @@ fn dense_distinct_limit() -> usize {
 /// Bytes of all cached aggregations of one evaluation before the cache is emptied.
 const MAX_CACHE_BYTES: usize = 2 << 30;
 /// Most codes of a column whose filters (sets of codes) become grouping columns.
-const MAX_SET_CARD: usize = 1 << 13;
+pub(super) const MAX_SET_CARD: usize = 1 << 13;
 /// Different row filters on one small table whose aggregations are scanned one by one: with more,
 /// they share a scan grouped by the table's key ([`Engine::row_codes`]).
 pub(super) const ROW_FILTERS: usize = 16;
@@ -115,10 +125,57 @@ const MAX_BY_GROUP_BYTES: usize = 256 << 20;
 /// aggregation and column, base filters, overrides).
 type EachKey = (usize, Vec<ColId>, usize, Vec<u64>, RelKey);
 
-/// A relationship override as a cache key: (relationship, active, direction).
 /// The values `RANKX` ranks among, sorted, and the same without repeats (`DENSE`).
-pub(super) type Ranked = (Vec<f64>, Vec<f64>);
+pub(super) struct Ranked {
+    all: Among,
+    dense: Among,
+}
 
+/// Sorted numbers: doubles, or their places when a double does not tell some apart.
+enum Among {
+    Numbers(Vec<f64>),
+    Places(Vec<whole::Place>),
+}
+
+impl Ranked {
+    /// The places `ys` (no NaN), in any order.
+    pub(super) fn new(mut ys: Vec<whole::Place>) -> Ranked {
+        if ys.iter().all(|y| y.1 == 0) {
+            let mut ys: Vec<f64> = ys.into_iter().map(|y| y.0).collect();
+            ys.sort_by(f64::total_cmp);
+            let mut dense = ys.clone();
+            dense.dedup();
+            return Ranked {
+                all: Among::Numbers(ys),
+                dense: Among::Numbers(dense),
+            };
+        }
+        ys.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut dense = ys.clone();
+        dense.dedup();
+        Ranked {
+            all: Among::Places(ys),
+            dense: Among::Places(dense),
+        }
+    }
+
+    /// How many values come before `x`.
+    pub(super) fn better(&self, x: whole::Place, asc: bool, dense: bool) -> usize {
+        fn before<T: PartialOrd>(among: &[T], x: &T, asc: bool) -> usize {
+            if asc {
+                among.partition_point(|y| y < x)
+            } else {
+                among.len().saturating_sub(among.partition_point(|y| y <= x))
+            }
+        }
+        match if dense { &self.dense } else { &self.all } {
+            Among::Numbers(v) => before(v, &x.0, asc),
+            Among::Places(v) => before(v, &x, asc),
+        }
+    }
+}
+
+/// A relationship override as a cache key: (relationship, active, direction).
 pub(super) type RelKey = Vec<(usize, Option<bool>, Option<u8>)>;
 
 pub(super) fn rel_key(fc: &FCtx) -> RelKey {
@@ -237,7 +294,12 @@ fn coarsen(acc: &Acc, map: &[usize], coarse_n: usize) -> Option<Acc> {
             sums: sum_i(sums),
             counts: sum_u(counts),
         },
-        Acc::Ranks { min, max, seen } => {
+        Acc::Ranks {
+            min,
+            max,
+            seen,
+            order,
+        } => {
             let mut lo = vec![u32::MAX; coarse_n];
             let mut hi = vec![0u32; coarse_n];
             let mut sn = vec![false; coarse_n];
@@ -261,6 +323,7 @@ fn coarsen(acc: &Acc, map: &[usize], coarse_n: usize) -> Option<Acc> {
                 min: lo,
                 max: hi,
                 seen: sn,
+                order: order.clone(),
             }
         }
         Acc::Distinct(d) => {
@@ -290,7 +353,8 @@ fn coarsen(acc: &Acc, map: &[usize], coarse_n: usize) -> Option<Acc> {
             }
             Acc::Hist(out)
         }
-        Acc::Float { .. } | Acc::Value(_) => return None,
+        // (counted again: one scan costs less than sorting the groups' codes together)
+        Acc::Counts(..) | Acc::Float { .. } | Acc::Value(_) | Acc::Values(_) => return None,
     })
 }
 
@@ -393,6 +457,8 @@ enum Acc {
         min: Vec<u32>,
         max: Vec<u32>,
         seen: Vec<bool>,
+        /// The codes by rank, when only those the rows hold are ranked ([`Engine::few_ranks`]).
+        order: Option<Arc<Vec<u32>>>,
     },
     /// Exact sums of Currency values (1/10 000 units) and their counts.
     Cur {
@@ -410,8 +476,13 @@ enum Acc {
         counts: Vec<u64>,
     },
     Hist(scan::Histogram),
+    /// The same for groups and codes too many for a histogram: the codes met and their rows, and
+    /// each group's result (`None`: an error, reported by the cell that reads it).
+    Counts(scan::ValueCounts, Vec<Option<V>>),
     /// The aggregation over the whole column (one group), from its rows per code.
     Value(V),
+    /// Each group's result, whose rows cannot be added to another's (`preview_eval_blocks.rs`).
+    Values(Vec<V>),
 }
 
 struct Entry {
@@ -431,6 +502,20 @@ impl Entry {
             g = g.checked_mul((*card).max(1))?.checked_add(c)?;
         }
         Some(g)
+    }
+
+    /// The groups of every combination of the codes `sets` allows of the first grouping columns
+    /// with each of `combos`, codes of the last ones.
+    fn groups_with(&self, sets: &[Vec<u32>], combos: &[Vec<u32>]) -> Vec<usize> {
+        let mut sets = sets.to_vec();
+        let first = sets.len();
+        let mut groups = Vec::new();
+        for combo in combos {
+            sets.truncate(first);
+            sets.extend(combo.iter().map(|c| vec![*c]));
+            groups.extend(self.groups_of(&sets));
+        }
+        groups
     }
 
     /// The groups of every combination of the codes `sets` allows of each grouping column.
@@ -491,12 +576,12 @@ fn sum_states(threads: usize, groups: usize) -> usize {
 }
 
 /// The codes per group of a histogram of `groups` groups over a column of `card` codes, `None`
-/// when they would be over [`MAX_HISTOGRAM`] slots (`scan::Histogram::new`'s rule, without
+/// when they would be over [`histogram_limit`] slots (`scan::Histogram::new`'s rule, without
 /// allocating it).
 fn hist_card(groups: usize, card: usize) -> Option<usize> {
     groups
         .checked_mul(card.max(1))
-        .filter(|s| *s <= MAX_HISTOGRAM)
+        .filter(|s| *s <= histogram_limit())
         .map(|_| card.max(1))
 }
 
@@ -566,6 +651,8 @@ pub(super) enum Quick {
     Blank,
     /// Currency units (1/10 000).
     Cur(i64),
+    /// A sum of whole numbers.
+    Whole(i64),
     Num(f64),
 }
 
@@ -584,9 +671,14 @@ impl VecPlan {
         Some(g)
     }
 
-    /// Whether its values are Currency ([`Quick::Cur`]).
-    pub(super) fn is_cur(&self) -> bool {
-        matches!(self.entry.acc, Acc::Cur { .. })
+    /// Whether its values are counted in units, Currency's or ones ([`Quick::Cur`],
+    /// [`Quick::Whole`]).
+    pub(super) fn in_units(&self) -> bool {
+        match self.entry.acc {
+            Acc::Cur { .. } => true,
+            Acc::Int { .. } => self.agg != Agg::Avg,
+            _ => false,
+        }
     }
 
     /// The value of group `g` (`None`: blank) as [`Engine::value_of`] gives it, when the scan
@@ -620,11 +712,11 @@ impl VecPlan {
                 if count == 0 {
                     return Some(Quick::Blank);
                 }
-                let total = sums.get(g).copied().unwrap_or(0) as f64;
-                Some(Quick::Num(match self.agg {
-                    Agg::Avg => total / count as f64,
-                    _ => total,
-                }))
+                let total = sums.get(g).copied().unwrap_or(0);
+                match self.agg {
+                    Agg::Avg => Some(Quick::Num(total as f64 / count as f64)),
+                    _ => i64::try_from(total).ok().map(Quick::Whole),
+                }
             }
             Acc::Float { sums, counts } => {
                 let count = at(counts);
@@ -697,6 +789,8 @@ pub(in crate::preview) struct Store {
     iters: HashMap<(String, Vec<u64>, RelKey), V>,
     /// Sorted values `RANKX` ranks among ([`Engine::rank_values`]), keyed as `iters`.
     ranks: HashMap<(String, Vec<u64>, RelKey), Arc<Ranked>>,
+    /// The rows of a table that have equal rows ([`Engine::equal_rows`]).
+    equal: HashMap<TabId, Option<Arc<super::rowmeasure::EqualRows>>>,
     /// Bytes of cached aggregations before the cache is emptied (0: [`MAX_CACHE_BYTES`]); a
     /// memory budget sets a quarter of it (`docs/beyond-ram.md`).
     pub(super) cap: usize,
@@ -719,9 +813,11 @@ impl Store {
     /// Bytes it holds, roughly: the cached aggregations and the kept tables' cells.
     pub(in crate::preview) fn approx_bytes(&self) -> usize {
         let codes: usize = self.all.values().flatten().map(|c| c.len()).sum();
+        let equal: usize = self.equal.values().flatten().map(|e| e.rows.len()).sum();
         self.bytes
             .saturating_add(self.table_cells.saturating_mul(std::mem::size_of::<V>()))
             .saturating_add(codes.saturating_mul(4))
+            .saturating_add(equal.saturating_mul(8))
             .saturating_add(self.by_group_bytes)
     }
 
@@ -780,6 +876,7 @@ impl Store {
         self.by_group_bytes = 0;
         self.iters.clear();
         self.ranks.clear();
+        self.equal.clear();
         self.res.set(0);
         before
     }
@@ -845,6 +942,10 @@ impl Engine<'_, '_> {
                     if let Some(m) = self.link_rows(fc, t, l, n)? {
                         p.masks.push(Arc::new(m));
                     }
+                }
+                FKind::Cond(k) => {
+                    p.blank = false;
+                    p.masks.push(self.cond_mask(k)?);
                 }
                 FKind::Fact(k, i) => {
                     let m = self.fact_mask(k, *i)?;
@@ -1620,6 +1721,11 @@ impl Engine<'_, '_> {
                 self.body_reads(fc, lhs, t, env, reads, d)?;
                 self.body_reads(fc, rhs, t, env, reads, d)?;
             }
+            Expr::Chain { operands, .. } => {
+                for x in operands {
+                    self.body_reads(fc, x, t, env, reads, d)?;
+                }
+            }
             Expr::Call { args, .. } => {
                 for a in args.iter().flatten() {
                     self.body_reads(fc, a, t, env, reads, d)?;
@@ -1755,6 +1861,11 @@ impl Engine<'_, '_> {
                 fp.hash(&mut h);
                 None
             }
+            FKind::Cond(k) => {
+                5u8.hash(&mut h);
+                k.fp.hash(&mut h);
+                None
+            }
             FKind::Fact(k, i) => {
                 4u8.hash(&mut h);
                 i.hash(&mut h);
@@ -1882,12 +1993,36 @@ impl Engine<'_, '_> {
         Ok(v)
     }
 
+    /// The values per code of a column of whole numbers, however large: their sums are kept in 128
+    /// bits.
+    fn whole_codes(&mut self, d: &ColData) -> Result<Arc<Vec<Option<i64>>>, Fail> {
+        let dv = d.derived.get();
+        if dv.wholes.get().is_none() {
+            self.keep_charge(
+                &|| "a column's whole numbers".into(),
+                d.values.len().saturating_mul(16),
+            )?;
+        }
+        let of = |v: &CellValue| match v {
+            CellValue::Int(n) => Some(*n),
+            _ => None,
+        };
+        Ok(Arc::clone(
+            dv.wholes
+                .get_or_init(|| Arc::new(d.values.iter().map(of).collect())),
+        ))
+    }
+
     /// [`Engine::aggregate`] through the storage engine; `None`: the reference path runs.
     pub(super) fn aggregate_storage(&mut self, agg: Agg, c: ColId, fc: &FCtx) -> Result<Option<V>, Fail> {
         let t = self.col_table(c)?;
         let n = self.rows(t)?;
         let d = self.col(c)?;
         let (mut keys, mut base) = self.split_filters(fc, t, Self::fold_bytes(agg, d.values.len()))?;
+        // the first or last value of these rows alone: groups would need the column's ranks
+        if matches!(agg, Agg::Min | Agg::Max) && self.ends_by_comparing(&d) {
+            base.extend(keys.drain(..).flat_map(|(_, _, _, filters)| filters));
+        }
         // a grouping too large for one scan, or too many groups to fold: its largest columns
         // go back to the base
         let per_group = Self::group_bytes(agg, d.values.len());
@@ -1905,11 +2040,15 @@ impl Engine<'_, '_> {
             }
         }
         let sets: Vec<Vec<u32>> = keys.iter().map(|(_, s, _, _)| s.clone()).collect();
-        let luts: Vec<(ColId, Arc<Lut>)> = keys.into_iter().map(|(g, _, l, _)| (g, l)).collect();
+        let mut luts: Vec<(ColId, Arc<Lut>)> = keys.into_iter().map(|(g, _, l, _)| (g, l)).collect();
+        let combos = self.split_combos((agg, d.values.len()), t, fc, &sets, &mut luts, &mut base)?;
         let Some(entry) = self.entry(agg, c, &d, t, n, fc, base, &luts)? else {
             return Ok(None);
         };
-        let groups = entry.groups_of(&sets);
+        let groups = match &combos {
+            None => entry.groups_of(&sets),
+            Some(k) => entry.groups_with(&sets, k.combos()),
+        };
         self.tick(groups.len().max(1))?;
         self.fold(agg, c, &d, &entry, &groups).map(Some)
     }
@@ -1981,6 +2120,55 @@ impl Engine<'_, '_> {
         Ok((keys, base))
     }
 
+    /// Moves a condition over a few combinations of values of `t`'s columns ([`CondRows::combos`])
+    /// from the base `base` to the grouping `luts`, whose groups `sets` selects: each cell's
+    /// condition keeps its own combinations (`Sales[Qty] * Sales[Discount] > MAX(…)`), and one
+    /// scan grouped by the columns serves them all. `None`: there is none, or too many groups.
+    fn split_combos(
+        &mut self,
+        (agg, card): (Agg, usize),
+        t: TabId,
+        fc: &FCtx,
+        sets: &[Vec<u32>],
+        luts: &mut Vec<(ColId, Arc<Lut>)>,
+        base: &mut Vec<Filter>,
+    ) -> Result<Option<Arc<CondRows>>, Fail> {
+        if Self::fold_bytes(agg, card) > 0 {
+            return Ok(None);
+        }
+        let of = |f: &Filter| match &f.kind {
+            FKind::Cond(k) if f.table == t && !k.combos().is_empty() => Some(Arc::clone(k)),
+            _ => None,
+        };
+        let Some((i, k)) = base.iter().enumerate().find_map(|(i, f)| Some((i, of(f)?))) else {
+            return Ok(None);
+        };
+        let cols = base.get(i).map(|f| Arc::clone(&f.cols)).unwrap_or_default();
+        if luts.iter().any(|(g, _)| cols.contains(g)) {
+            return Ok(None);
+        }
+        let mut own = Vec::with_capacity(cols.len());
+        for c in cols.iter() {
+            match self.group_lut(fc, t, *c)? {
+                Some(l) => own.push((*c, l)),
+                None => return Ok(None),
+            }
+        }
+        let folded = sets
+            .iter()
+            .fold(k.combos().len(), |a, s| a.saturating_mul(s.len()));
+        let groups = luts
+            .iter()
+            .chain(&own)
+            .fold(1usize, |a, (_, l)| a.saturating_mul(l.card.max(1)));
+        if folded > MAX_FOLD || groups > MAX_HISTOGRAM {
+            return Ok(None);
+        }
+        base.remove(i);
+        luts.extend(own);
+        Ok(Some(k))
+    }
+
     /// The filter `f` on the rows `m` of a small table (`FILTER(ALL('Date'), …)`, a running total)
     /// as a set of codes, ascending, of the table's key: a column a relationship finds its rows by
     /// that holds one value per row, none blank, so each row is one code and the virtual blank row,
@@ -2035,6 +2223,22 @@ impl Engine<'_, '_> {
             }
         }
         Ok(None)
+    }
+
+    pub(super) fn kept_equal_rows(
+        &mut self,
+        t: TabId,
+    ) -> Result<Option<Option<Arc<super::rowmeasure::EqualRows>>>, Fail> {
+        Ok(self.store_mut()?.equal.get(&t).cloned())
+    }
+
+    pub(super) fn keep_equal_rows(
+        &mut self,
+        t: TabId,
+        e: Option<Arc<super::rowmeasure::EqualRows>>,
+    ) -> Result<(), Fail> {
+        self.store_mut()?.equal.insert(t, e);
+        Ok(())
     }
 
     /// Moves the largest grouping column of `keys` (one filtered to several codes first) back to
@@ -2117,7 +2321,12 @@ impl Engine<'_, '_> {
                     _ => blank_or(n),
                 }
             }
-            Acc::Ranks { min, max, seen } => {
+            Acc::Ranks {
+                min,
+                max,
+                seen,
+                order,
+            } => {
                 let live: Vec<usize> = groups
                     .iter()
                     .copied()
@@ -2131,8 +2340,7 @@ impl Engine<'_, '_> {
                 let Some(r) = r else {
                     return Ok(V::Blank);
                 };
-                let ranks = self.rank_table(d);
-                let code = ranks.1.get(*r as usize).copied().unwrap_or(0);
+                let code = self.code_of_rank(d, order.as_ref(), *r);
                 d.values.get(code as usize).map_or(V::Blank, V::of_cell)
             }
             Acc::Cur { sums, counts } => {
@@ -2152,10 +2360,10 @@ impl Engine<'_, '_> {
                 if count == 0 {
                     return Ok(V::Blank);
                 }
-                let total = sum_i(sums) as f64;
+                let total = sum_i(sums);
                 match agg {
-                    Agg::Avg => V::Num(total / count as f64),
-                    _ => V::Num(total),
+                    Agg::Avg => V::Num(total as f64 / count as f64),
+                    _ => V::whole_result(total),
                 }
             }
             Acc::Float { sums, counts } => {
@@ -2168,13 +2376,23 @@ impl Engine<'_, '_> {
                 for g in groups {
                     scan::neumaier(&mut total, &mut comp, sums.get(*g).copied().unwrap_or(0.0));
                 }
-                let total = total + comp;
+                let total = scan::compensated(total, comp);
                 match agg {
                     Agg::Avg => V::Num(total / count as f64),
                     _ => V::Num(total),
                 }
             }
             Acc::Value(v) => v.clone(),
+            Acc::Values(_) => return internal(),
+            Acc::Counts(k, _) => {
+                let mut counts = vec![0u64; d.values.len()];
+                for (code, n) in groups.iter().flat_map(|g| k.group(*g)) {
+                    if let Some(c) = counts.get_mut(code as usize) {
+                        *c = c.saturating_add(n);
+                    }
+                }
+                return self.finish(agg, c, d, &counts);
+            }
             Acc::Hist(h) => {
                 let mut counts = vec![0u64; h.card];
                 for g in groups {
@@ -2371,7 +2589,10 @@ impl Engine<'_, '_> {
             // a bitmap per group up to `MAX_DENSE_DISTINCT_BYTES`, else sorted lists whose size
             // follows the rows, not the groups
             Agg::Distinct | Agg::DistinctNoBlank => card.div_ceil(8).clamp(1, 16),
-            Agg::Median | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => card.saturating_mul(8),
+            // (a histogram up to `MAX_HISTOGRAM`, else lists too)
+            Agg::Median | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => {
+                card.saturating_mul(8).clamp(1, 64)
+            }
             _ => 24,
         }
     }
@@ -2921,7 +3142,10 @@ impl Engine<'_, '_> {
             return Ok(Some(v.as_ref().clone()));
         }
         let Some(cols) = self.direct_rows(t, s)? else {
-            return Ok(None);
+            return match t {
+                Tab::Rows { .. } => self.each_cells(t, body, s),
+                Tab::Tuples { .. } => Ok(None),
+            };
         };
         if let Expr::Column { table, name, .. } = body
             && self.measure_def(table.as_deref(), name).is_some()
@@ -2929,22 +3153,25 @@ impl Engine<'_, '_> {
         {
             return self.each_agg(t, &cols, agg, c, s);
         }
-        self.each_composed(t, &cols, body, s, 0)
+        match self.each_composed(t, &cols, body, s, 0)? {
+            Some(v) => Ok(Some(v)),
+            None => self.each_cells(t, body, s),
+        }
     }
 
-    /// [`Engine::each_direct`] for the items of `ADDCOLUMNS`: the values of each item, `None`
+    /// [`Engine::each_direct`] for the items of `ADDCOLUMNS` or the keys of `TOPN`: the values of each, `None`
     /// unless every one has them.
     pub(super) fn each_direct_items(
         &mut self,
         t: &Tab,
-        items: &[(String, &Expr)],
+        items: &[&Expr],
         s: &Scope,
     ) -> Result<Option<Vec<Vec<V>>>, Fail> {
         if items.is_empty() || self.store.is_none() {
             return Ok(None);
         }
         let mut cols_out: Vec<Vec<V>> = Vec::with_capacity(items.len());
-        for (_, e) in items {
+        for e in items {
             match self.each_direct(t, e, s)? {
                 Some(v) => cols_out.push(v),
                 None => return Ok(None),
@@ -3231,6 +3458,14 @@ impl Engine<'_, '_> {
                     && self.row_deps(fc, lhs, t, env, out, d)?
                     && self.row_deps(fc, rhs, t, env, out, d)?
             }
+            Expr::Chain { operands, .. } => {
+                for x in operands {
+                    if !self.row_deps(fc, x, t, env, out, d)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
             Expr::Call { name, args, .. } => {
                 let up = name.to_ascii_uppercase();
                 if up == "RELATED" {
@@ -3341,7 +3576,13 @@ impl Engine<'_, '_> {
         let (threads, _sinks) = self.scan_threads(list.len(), groups.saturating_mul(12), &move || {
             format!("a count of {groups} groups")
         })?;
-        let Some(tally) = scan::scan_list(list, &key, None, threads, || scan::Tally::new(groups)) else {
+        if self.tracing() {
+            self.trace_begin(trace::Kind::Iterate, *table, &deps, &[], &s.fc.filters);
+            self.trace_scanned(list.len());
+        }
+        let tally = scan::scan_list(list, &key, None, threads, || scan::Tally::new(groups));
+        self.trace_tally(tally.as_ref());
+        let Some(tally) = tally else {
             return internal();
         };
         drop(key);
@@ -3358,7 +3599,7 @@ impl Engine<'_, '_> {
             reps.push((u32::try_from(n).unwrap_or(u32::MAX), 1));
         }
         let rep_tab = Tab::rows_of(*table, reps.iter().map(|(r, _)| *r).collect());
-        let vals = self.each_with(&rep_tab, s, |eng, inner| eng.scalar(body, inner))?;
+        let vals = self.each_row(&rep_tab, body, s)?;
         let mut out: Vec<(V, u64)> = vals.into_iter().zip(reps.iter().map(|(_, c)| *c)).collect();
         let blank_val = if blank { out.pop().map(|(v, _)| v) } else { None };
         Ok(Some((out, blank_val)))
@@ -3366,11 +3607,13 @@ impl Engine<'_, '_> {
 
     /// `SUMX` / `AVERAGEX` / `MINX` / `MAXX` / `COUNTX` / `COUNTAX` over the rows of a model table
     /// whose expression reads only some of its columns: once per combination of their codes,
-    /// weighted by its rows (as `iterate_agg` over every row). `None`: the reference path.
+    /// weighted by its rows (as `iterate_agg` over every row; `src`: the table's expression).
+    /// `None`: the reference path.
     pub(super) fn iterate_by_codes(
         &mut self,
         f: &str,
         t: &Tab,
+        src: &Expr,
         body: &Expr,
         s: &Scope,
     ) -> Result<Option<V>, Fail> {
@@ -3380,7 +3623,7 @@ impl Engine<'_, '_> {
         if let Some(b) = blank {
             vals.push((b, 1));
         }
-        self.weighted(f, vals).map(Some)
+        self.weighted(f, vals, src, body).map(Some)
     }
 
     /// Whether expressions depend only on the filter context they are evaluated in, the model
@@ -3423,6 +3666,7 @@ impl Engine<'_, '_> {
             }
             Expr::Unary { operand, .. } => self.pure_expr(operand, d, seen),
             Expr::Binary { lhs, rhs, .. } => self.pure_expr(lhs, d, seen) && self.pure_expr(rhs, d, seen),
+            Expr::Chain { operands, .. } => operands.iter().all(|x| self.pure_expr(x, d, seen)),
             Expr::Var { bindings, body, .. } => {
                 bindings.iter().all(|b| self.pure_expr(&b.value, d, seen)) && self.pure_expr(body, d, seen)
             }
@@ -3667,7 +3911,8 @@ impl Engine<'_, '_> {
     /// The values `RANKX(ALL(...), body)` ranks among, sorted (and without repeats, for `DENSE`),
     /// kept between rows and queries: for a table of `ALL` over columns of one table, the
     /// context transition replaces the filters on those columns, so the filters on them are left
-    /// out of the key. `None`: not that form, or a value that does not sort (NaN).
+    /// out of the key unless a filter argument reads them ([`Engine::ranks_by_outer`]). `None`: not
+    /// that form, or a value that does not sort (NaN).
     pub(super) fn rank_values(
         &mut self,
         args: &[Option<Expr>],
@@ -3700,10 +3945,11 @@ impl Engine<'_, '_> {
         if !transitions {
             return Ok(None);
         }
+        let outer = self.ranks_by_outer(body, s.env);
         let m = self.cache_tag()?;
         let mut fps = Vec::with_capacity(s.fc.filters.len());
         for f in &s.fc.filters {
-            if !f.cols.is_empty() && f.cols.iter().all(|c| cols.contains(c)) {
+            if !outer && !f.cols.is_empty() && f.cols.iter().all(|c| cols.contains(c)) {
                 continue;
             }
             fps.push(self.filter_fp(f)?);
@@ -3721,16 +3967,13 @@ impl Engine<'_, '_> {
         let vals = self.each(&t, body, s)?;
         let mut ys = Vec::with_capacity(vals.len());
         for v in &vals {
-            let y = super::num(v)?.unwrap_or(0.0);
-            if y.is_nan() {
+            let y = super::place_of(v)?;
+            if y.0.is_nan() {
                 return Ok(None);
             }
             ys.push(y);
         }
-        ys.sort_by(f64::total_cmp);
-        let mut dense = ys.clone();
-        dense.dedup();
-        let r = Arc::new((ys, dense));
+        let r = Arc::new(Ranked::new(ys));
         // kept only when the clock, the user or ALLSELECTED cannot change it
         if !self.pure_exprs(&[src, body]) {
             return Ok(Some(r));
@@ -3774,7 +4017,10 @@ impl Engine<'_, '_> {
             self.tick(1)?;
             return Ok(Some(v));
         }
-        let v = self.iterate_table_scan(f, src, body, s)?;
+        let v = match self.iterate_table_scan(f, src, body, s)? {
+            Some(v) => Some(v),
+            None => self.iterate_blocks(f, src, body, s)?,
+        };
         if let (Some(k), Some(v)) = (key, &v)
             && self.pure_exprs(&[src, body])
         {
@@ -3919,7 +4165,7 @@ impl Engine<'_, '_> {
                             keep_all = super::truth(v)?;
                         }
                         if !keep_all {
-                            return self.weighted(f, Vec::new()).map(Some);
+                            return self.weighted(f, Vec::new(), src, body).map(Some);
                         }
                     }
                 }
@@ -3945,7 +4191,7 @@ impl Engine<'_, '_> {
                 None => return internal(),
             };
             let c = body_deps.first().copied().unwrap_or(0);
-            let Some(e) = self.compute_with(agg, c, &d, n, Some(p), &[])? else {
+            let Some(e) = self.compute_iterated(agg, c, &d, (t, n), p, &[], s.fc)? else {
                 return Ok(None);
             };
             return self.value_of(agg, c, &d, &e, 0).map(Some);
@@ -3970,7 +4216,13 @@ impl Engine<'_, '_> {
             let sel = p.selection();
             let (n, g) = (sel.rows, key.groups());
             let (_states, routed) = self.grouped_scan_charge("a tally of combinations", n, g, 12)?;
-            let Some(tally) = scan::scan_groups_within(&sel, &key, None, 12, routed, scan::Tally::new) else {
+            if self.tracing() {
+                self.trace_begin(trace::Kind::Iterate, t, &body_deps, &[], &s.fc.filters);
+                self.trace_scanned(n);
+            }
+            let tally = scan::scan_groups_within(&sel, &key, None, 12, routed, scan::Tally::new);
+            self.trace_tally(tally.as_ref());
+            let Some(tally) = tally else {
                 return internal();
             };
             let mut reps: Vec<(u32, u64)> = tally
@@ -3984,9 +4236,9 @@ impl Engine<'_, '_> {
             reps
         };
         let rep_tab = Tab::rows_of(t, reps.iter().map(|(r, _)| *r).collect());
-        let vals = self.each_with(&rep_tab, s, |eng, inner| eng.scalar(body, inner))?;
+        let vals = self.each_row(&rep_tab, body, s)?;
         let vals: Vec<(V, u64)> = vals.into_iter().zip(reps.iter().map(|(_, c)| *c)).collect();
-        self.weighted(f, vals).map(Some)
+        self.weighted(f, vals, src, body).map(Some)
     }
 
     /// The aggregation an iterator over `t` computes when its body is one column of `t` holding
@@ -4019,7 +4271,7 @@ impl Engine<'_, '_> {
         };
         let d = self.col(c)?;
         let (_, all_cur, all_int) = d.kinds();
-        let exact = all_cur || all_int && self.int_codes(c, &d)?.is_some();
+        let exact = all_cur || all_int;
         Ok(match f {
             "SUMX" if exact => Some(Agg::Sum),
             "AVERAGEX" if exact => Some(Agg::Avg),
@@ -4143,7 +4395,7 @@ impl Engine<'_, '_> {
         let Some(lut) = self.group_lut(fc, t, b)? else {
             return Ok(None);
         };
-        let Some(e) = self.compute_with(Agg::Sum, a, &da, n, Some(p.clone()), &[(b, lut)])? else {
+        let Some(e) = self.compute_iterated(Agg::Sum, a, &da, (t, n), p.clone(), &[(b, lut)], fc)? else {
             return Ok(None);
         };
         let (sums, counts) = match &e.acc {
@@ -4169,7 +4421,7 @@ impl Engine<'_, '_> {
         if a_is_cur || b_is_cur {
             return i64::try_from(total).map_or_else(|_| overflow(), |x| Ok(Some(V::Cur(x))));
         }
-        Ok(Some(V::Num(total as f64)))
+        Ok(Some(V::whole_result(total)))
     }
 
     /// `SUMX(T, IF(cond, T[a]))` (or `IF(cond, T[a], BLANK())`) where `a` holds Currency or whole
@@ -4278,7 +4530,7 @@ impl Engine<'_, '_> {
             reps.sort_unstable();
             reps
         };
-        let Some(e) = self.compute_with(Agg::Sum, a, &da, n, Some(p.clone()), &keys)? else {
+        let Some(e) = self.compute_iterated(Agg::Sum, a, &da, (t, n), p.clone(), &keys, s.fc)? else {
             return Ok(None);
         };
         let rep_tab = Tab::rows_of(t, reps.iter().map(|(r, _)| *r).collect());
@@ -4304,11 +4556,12 @@ impl Engine<'_, '_> {
         if is_cur {
             return i64::try_from(total).map_or_else(|_| overflow(), |x| Ok(Some(V::Cur(x))));
         }
-        Ok(Some(V::Num(total as f64)))
+        Ok(Some(V::whole_result(total)))
     }
 
     /// An iterator's aggregation (`SUMX`…, as `iterate_agg`) of values each counted for some rows.
-    fn weighted(&mut self, f: &str, vals: Vec<(V, u64)>) -> Result<V, Fail> {
+    /// `src` and `body`: the iterator's arguments.
+    fn weighted(&mut self, f: &str, vals: Vec<(V, u64)>, src: &Expr, body: &Expr) -> Result<V, Fail> {
         let present: Vec<(V, u64)> = vals.into_iter().filter(|(v, _)| !v.is_blank()).collect();
         let count: u64 = present.iter().map(|(_, n)| *n).fold(0, u64::saturating_add);
         Ok(match f {
@@ -4357,13 +4610,21 @@ impl Engine<'_, '_> {
             _ => {
                 let (mut sum, mut comp) = (0.0f64, 0.0f64);
                 let mut k = 0u64;
+                let mut size = 0.0;
                 for (v, n) in &present {
                     if let Some(x) = super::num(v)? {
                         scan::neumaier(&mut sum, &mut comp, x * *n as f64);
+                        size += (x * *n as f64).abs();
                         k = k.saturating_add(*n);
                     }
                 }
-                let sum = sum + comp;
+                if matches!(f, "SUMX" | "AVERAGEX")
+                    && whole::is_past(size)
+                    && let Some(v) = self.whole_iterated(f, present.iter().map(|(v, n)| (v, *n)), src, body)
+                {
+                    return Ok(v);
+                }
+                let sum = scan::compensated(sum, comp);
                 match (k, f) {
                     (0, _) => V::Blank,
                     (_, "AVERAGEX") => V::Num(sum / k as f64),
@@ -4434,7 +4695,7 @@ impl Engine<'_, '_> {
             rep_rows.push(u32::try_from(n).unwrap_or(u32::MAX));
         }
         let rep_tab = Tab::rows_of(*table, rep_rows);
-        let vals = self.each_with(&rep_tab, s, |eng, inner| eng.scalar(pred, inner))?;
+        let vals = self.each_row(&rep_tab, pred, s)?;
         let mut keep_group = vec![false; groups];
         for ((_, g), v) in reps.iter().zip(&vals) {
             if let Some(k) = keep_group.get_mut(*g) {
@@ -4531,7 +4792,7 @@ impl Engine<'_, '_> {
         }
         drop(key);
         let rep_tab = Tab::rows_of(*table, reps);
-        let vals = self.each_with(&rep_tab, s, |eng, inner| eng.scalar(body, inner))?;
+        let vals = self.each_row(&rep_tab, body, s)?;
         let out: Option<Vec<V>> = row_slot.iter().map(|i| vals.get(*i as usize).cloned()).collect();
         match out {
             Some(v) => Ok(Some(v)),
@@ -4553,6 +4814,32 @@ impl Engine<'_, '_> {
     ) -> Result<Option<Entry>, Fail> {
         let p = self.pred(base, t)?;
         self.compute_with(agg, c, d, n, p, keys)
+    }
+
+    /// [`Engine::compute_with`] for a row iterator over the `n` rows of `t`, listed in the query
+    /// detail when it is on: its scan is not kept as [`Engine::entry`]'s are.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_iterated(
+        &mut self,
+        agg: Agg,
+        c: ColId,
+        d: &ColData,
+        (t, n): (TabId, usize),
+        p: PredSet,
+        keys: &[(ColId, Arc<Lut>)],
+        fc: &FCtx,
+    ) -> Result<Option<Entry>, Fail> {
+        if self.tracing() {
+            let groups: Vec<ColId> = keys.iter().map(|(g, _)| *g).collect();
+            self.trace_begin(trace::Kind::Aggregate(agg), t, &[c], &groups, &fc.filters);
+        }
+        let r = self.compute_with(agg, c, d, n, Some(p), keys);
+        let returned = match &r {
+            Ok(Some(e)) => Some(e.cards.iter().fold(1usize, |a, k| a.saturating_mul((*k).max(1)))),
+            _ => None,
+        };
+        self.trace_end(returned.is_some(), returned);
+        r
     }
 
     /// [`Engine::compute`] over the rows `p` selects (`None`: every row).
@@ -4627,6 +4914,38 @@ impl Engine<'_, '_> {
                 acc: Acc::Value(v),
             }));
         }
+        // the first or last value of some rows of a column of many: from the values they hold
+        if let (Agg::Min | Agg::Max, true, Some(rows)) = (agg, keys.is_empty(), p.as_ref())
+            && self.ends_by_comparing(d)
+        {
+            let met = self.scan_entry_in(Agg::Distinct, c, d, n, rows, keys, None)?;
+            let end = |met: usize, held: &(dyn Fn(u32) -> bool + Sync)| {
+                self.end_code_among(d, agg == Agg::Max, (met, n), held)
+            };
+            let code = match met.map(|e| e.acc) {
+                Some(Acc::Distinct(s)) => {
+                    Some(end(usize::try_from(s.count(0).0).unwrap_or(usize::MAX), &|k| {
+                        s.bits
+                            .get((k / 64) as usize)
+                            .is_some_and(|w| w & (1u64 << (k % 64)) != 0)
+                    }))
+                }
+                Some(Acc::Sparse(s)) => {
+                    let codes = s.group(0);
+                    Some(end(codes.len(), &|k| codes.binary_search(&k).is_ok()))
+                }
+                _ => None,
+            };
+            if let Some(code) = code {
+                let v = code
+                    .and_then(|k| d.values.get(k as usize))
+                    .map_or(V::Blank, V::of_cell);
+                return Ok(Some(Entry {
+                    cards: Vec::new(),
+                    acc: Acc::Value(v),
+                }));
+            }
+        }
         // a report-derived aggregation that covers the scan exactly (`preview_eval_aggs.rs`)
         if let Some(e) = self.agg_entry(agg, c, d, n, p.as_ref(), keys)? {
             self.trace_cache(trace::Cache::Aggregation);
@@ -4634,6 +4953,57 @@ impl Engine<'_, '_> {
         }
         let p = p.unwrap_or_else(|| PredSet::all(n));
         self.scan_entry(agg, c, d, n, p, keys)
+    }
+
+    /// The rank of each code the rows `p` hold among them, and those codes by rank: what a `MIN` or
+    /// `MAX` by group reads when the rows are few beside the values of a column that is not
+    /// ranked. `None`: the column's own ranks cost less, or are made.
+    fn few_ranks(&mut self, c: ColId, d: &ColData, n: usize, p: &PredSet) -> Result<Option<FewRanks>, Fail> {
+        let card = d.values.len();
+        if (p.codes.is_empty() && p.masks.is_empty()) || !self.ends_by_comparing(d) {
+            return Ok(None);
+        }
+        let rows = match self
+            .scan_entry_in(Agg::CountRows, c, d, n, p, &[], None)?
+            .map(|e| e.acc)
+        {
+            Some(Acc::Rows(v)) => v.first().copied().unwrap_or(0),
+            _ => return Ok(None),
+        };
+        if rows.saturating_mul(FEW_ROWS) > card as u64 {
+            return Ok(None);
+        }
+        let held: Vec<u32> = match self
+            .scan_entry_in(Agg::Distinct, c, d, n, p, &[], None)?
+            .map(|e| e.acc)
+        {
+            Some(Acc::Distinct(s)) => (0..u32::try_from(card).unwrap_or(u32::MAX))
+                .filter(|k| {
+                    let word = s.bits.get((k / 64) as usize);
+                    word.is_some_and(|w| w & (1u64 << (k % 64)) != 0)
+                })
+                .collect(),
+            Some(Acc::Sparse(s)) => s.group(0).to_vec(),
+            _ => return Ok(None),
+        };
+        let _held = self.charge_bytes(&|| "the sort ranks of some values".into(), card.saturating_mul(4))?;
+        let order = self.codes_in_order(d, &held);
+        let mut ranks = vec![0u32; card];
+        for (rank, code) in (0u32..).zip(&order) {
+            if let Some(r) = ranks.get_mut(*code as usize) {
+                *r = rank;
+            }
+        }
+        Ok(Some((Arc::new(ranks), Arc::new(order))))
+    }
+
+    /// The code of rank `rank`: among those of `order`, or of the whole column.
+    pub(super) fn code_of_rank(&self, d: &ColData, order: Option<&Arc<Vec<u32>>>, rank: u32) -> u32 {
+        let code = match order {
+            Some(o) => o.get(rank as usize).copied(),
+            None => self.rank_table(d).1.get(rank as usize).copied(),
+        };
+        code.unwrap_or(0)
     }
 
     /// The grouped scan of [`Engine::compute_with`] over the fact.
@@ -4691,9 +5061,18 @@ impl Engine<'_, '_> {
         };
         let card = d.values.len();
         // per-code value tables first (they borrow `self`)
-        let ranks = match agg {
-            Agg::Min | Agg::Max => Some(self.ranks(c)?),
-            _ => None,
+        let (ranks, order) = match agg {
+            Agg::Min | Agg::Max => {
+                let few = match range {
+                    None => self.few_ranks(c, d, n, p)?,
+                    Some(_) => None,
+                };
+                match few {
+                    Some((ranks, order)) => (Some(ranks), Some(order)),
+                    None => (Some(self.ranks(c)?), None),
+                }
+            }
+            _ => (None, None),
         };
         let sums = match agg {
             Agg::Sum | Agg::Avg => {
@@ -4703,7 +5082,11 @@ impl Engine<'_, '_> {
                         None => return Ok(None),
                     }
                 } else {
-                    self.int_codes(c, d)?.map(|v| (false, v))
+                    let whole = match self.int_codes(c, d)? {
+                        None if d.kinds().2 => Some(self.whole_codes(d)?),
+                        v => v,
+                    };
+                    whole.map(|v| (false, v))
                 }
             }
             _ => None,
@@ -4797,6 +5180,7 @@ impl Engine<'_, '_> {
                     min: r.min,
                     max: r.max,
                     seen: r.seen,
+                    order,
                 }
             }
             Agg::Sum | Agg::Avg => {
@@ -4969,7 +5353,36 @@ impl Engine<'_, '_> {
             }
             Agg::Median | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => {
                 let Some(hc) = hist_card(whole, card) else {
-                    return Ok(None);
+                    if range.is_some() {
+                        return Ok(None);
+                    }
+                    let nums = self.spread_nums(agg, c, d)?;
+                    let refused = self.mem.refused;
+                    let what = move || format!("the values of {groups} groups over {n} rows");
+                    let Ok(_held) = self.charge_bytes(&what, n.saturating_mul(24)) else {
+                        self.mem.refused = refused;
+                        return Ok(None);
+                    };
+                    let counts = scan::value_counts(&sel, &key, d.codes.col()).ok_or_else(failed)?;
+                    if counts.bytes() > MAX_ENTRY_BYTES {
+                        return Ok(None);
+                    }
+                    let nums = nums.as_deref().map(Vec::as_slice);
+                    // (the groups of a task: about 4,096 rows)
+                    let step = groups.div_ceil(n.div_ceil(1 << 12).max(1)).max(1);
+                    let values = scan::pool::map(groups.div_ceil(step), |i| {
+                        let from = i.saturating_mul(step);
+                        let of = from..from.saturating_add(step).min(groups);
+                        of.map(|g| super::spread(agg, d, nums, counts.group(g)).ok())
+                            .collect::<Vec<_>>()
+                    });
+                    let values = values.ok_or_else(failed)?.concat();
+                    #[cfg(test)]
+                    COUNTS.with(|c| c.set(c.get().saturating_add(1)));
+                    return Ok(Some(Entry {
+                        cards,
+                        acc: Acc::Counts(counts, values),
+                    }));
                 };
                 let (_states, routed) =
                     self.grouped_scan_charge_in(&label, n, groups, hc.saturating_mul(8), max_states)?;
@@ -5009,13 +5422,17 @@ impl Engine<'_, '_> {
                     _ => blank_or(n),
                 }
             }
-            Acc::Ranks { min, max, seen } => {
+            Acc::Ranks {
+                min,
+                max,
+                seen,
+                order,
+            } => {
                 if !seen.get(g).copied().unwrap_or(false) {
                     return Ok(V::Blank);
                 }
                 let r = if agg == Agg::Min { min.get(g) } else { max.get(g) };
-                let ranks = self.rank_table(d);
-                let code = r.and_then(|r| ranks.1.get(*r as usize)).copied().unwrap_or(0);
+                let code = r.map_or(0, |r| self.code_of_rank(d, order.as_ref(), *r));
                 d.values.get(code as usize).map_or(V::Blank, V::of_cell)
             }
             Acc::Cur { sums, counts } => {
@@ -5035,10 +5452,10 @@ impl Engine<'_, '_> {
                 if count == 0 {
                     return Ok(V::Blank);
                 }
-                let total = sums.get(g).copied().unwrap_or(0) as f64;
+                let total = sums.get(g).copied().unwrap_or(0);
                 match agg {
-                    Agg::Avg => V::Num(total / count as f64),
-                    _ => V::Num(total),
+                    Agg::Avg => V::Num(total as f64 / count as f64),
+                    _ => V::whole_result(total),
                 }
             }
             Acc::Float { sums, counts } => {
@@ -5056,9 +5473,49 @@ impl Engine<'_, '_> {
                 let counts = h.group(g).to_vec();
                 return self.finish(agg, c, d, &counts);
             }
+            Acc::Counts(k, values) => {
+                if let Some(Some(v)) = values.get(g) {
+                    return Ok(v.clone());
+                }
+                let nums = self.spread_nums(agg, c, d)?;
+                return super::spread(agg, d, nums.as_deref().map(Vec::as_slice), k.group(g));
+            }
             Acc::Value(v) => v.clone(),
+            Acc::Values(v) => v.get(g).cloned().unwrap_or(V::Blank),
         })
     }
+}
+
+/// [`MAX_HISTOGRAM`], or the limit a test sets.
+fn histogram_limit() -> usize {
+    #[cfg(test)]
+    {
+        HISTOGRAM.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_HISTOGRAM
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The scans that gave lists of values ([`Acc::Counts`]), for the tests.
+    static COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HISTOGRAM: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_HISTOGRAM) };
+}
+
+/// Caps the histograms of this thread's scans at `slots`, for small tables to take what comes
+/// after them.
+#[cfg(test)]
+pub(super) fn set_histogram_limit(slots: usize) {
+    HISTOGRAM.with(|h| h.set(slots));
+}
+
+/// Scans that gave lists of values so far on this thread.
+#[cfg(test)]
+pub(super) fn counts_hits() -> usize {
+    COUNTS.with(std::cell::Cell::get)
 }
 
 fn entry_bytes(e: &Entry) -> usize {
@@ -5067,11 +5524,13 @@ fn entry_bytes(e: &Entry) -> usize {
         Acc::Blanks(b) => b.blank.len() * 16,
         Acc::Distinct(s) => s.bits.len() * 8,
         Acc::Sparse(s) => s.bytes(),
-        Acc::Ranks { min, .. } => min.len() * 9,
+        Acc::Ranks { min, order, .. } => min.len() * 9 + order.as_ref().map_or(0, |o| o.len() * 4),
         Acc::Cur { sums, .. } | Acc::Int { sums, .. } => sums.len() * 24,
         Acc::Float { sums, .. } => sums.len() * 16,
         Acc::Hist(h) => h.counts.len() * 8,
+        Acc::Counts(k, v) => k.bytes() + v.len() * std::mem::size_of::<Option<V>>(),
         Acc::Value(_) => 0,
+        Acc::Values(v) => v.len() * std::mem::size_of::<V>(),
     }
 }
 

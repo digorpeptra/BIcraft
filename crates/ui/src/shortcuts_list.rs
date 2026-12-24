@@ -182,11 +182,12 @@ pub fn show(app: &mut App, ctx: &Context) {
             let before = list.query.clone();
             let name = l.t("Search shortcuts", "Rechercher un raccourci");
             let edit = ui.add(
-                egui::TextEdit::singleline(&mut list.query)
+                crate::text_box::TextEdit::singleline(&mut list.query)
                     .hint_text(name)
                     .desired_width(f32::INFINITY),
             );
             edit.widget_info(|| egui::WidgetInfo::text_edit(true, &before, &list.query, name));
+            edit.accessible_name(name);
             ui.add_space(4.0);
             widgets::dialog_body(ui, "bicraft-shortcuts-body", |ui| {
                 for (head, rows, grid) in [

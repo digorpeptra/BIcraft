@@ -20,6 +20,8 @@ jiff.workspace = true
 clock = ["jiff/tz-system", "jiff/tzdb-bundle-platform", "jiff/tzdb-zoneinfo"]
 
 [dev-dependencies]
+# the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
 # tests/oracle.rs reads the engine's recorded results
 serde_json.workspace = true
 

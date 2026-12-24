@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::bidi;
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, svg_path};
 use crate::charts::{Bx, fit, font};
-use crate::data::{Col, Ctx, Dataset, Fmt, PT, Rc, arr, clampf, fin, get, is_num_col, nk, safe_font, sk};
+use crate::data::{Ctx, Dataset, Fmt, PT, Rc, arr, clampf, fin, get, is_num_col, nk, safe_font, sk};
 use crate::fmt::fmt_cell;
 use crate::fonts::Font;
 
@@ -65,7 +65,7 @@ pub fn card_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     let text = if raw.is_null() {
         ctx.blank()
     } else {
-        let cf = col.map(|c| c.cf());
+        let cf = ds.cf(0, vi);
         let t = match raw.as_f64() {
             Some(x) if units.is_some() || prec.is_some() => {
                 crate::fmt::fmt_label(x, cf.as_ref(), &ctx.loc, units, prec)
@@ -328,16 +328,17 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     let units = fin(get(vo, "display_units")).filter(|u| *u != 0.0);
     let prec = fin(get(vo, "precision")).map(|p| p.clamp(0.0, 10.0) as usize);
     let blank_as = get(vo, "blank_as").as_str().map(str::to_string);
-    let fmt_v = |raw: &Value, c: &Col| -> String {
+    let fmt_v = |raw: &Value, k: usize, i: usize| -> String {
+        let own = ds.cf(k, i);
         if raw.is_null() {
             return blank_as.clone().unwrap_or_else(|| ctx.blank());
         }
         match raw.as_f64() {
             Some(x) if units.is_some() || prec.is_some() => {
-                crate::fmt::fmt_label(x, Some(&c.cf()), &ctx.loc, units, prec)
+                crate::fmt::fmt_label(x, own.as_ref(), &ctx.loc, units, prec)
             }
             // display units "auto", like Desktop's new card ("910K")
-            _ => fmt_cell(raw, Some(&c.cf()), &ctx.loc, true),
+            _ => fmt_cell(raw, own.as_ref(), &ctx.loc, true),
         }
     };
     let label_text = sk(lo, "text").to_string();
@@ -376,18 +377,26 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         };
         card_tile(cv, ctx, &t, x, y, w, h);
     };
-    let accent = |cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32| {
+    let accent = |cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, radius: f32| {
         if get(ab, "show").as_bool() != Some(true) {
             return;
         }
         let c = Rgb::from_value(get(ab, "color")).unwrap_or(if ctx.classic { ctx.fg } else { ctx.accent });
         let bw = clampf(nk(ab, "width", 2.0) as f32, 1.0, 40.0);
         let alpha = 1.0 - clampf(nk(ab, "transparency", 0.0) as f32 / 100.0, 0.0, 1.0);
-        match sk(ab, "position") {
-            "right" => cv.rect(x + w - bw, y, bw, h, c, alpha),
-            "top" => cv.rect(x, y, w, bw, c, alpha),
-            "bottom" => cv.rect(x, y + h - bw, w, bw, c, alpha),
-            _ => cv.rect(x, y, bw, h, c, alpha),
+        let (ax, ay, aw, ah) = match sk(ab, "position") {
+            "right" => (x + w - bw, y, bw, h),
+            "top" => (x, y, w, bw),
+            "bottom" => (x, y + h - bw, w, bw),
+            _ => (x, y, bw, h),
+        };
+        if radius <= 0.0 {
+            cv.rect(ax, ay, aw, ah, c, alpha);
+        } else if let Some(mut strip) = cv.layer(ax, ay, aw.max(1.0), ah.max(1.0)) {
+            // the part of the rounded tile under the bar: Desktop 2.161 clips the bar to the
+            // card's corners (G334)
+            strip.round_rect(x - ax, y - ay, w, h, radius, Some((c, 1.0)), None);
+            cv.draw(&strip, ax, ay, alpha);
         }
     };
     let name_of = |i: usize| {
@@ -439,7 +448,11 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                         let c = cols.get(*j)?;
                         Some((
                             c.name.clone(),
-                            crate::hits::cell(r.get(*j).unwrap_or(&Value::Null), c, ctx),
+                            crate::hits::cell_as(
+                                r.get(*j).unwrap_or(&Value::Null),
+                                &ds.cf_in(r, *j).unwrap_or_default(),
+                                ctx,
+                            ),
                         ))
                     })
                     .collect()
@@ -457,16 +470,18 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 cv.hit(ctx.ix.hit(shape, ctx.ix.select(&pt), tip(ci)));
             }
             for (j, i) in vi.iter().enumerate() {
-                let Some(c) = cols.get(*i) else { continue };
+                if *i >= cols.len() {
+                    continue;
+                }
                 let x = x1 + j as f32 * (tw + gap);
                 cv.round_rect(x + 0.5, y + 0.5, tw - 1.0, rh, 0.0, None, Some((grid, 1.0, None)));
-                accent(cv, x, y, tw, rh);
+                accent(cv, x, y, tw, rh, 0.0);
                 // the tile's text is clipped to its row (Desktop cuts an overflowing value)
                 if let Some(mut sub) = cv.layer(x, y, tw.max(1.0), rh.max(1.0)) {
                     draw_tile(
                         &mut sub,
                         &name_of(*i),
-                        &fmt_v(r.get(*i).unwrap_or(&Value::Null), c),
+                        &fmt_v(r.get(*i).unwrap_or(&Value::Null), k, *i),
                         0.0,
                         0.0,
                         tw,
@@ -554,7 +569,9 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     let fill = (get(fl, "show").as_bool() != Some(false))
         .then(|| (Rgb::from_value(get(fl, "color")).unwrap_or(ctx.bg), opacity(fl)));
     for (k, i) in vi.iter().enumerate() {
-        let Some(c) = cols.get(*i) else { continue };
+        if *i >= cols.len() {
+            continue;
+        }
         let x = (k % ncol) as f32 * (tw + gap);
         let y = (k / ncol) as f32 * (th + gap);
         let ow = border.map_or(0.0, |b| b.2);
@@ -570,11 +587,11 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 .filter(|b| b.2 > 0.0)
                 .map(|(c, a, w)| (c.mix(ctx.bg, 1.0 - a), w, None)),
         );
-        accent(cv, x, y, tw, th);
+        accent(cv, x, y, tw, th, radius);
         draw_tile(
             cv,
             &name_of(*i),
-            &fmt_v(r.get(*i).unwrap_or(&Value::Null), c),
+            &fmt_v(r.get(*i).unwrap_or(&Value::Null), 0, *i),
             x,
             y,
             tw,
@@ -592,6 +609,7 @@ const MAX_CARDS: usize = 1_000;
 /// among every row of the result when the app reads them as the reader scrolls (#35); a card not
 /// held yet is left blank until it comes.
 struct Cards<'a> {
+    ds: &'a Dataset,
     rows: &'a [Vec<Value>],
     offset: usize,
     all: usize,
@@ -607,6 +625,7 @@ impl<'a> Cards<'a> {
             held
         };
         Cards {
+            ds,
             rows,
             offset: ds.offset,
             all,
@@ -616,6 +635,10 @@ impl<'a> Cards<'a> {
     /// The card at place `i` of the whole result, when held.
     fn get(&self, i: usize) -> Option<&'a Vec<Value>> {
         i.checked_sub(self.offset).and_then(|k| self.rows.get(k))
+    }
+    /// The format of value `c` of the card at place `i`.
+    fn cf(&self, i: usize, c: usize) -> Option<crate::fmt::ColFmt> {
+        self.ds.cf(i.checked_sub(self.offset)?, c)
     }
 }
 
@@ -709,11 +732,12 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
             let Some(c) = cols.get(*i) else { continue };
             let vy = c0 + head + (k / per_row) as f32 * 41.3;
             let x = x0 + (k % per_row) as f32 * col_w;
+            let cf = held.cf(skip.saturating_add(n), *i);
             let t = fmt_cell(
                 r.get(*i).unwrap_or(&Value::Null),
-                Some(&c.cf()),
+                cf.as_ref(),
                 &ctx.loc,
-                c.fmt.is_empty(),
+                cf.as_ref().is_none_or(|c| c.fmt.is_empty()),
             );
             let t = if t.is_empty() { ctx.blank() } else { t };
             let t = fit(ctx, &t, col_w - 6.0, vpx);
@@ -742,7 +766,11 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
                 .map(|(i, c)| {
                     (
                         c.name.clone(),
-                        crate::hits::cell(r.get(i).unwrap_or(&Value::Null), c, ctx),
+                        crate::hits::cell_as(
+                            r.get(i).unwrap_or(&Value::Null),
+                            &ds.cf_in(r, i).unwrap_or_default(),
+                            ctx,
+                        ),
                     )
                 })
                 .collect();
@@ -846,7 +874,9 @@ fn multi_row_fluent2(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
             );
             let t = if t.is_empty() { ctx.blank() } else { t };
             let f = font(ctx, TITLE);
-            let s = ctx.fonts.fit(&f, &t, b.w - TEXT_X);
+            // beside the scroll bar, not under it
+            let bar = if overflow { 10.0 } else { 0.0 };
+            let s = ctx.fonts.fit(&f, &t, b.w - TEXT_X - bar);
             line_text(cv, ctx, &s, f, title_c, TEXT_X, top + TITLE / 2.0, Anchor::Start);
         }
         for (j, i) in items.iter().enumerate() {
@@ -854,11 +884,12 @@ fn multi_row_fluent2(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
             let y = top + head + (j / per_row) as f32 * ROW;
             let x = TEXT_X + (j % per_row) as f32 * col_w;
             let room = (col_w - ITEM_PAD).max(1.0);
+            let cf = held.cf(skip.saturating_add(k), *i);
             let t = fmt_cell(
                 r.get(*i).unwrap_or(&Value::Null),
-                Some(&c.cf()),
+                cf.as_ref(),
                 &ctx.loc,
-                c.fmt.is_empty(),
+                cf.as_ref().is_none_or(|c| c.fmt.is_empty()),
             );
             let t = if t.is_empty() { ctx.blank() } else { t };
             let f = font(ctx, PX);
@@ -884,7 +915,11 @@ fn multi_row_fluent2(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
                 .map(|(i, c)| {
                     (
                         c.name.clone(),
-                        crate::hits::cell(r.get(i).unwrap_or(&Value::Null), c, ctx),
+                        crate::hits::cell_as(
+                            r.get(i).unwrap_or(&Value::Null),
+                            &ds.cf_in(r, i).unwrap_or_default(),
+                            ctx,
+                        ),
                     )
                 })
                 .collect();
@@ -975,6 +1010,7 @@ fn reordered_line(
 
 /// Text box paragraphs with runs: wrapped to the box (CSS `pre-wrap`, `overflow-wrap: anywhere`).
 pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
+    let turned = crate::reads_rtl(v);
     let t = get(v, "text");
     let paras: Vec<(String, Vec<(String, Font, Rgb, bool)>)> =
         if let Some(ps) = t.get("paragraphs").and_then(Value::as_array) {
@@ -1232,7 +1268,8 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
             let width: f32 = line.iter().take(end).map(|p| p.w).sum();
             let mut x = match align.as_str() {
                 "center" => (b.w - width) / 2.0,
-                "right" => b.w - width,
+                // a text box read from right to left starts its lines at the right
+                a if (a == "right") != turned => b.w - width,
                 _ => 0.0,
             };
             if let Some(rtl) = direction {
@@ -1536,17 +1573,20 @@ pub fn placeholder_frame(cv: &mut Canvas, b: Bx, ctx: &Ctx<'_>) {
     );
 }
 
+/// The height of a placeholder's line, in text sizes.
+pub const PLACEHOLDER_LINE: f32 = 1.4;
+
 /// The placeholder's lines (empty ones left out), centred in `b`, the first semibold.
 pub fn placeholder_lines(cv: &mut Canvas, lines: &[String], b: Bx, ctx: &Ctx<'_>) {
     let px = ctx.px;
     let lines: Vec<&String> = lines.iter().filter(|l| !l.is_empty()).collect();
-    let total = lines.len() as f32 * px * 1.4;
-    let mut y = (b.h - total) / 2.0 + px * 0.7;
+    let total = lines.len() as f32 * px * PLACEHOLDER_LINE;
+    let mut y = (b.h - total) / 2.0 + px * PLACEHOLDER_LINE / 2.0;
     for (i, l) in lines.iter().enumerate() {
         let f = font(ctx, px).weight(if i == 0 { 600 } else { 400 });
         let t = ctx.fonts.fit(&f, l, b.w - 8.0);
         line_text(cv, ctx, &t, f, ctx.muted, b.w / 2.0, y, Anchor::Middle);
-        y += px * 1.4;
+        y += px * PLACEHOLDER_LINE;
     }
 }
 

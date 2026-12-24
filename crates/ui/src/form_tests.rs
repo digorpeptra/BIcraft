@@ -14,6 +14,7 @@ fn input(kind: Kind, required: bool, text: &str) -> Input {
         field: field(kind, required),
         text: text.into(),
         flag: None,
+        drafts: Default::default(),
     }
 }
 
@@ -79,6 +80,7 @@ fn parameters_and_their_problems() {
                 field: field(Kind::Text, true),
                 text: String::new(),
                 flag: None,
+                drafts: Default::default(),
             },
             input(Kind::Integer, false, "x"),
         ],

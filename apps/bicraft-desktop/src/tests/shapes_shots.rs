@@ -113,7 +113,7 @@ fn shapes_screenshots() {
             false,
             "Formes",
             "Mettre en forme le visuel",
-            "Cartes du visuel",
+            "Visuel, cartes",
             "Forme",
         ),
         (

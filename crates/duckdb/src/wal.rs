@@ -10,12 +10,13 @@ use std::sync::Arc;
 
 use crate::block::{Image, MetaReader, le_u64};
 use crate::catalog::{Database, TableInfo, ViewInfo, column, table_info, view_info};
+use crate::geometry;
 use crate::serial::{C, De, K, Node};
 use crate::table::{cell, column_data, decode_column, map_entry};
 use crate::value::{Phys, Ty, Type, Value, string_cell, ty_of};
 use crate::{Result, corrupt, unsupported};
 
-/// The WAL version DuckDB 1.1 to 1.5 write (3 is an encrypted log).
+/// The WAL version DuckDB 1.1 to 2.0 write (3 is an encrypted log).
 const WAL_VERSION: u64 = 2;
 /// The most values (nested ones included) a `.wal` may add or change.
 const MAX_VALUES: usize = 1 << 24;
@@ -113,6 +114,8 @@ fn kind_name(kind: u64) -> String {
         27 => "DELETE_TUPLE",
         28 => "UPDATE_TUPLE",
         29 => "ROW_GROUP_DATA",
+        30 => "CREATE_TRIGGER",
+        31 => "DROP_TRIGGER",
         98 => "WAL_VERSION",
         99 => "CHECKPOINT",
         100 => "WAL_FLUSH",
@@ -375,7 +378,7 @@ fn vector(de: &mut De, ty: &Ty, count: usize, budget: &mut Budget, depth: u32) -
 }
 
 /// A flat vector from its field `first` on: {100 has a NULL mask, 101 the mask, then 102 the
-/// fixed-size values or the strings, 103 a STRUCT's fields or an ARRAY's size, 104 a LIST's
+/// fixed-size values or the strings (107 to 109 from storage version 69 on), 103 a STRUCT's fields or an ARRAY's size, 104 a LIST's
 /// element count or an ARRAY's elements, 105 a LIST's (offset, length) entries, 106 its
 /// elements}.
 fn flat(
@@ -387,9 +390,23 @@ fn flat(
     depth: u32,
 ) -> Result<Vec<Value>> {
     budget.values(n)?;
+    let is_geometry = ty.phys == Phys::Geometry;
+    // the layout of a GEOMETRY vector (99), the `spatial` extension's when left out
+    let mut layout = is_geometry.then_some(geometry::Layout::Spatial);
+    let mut first = first;
+    if is_geometry && first == Some(99) {
+        layout = Some(geometry::Layout::of(de.varint()?)?);
+        if matches!(layout, Some(geometry::Layout::Coordinates { .. })) {
+            return Err(unsupported("a GEOMETRY vector of coordinates in a .wal"));
+        }
+        first = de.field_id()?;
+    }
+    let string = |s: Vec<u8>, text: &mut usize| match &layout {
+        Some(layout) => geometry::cell(layout, &s, "a .wal value", text),
+        None => string_cell(&ty.ty, s, "a .wal value", text),
+    };
     match first {
         Some(100) => {}
-        Some(99) => return Err(unsupported("a GEOMETRY vector in a .wal")),
         Some(id) => {
             return Err(corrupt(format!(
                 "field {id} where a vector's NULL flag is expected"
@@ -415,7 +432,37 @@ fn flat(
     }
     let what = "a .wal value";
     let values: Vec<Value> = match ty.phys {
-        Phys::Varchar => {
+        // from storage version 69 on: 107 the bytes of text, 108 each string's `u32` length (0 for
+        // a NULL), 109 the strings end to end
+        Phys::Varchar | Phys::Geometry if id == Some(107) => {
+            let total = de.varint()?;
+            expect(de, 108, "a string vector's lengths")?;
+            let lengths = blob(de)?;
+            if Some(lengths.len()) != n.checked_mul(4) {
+                return Err(corrupt("a string vector's lengths of the wrong size"));
+            }
+            expect(de, 109, "a string vector's text")?;
+            let bytes = blob(de)?;
+            if u64::try_from(bytes.len()).ok() != Some(total) {
+                return Err(corrupt("a string vector's text of the wrong size"));
+            }
+            budget.text(bytes.len())?;
+            let mut rest = bytes.as_slice();
+            let mut out = Vec::with_capacity(n);
+            for (ok, len) in valid.iter().zip(lengths.as_chunks::<4>().0) {
+                let (s, after) = rest
+                    .split_at_checked(u32::from_le_bytes(*len) as usize)
+                    .ok_or_else(|| corrupt("a string vector's lengths past its text"))?;
+                rest = after;
+                out.push(if *ok {
+                    string(s.to_vec(), &mut budget.text)?
+                } else {
+                    Value::Null
+                });
+            }
+            out
+        }
+        Phys::Varchar | Phys::Geometry => {
             if id != Some(102) {
                 return Err(corrupt("a string vector without its strings"));
             }
@@ -428,7 +475,7 @@ fn flat(
                 let s = blob(de)?;
                 budget.text(s.len())?;
                 out.push(if *ok {
-                    string_cell(&ty.ty, s, what, &mut budget.text)?
+                    string(s, &mut budget.text)?
                 } else {
                     Value::Null
                 });
@@ -602,12 +649,36 @@ fn create_info(de: &mut De) -> Result<Node> {
     Ok(info)
 }
 
-/// A schema and a name, fields 101 and 102.
+/// A schema and a name, fields 101 and 102, or from storage version 69 on field 103, their path.
 fn names(de: &mut De) -> Result<(String, String)> {
-    expect(de, 101, "a schema")?;
+    match de.field_id()? {
+        Some(101) => {}
+        // the schemas down to the one that holds it, then the name, with no catalog
+        Some(103) => {
+            let mut path = path(de)?;
+            let name = path.pop().unwrap_or_default();
+            return Ok((path.join("."), name));
+        }
+        _ => return Err(corrupt("a .wal entry without its schema and name")),
+    }
     let schema = text(de)?;
     expect(de, 102, "a name")?;
     Ok((schema, text(de)?))
+}
+
+/// A qualified name's parts.
+fn path(de: &mut De) -> Result<Vec<String>> {
+    let path = de.object(C::Path)?;
+    Ok(path.fl(100).iter().filter_map(Node::str).collect())
+}
+
+/// A schema's name: field 101, or from storage version 69 on field 102, its path.
+fn schema(de: &mut De) -> Result<String> {
+    match de.field_id()? {
+        Some(101) => text(de),
+        Some(102) => Ok(path(de)?.join(".")),
+        _ => Err(corrupt("a .wal entry without its schema")),
+    }
 }
 
 /// Reads one entry (after its kind) into the change it makes.
@@ -620,21 +691,16 @@ fn read_op(img: &Image, de: &mut De, kind: u64, body: &[u8], budget: &mut Budget
             let (s, n) = names(de)?;
             Op::DropTable(s, n)
         }
-        3 => {
-            expect(de, 101, "a schema")?;
-            Op::CreateSchema(text(de)?)
-        }
-        4 => {
-            expect(de, 101, "a schema")?;
-            Op::DropSchema(text(de)?)
-        }
+        3 => Op::CreateSchema(schema(de)?),
+        4 => Op::DropSchema(schema(de)?),
         5 => Op::CreateView(view_info(&create_info(de)?)),
         6 => {
             let (s, n) = names(de)?;
             Op::DropView(s, n)
         }
-        // sequences, macros, types and indexes change no table's rows: the entry is skipped whole
-        8..=14 | 21..=24 => return Ok(Op::Nothing),
+        // sequences, macros, types, indexes and triggers (whose own changes the log also holds)
+        // change no table's rows: the entry is skipped whole
+        8..=14 | 21..=24 | 30 | 31 => return Ok(Op::Nothing),
         25 => {
             let (s, n) = names(de)?;
             Op::Use(s, n)
@@ -766,6 +832,9 @@ fn read_alter(de: &mut De, body: &[u8], img: &Image) -> Result<Op> {
                 205 => {
                     de.r.u8()?;
                 }
+                206 => {
+                    de.object(C::Path)?;
+                }
                 300 => {
                     sub = de.varint()?;
                     break;
@@ -782,7 +851,7 @@ fn read_alter(de: &mut De, body: &[u8], img: &Image) -> Result<Op> {
     }
     expect(de, 101, "an ALTER statement")?;
     let info = de.read(K::P(&K::O(C::AlterInfo)))?;
-    let (schema, name) = (info.fs(202), info.fs(203));
+    let (schema, name) = info.qualified(206, 202, 203);
     let alter = match (alter, sub) {
         (1, 1) => Alter::RenameColumn(info.fs(400), info.fs(401)),
         (1, 2) => Alter::RenameTable(info.fs(400)),
@@ -835,16 +904,25 @@ fn default_value(e: &Node, ty: &Ty) -> Result<Value> {
         // CAST(constant AS type)
         (3, 12) => (
             e.field(200).filter(|c| !c.is_null()).ok_or_else(refused)?,
-            e.field(201).map(ty_of),
+            // the type's name from storage version 69 on, the type itself before
+            match e.field(203).filter(|t| !t.is_null()) {
+                Some(named) => Some(named_type(named).ok_or_else(refused)?),
+                None => e.field(201).map(ty_of),
+            },
         ),
         _ => (e, None),
     };
     if constant.fu(100) != 7 {
         return Err(refused());
     }
-    let lit = constant.field(200).ok_or_else(refused)?;
-    let lit_ty = lit.field(100).map(ty_of).unwrap_or_else(|| ty_of(&Node::Null));
-    let mut v = literal(lit, &lit_ty).ok_or_else(refused)?;
+    let (mut v, lit_ty) = match constant.field(201) {
+        Some(lit) => written_literal(lit).ok_or_else(refused)?,
+        None => {
+            let lit = constant.field(200).ok_or_else(refused)?;
+            let ty = lit.field(100).map(ty_of).unwrap_or_else(|| ty_of(&Node::Null));
+            (literal(lit, &ty).ok_or_else(refused)?, ty)
+        }
+    };
     let mut from = &lit_ty.ty;
     for to in cast.iter().chain([ty]) {
         if !convertible(from, &to.ty) && !matches!(v, Value::Null) {
@@ -854,6 +932,74 @@ fn default_value(e: &Node, ty: &Ty) -> Result<Value> {
         from = &to.ty;
     }
     Ok(v)
+}
+
+fn plain_type(id: u64) -> Ty {
+    ty_of(&Node::Obj(vec![(100, Node::U(id))]))
+}
+
+/// The type a type expression names (class 21: 202 its name, 203 its arguments), of the types a
+/// default is cast to: whole numbers, DOUBLE, FLOAT, BOOLEAN and VARCHAR.
+fn named_type(e: &Node) -> Option<Ty> {
+    if e.fu(100) != 21 || !e.fl(203).is_empty() {
+        return None;
+    }
+    Some(plain_type(match e.fs(202).to_ascii_uppercase().as_str() {
+        "BOOLEAN" | "BOOL" | "LOGICAL" => 10,
+        "TINYINT" | "INT1" => 11,
+        "SMALLINT" | "INT2" | "INT16" | "SHORT" => 12,
+        "INTEGER" | "INT" | "INT4" | "INT32" | "SIGNED" => 13,
+        "BIGINT" | "INT8" | "INT64" | "LONG" => 14,
+        "FLOAT" | "FLOAT4" | "REAL" => 22,
+        "DOUBLE" | "FLOAT8" => 23,
+        "VARCHAR" | "TEXT" | "STRING" | "CHAR" | "BPCHAR" => 25,
+        "UTINYINT" | "UINT8" => 28,
+        "USMALLINT" | "UINT16" => 29,
+        "UINTEGER" | "UINT32" => 30,
+        "UBIGINT" | "UINT64" => 31,
+        "HUGEINT" | "INT128" => 50,
+        _ => return None,
+    }))
+}
+
+/// A literal as storage version 69 writes it, {100 its kind, 101 its text} (`literal.hpp`), with
+/// the type DuckDB gives it: NULL, a boolean, the narrowest of INTEGER, BIGINT and HUGEINT, a
+/// DECIMAL of the digits written, or a text.
+fn written_literal(lit: &Node) -> Option<(Value, Ty)> {
+    let text = lit.fs(101);
+    Some(match lit.fu(100) {
+        1 => (Value::Null, plain_type(1)),
+        2 => (Value::Bool(text.eq_ignore_ascii_case("true")), plain_type(10)),
+        3 => {
+            let v: i128 = text.replace('_', "").parse().ok()?;
+            match i64::try_from(v) {
+                Ok(i) if i32::try_from(i).is_ok() => (Value::Int(i), plain_type(13)),
+                Ok(i) => (Value::Int(i), plain_type(14)),
+                Err(_) => (Value::Int128(v), plain_type(50)),
+            }
+        }
+        4 => {
+            let digits = text.replace('_', "");
+            if digits.contains(['e', 'E']) {
+                return Some((Value::Double(digits.parse().ok()?), plain_type(23)));
+            }
+            let (whole, fraction) = digits.split_once('.')?;
+            let value: i128 = format!("{whole}{fraction}").parse().ok()?;
+            let width = whole.trim_start_matches(['-', '0']).len() + fraction.len();
+            let (width, scale) = (
+                u8::try_from(width.max(1)).ok()?,
+                u8::try_from(fraction.len()).ok()?,
+            );
+            let ty = Ty {
+                ty: Type::Decimal { width, scale },
+                phys: Phys::I128,
+                ..plain_type(50)
+            };
+            (Value::Decimal { value, scale }, ty)
+        }
+        5 => (Value::Text(text), plain_type(25)),
+        _ => return None,
+    })
 }
 
 /// A Value node {100 type, 101 is NULL, 102 the value} of the types a default may be written in.
@@ -903,7 +1049,8 @@ fn is_int(t: &Type) -> bool {
 /// Whether BIcraft converts values of type `from` to `to` as DuckDB's cast does: the type
 /// itself, integers to integers (a committed change held every value in range), to FLOAT,
 /// DOUBLE, DECIMAL, BOOLEAN and VARCHAR, BOOLEAN to integers and VARCHAR, FLOAT to DOUBLE, a
-/// DECIMAL to one of the same or a larger scale.
+/// DECIMAL to one of the same or a larger scale, or to DOUBLE while its digits are few enough
+/// that one division of exact doubles gives the nearest one.
 pub(crate) fn convertible(from: &Type, to: &Type) -> bool {
     if from == to {
         return true;
@@ -919,6 +1066,7 @@ pub(crate) fn convertible(from: &Type, to: &Type) -> bool {
         (Type::Boolean, t) => is_int(t) || *t == Type::Varchar,
         (Type::Float, Type::Double) => true,
         (Type::Decimal { scale: a, .. }, Type::Decimal { scale: b, .. }) => b >= a,
+        (Type::Decimal { width, .. }, Type::Double) => *width <= 15,
         _ => false,
     }
 }
@@ -974,6 +1122,9 @@ pub(crate) fn convert(v: Value, to: &Ty) -> Result<Value> {
     Ok(match (v, &to.ty) {
         (Value::Bool(b), Type::Varchar) => Value::Text(b.to_string()),
         (Value::Float(f), Type::Double) => Value::Double(f64::from(f)),
+        (Value::Decimal { value, scale }, Type::Double) if value.unsigned_abs() < 1 << 53 && scale <= 22 => {
+            Value::Double(value as f64 / 10f64.powi(i32::from(scale)))
+        }
         (v @ Value::Float(_), Type::Float)
         | (v @ Value::Double(_), Type::Double)
         | (v @ Value::Text(_), Type::Varchar) => v,
@@ -1156,9 +1307,8 @@ fn apply(
         }
         Op::Delete(ids) => {
             let t = table(db, current)?;
-            let (total, name) = (t.rows, t.name.clone());
+            let (total, base, name) = (t.end_row_id(), t.next_row_id, t.name.clone());
             let changes = Arc::make_mut(&mut t.changes);
-            let base = total.saturating_sub(changes.appended.len() as u64);
             for id in ids {
                 let id = id as u64;
                 if id >= total {
@@ -1214,7 +1364,7 @@ fn apply(
                 };
             }
             let is_struct = matches!(target, Type::Struct(_));
-            let (total, name) = (t.rows, t.name.clone());
+            let (total, name) = (t.end_row_id(), t.name.clone());
             let changes = Arc::make_mut(&mut t.changes);
             for (id, value) in pairs {
                 let id = id as u64;

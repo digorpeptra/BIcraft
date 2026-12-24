@@ -1,0 +1,30 @@
+/* BIcraft's table pack (docs/formats/table-pack.md): the list slicer's text box, laid over the
+   search box its layout draws */
+.bicraft-pack {
+    position: relative;
+}
+
+.bicraft-search {
+    position: absolute;
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0 4px;
+    border: 0;
+    outline: none;
+    background: transparent;
+    font-family: inherit;
+}
+
+.bicraft-search::placeholder {
+    color: inherit;
+    opacity: 0.75;
+}
+
+.bicraft-search:focus {
+    box-shadow: 0 2px 0 0 var(--bicraft-focus, currentColor);
+}
+
+/* no hover dimming of the other items: a slicer's items are choices, not marks compared */
+.bicraft-slicer .bicraft-hovering [data-row]:not(.bicraft-hot) {
+    opacity: 1;
+}

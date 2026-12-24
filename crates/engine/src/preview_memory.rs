@@ -342,7 +342,8 @@ fn changing_bytes(c: &ColData) -> usize {
             4,
         ))
         .saturating_add(per(d.currency.get().is_some_and(Option::is_some), 16))
-        .saturating_add(per(d.ints.get().is_some_and(Option::is_some), 16));
+        .saturating_add(per(d.ints.get().is_some_and(Option::is_some), 16))
+        .saturating_add(per(d.wholes.get().is_some(), 16));
     if let Some(Some(v)) = d.counts.get() {
         derived = derived.saturating_add(v.len().saturating_mul(8));
     }

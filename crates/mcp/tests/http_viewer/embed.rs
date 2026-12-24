@@ -213,6 +213,20 @@ fn embed_tokens_open_their_report_for_a_reader_under_their_roles() {
     assert_eq!(card(a, &auth, &p, &card_name), json!(150));
     let r = interact(a, &auth, &p, &json!({"action": "reset"}));
     assert_eq!(r.status, 200, "{}", r.text());
+    // a visual's rows past those shown are read from its view, through its roles too; never by a
+    // command on the view's MCP endpoint
+    let more = json!({"action": "rows", "page": "Main", "visual": card_name, "offset": 0});
+    let r = interact(a, &auth, &p, &more);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["result"]["rows"]["data"]["rows"], json!([[150]]));
+    let r = request(
+        a,
+        "POST",
+        &format!("/w/a/mcp/view/{}", p.vid),
+        &format!("{auth}Content-Type: application/json\r\n"),
+        b"{}",
+    );
+    assert_eq!(r.status, 401, "{}", r.text());
     // its user is USERPRINCIPALNAME()
     let mine = signed(&key(), "roles.pbip", &["Mine"], Some("rme"));
     let pm = embed_view(a, &mine);
@@ -259,6 +273,107 @@ fn embed_tokens_open_their_report_for_a_reader_under_their_roles() {
             r.text()
         );
     }
+}
+
+/// Every route of the server under a reader's embed token: its view's, and the status anything else
+/// answers (docs/embedding.md, "What a token reaches"). A route added to the server that a token
+/// reaches belongs in the first list, or is a leak.
+#[test]
+fn an_embed_token_reaches_its_views_routes_and_no_other() {
+    let t = tokens();
+    let ow = tokens::generate().unwrap();
+    let dir = workspace("embed-routes");
+    let server = start(&dir, embed_config(&t, &ow, true));
+    let a = server.addr();
+    roles_shop(a, &t.editor);
+    let token = signed(&key(), "roles.pbip", &["East"], None);
+    let auth = bearer(&token);
+    let mine = embed_view(a, &token);
+    let other = embed_view(a, &signed(&key(), "roles.pbip", &["West"], None));
+    let ask = |method: &str, path: &str| {
+        let headers = format!("{auth}Content-Type: application/json\r\n");
+        request(
+            a,
+            method,
+            path,
+            &headers,
+            if method == "GET" { b"" } else { b"{}" },
+        )
+    };
+
+    // its own view; the image named does not exist, and an export asks for the view's token too
+    let v = &mine.vid;
+    for (path, status) in [
+        (format!("state?v={v}"), 200),
+        (format!("contrast/0?v={v}"), 200),
+        (format!("drawn/0?v={v}"), 200),
+        (format!("asset/0123456789abcdef0123456789abcdef?v={v}"), 404),
+        (format!("download/0123456789abcdef0123456789abcdef?v={v}"), 403),
+    ] {
+        let r = ask("GET", &format!("/w/a/view/api/{path}"));
+        assert_eq!(r.status, status, "{path}: {}", r.text());
+    }
+    // another frame's view is no view of its own, whatever is asked of it
+    let v = &other.vid;
+    for path in ["state", "events", "contrast/0", "drawn/0"] {
+        let r = ask("GET", &format!("/w/a/view/api/{path}?v={v}"));
+        assert_eq!(r.status, 404, "{path}: {}", r.text());
+    }
+    let page = json!({"action": "page", "page": "Main"});
+    for (path, body) in [("interact", page.to_string()), ("close", String::new())] {
+        let headers = format!(
+            "{auth}Content-Type: application/json\r\nX-Bicraft-Token: {}\r\n",
+            other.token
+        );
+        let url = format!("/w/a/view/api/{path}?v={v}");
+        assert_eq!(
+            request(a, "POST", &url, &headers, body.as_bytes()).status,
+            404,
+            "{path}"
+        );
+    }
+
+    // nothing else of the workspace, of another one or of the server
+    for (method, path) in [
+        ("POST", "/w/a/mcp"),
+        ("GET", "/w/a/mcp"),
+        ("POST", &format!("/w/a/mcp/view/{}", mine.vid)),
+        ("GET", "/w/a/files/"),
+        ("GET", "/w/a/files/roles.pbip"),
+        ("PUT", "/w/a/files/new.pbip"),
+        ("DELETE", "/w/a/files/roles.pbip"),
+        ("GET", "/w/a/view/"),
+        ("GET", "/w/a/view/app/"),
+        ("GET", "/w/a/view/login"),
+        ("POST", "/w/a/view/login"),
+        ("POST", "/w/a/view/api/logout"),
+        ("GET", "/w/a/view/api/control"),
+        ("POST", "/w/a/view/api/control"),
+        ("GET", "/w/a/view/api/control/events"),
+        ("POST", "/w/a/view/api/control/reply"),
+        ("POST", "/w/a/view/api/open-in-desktop"),
+        ("GET", "/w/a/view/embed-tokens"),
+        ("POST", "/w/a/view/embed-token"),
+        ("POST", "/w/a/view/embed-revoke"),
+        ("POST", "/w/b/view/api/session"),
+        ("GET", "/w/b/files/"),
+        ("GET", "/metrics"),
+    ] {
+        let r = ask(method, path);
+        eprintln!("{method} {path}: {}", r.status);
+        assert!(
+            (400..500).contains(&r.status),
+            "{method} {path}: {} {}",
+            r.status,
+            r.text()
+        );
+        assert!(!r.text().contains("roles.pbip"), "{method} {path}: {}", r.text());
+    }
+    // the view still there after all of it
+    assert_eq!(
+        ask("GET", &format!("/w/a/view/api/state?v={}", mine.vid)).status,
+        200
+    );
 }
 
 #[test]
@@ -403,7 +518,7 @@ fn an_owner_revokes_an_embed_token_and_its_views_close() {
         )
     };
     let (first, first_id) = issue();
-    let (second, _) = issue();
+    let (second, second_id) = issue();
     let (third, third_id) = issue();
     let p1 = embed_view(a, &first);
     let p2 = embed_view(a, &second);
@@ -458,6 +573,101 @@ fn an_owner_revokes_an_embed_token_and_its_views_close() {
     assert_eq!(session(a, &bearer(&first)).status, 401);
     assert_eq!(session(a, &bearer(&third)).status, 401);
     assert_eq!(session(a, &bearer(&second)).status, 200);
+    // the owner still sees the one that holds, and can end it
+    let listed = request(a, "GET", "/w/a/view/embed-tokens", &bearer(&ow), b"").json();
+    let ids: Vec<&Value> = listed["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["id"])
+        .collect();
+    assert_eq!(ids, [&json!(second_id)]);
+    assert_eq!(listed["tokens"][0]["file"], "roles.pbip");
+    let text = std::fs::read_to_string(keep.path().join("embed-issued.json")).unwrap();
+    assert!(!text.contains("bce_"), "{text}");
+    let r = revoke(a, &bearer(&ow), &json!({"id": second_id}));
+    assert_eq!(r.json()["revoked"], true, "{}", r.text());
+    assert_eq!(session(a, &bearer(&second)).status, 401);
+}
+
+/// Two replicas with one private folder: each lists what the other issued, to an owner only, and a
+/// token revoked at one is refused at the other, whose open frame hears it.
+#[test]
+fn replicas_share_the_issued_and_the_revoked_tokens() {
+    use std::io::{Read as _, Write as _};
+    let t = tokens();
+    let ow = tokens::generate().unwrap();
+    let keep = TempDir::new("embed-replicas-keep");
+    let kept = || HttpConfig {
+        logins_dir: Some(keep.path().to_path_buf()),
+        ..embed_config(&t, &ow, true)
+    };
+    let (dir1, dir2) = (workspace("embed-replica-1"), workspace("embed-replica-2"));
+    let (one, two) = (start(&dir1, kept()), start(&dir2, kept()));
+    let (one, two) = (one.addr(), two.addr());
+    for a in [one, two] {
+        roles_shop(a, &t.editor);
+    }
+    let issue = |a: SocketAddr| {
+        let r = ask_token(a, &bearer(&ow), &json!({"file": "roles.pbip", "ttl_secs": 600}));
+        assert_eq!(r.status, 200, "{}", r.text());
+        let j = r.json();
+        (
+            j["token"].as_str().unwrap().to_string(),
+            j["id"].as_str().unwrap().to_string(),
+        )
+    };
+    let (first, first_id) = issue(one);
+    let (second, second_id) = issue(two);
+    let ids = |a: SocketAddr| -> Vec<String> {
+        let j = listed(a, &bearer(&ow)).json();
+        let list = j["tokens"].as_array().unwrap();
+        list.iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    for a in [one, two] {
+        assert_eq!(ids(a), [second_id.clone(), first_id.clone()]);
+        for (auth, status) in [
+            (bearer(&t.editor), 403),
+            (bearer(&t.reader), 403),
+            (bearer(&first), 403),
+            (String::new(), 401),
+        ] {
+            assert_eq!(listed(a, &auth).status, status);
+            assert_ne!(revoke(a, &auth, &json!({"id": first_id})).status, 200);
+        }
+    }
+    // a frame is open on the second replica with the first one's token
+    let p = embed_view(two, &first);
+    let mut stream = std::net::TcpStream::connect(two).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /w/a/view/api/events?v={} HTTP/1.1\r\nHost: {two}\r\n{}\r\n",
+        p.vid,
+        bearer(&first)
+    )
+    .unwrap();
+    let r = revoke(one, &bearer(&ow), &json!({"id": first_id}));
+    assert_eq!(r.json()["revoked"], true, "{}", r.text());
+    // no request says so to the second replica: its stream ends by itself
+    let start = std::time::Instant::now();
+    let mut buf = [0u8; 4096];
+    while stream.read(&mut buf).expect("the stream is silent") > 0 {
+        assert!(
+            start.elapsed().as_secs() < 20,
+            "the stream outlives its revoked token"
+        );
+    }
+    for a in [one, two] {
+        let r = session(a, &bearer(&first));
+        assert!(r.status == 401 && r.text().contains("revoked"), "{}", r.text());
+        assert_eq!(ids(a), std::slice::from_ref(&second_id));
+        assert_eq!(session(a, &bearer(&second)).status, 200);
+    }
 }
 
 /// An open frame hears that its token expired: its event stream ends then, and what it asks next
@@ -779,7 +989,8 @@ fn a_frame_exports_only_what_its_token_allows() {
         let (auth, p) = frame(roles, Value::Null);
         assert_eq!(allowed(&auth, &p), json!({"pdf": false, "data": false}));
         let print = json!({"action": "print", "page": "Main"});
-        for action in [&pdf_of, &data_of, &print].into_iter().chain(&others) {
+        let pages = json!({"action": "export_pdf", "pages": ["Main"]});
+        for action in [&pdf_of, &data_of, &print, &pages].into_iter().chain(&others) {
             let r = export(&auth, &p, action);
             assert_eq!(r.status, 403, "{roles:?} {action}: {}", r.text());
         }

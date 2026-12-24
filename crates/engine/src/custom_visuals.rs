@@ -21,6 +21,7 @@ use bicraft_report::Report;
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::custom_visual_roles::CustomRoles;
 use crate::params::allow;
 use crate::report::report_ref;
 
@@ -37,7 +38,7 @@ const MAX_JSON_BYTES: usize = 64 << 20;
 
 pub(crate) fn report_custom_visuals(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &[])?;
-    Ok(list(report_ref(s)?))
+    Ok(list(report_ref(s)?, s.ui_language_now().tag()))
 }
 
 /// `(page name, visual name)` of every visual whose type is `visual_type` (case-insensitive,
@@ -75,7 +76,8 @@ fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     cur.as_str()
 }
 
-pub(crate) fn list(report: &Report) -> Value {
+/// The report's custom visuals; their data roles are named in the language `tag`.
+pub(crate) fn list(report: &Report, tag: &str) -> Value {
     // Files under CustomVisuals/<dir>/, by lower-case directory name.
     let mut dirs: BTreeMap<String, Folder<'_>> = BTreeMap::new();
     for r in &report.resources {
@@ -136,6 +138,7 @@ pub(crate) fn list(report: &Report) -> Value {
             name,
             files.map(|(d, f)| (d.as_str(), f.as_slice())),
             metadata_path,
+            tag,
         );
         if let Value::Object(m) = &mut entry {
             m.insert("registered".into(), Value::Bool(true));
@@ -152,7 +155,7 @@ pub(crate) fn list(report: &Report) -> Value {
         if seen_dirs.contains(key) {
             continue;
         }
-        let mut entry = describe(report, dir, Some((dir.as_str(), files.as_slice())), None);
+        let mut entry = describe(report, dir, Some((dir.as_str(), files.as_slice())), None, tag);
         if let Value::Object(m) = &mut entry {
             m.insert("registered".into(), Value::Bool(false));
             if let Some(Value::Array(issues)) = m.get_mut("issues") {
@@ -224,6 +227,7 @@ fn describe(
     name: &str,
     files: Option<(&str, &[File<'_>])>,
     metadata_path: Option<&str>,
+    tag: &str,
 ) -> Value {
     let mut issues: Vec<Value> = Vec::new();
     let list: &[File<'_>] = files.map(|(_, f)| f).unwrap_or(&[]);
@@ -278,6 +282,7 @@ fn describe(
         .map(|(f, b)| json!({"path": format!("{PREFIX}{dir}/{f}"), "bytes": b.len()}))
         .collect();
     files_out.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    let roles = pbiviz.as_ref().and_then(|v| CustomRoles::read(guid, v));
     let mut users = used_by(report, guid);
     if !guid.eq_ignore_ascii_case(name) {
         users.extend(used_by(report, name));
@@ -295,6 +300,8 @@ fn describe(
             .and_then(|v| v.pointer("/capabilities/dataRoles"))
             .and_then(Value::as_array)
             .map(|roles| roles.iter().filter_map(|r| r.get("name").and_then(Value::as_str)).collect::<Vec<_>>()),
+        "roles": roles.as_ref().map(|r| r.json(tag)),
+        "role_conditions": roles.as_ref().map(|r| &r.visual_type.role_conditions),
         "privileges": pbiviz.as_ref()
             .and_then(|v| v.pointer("/capabilities/privileges"))
             .and_then(Value::as_array)
@@ -316,19 +323,25 @@ fn describe(
 /// Most custom visuals listed in the pane.
 const MAX_GALLERY: usize = 200;
 
-/// The registered, enabled embedded custom visuals (a `CustomVisual` package whose metadata
-/// file is present) as `(name, display name, icon)`: the name is the visual type its visuals
-/// carry, the icon the `content.iconBase64` `data:` URL of its `.pbiviz.json`. Never fails: what
-/// does not read is left out.
-pub(crate) fn gallery(report: &Report) -> Vec<(String, Option<String>, Option<String>)> {
-    let mut out: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+/// An embedded custom visual, as the pane lists it.
+pub(crate) struct Embedded {
+    /// The visual type its visuals carry.
+    pub name: String,
+    pub display_name: Option<String>,
+    /// The `content.iconBase64` `data:` URL of its `.pbiviz.json`.
+    pub icon: Option<String>,
+    /// The data roles its capabilities declare.
+    pub roles: Option<CustomRoles>,
+}
+
+/// The registered, enabled embedded custom visuals: each name (a package's, once), with the item
+/// path of its `CustomVisualMetadata`.
+fn registered(report: &Report) -> Vec<(&str, &str)> {
+    let mut out: Vec<(&str, &str)> = Vec::new();
     let Some(packages) = report.extra.get("resourcePackages").and_then(Value::as_array) else {
         return out;
     };
     for package in packages.iter().take(1000) {
-        if out.len() >= MAX_GALLERY {
-            break;
-        }
         if package.get("type").and_then(Value::as_str) != Some("CustomVisual")
             || package.get("disabled").and_then(Value::as_bool) == Some(true)
         {
@@ -337,37 +350,88 @@ pub(crate) fn gallery(report: &Report) -> Vec<(String, Option<String>, Option<St
         let Some(name) = package.get("name").and_then(Value::as_str) else {
             continue;
         };
-        if out.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
+        if out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
             continue;
         }
-        let Some(item) = package
+        let item = package
             .get("items")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .find(|i| i.get("type").and_then(Value::as_str) == Some("CustomVisualMetadata"))
-            .and_then(|i| i.get("path").and_then(Value::as_str))
-        else {
-            continue;
-        };
-        let want = format!("{PREFIX}{name}/resources/{}", item.replace('\\', "/"));
-        let Some(doc) = report
-            .resources
-            .iter()
-            .find(|r| r.path.replace('\\', "/").eq_ignore_ascii_case(&want))
-            .and_then(|r| parse_json(&r.bytes))
-        else {
-            continue;
-        };
-        let display = str_at(&doc, &["visual", "displayName"])
-            .filter(|d| !d.trim().is_empty())
-            .map(|d| d.chars().take(200).collect());
-        let icon = str_at(&doc, &["content", "iconBase64"])
-            .filter(|i| i.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("data:")))
-            .map(str::to_string);
-        out.push((name.to_string(), display, icon));
+            .and_then(|i| i.get("path").and_then(Value::as_str));
+        if let Some(item) = item {
+            out.push((name, item));
+        }
     }
     out
+}
+
+/// The bytes of the `.pbiviz.json` that item `item` of package `name` names.
+fn metadata<'r>(report: &'r Report, name: &str, item: &str) -> Option<&'r [u8]> {
+    let want = format!("{PREFIX}{name}/resources/{}", item.replace('\\', "/"));
+    report
+        .resources
+        .iter()
+        .find(|r| r.path.replace('\\', "/").eq_ignore_ascii_case(&want))
+        .map(|r| r.bytes.as_slice())
+}
+
+/// The names of the embedded custom visuals ([`registered`]).
+pub(crate) fn names(report: &Report) -> Vec<&str> {
+    registered(report)
+        .into_iter()
+        .take(MAX_GALLERY)
+        .map(|(n, _)| n)
+        .collect()
+}
+
+/// What the `.pbiviz.json` of the embedded custom visual `name` says, but for its `content` (the
+/// script), which is not read.
+pub(crate) fn document(report: &Report, name: &str) -> Option<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Document {
+        #[serde(default)]
+        visual: Value,
+        #[serde(default)]
+        capabilities: Value,
+        #[serde(default)]
+        string_resources: Value,
+    }
+    let (name, item) = registered(report)
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))?;
+    let bytes = metadata(report, name, item).filter(|b| b.len() <= MAX_JSON_BYTES)?;
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
+    let d: Document = serde_json::from_slice(body).ok()?;
+    Some(json!({
+        "visual": d.visual,
+        "capabilities": d.capabilities,
+        "stringResources": d.string_resources,
+    }))
+}
+
+/// The embedded custom visuals the pane lists: those registered and enabled whose metadata file
+/// is present. Never fails: what does not read is left out.
+pub(crate) fn gallery(report: &Report) -> Vec<Embedded> {
+    registered(report)
+        .into_iter()
+        .filter_map(|(name, item)| {
+            let doc = parse_json(metadata(report, name, item)?)?;
+            Some(Embedded {
+                name: name.to_string(),
+                display_name: str_at(&doc, &["visual", "displayName"])
+                    .filter(|d| !d.trim().is_empty())
+                    .map(|d| d.chars().take(200).collect()),
+                icon: str_at(&doc, &["content", "iconBase64"])
+                    .filter(|i| i.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("data:")))
+                    .map(str::to_string),
+                roles: CustomRoles::read(name, &doc),
+            })
+        })
+        .take(MAX_GALLERY)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -649,7 +713,7 @@ mod tests {
 
     #[test]
     fn lists_embedded_public_and_stray_visuals() {
-        let out = list(&report());
+        let out = list(&report(), "en-US");
         assert_eq!(out["count"], 3);
         let e = &out["embedded"][0];
         assert_eq!(e["name"], GUID);
@@ -684,7 +748,7 @@ mod tests {
     fn a_missing_metadata_file_is_an_issue_not_an_error() {
         let mut r = report();
         r.resources.retain(|x| !x.path.ends_with(".pbiviz.json"));
-        let out = list(&r);
+        let out = list(&r, "en-US");
         let e = &out["embedded"][0];
         assert_eq!(e["metadata_file"], Value::Null);
         assert_eq!(e["display_name"], "bicraft Hello", "falls back to package.json");
@@ -695,7 +759,7 @@ mod tests {
             json!([{"type": "CustomVisual", "items": "x"}, 3]),
         );
         r.extra.insert("publicCustomVisuals".into(), json!({"a": 1}));
-        let out = list(&r);
+        let out = list(&r, "en-US");
         assert_eq!(out["public"], json!([]));
         assert!(out["embedded"].as_array().is_some());
     }
@@ -710,7 +774,7 @@ mod tests {
             json!([{"name": GUID, "type": "CustomVisual",
                     "items": [{"name": GUID, "path": format!("resources/{GUID}.pbiviz.json"), "type": "CustomVisualMetadata"}]}]),
         );
-        let e = &list(&r)["embedded"][0];
+        let e = &list(&r, "en-US")["embedded"][0];
         assert_eq!(e["items"][0]["file"], Value::Null);
         assert!(e["issues"][0].as_str().unwrap().contains("does not load"), "{e}");
     }

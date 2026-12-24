@@ -293,6 +293,14 @@ fn bounds(f: &Fmt, sc: Scale) -> (Option<f64>, Option<f64>) {
     }
 }
 
+/// Whether a chart's axis is continuous with a `start` or an `end` set.
+pub(crate) fn has_ends(cd: &ChartData, cols: &[Col], f: &Fmt) -> bool {
+    [f.x.min, f.x.max, f.x.min_date, f.x.max_date]
+        .iter()
+        .any(Option::is_some)
+        && values(cd, cols, f).is_some_and(|(sc, _)| bounds(f, sc) != (None, None))
+}
+
 /// Drops the categories outside a continuous axis' `start` / `end` (the axis shows only its
 /// range); nothing changes on a categorical axis or without bounds.
 pub(crate) fn clip_to_range(cd: &mut ChartData, cols: &[Col], f: &Fmt) {
@@ -323,7 +331,9 @@ pub(crate) fn clip_to_range(cd: &mut ChartData, cols: &[Col], f: &Fmt) {
         retain(&mut s.vals, &keep);
         retain(&mut s.pts, &keep);
         retain(&mut s.lpts, &keep);
+        retain(&mut s.fmts, &keep);
         retain(&mut s.err, &keep);
+        retain(&mut s.est, &keep);
         if let Some(v) = s.base.as_mut() {
             retain(v, &keep);
         }

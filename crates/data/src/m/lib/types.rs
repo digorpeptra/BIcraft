@@ -12,7 +12,7 @@ use super::{Builtin, arg, b, conv_err, count, func, items, list, native, record,
 use crate::m::ast::Param;
 use crate::m::cols::Rows;
 use crate::m::convert;
-use crate::m::eval::Interp;
+use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND};
 use crate::m::value::{Column, Facet, FnSig, Func, Kind, MType, Native, Record, Res, Table, Value, expr_err};
 
 pub(crate) static FUNCS: &[Builtin] = &[
@@ -613,8 +613,8 @@ fn text_source(t: &str) -> String {
     s
 }
 
-fn seconds(ms: i64) -> String {
-    number_source((ms % 60_000) as f64 / 1000.0)
+fn seconds(t: i64) -> String {
+    number_source((t % TICKS_PER_MINUTE) as f64 / TICKS_PER_SECOND as f64)
 }
 
 /// `Expression.Constant(value)`: a primitive value written as M source.
@@ -624,19 +624,22 @@ fn expression_constant(_: &mut Interp, a: &[Value]) -> Res<Value> {
         let (y, m, dd) = convert::ymd(d);
         format!("{y}, {m}, {dd}")
     };
-    let time = |ms: i64| format!("{}, {}, {}", ms / 3_600_000, ms / 60_000 % 60, seconds(ms));
+    let time = |t: i64| {
+        let (h, m) = (t / TICKS_PER_HOUR, t / TICKS_PER_MINUTE % 60);
+        format!("{h}, {m}, {}", seconds(t))
+    };
     let s = match &v {
         Value::Null => "null".into(),
         Value::Logical(b) => b.to_string(),
         Value::Number(n) => number_source(n.f()),
         Value::Text(t) => text_source(t),
         Value::Date(d) => format!("#date({})", date(*d)),
-        Value::DateTime(ms) => {
-            let (d, t) = convert::split_ms(*ms);
+        Value::DateTime(ticks) => {
+            let (d, t) = convert::split_ticks(*ticks);
             format!("#datetime({}, {})", date(d), time(t))
         }
-        Value::DateTimeZone(ms, off) => {
-            let (d, t) = convert::split_ms(*ms);
+        Value::DateTimeZone(ticks, off) => {
+            let (d, t) = convert::split_ticks(*ticks);
             format!(
                 "#datetimezone({}, {}, {}, {})",
                 date(d),
@@ -645,17 +648,18 @@ fn expression_constant(_: &mut Interp, a: &[Value]) -> Res<Value> {
                 off % 60
             )
         }
-        Value::Time(ms) => format!("#time({})", time(*ms)),
-        Value::Duration(ms) => {
-            let sign = if *ms < 0 { -1 } else { 1 };
-            let m = ms.unsigned_abs();
+        Value::Time(t) => format!("#time({})", time(*t)),
+        Value::Duration(ticks) => {
+            let sign = if *ticks < 0 { -1 } else { 1 };
+            let m = ticks.unsigned_abs();
             let part = |x: u64| sign * i64::try_from(x).unwrap_or(i64::MAX);
-            let secs = number_source(sign as f64 * (m % 60_000) as f64 / 1000.0);
+            let secs =
+                number_source(sign as f64 * (m % TICKS_PER_MINUTE as u64) as f64 / TICKS_PER_SECOND as f64);
             format!(
                 "#duration({}, {}, {}, {secs})",
-                part(m / 86_400_000),
-                part(m / 3_600_000 % 24),
-                part(m / 60_000 % 60)
+                part(m / TICKS_PER_DAY as u64),
+                part(m / TICKS_PER_HOUR as u64 % 24),
+                part(m / TICKS_PER_MINUTE as u64 % 60)
             )
         }
         other => {

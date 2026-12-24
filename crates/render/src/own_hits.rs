@@ -40,6 +40,8 @@ pub struct Target {
     /// A `view.interact` action its click sends instead of selecting its rows (the org chart's
     /// collapse button: `{"action": "tree_toggle", "id"}`); the page and visual are added.
     pub send: Option<Value>,
+    /// Its category in a line chart's plot ([`crate::hits::Hit::stop`]).
+    pub stop: Option<(u32, u32)>,
 }
 
 /// The dataset columns of the visual's identity roles that can be selected (grouping columns:
@@ -168,7 +170,10 @@ pub(crate) fn draw(
             r: 5.0,
         }));
         for s in shapes {
-            cv.hit(ctx.ix.hit(s, action.clone(), t.tip.clone()));
+            cv.hit(ctx.ix.hit(s, action.clone(), t.tip.clone()).map(|mut h| {
+                h.stop = t.stop;
+                h
+            }));
         }
     }
 }
@@ -261,24 +266,19 @@ fn band(a: (f64, f64), b: (f64, f64), width: f64) -> Option<HitShape> {
 // ---------------------------------------------------------------------------------------------
 // Tooltips (the TypeScript's, in the UI's language)
 
-/// `en` or `fr` by the UI's language.
-pub(crate) fn word(ctx: &Ctx<'_>, en: &'static str, fr: &'static str) -> String {
-    if ctx.ui_lang.to_ascii_lowercase().starts_with("fr") {
-        fr
-    } else {
-        en
-    }
-    .to_string()
+/// The phrase `en` of the visuals' catalogue in the UI's language.
+pub(crate) fn word(ctx: &Ctx<'_>, en: &'static str) -> String {
+    crate::visual_words::word(&ctx.ui_lang, en).to_string()
 }
 
-/// Column `c`'s cell at row `r`, written with its format (`(Blank)` for a blank).
+/// Column `c`'s cell at row `r`, written with its own format, else its column's (`(Blank)` for a
+/// blank).
 pub(crate) fn cell_text(ds: &Dataset, c: usize, r: usize, ctx: &Ctx<'_>) -> Option<String> {
-    let col = ds.cols.get(c)?;
     let x = ds.rows.get(r)?.get(c)?;
     Some(if x.is_null() {
         ctx.blank()
     } else {
-        cell(x, col, ctx)
+        crate::hits::cell_as(x, &ds.cf(r, c)?, ctx)
     })
 }
 
@@ -335,6 +335,7 @@ mod tests {
             points: vec![(0.0, 0.0), (10.0, 10.0), (20.0, 0.0)],
             stroke: "#000000".into(),
             width: 2.0,
+            ink: crate::inks::Ink::Plain,
         };
         assert_eq!(shapes_of(&p).len(), 2);
         // a degenerate segment still has an area

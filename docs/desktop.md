@@ -68,8 +68,9 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
   tooltip (one sentence saying what it does, then its shortcut; its id too with Options ›
   Diagnostics › "Show command ids and revision numbers", which also adds `rev N` to the title row
   and shows ids in the status bar); each group has its name under it. A command whose
-  work a pane or a dialog does opens that pane or dialog, not a form. A tab wider than the window
-  keeps its last groups behind an arrow; a command the session cannot run now is greyed and
+  work a pane or a dialog does opens that pane or dialog, not a form. In a
+  window too narrow for a tab, its groups whose buttons open no menu become one button each, the
+  last first, which shows them below; what is still wider keeps its last groups behind an arrow. A command the session cannot run now is greyed and
   its tooltip says why (the snapshot's `commands.disabled`, the reasons `Session::command_enabled`
   gives, plus the reader role on a server). A click runs the command on the document's source;
   one that needs values opens its parameters form with what the selection gives (the page shown,
@@ -123,7 +124,8 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
 - **Modeling**: Relationships (Manage relationships, whose dialog adds and edits them), Calculations
   (New measure, whose menu has Measures from a template and Find and replace in DAX; Quick measure,
   New column, New table with the refresh info table in its menu, New calculation group), Calendars
-  (Mark as date table, New date table), Parameters, Security (Manage roles, View as), Report
+  (Mark as date table: the table, its date column and, under each column that cannot mark it, why,
+  with Unmark on a table that is marked; New date table), Parameters, Security (Manage roles, View as), Report
   measures (only on a report without its own model), then Translations and Value styles as menus.
 - **Analyze**: Validate (Check, which opens the Problems pane; Best practices, Repair report), usage,
   storage, tests and BIcraft deployment.
@@ -212,7 +214,7 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
   box filters it, the eye toggle shows hidden objects (dimmed). A right-click on a measure or a
   column: New measure, New quick measure, Rename, **Delete from model** (`measure.remove`,
   `column.remove`; refused while DAX uses it), Hide / Unhide; on a table also New column (in the
-  formula bar), Delete from model (`table.remove`), Mark as date table (the form, for the date
+  formula bar), Delete from model (`table.remove`), Mark as date table (its dialog, for the date
   column) and, except on a calculated table, Incremental refresh. **Build** shows, as Desktop's
   Visualizations pane, the gallery of built-in types (fixed 30 × 28 cells, as many a row as the pane holds, each a small picture of
   the visual with its type's name as the tooltip, the common types first, scrolling above the
@@ -315,7 +317,10 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
   `visual.format {subtitle}`), **Effects** (Background with its colour and transparency, Visual
   border with colour, rounded corners and width, Shadow with colour and transparency, each with
   its switch), **Header icons** (on/off, background and icon colours), **Tooltips** (the tooltip
-  page, Default or None: `visual.tooltip_page`), **Properties** (padding, alt text). Visual, by
+  page, Default or None: `visual.tooltip_page`), **Properties** (padding, alt text), **Reading
+  direction** (not set, left to right, right to left, the language's: `page.set_direction`, [right-to-left.md](right-to-left.md);
+  the page's own is on this tab with nothing selected, with the report's option **Turn for Power BI Desktop**,
+  `report.turn_for_desktop`, and the names of the page's visuals Desktop still shows from left to right). Visual, by
   the visual's type: the cards are **generated from the visual catalog**
   (`bicraft_visuals`, the same objects and properties `visual.options` lists), so a type shows
   exactly the cards Desktop gives it: a column chart Legend, X-axis, Y-axis, Data labels, Data
@@ -373,6 +378,17 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
   `visual.analytics` with the whole list (one undo step). A list entry BIcraft cannot express is
   shown as "Kept as written". A reader has no Analytics tab;
   `bicraft-cli ui ui.set '{"buildTab": "analytics"}'` shows it.
+- **Theme** (`theme_dialog::pane`): the pane's fourth sub-tab edits the report's theme, whatever is
+  selected: the sections of Customize theme with each setting under its label, Apply (one
+  `theme.customize` with what changed) and Reset. A reader has none;
+  `bicraft-cli ui ui.set '{"buildTab": "theme"}'` shows it.
+- **Style presets** (`crates/ui/src/style_presets.rs`), over the Visual cards of a table or matrix:
+  Default, Strong header, Banded rows, both, Compact rows, Spacious rows. Each is one
+  `visual.format` of header, band and row spacing properties in theme colours; one replaces another,
+  and Default takes them away. They are BIcraft's own looks, not Desktop's named ones.
+- **Manage relationships** (`crates/ui/src/relationships_dialog.rs`): a click on a header sorts the
+  list by it (again: from the last; a third time: the model's order), two lists keep one cardinality
+  or one cross filter direction, and a row's menu holds Edit, Make active or inactive and Delete.
 - **Formula bar** under the ribbon, as Desktop's (`crates/ui/src/formula.rs`): it appears when a
   measure, a calculated column or a calculated table is selected: a click on a measure or a
   calculated column in the Data pane or on a measure in a Build well, the model diagram's
@@ -587,12 +603,15 @@ programs use the folders of the table above, write one line on stderr and show "
 is off: … cannot be written" on the start screen. The marker is read once per process.
 
 The order, for each folder: an explicit variable first (`BICRAFT_RECOVERY_DIR` for the
-journals, `BICRAFT_AGG_CACHE` for the aggregation cache), then the portable `data` folder, then
+journals, `BICRAFT_AGG_CACHE` for the aggregation cache, `BICRAFT_TABLE_CACHE` for the tables kept
+between sessions, which a portable copy keeps only there), then the portable `data` folder, then
 the user's folder. Sign-ins are the exception: they stay in the Windows Credential Manager, or
 the user's own `sign-ins` folder elsewhere, also in portable mode, because a removable drive may
 not keep owner-only permissions and tokens should not travel. `--register` (Start menu entry
 and Open with) still writes to the user's profile and registry; a portable copy simply does not
-use it. Temporary files go to the system's temporary folder.
+use it. Temporary files go to the system's temporary folder: each folder BIcraft makes there is
+its own, open to its owner only on Linux and macOS, and removed after use; one left by a process that
+was killed is removed by the next use of its kind a day later (`crates/env/src/scratch.rs`).
 
 ### Empty states
 
@@ -625,7 +644,8 @@ of the buttons a key tip presses, as their click does.
   the UI's language, in the registry's order, initials first, then the text's other letters, then
   A–Z and 0–9; one character per button while a tab has 36 or fewer, else two for all, so no code
   collides with or starts another within a level, and a code changes only when the registry or
-  the language does. The view's own buttons (zoom) have no command and no
+  the language does. A group folded into one button for want of room has a letter of its own, which
+  opens it on its buttons, each with the letter it has when the group is whole. The view's own buttons (zoom) have no command and no
   letter. While the tips show, the keys they take reach nothing else.
 - **Shift+?** (`crates/ui/src/shortcuts_list.rs`, a `?` typed outside a text field) opens
   Keyboard shortcuts: every shortcut the registry declares (the browser's chord in a browser),
@@ -672,6 +692,8 @@ of the buttons a key tip presses, as their click does.
   Data pane", "Focus: Report canvas", the panes by name), Alt+Shift+1 / 9 say "All tables
   collapsed" or "All tables expanded", and every other status message (such as "This visual has
   no data point to select") is read as it appears, wherever the focus is.
+- **In a report framed by another page** Tab goes through every section and out of the frame
+  ([embedding.md](embedding.md#the-frame)); everywhere else:
 - **Tab and Shift+Tab move inside a section** and wrap at its ends (Desktop's "Move focus forward /
   backward in a section"). The arrow keys move the focus to the neighbouring control (ribbon
   buttons, page tabs, rows of a list). Enter or Space activates the focused control.
@@ -687,24 +709,38 @@ of the buttons a key tip presses, as their click does.
   reference, Shift+F10 opening the object's menu, whose items run their engine commands.
 - **TMDL view**: Ctrl+Enter applies the script; Ctrl+/, Ctrl+F and Ctrl+H work as in the DAX
   query view, whose tool bar's editing buttons it shares (Cut, Copy, Paste, Comment, Uncomment,
-  Find and replace, the command palette).
+  Find and replace, the command palette). At its right, the model's tree (the Model explorer; Model
+  tree in the tool bar shows or hides it) is a section of its own, with the keys of the Model view's.
 - **Dialogs** (every window: Manage relationships, Manage security roles, Customize theme, the
   parameters form, the command palette…) are modal: Tab and Shift+Tab cycle inside the topmost
   one and the window under it takes neither the keyboard nor clicks. Opened from the keyboard, a
   dialog focuses its first control under its title bar; Escape (or Cancel, OK) closes it and the
-  focus returns to the control that had it, such as the ribbon button that opened it.
+  focus returns to the control that had it, such as the ribbon button that opened it. With a list
+  open in the dialog, Escape closes the list alone (`keyboard::escape`). A control the focus reaches in a
+  scrolled list is scrolled into sight. Tab leaves the code boxes of the dialogs and the panes; it is
+  typed only in the formula bar and in the DAX query and TMDL editors, which Ctrl+F6 leaves.
+- **Data view's grid**: Tab reaches its rows; the arrows move the selected cell (and the focus with it, past the
+  rows shown), Home and End go to the row's first and last cell, Shift and the arrows extend the
+  selection, Ctrl+C copies it. The live region says the cell ("Amount: 150").
+- **A visual's data points and values.** Ctrl+Right and the arrows on a focused visual say each point
+  reached (its tooltip's rows, then "2 of 12") and, after Enter or Ctrl+Space, how many are selected. Under the
+  focused visual's node, and under the page's in focus mode (Show as a table draws them instead), its values are a table of the accessibility tree
+  (`crates/ui/src/visual_table.rs`): a row of column headers, then the first 50 rows as the
+  visual writes them.
 - **Focus ring.** While the focus moves by the keyboard, a 2 px ring in the theme's `focus` token
   surrounds the focused control (light `#0B57D0`, dark `#8CCBFF`, high contrast `#1AEBFF`; 4.5:1
   or more on the chrome, cards, canvas, fields, hover, pressed and selected fills, 7:1 on the
   high-contrast chrome: `theme::tests::the_focus_ring_meets_4_5_to_1`). A pointer press hides it.
 - **Screen readers** read the AccessKit tree egui builds (Windows UI Automation on the desktop; in
-  the browser eframe drops it, and the reading views give the report in words instead, webui.md
-  "Screen readers"): every button, check box, text field, combo box,
+  the browser eframe drops it: the page says what the focus is on, and the reading views give the
+  report in words, webui.md "Screen readers"): every button, check box, text field, combo box,
   radio button, slider, tab and menu item has a name, in English and French, in the Report view
   (with and without a visual selected), the Data, Model and DAX query views and the Manage
   relationships, Manage security roles and Customize theme dialogs
-  (`keyboard_ui_tests::every_control_has_an_accessible_name` walks the tree and fails on an
-  unnamed one; the Data pane's and the Filters pane's search boxes were the two it found).
+  (`keyboard_ui_tests::every_control_has_an_accessible_name`). Since 2026-12-23 every frame a UI test
+  draws is checked, whatever it shows (`tests/named.rs`): the role, the name, the state, and no two
+  controls of one name in a dialog without something to tell them apart; and a name starts with
+  the text painted on the control (`tests/label_ui_tests.rs`).
 
 Tests: `crates/ui/src/tests/keyboard_ui_tests.rs` (key presses only: the Ctrl+F6 cycle and back,
 F6 to the Selection pane, Tab wrapping in the page tabs and the ribbon, Right / Left / Enter on a
@@ -723,7 +759,7 @@ every branch of a Model tab, in English and
 French with the live region's text);
 `key_tips::tests` (codes unique and prefix-free on every tab in both languages, initials first,
 two characters past 36, badge contrast), `shortcuts_list::tests`; offscreen captures `keyboard-*`
-(`apps/bicraft-desktop/src/tests/keyboard_shots.rs`). Not done: the readers' tools on a visual (the "Reader tools" row). Not checked with Narrator, NVDA or JAWS, nor in a browser (which may
+(`apps/bicraft-desktop/src/tests/keyboard_shots.rs`). Not done: the readers' tools on a visual (the "Reader tools" row). In headless Chromium (2026-12-23), Tab, Ctrl+F6, Shift+F10 and Escape work ([ci.md](ci.md#the-browser-tests)). Not checked with Narrator, NVDA or JAWS, nor in a browser's own window (which may
 keep F6, Ctrl+F6, F10, Alt and the Menu key for itself), nor in the running desktop window
 (whether Windows' own Alt / F10 window-menu handling comes first, whether Alt+Shift switches the
 input language before the digit arrives, whether Alt+Shift+digits reach a browser page, whether winit delivers the Menu key); docs/gaps.md G84.
@@ -759,6 +795,7 @@ BIcraft can do; **partial**: some are missing (listed in docs/gaps.md G190); **n
 | Model view: table, column, measure, relationship, background, layout tab | the Data pane's items; a relationship's properties and delete; a layout's rename, delete, add | full (2026-12-17: a table's New measure, New column, Hide, Mark as date table on the diagram and in the Data pane; a column's Hide, and New group on the diagram; a relationship's Properties; 2026-12-18: a table's Unhide all, a table's, column's or measure's Properties, which selects it alone for the Properties pane; a measure's Hide on the diagram and in the Data pane) | `menus::TABLE`, `COLUMN`, `MEASURE`, `RELATIONSHIP`, `MODEL`, `LAYOUT_TAB`, `model_explorer::COMMANDS`, `object_menus.rs` (`relationship.set` opens the Edit relationship window; Unhide all sends one `model.set_properties` over the hidden objects, one undo step; a measure's Hide is `measure.set`; Properties is view state) |
 | DAX query view: a query tab, the Data pane | rename, duplicate, delete; quick queries (evaluate, define measures, column statistics) | full (2026-12-19: Column statistics on a column; every quick query is written by an engine command, so the CLI and MCP write the same ones) | tab actions; `daxq.quick_query` (`kind`: `top_rows`, `distinct_values`, `evaluate_measure`, `define_measures`, `define_with_references`), `daxq.column_statistics`; the query goes to a new tab and runs (`dax.evaluate`) |
 | TMDL view: a script tab | rename, duplicate, delete | full | tab actions |
+| TMDL view: the model's tree | script TMDL to, collapse all, expand all | full (2026-12-23: Script TMDL fills a tab, Copy TMDL script the clipboard; Expand all and Collapse all are on every branch of the Model explorer, in the three views that show it) | `tmdl.script`; view state |
 | Power Query: the queries list | copy, paste, delete, rename, duplicate, reference, move to group, move up or down, create function, convert to parameter, advanced editor, enable load, include in refresh, properties | partial: Copy (the query's M, 2026-12-17), New query, Duplicate, Reference, Rename, Delete, Move to group, Enable load, Include in refresh, Advanced editor (2026-12-17); Create function (a new function query, not loaded, of the parameters the query reads), Convert to parameter (greyed while the query loads) and Convert to query (2026-12-18); Move up and Move down among its group's queries (greyed at the group's ends; Close & Apply writes the order to `PBI_QueryOrder`), Properties (name, description, Enable load, Include in report refresh) and Paste (Ctrl+V in the list makes a query of the text copied; the menu item reads the clipboard where the shell can, and is greyed with how to paste elsewhere) (2026-12-18) | the editor's own steps until Close & Apply; `query.create_function`, `query.convert_parameter`, `query.new` (Paste: `blank` with the text), `query.rename`, `query.apply` (`order`, as `query.move`; `descriptions`, `loads`, `includes`) |
 | Power Query: a step | edit settings, rename, delete, delete until end, insert after, move, extract previous, view native query, diagnose, properties | partial: Edit settings, Rename, Delete, Insert step after (2026-12-17, on the step right-clicked), View native query, Diagnose step; Delete until end, Move up and Move down (2026-12-18; a move is greyed where the step would go before a step it reads), Extract previous (2026-12-18; the new query is not loaded); Properties (2026-12-18: its name and description, the `//` lines above the step in the query's M, shown as the step's tooltip) | the editor's actions (`query.edit_step` (`description`), `query.remove_step` (`until_end`), `query.move_step`, `query.extract_previous`, `query.apply_step`, `query.native`, `query.diagnose`) |
 | Power Query: the preview's column headers and cells | the column's transforms; a cell's filters and drill down | full (#36, its own lot) | `pq_editor::header_menu`, `pq_editor::cell_menu` |
@@ -926,6 +963,10 @@ look the same:
   tables draws only its tables; a table's menu in the Data pane adds it (`diagram.move`), adds
   the tables related to it (Add related tables, one `diagram.move`) or takes it out (Remove
   from layout, `diagram.remove_tables`).
+- **Card options**, by layout tab (the background's menu, and the Properties pane with nothing
+  selected; `diagram.set`): Database in the header (the literal database of the table's source, read
+  with `sources.list`), Related columns in a collapsed card (on by default: the columns that
+  relationships use stay among the twelve shown), Related columns first.
 - **Light and dark** follow the app's theme (the design tokens: cards, the amber selection ring);
   English or French.
 - **Bounded**: at most 300 cards and 1,500 lines (the viewer's limits, "drawing the first 300
@@ -955,7 +996,7 @@ tooltip rows. The regions are the drawn marks themselves, so they cannot drift f
 | Relative date slicer | a popup (last / next / this, the number, the period) → `slicer_relative` |
 | Text slicer | a popup → `slicer_text {text}` |
 | Column, bar (clustered, stacked, 100 %), combo column, line point (a 7 px disc), pie or donut slice, funnel stage, treemap tile, table row | `select {point, ctrl}`, the point being the grouping values (`{c, v}`) |
-| A mark of one of BIcraft's fourteen visuals (a bar, box, bin, dot, node, ribbon, circle, tile, day, point, density cell, line point, a label or line of it) | `select {point, points?, ctrl}`: the rows the mark stands for, as their runtime selects them in Power BI (`bicraft_render::own_hits`); `points` when the mark stands for several points (a bin, a Sankey node) |
+| A mark of one of BIcraft's own visuals (a bar, a card, a matrix cell or header, box, bin, dot, node, ribbon, circle, tile, day, point, density cell, line point, a label or line of it) | `select {point, points?, ctrl}`: the rows the mark stands for, as their runtime selects them in Power BI (`bicraft_render::own_hits`); `points` when the mark stands for several points (a bin, a Sankey node) |
 | A visual's background, when it is the source of the selection | `select {point: null}` (clears it) |
 | Page navigator button, page tab | `page {page}` |
 | Bookmark navigator button | `bookmark {bookmark}` |
@@ -964,7 +1005,10 @@ tooltip rows. The regions are the drawn marks themselves, so they cannot drift f
 
 The topmost region under the pointer wins, and every visual catches the clicks over its own box,
 as the viewer's page does. Hovering a data point shows its tooltip (category, legend value,
-value, the highlighted part), formatted like the visual.
+value, the highlighted part), formatted like the visual. The pointer need not be on it (G332): in a
+line or area chart any height of the plot reads the nearest category, with a line and dots over it,
+and a small mark is read from 5 px away; a click still acts only on what is under it
+([formats/tooltips.md](formats/tooltips.md#near-a-point)).
 
 **Data points from the keyboard** (2026-11-24, `crates/ui/src/point_keys.rs`): with a visual
 selected on the canvas, Ctrl+Right enters its data points (the hit map's distinct `select`
@@ -999,8 +1043,13 @@ its orientation, "Scroll the rows: rows 13–24 / 300", "Scroll the columns: …
 categories: …", its value the first item shown, 0 to the last first item); Tab reaches it, and with
 the focus the arrows along it, Page Up / Page Down, Home and End scroll; Page Up / Page Down also
 scroll the visual that has the keyboard focus (its bar down, else its only bar; its arrows still
-move it, Ctrl+Right enters its data points). The first item shown is the app's view state
-(`App::scroll`; a grid's first column under `bicraft_render::hits::across_key`), drawn by the
+move it, Ctrl+Right enters its data points). In a visual read from right to left the sideways bar starts at
+the right, and its keys and those of the data points go to what is at the left and right on screen
+([right-to-left.md](right-to-left.md)). A legend whose entries do not fit has a scroll bar of
+its own ("Scroll the legend of Sales: entries 1–3 / 30"): the wheel over the legend scrolls it alone,
+the keys once Tab has reached it. The first item shown is the app's view state
+(`App::scroll`; a grid's first column under `bicraft_render::hits::across_key`, a legend's first
+entry under `legend_key`), drawn by the
 renderer (`RenderOptions::scroll`), never written to the file nor sent to the engine. One
 mechanism serves every visual: the renderer draws from the reader's item and records a
 `scroll_view` region (`bicraft_render::hits::scroll_view`: the items, the bar's strip, its
@@ -1496,7 +1545,8 @@ the whole file). Without a settings file (the tests' `app(lang, None)`) nothing 
   "PDF": vector shapes, text with embedded fonts, a bookmark per page, a tagged structure
   identified as PDF/UA-1); *Archival PDF (PDF/A-2b)* asks for `pdf_a`.
 - **File › Export › Print** (the ribbon's File tab, the palette): the same page choice, then
-  *Print…*: `report.print` writes the PDF to the temporary folder's `bicraft-print` folder and
+  *Print…*: `report.print` writes the PDF to the temporary folder's `bicraft-print` folder (a PDF
+  stays there a day, then a later print removes it) and
   hands it to the OS's PDF application, where it is printed; the task says where it was written
   and that it was opened. Tests inject the session's opener, so nothing is launched.
 - **A visual's Export data**: the selected visual's header has a More options button (⋯, at its
@@ -1516,9 +1566,13 @@ the whole file). Without a settings file (the tests' `app(lang, None)`) nothing 
 
 ## Focus mode, Show as a table, Sort and Spotlight (M11.19, M11)
 
-The selected visual's header has a **Focus mode** icon beside More options (⋯), and More options
+A visual's header has a **Focus mode** icon beside More options (⋯), and More options
 and the right-click menu start with **Spotlight**, **Show as a table** and **Sort axis**, as Power BI Desktop's
-visual header does (`crates/ui/src/focus.rs`).
+visual header does (`crates/ui/src/focus.rs`). The header shows on the selected visual, on the
+visual the keyboard is on (Tab selects it) and on the visual under the pointer, where it stays
+while the pointer is on it; opening its menu selects its visual. A visual without fields (a text
+box, a shape, an image) shows it once selected only, so a shape used as a background does not
+keep a header on the page. From the keyboard, the Menu key or Shift+F10 opens the same entries.
 A report that hides the visual header (`report.settings {hide_visual_header}`, File › Options
 and settings › Report settings) gives a reader's window no header: neither Focus mode and More
 options nor the drill icons; the right-click menu stays.
@@ -1526,7 +1580,7 @@ options nor the drill icons; the right-click menu stays.
 - **Focus mode** shows the visual alone, filling the canvas (8 px margin), with a *Back to
   report* button above it; the header's icon (now *Exit focus mode*) and Escape go back too. It is
   the reader's view state: the buttons send `view.interact` `focus {page, visual | null}` and
-  `show_table {page, visual, on?}` (MCP and the CLI send the same), the window draws what the
+  `show_table {page, visual, on?, layout?}` (MCP and the CLI send the same), the window draws what the
   snapshot's `interaction.focus` / `show_table` say, and the report and the files never change.
   The focus icon shows when the header sits above the visual (a visual at the page's top keeps
   More options alone); More options and the right-click menu have a *Focus mode* item too. The page
@@ -1535,19 +1589,34 @@ options nor the drill icons; the right-click menu stays.
   stays interactive: cross-filter clicks, tooltips, the drill icons and the menus act as on the
   page. The canvas's editing (move, resize, drop a field, the arrow keys, paste) is off while it is
   shown. A page change, a drillthrough or the visual's removal leaves it.
-- **Show as a table** shows the visual in focus with its data as a table under it (the visual on
-  the upper half, the table on the lower half). The table reads the visual's own `data` in the
-  snapshot (its summarized data, evaluated under its filters, slicers and cross-filters, in the
-  visual's sort; at most `SnapshotLimits::data_rows_per_visual` rows), drawn by the renderer's
-  table; its rows are not clickable. Unchecking it keeps focus mode without the table. Offered for
-  every visual with fields except slicers.
+- **Show as a table** shows the visual in focus with its data as a table (`crates/ui/src/focus_table.rs`),
+  each on one half of the page: **Table under the visual** or **Table beside the visual**, two
+  buttons of the bar above the page (`show_table` `layout`, view state kept for the next visual;
+  Reset view goes back to under). The table lists the visual's summarized data, evaluated under
+  its filters, slicers and cross-filters, in the visual's sort, one row per row of its result,
+  without a total row. It scrolls through every row: those past the snapshot's
+  (`SnapshotLimits::data_rows_per_visual`) are read in windows as the other visuals' are
+  (`visual.rows` with `as_table`, whatever the visual's type). A click on a row selects its data
+  point as a click on the visual's mark does (`view.interact` `select`), Ctrl+click adds it, and
+  the rows left out fade as the marks do. A click on a header sorts the visual by that column (a
+  measure descending, a column ascending first; again: the other way), Shift+click adds the
+  column to the sort or turns its direction, and **Remove sort** in the bar takes the sort away
+  (**Back to the report's sort** for a reader). From the keyboard, Tab goes through the headers
+  (Enter, Shift+Enter) to the rows, one Tab stop: the arrows, Page Up / Page Down, Home and End
+  go through every row of the result, Enter or Space selects, Ctrl+Space adds, Escape goes back
+  to the report, the focus on the visual. Sorts, selections and the table's place are said in the status bar, the polite
+  live region; the table is a grid of the accessibility tree, its headers with their sort, its
+  rows with their selected state. Unchecking it keeps focus mode without the table. Offered for every visual with
+  fields except slicers.
 - **Sort axis** lists the visual's columns, measures and aggregations, then *Sort descending* and
   *Sort ascending*, checked from the snapshot's `sort` ([view-snapshot.md](view-snapshot.md)). A
   field sends `visual.set_sort {page, visual, field, direction}` (descending for a measure or an
   aggregation, ascending for a column, the command's defaults); a direction sends the current field (else the first measure)
-  with that direction. It writes the visual's `query.sortDefinition`, an undoable report change,
+  with that direction, the other fields of the sort kept. Shift+click on a field adds it after
+  the others (`then`, 10 fields at most) or turns its direction when it is in the sort; **Remove
+  sort** sends `field: null`. It writes the visual's `query.sortDefinition`, an undoable report change,
   as Desktop does. For a reader (a server session's reader role) the same items send
-  `view.interact` `sort {page, visual, field, direction}` instead: the reader's view is sorted,
+  `view.interact` `sort {page, visual, field, direction, then}` instead: the reader's view is sorted,
   the report is not (as the Power BI service's readers sort, Microsoft Learn, "Change how a chart
   is sorted in a report"); `reset` (Reset to default) drops it, a bookmark carries it. Not offered
   on cards, gauges, KPIs, slicers and the decorative types.
@@ -1560,10 +1629,12 @@ options nor the drill icons; the right-click menu stays.
   it is on keeps it (`singleVisual.display.mode: "spotlight"`, [pbir.md](formats/pbir.md),
   "Bookmark display mode and sort") and applying one sets it.
 - Tests: `crates/ui/src/tests/focus_ui_tests.rs` (the derived layout; focus from the header, Back
-  to report and Escape, nothing sent; Show as a table from More options, its rows not clickable;
+  to report and Escape, nothing sent; Show as a table from More options;
   Sort axis sending `visual.set_sort` and the menu checking the result; a reader's Sort axis
   sending `view.interact` `sort`; Spotlight dimming the card, ended by Escape and by a click
-  outside); screenshots `focus_mode_screenshots` and `spotlight_screenshots` in
+  outside); `crates/ui/src/tests/focus_table_ui_tests.rs` (the table's rows, headers, scrolling
+  and place, the sort menu's Shift+click and Remove sort, the header under the pointer and on
+  keyboard focus); screenshots `focus_mode_screenshots` and `spotlight_screenshots` in
   `apps/bicraft-desktop/src/tests/shots.rs`.
 
 ## Mobile layout (2026-11-19)
@@ -1943,7 +2014,7 @@ absolute path), the icon in the hicolor theme at 16 to 256 px and as SVG, the fi
 `io.github.digorpeptra.bicraft` (`DESKTOP_ID`), the name of that menu entry, so the desktop shows
 the app's icon and name for its window. As on Windows, `install.sh` sets no default application
 for a type (no `xdg-mime default`). The app has been built and its offscreen render checked in
-WSL Ubuntu, but not yet run in a full Linux desktop session.
+Ubuntu, but not yet run in a full Linux desktop session.
 
 ### The AppImage
 

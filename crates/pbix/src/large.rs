@@ -181,6 +181,39 @@ fn read_index(
     Ok((index, sqlitedb))
 }
 
+/// Parts this long are read by [`read_data_model_ranged`]: a smaller one is decompressed whole in a
+/// few milliseconds.
+const RANGED_FROM: usize = 2 << 20;
+
+/// The model of a large `DataModel` part (or `cache.abf`), only the blocks that hold the backup's
+/// header, directory, log and `metadata.sqlitedb` decompressed. `None`: the part is small, over
+/// `limits`, or not read this way; the usual reader reads it or says what is wrong.
+pub(crate) fn read_data_model_ranged(part: &[u8], limits: &crate::DataModelLimits) -> Option<SemanticModel> {
+    if part.len() < RANGED_FROM {
+        return None;
+    }
+    read_by_ranges(part, limits).map(|(model, _)| model)
+}
+
+/// [`read_data_model_ranged`] of a part of any size, with the blocks decompressed, of how many.
+fn read_by_ranges(part: &[u8], limits: &crate::DataModelLimits) -> Option<(SemanticModel, (usize, usize))> {
+    let ranged = bicraft_xpress9::RangedDataModel::new(part).ok()?;
+    let len = ranged.len();
+    if len > limits.limit_for(part.len()) {
+        return None;
+    }
+    ranged.decode_ahead(&[0..1, len.saturating_sub(1)..len]);
+    let (_, sqlitedb) = backup_index_at(&mut |at, n| {
+        let outside = || out_of_bounds("range", at, n, len as u64);
+        let start = usize::try_from(at).map_err(|_| outside())?;
+        let end = usize::try_from(n).ok().and_then(|n| start.checked_add(n));
+        Ok(ranged.read(start..end.ok_or_else(outside)?)?)
+    })
+    .ok()?;
+    let model = bicraft_metadata::read_sqlitedb(&sqlitedb).ok()?;
+    Some((model, ranged.decoded_jobs()))
+}
+
 /// Reads the model of a `DataModel` part (or `cache.abf`) without decompressing it into memory:
 /// a deferred part is read from its source, a part in memory from its bytes.
 pub fn read_data_model_streamed(part: &Part) -> Result<SemanticModel, Error> {
@@ -207,4 +240,80 @@ pub fn read_data_model_bytes_streamed(bytes: &[u8]) -> Result<SemanticModel, Err
     }
     let open = || -> Result<Box<dyn Read + Send + '_>, Error> { Ok(Box::new(bytes)) };
     read_model(&mut Streamed { open: &open })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::structural::{ColumnValues, StructuralData, TableValues};
+    use crate::{DataModelLimits, fresh};
+    use bicraft_model::{Column, DataType, Table};
+    use bicraft_vertipaq::CellValue;
+
+    /// The model read from the blocks that hold it is the one the whole backup gives; a part over
+    /// the limits, cut short or damaged is left to the usual reader.
+    #[test]
+    fn a_model_read_by_ranges_is_the_whole_ones() {
+        let mut x = 1u64;
+        let rows = 400_000;
+        let mut next = || {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            CellValue::Int((x >> 34) as i64)
+        };
+        let columns = ["a", "b"].map(|n| ColumnValues::new(n, (0..rows).map(|_| next()).collect()).unwrap());
+        let mut table = Table {
+            name: "T".into(),
+            ..Table::default()
+        };
+        table.columns = ["a", "b"]
+            .map(|n| Column {
+                name: n.into(),
+                data_type: DataType::Int64,
+                source_column: Some(n.into()),
+                ..Column::default()
+            })
+            .to_vec();
+        table.partitions.push(bicraft_model::Partition {
+            name: "T".into(),
+            mode: Some("import".into()),
+            source_type: "m".into(),
+            expression: Some("#table({}, {})".into()),
+            ..bicraft_model::Partition::default()
+        });
+        let model = SemanticModel {
+            tables: vec![table],
+            ..SemanticModel::default()
+        };
+        let data = StructuralData {
+            tables: vec![TableValues {
+                name: "T".into(),
+                columns: columns.to_vec(),
+            }],
+            columns: Vec::new(),
+        };
+        let part = fresh::build_data_model_at(&model, &data, 134_364_379_681_883_581).unwrap();
+        let limits = DataModelLimits::default();
+        let (whole, _) = crate::read_data_model_keeping(&part, &limits).unwrap();
+        let (ranged, (decoded, blocks)) = read_by_ranges(&part, &limits).unwrap();
+        assert_eq!(ranged, whole);
+        assert!(decoded * 2 < blocks, "{decoded} of {blocks}");
+        assert_eq!(
+            read_data_model_ranged(&part, &limits),
+            (part.len() >= RANGED_FROM).then_some(whole)
+        );
+
+        let small = DataModelLimits {
+            max_bytes: 100_000,
+            max_ratio: 1,
+            min_allowance: 0,
+        };
+        assert!(read_by_ranges(&part, &small).is_none());
+        assert!(read_by_ranges(&part[..part.len() - 1], &limits).is_none());
+        let mut bad = part.clone();
+        let end = bad.len();
+        bad[end - 3000..].fill(0xA5);
+        assert!(read_by_ranges(&bad, &limits).is_none());
+    }
 }

@@ -16,7 +16,7 @@ use crate::icons::Icon;
 use crate::registry;
 use crate::ribbon;
 use crate::theme::{Brightness, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// Undo's menu.
 const UNDO_MENU: &[&str] = &["edit.history"];
@@ -75,10 +75,7 @@ fn command(
     if let Some(k) = keys {
         tip.push_str(&format!(" ({})", crate::chord_label::label(k, ui.ctx().os())));
     }
-    if let Err(why) = st {
-        tip.push_str(&format!("\n{why}"));
-    }
-    let r = widgets::icon_toggle(ui, icon, &tip, st.is_ok(), false);
+    let r = widgets::icon_toggle(ui, icon, &tip, st.is_ok(), false).why_state(app.lang, st);
     if r.clicked() {
         ribbon::invoke(app, id, json!({}));
     }

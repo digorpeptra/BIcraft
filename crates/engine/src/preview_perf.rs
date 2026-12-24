@@ -414,6 +414,7 @@ fn literal(v: &Val) -> String {
     match v {
         Val::Null => "BLANK()".into(),
         Val::Num(x) if x.is_finite() => format!("{x}"),
+        Val::Whole(n) => n.to_string(),
         Val::Num(_) => "BLANK()".into(),
         Val::Text(t) => string(t),
         Val::Bool(true) => "TRUE".into(),
