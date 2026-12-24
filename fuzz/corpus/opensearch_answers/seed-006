@@ -1,0 +1,4 @@
+{"pit_id":"46ToAwMDaWR5BXV1aWQyKwZub2RlXzMAAAAAAAAAACoBYwADaWR4","took":1,"timed_out":false,
+"_shards":{"total":1,"successful":1,"skipped":0,"failed":0},
+"hits":{"hits":[{"_index":"logs","_id":"a1","_score":null,"sort":[0],"fields":{"keyword":["x"],"long":[9007199254740993],"datetime":["2026-01-02T03:04:05.123Z"],"boolean":[true],"double":[1.5]}},
+{"_index":"logs","_id":"a2","sort":[1],"fields":{"keyword":["y","z"],"half_float":[]}}]}}

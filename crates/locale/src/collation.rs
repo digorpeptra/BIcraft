@@ -5,4 +5,5 @@
 //! The implementation is `bicraft_collation::desktop` (a foundation crate, shared with the
 //! VertiPaq writer); this module keeps the functions where the DAX evaluator reads them.
 
-pub use bicraft_collation::desktop::{ListedKey, TextOrder, equal, equality_key};
+pub use bicraft_collation::desktop::{TextOrder, equal, equality_key};
+pub use bicraft_collation::{EquivalenceKey, TextIdentity};

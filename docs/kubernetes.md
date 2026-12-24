@@ -450,7 +450,11 @@ spec:
   volume: {size: 20Gi, reclaimPolicy: Retain}   # size at most the class's maxVolumeSize
   idleTimeoutSeconds: 900              # 0: never stopped for idleness
   grants: ["token:agent", "group:bi-team"]   # editor access
-  readers: ["group:bi-viewers"]               # reader access (docs/auth.md "Roles")
+  readers:                             # reader access (docs/auth.md "Roles")
+    - group:bi-viewers                 # sees everything the model holds
+    - subject: group:west              # held to roles of the model (docs/auth.md "Model roles")
+      modelRoles: [West]
+      customData: tenant-7             # optional: what CUSTOMDATA() returns
   egress: []                           # names of workspaces.egressProfiles
   suspend: false
 status:                                # written by the controller
@@ -461,6 +465,12 @@ status:                                # written by the controller
   volumeClaim: bws-sales-data
   recoveryClaim: bws-sales-recovery
 ```
+
+An object in `readers` must name its roles: one without `modelRoles`, with an empty list or with a
+misspelt field sets `phase: Failed` and opens the workspace to none of its own grants, never a reader
+who sees everything (the message quotes no role name and no custom data). A controller older than this
+form refuses such an object the same way. The API answers a workspace's `readers` to its editors and
+admins only: a reader is not told the other readers, their roles or their custom data.
 
 `kubectl get bws` lists the workspaces with their phase, class and last activity. For each one the
 controller applies (server-side apply, field manager `bicraft-controller`):
@@ -505,9 +515,9 @@ The controller's Service is the only entry point: route `/w/`, `/api/` and
    reader's model roles go in `X-Bicraft-Gateway-Scope` ("Model roles" below).
 
 **Model roles** ([auth.md](auth.md#model-roles); code `crates/auth/src/scope.rs`,
-`crates/controller/src/gateway.rs`). A controller-wide reader grant may name model roles
-(`auth.readerGrants: ["group:west=sales:West"]`, or `auth.config` with `custom_data`), so a group sees
-its part of the model behind the controller as on `bicraft-cli serve`:
+`crates/controller/src/gateway.rs`). A controller-wide reader grant
+(`auth.readerGrants: ["group:west=sales:West"]`, or `auth.config` with `custom_data`) or an entry of
+the workspace's `spec.readers` may name model roles, so a group sees its part of the model behind the controller as on `bicraft-cli serve`:
 
 - For each request the gateway computes the reader's roles, user name and custom data from the grants
   that match it (the controller's and the workspace's) and sends them in `X-Bicraft-Gateway-Scope`,
@@ -525,6 +535,17 @@ its part of the model behind the controller as on `bicraft-cli serve`:
   the reader and answers 404.
 - Grants that give one reader two custom data texts, or roles too long for the header (8 KiB encoded),
   are a 403 that wakes nothing.
+
+**The embed page** ([embedding.md](embedding.md), code `crates/controller/src/waiting.rs`). It needs no
+credentials, so asking for it wakes no workspace and does not put the idle stop off. While the
+workspace is not running the gateway answers it with a page of its own, the same for a workspace that
+does not exist: a short script shows the embed token of the page's address to the gateway, which checks
+it, wakes the workspace and holds that request until the pod is ready; the page then loads again, from
+the pod. The app's other files are a 503 until then. Tried in headless Chromium on 2026-12-23, the
+gateway in front of a real `bicraft-cli serve` started and stopped as its Deployment says, not in a
+cluster (`a_frame_wakes_a_workspace_that_sleeps`,
+`apps/bicraft-cli/tests/browser_control/embedding.rs`): the page waits, the report shows, and a
+workspace stopped under a frame wakes again for it.
 
 **Idle stop.** The gateway sees every request, so a workspace with no open connection and no request
 for `idleTimeoutSeconds` is scaled back to zero by the next reconciliation (every
@@ -724,7 +745,7 @@ never the view id, the action's values, a file name or a user id.
 |---|---|---|
 | `cargo xtask deploy check` (unit test in `cargo xtask ci`) | Windows, Linux, no tools needed | every YAML parses; the Grafana dashboard parses and queries only metrics the code exposes; the metrics port differs from the MCP port and is declared; every `BICRAFT_*` variable named in `deploy/` and in this page is read by the code; every `serve` flag used by the manifests, the chart and the image exists; every `.Values` reference exists; the security and sizing invariants; the Dockerfile's pins, final stage, user and entry point |
 | `cargo xtask deploy smoke [--target T]` | Windows, Linux | the binary started with the plain manifest's arguments and variables (paths mapped to a scratch folder, listen on 127.0.0.1): probes, 401 without a token, 403 for a foreign `Host`, discovery, tool list, a generated PBIP project uploaded zipped, `open_file`, a DAX query over SSE, a sandbox refusal; `/metrics` scraped on its own port (draining 0, one open workspace, `dax.evaluate` and `file.open` series, MCP 200 and 401 counts, the manifest's memory limit, no query text or token) and 404 on the MCP port; then a half-sent upload, the shutdown (SIGTERM on Linux, `--drain-on-stdin-close` on Windows), 503 while draining, `bicraft_draining 1` while draining, the upload completed, exit 0, `TMPDIR` empty; every JSON log line parses and none carries the query, the fixture's data, a file name or the token |
-| `cargo xtask deploy kind-smoke` | where docker, kind, helm and kubectl are: GitHub's Linux runners ([ci.md](ci.md#kubernetes)) or WSL Ubuntu | `helm lint --strict`, `helm template` (refusal without authentication, every option rendered), the image built and inspected, fixture and token made by the image, a kind cluster, `kubectl apply --dry-run=server -k deploy/manifests`, the chart installed in a `restricted` namespace, the same live checks through `kubectl port-forward`, scale to zero with a clean drain in the pod's log; the cluster, the image, dangling images and the whole BuildKit cache are always removed afterwards (use a docker host dedicated to builds, or `--keep`) |
+| `cargo xtask deploy kind-smoke` | where docker, kind, helm and kubectl are: GitHub's Linux runners ([ci.md](ci.md#kubernetes)) or any Linux machine | `helm lint --strict`, `helm template` (refusal without authentication, every option rendered), the image built and inspected, fixture and token made by the image, a kind cluster, `kubectl apply --dry-run=server -k deploy/manifests`, the chart installed in a `restricted` namespace, the same live checks through `kubectl port-forward`, scale to zero with a clean drain in the pod's log; the cluster, the image, dangling images and the whole BuildKit cache are always removed afterwards (use a docker host dedicated to builds, or `--keep`) |
 | `cargo xtask deploy controller-smoke` | same | `helm lint`/`template` of the controller chart (refusal without authentication, every option, a non-default CRD group), the image, four tokens and the fixture made by the image, a kind cluster, the chart in a `restricted` namespace; through a port-forward to the gateway: workspace created with the API (an agent may not), not listed for another identity, woken by its first MCP request, the live checks of `deploy smoke` through the gateway, a reader querying but refused an upload by the pod and refused a stop; a probe pod reaching the gateway but not the workspace pod (NetworkPolicy), even with a forged identity header; idle stop to zero, wake-up by the next request with the file still on the volume; a `kubectl apply`-declared workspace with `reclaimPolicy: Delete`; deletions (agent 403, admin 202), children collected, the retained volume kept and the other deleted; no panic in the controller log. On failure it prints pods, events, descriptions and logs before deleting the cluster; the cluster, the images, the probe image and the build cache are always removed |
 
 Last runs (2026-10-27): `deploy smoke` passed on Windows (release build, drain via standard input)

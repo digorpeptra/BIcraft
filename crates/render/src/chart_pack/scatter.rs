@@ -12,13 +12,15 @@ use serde_json::{Value, json};
 
 use super::{
     Out, PAD, axis_ink, cell_label, cell_num, cell_text, compact, dashes, est, fit, grid_line, highlighted,
-    hl_num, is_fr, legend, legend_extra, line, look_of, opt_bool, opt_color, opt_enum, opt_num,
+    hl_num, lang_of, legend, legend_extra, line, look_of, opt_bool, opt_color, opt_enum, opt_num,
     opt_num_or_none, opt_text, options_of, pct_label, plot_back, poly, rows_of, text, text_in,
 };
+use crate::inks::Ink;
 use crate::look::{Look, dim, mix, text_w};
 use crate::spec::{
     Deco, Domain, Prim, domain, dressed, fmt_fixed, inside, local_num, r2, tick_decimals, unit_text,
 };
+use crate::visual_words;
 
 /// Most points drawn (every one of them; the rows after it are left out and the visual says
 /// so).
@@ -75,7 +77,7 @@ fn name_of(input: &Value, k: usize) -> String {
 }
 
 fn tick_text(t: f64, d: &Domain, lang: &str) -> String {
-    local_num(&compact(t, Some(tick_decimals(d.step))), lang)
+    compact(t, Some(tick_decimals(d.step)), lang)
 }
 
 fn cmp(a: f64, b: f64) -> Ordering {
@@ -135,7 +137,7 @@ fn odd(j: f64) -> f64 {
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
     let k = look_of(input);
-    let fr = is_fr(input);
+    let lang = lang_of(input);
     let mut out = Out::default();
     let rows = rows_of(input, MAX_POINTS);
     let total = input.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
@@ -208,7 +210,6 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let txt = text_in(input, "xTitle", k.tick, k.text);
     let tyt = text_in(input, "yTitle", k.tick, k.text);
     let (show_x, show_y) = (tx.shown(true), ty.shown(true));
-    let lang = if fr { "fr" } else { "en" };
     let (mut mx, mut my) = (0.0, 0.0);
     for q in &pts {
         mx += q.x;
@@ -258,7 +259,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         0.0
     };
     if with_legend && legend_top {
-        legend(&mut out.prims, &k, &groups, &colors, PAD, PAD + 4.0, w - PAD, &tg);
+        legend(
+            &mut out,
+            input,
+            &k,
+            &groups,
+            &colors,
+            PAD,
+            PAD + 4.0,
+            w - PAD,
+            &tg,
+            &Ink::Shape,
+        );
         top = PAD + legend_row;
     }
     let bottom = if legend_top { 0.0 } else { legend_row };
@@ -367,7 +379,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     out.prims.push(line(x0, y0, x0, y1, &axis, 1.0));
     if with_legend && !legend_top {
         legend(
-            &mut out.prims,
+            &mut out,
+            input,
             &k,
             &groups,
             &colors,
@@ -375,6 +388,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             h - PAD - legend_row + 4.0,
             w - PAD,
             &tg,
+            &Ink::Shape,
         );
     }
     // the notes: the points left out past the cap, the density view
@@ -384,20 +398,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             local_num(&fmt_fixed(MAX_POINTS as f64, 0), lang),
             local_num(&fmt_fixed(total as f64, 0), lang),
         );
-        notes.push(if fr {
-            format!("{a} premiers points sur {b}")
-        } else {
-            format!("First {a} of {b} points")
-        });
+        notes.push(visual_words::fill(lang, "First {0} of {1} points", &[&a, &b]));
     }
     let use_density = density == "on" || (density == "auto" && pts.len() as f64 > threshold);
     if use_density {
         let n = local_num(&fmt_fixed(pts.len() as f64, 0), lang);
-        notes.push(if fr {
-            format!("{n} points, vue de densité")
-        } else {
-            format!("{n} points, density view")
-        });
+        notes.push(visual_words::fill(lang, "{0} points, density view", &[&n]));
     }
     if !notes.is_empty() {
         let room = if x_title.is_empty() {
@@ -480,7 +486,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 extra["fade"] = json!(true);
             }
             out.hit(q.row as i64, extra);
-            out.prims.push(if q.lit { m } else { dim(m) });
+            out.prims
+                .push(if q.lit { m } else { dim(m) }.inked(Ink::Shape(q.g)));
         }
     }
     if strips {
@@ -617,7 +624,7 @@ fn quadrant_marks(p: &mut Vec<Prim>, k: &Look, o: &Value, pts: &[Pt], qx: f64, q
     ];
     for ((key, (x, y, anchor)), c) in keys.iter().zip(at).zip(n) {
         let label = opt_text(o, key, 60);
-        let share = pct_label((c as f64 / pts.len() as f64) * 100.0, 0, f.lang == "fr");
+        let share = pct_label((c as f64 / pts.len() as f64) * 100.0, 0, f.lang);
         let full = if label.is_empty() {
             share
         } else {
@@ -705,7 +712,8 @@ fn density_cells(out: &mut Out, k: &Look, o: &Value, pts: &[Pt], r: f64, f: &Fra
             &shape,
             &mix(&light, &dark, (c.n as f64 / most as f64).sqrt()),
             1.0,
-        );
+        )
+        .inked(Ink::Size((c.n as f64 / most as f64).sqrt()));
         let first = c.rows.first().map_or(-1, |r| *r as i64);
         let mut extra = json!({"cell": b, "n": c.n, "rows": c.rows});
         if !c.lit {

@@ -213,6 +213,46 @@ fn tool(ui: &mut Ui, small: bool, icon: Icon, label: &str, enabled: bool, on: bo
     }
 }
 
+/// What a server keeps of this reader's view between visits (`view.kept`, docs/auth.md, "The
+/// viewer in a browser"); `None` where nothing is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kept {
+    /// The view differs from the report's own state.
+    pub changed: bool,
+    /// It opened as the reader left it on an earlier visit.
+    pub restored: bool,
+}
+
+pub fn kept(app: &App) -> Option<Kept> {
+    let v = app.loaded.as_ref()?.snap.pointer("/view/kept")?;
+    let on = |k: &str| v.get(k).and_then(Value::as_bool);
+    Some(Kept {
+        changed: on("changed")?,
+        restored: on("restored")?,
+    })
+}
+
+/// The way back to the report as its author saved it, and, in a view that opened as the reader
+/// left it, the words that say so. True when the button was clicked.
+fn reset_view(l: crate::i18n::Lang, ui: &mut Ui, small: bool, ask: bool, kept: Kept, t: &Tokens) -> bool {
+    let label = l.t("Reset view", "Réinitialiser la vue");
+    let clicked = tool(ui, small, Icon::Undo, label, ask && kept.changed, false)
+        .on_hover_text(l.t(
+            "Show the report as its author saved it: your page, slicers and filters are forgotten",
+            "Afficher le rapport comme son auteur l'a enregistré : votre page, vos segments et vos filtres sont oubliés",
+        ))
+        .clicked();
+    let said = if kept.restored {
+        l.t("Shown as you left it", "Affiché comme vous l'avez laissé")
+    } else {
+        ""
+    };
+    // drawn even when empty, so that a screen reader knows the region before it speaks
+    let r = ui.label(egui::RichText::new(said).font(theme::font(12.0)).color(t.text));
+    crate::keyboard::live_region(ui.ctx(), r.id, said);
+    clicked
+}
+
 /// The viewer's toolbar under the title row: the reader's actions, nothing that edits.
 pub fn toolbar(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
@@ -305,6 +345,12 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
                         fixed: false,
                     }));
                 }
+                if let Some(k) = kept(app) {
+                    ui.separator();
+                    if reset_view(l, ui, small, ask, k, &t) {
+                        act = Some(Act::Reset);
+                    }
+                }
             });
         });
     crate::keyboard::section(app, ui, Section::Ribbon, r.response.rect);
@@ -326,6 +372,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
             }
         }
         Some(Act::ViewAs) => crate::view_as::open(app),
+        Some(Act::Reset) => app.interact(json!({"action": "reset"})),
         Some(Act::Task(task)) => {
             let mut bs = crate::backstage::Backstage::new(crate::backstage::Page::Export);
             bs.task = task;
@@ -341,6 +388,7 @@ enum Act {
     Filters,
     Bookmarks,
     ViewAs,
+    Reset,
     Task(crate::backstage::Task),
 }
 
@@ -378,16 +426,143 @@ pub fn frame_refusal(app: &App, id: &str) -> Option<&'static str> {
     })
 }
 
-/// A frame whose token allows it: Export to PDF and Print of the page shown, above the report
-/// (the reading views' toolbar has its own).
+/// The pages a frame's reader picked for Export to PDF and Print.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FramePages {
+    which: Which,
+    /// The range typed, as "1-3, 5".
+    range: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Which {
+    #[default]
+    Shown,
+    All,
+    Range,
+}
+
+impl FramePages {
+    /// The `pages` of the export, `names` being the pages the reader can pick; `None`: the range is
+    /// not one.
+    fn pages(&self, names: &[String]) -> Option<Value> {
+        match self.which {
+            Which::Shown => Some(json!("current")),
+            Which::All => Some(json!(names)),
+            Which::Range => {
+                let picked = page_range(&self.range, names.len())?;
+                Some(picked.into_iter().filter_map(|i| names.get(i)).cloned().collect())
+            }
+        }
+    }
+}
+
+/// The pages of a range typed as "1-3, 5" (from 1, "2-" to the last of `n`), as indexes in page
+/// order, each once; `None` when it is not one or names a page there is not.
+fn page_range(text: &str, n: usize) -> Option<Vec<usize>> {
+    let mut on = vec![false; n];
+    for part in text.split(',') {
+        let (from, to) = match part.trim().split_once('-') {
+            Some((from, to)) => (from.trim().parse().ok()?, to.trim()),
+            None => (part.trim().parse::<usize>().ok()?, part.trim()),
+        };
+        let to = if to.is_empty() { n } else { to.parse().ok()? };
+        for i in on.get_mut(from.checked_sub(1)?..to)? {
+            *i = true;
+        }
+    }
+    let picked: Vec<usize> = (0..n).filter(|i| on.get(*i) == Some(&true)).collect();
+    (!picked.is_empty()).then_some(picked)
+}
+
+/// The pages a frame's reader can pick, by name: those of the page tabs, in their order.
+fn frame_page_names(app: &App) -> Vec<String> {
+    let active = app.active_page();
+    let pages = app
+        .loaded
+        .as_ref()
+        .map(|l| crate::page_tabs::tab_pages(&l.snap))
+        .unwrap_or_default();
+    pages
+        .into_iter()
+        .enumerate()
+        .filter(|(i, p)| !p.hidden || *i == active)
+        .map(|(_, p)| p.name)
+        .collect()
+}
+
+/// The button that says which pages a frame's Export to PDF and Print take, and its menu.
+fn page_choice(l: crate::i18n::Lang, ui: &mut Ui, choice: &mut FramePages, n: usize) {
+    let picked = match choice.which {
+        Which::Shown => l.t("Pages: the one shown", "Pages : celle affichée").to_string(),
+        Which::All => l.t("Pages: all", "Pages : toutes").to_string(),
+        Which::Range => {
+            crate::tr!(
+                l,
+                "Pages: {range}",
+                "Pages : {range}",
+                range = choice.range.trim()
+            )
+        }
+    };
+    let r = widgets::small_button(ui, Icon::ChevronDown, &picked, true, false).on_hover_text(l.t(
+        "Choose the pages to export or print",
+        "Choisir les pages à exporter ou à imprimer",
+    ));
+    egui::Popup::menu(&r)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.radio_value(
+                &mut choice.which,
+                Which::Shown,
+                l.t("The page shown", "La page affichée"),
+            );
+            ui.radio_value(
+                &mut choice.which,
+                Which::All,
+                l.t("All pages", "Toutes les pages"),
+            );
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut choice.which, Which::Range, l.t("Pages:", "Pages :"));
+                let r = ui
+                    .add(
+                        crate::text_box::TextEdit::singleline(&mut choice.range)
+                            .char_limit(60)
+                            .desired_width(120.0)
+                            .hint_text("1-3, 5"),
+                    )
+                    .accessible_name(l.t("Pages to export", "Pages à exporter"));
+                if r.changed() {
+                    choice.which = Which::Range;
+                }
+                ui.label(crate::tr!(l, "of {count}", "sur {count}", count = n));
+            });
+            if choice.which == Which::Range && page_range(&choice.range, n).is_none() {
+                ui.label(l.t(
+                    "Type page numbers, as 1-3, 5.",
+                    "Tapez des numéros de page, comme 1-3, 5.",
+                ));
+            }
+        });
+}
+
+/// The report alone, above the page (the viewer's toolbar has its own): in a frame whose token
+/// allows it, Export to PDF and Print of the page shown, or of the pages picked; in a view that opened as its reader left
+/// it, the way back to the report's own state.
 pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
-    if !app.report_loaded() || frame_exports(app).is_none_or(|x| !x.pdf) {
+    let pdf = frame_exports(app).is_some_and(|x| x.pdf);
+    let back = kept(app).filter(|k| k.restored);
+    if !app.report_loaded() || (!pdf && back.is_none()) {
         return;
     }
+    let ask = !app.shell.view_only;
+    let mut reset = false;
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     // one export at a time
     let idle = !app.cmd.frame_export;
+    let names = if pdf { frame_page_names(app) } else { Vec::new() };
+    let mut choice = std::mem::take(&mut app.cmd.frame_pages);
     let mut action = None;
     let r = egui::Panel::top("bicraft-frame-toolbar")
         .exact_size(30.0)
@@ -398,27 +573,50 @@ pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                let label = l.t("Export to PDF", "Exporter en PDF");
-                let r = widgets::small_button(ui, Icon::Export, label, idle, false).on_hover_text(l.t(
-                    "Export the page shown to a PDF file",
-                    "Exporter la page affichée dans un fichier PDF",
-                ));
-                if r.clicked() && idle {
-                    action = Some(crate::actions::view_export_pdf(
-                        json!("current"),
-                        false,
-                        false,
-                        false,
-                    ));
+                if let Some(k) = back {
+                    reset = reset_view(l, ui, false, ask, k, &t);
                 }
-                let r = widgets::small_button(ui, Icon::Print, l.t("Print", "Imprimer"), idle, false)
-                    .on_hover_text(l.t("Print the page shown", "Imprimer la page affichée"));
-                if r.clicked() && idle {
-                    action = Some(crate::actions::view_print(json!("current"), false));
+                if !pdf {
+                    return;
+                }
+                let pages = choice.pages(&names);
+                let (ready, why) = match &pages {
+                    None => (
+                        false,
+                        Some(l.t(
+                            "Type page numbers, as 1-3, 5.",
+                            "Tapez des numéros de page, comme 1-3, 5.",
+                        )),
+                    ),
+                    Some(_) => (idle, None),
+                };
+                let label = l.t("Export to PDF", "Exporter en PDF");
+                let r = widgets::small_button(ui, Icon::Export, label, ready, false).on_hover_text(
+                    why.unwrap_or(l.t(
+                        "Export the pages chosen to a PDF file",
+                        "Exporter les pages choisies dans un fichier PDF",
+                    )),
+                );
+                if let Some(pages) = pages.clone().filter(|_| r.clicked() && ready) {
+                    action = Some(crate::actions::view_export_pdf(pages, false, false, false));
+                }
+                let r = widgets::small_button(ui, Icon::Print, l.t("Print", "Imprimer"), ready, false)
+                    .on_hover_text(
+                        why.unwrap_or(l.t("Print the pages chosen", "Imprimer les pages choisies")),
+                    );
+                if let Some(pages) = pages.filter(|_| r.clicked() && ready) {
+                    action = Some(crate::actions::view_print(pages, false));
+                }
+                if names.len() > 1 {
+                    page_choice(l, ui, &mut choice, names.len());
                 }
             });
         });
+    app.cmd.frame_pages = choice;
     crate::keyboard::section(app, ui, Section::Ribbon, r.response.rect);
+    if reset {
+        app.interact(json!({"action": "reset"}));
+    }
     if let Some(mut action) = action {
         crate::actions::put_scroll(&mut action, &app.scroll);
         app.cmd.frame_export = app.send_then(
@@ -524,6 +722,39 @@ pub fn page_tabs(app: &mut App, ui: &mut Ui) {
     if let Some(name) = show {
         app.interact(json!({"action": "page", "page": name}));
     }
+}
+
+/// The keys of a visual in a reading view, which has none of the canvas's editing keys: a table's
+/// cells and the data points or the slicer items entered with Ctrl+Right (`crate::point_keys`), and
+/// Escape back to the page.
+pub fn keys(app: &mut App, ui: &Ui) {
+    let ctx = ui.ctx();
+    if app.tab != Tab::Report
+        || app.shell.view_only
+        || app.popup.is_some()
+        || app.keyboard.in_dialog()
+        || crate::focus::active(app)
+    {
+        return;
+    }
+    let on_visual = crate::visual_focus::focused(app, ctx).is_some();
+    if ctx.memory(|m| m.focused().is_some()) && !on_visual {
+        return;
+    }
+    if crate::cell_select::keys(app, ui) || crate::point_keys::keys(app, ui) {
+        return;
+    }
+    if on_visual && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        crate::visual_focus::leave(app, ctx);
+    }
+}
+
+/// The live region of the report-only view, which has no status bar to be one: the window's
+/// message, for a screen reader only.
+pub fn said(app: &App, ui: &Ui) {
+    let at = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(1.0, 1.0));
+    let r = ui.interact(at, egui::Id::unique("bicraft-report-said"), egui::Sense::hover());
+    crate::keyboard::live_region(ui.ctx(), r.id, &app.status);
 }
 
 /// The report-only view's way out on the desktop (not when the page's URL chose it): Esc, or the

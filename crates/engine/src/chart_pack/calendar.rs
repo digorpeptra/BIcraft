@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftCalendarHeatmap1E3B5D7F9A2C4E6B8D0F",
     name: "bicraftCalendarHeatmap",
     display_name: "BIcraft Calendar Heatmap",
-    version: "1.3.11.0",
+    version: "1.3.16.0",
     description: "A calendar heatmap: one cell per day, weeks as columns and weekdays as rows, coloured by the day's value (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -60,12 +60,20 @@ pub(crate) const DEF: Def = Def {
         Object {
             name: "legend",
             display: "Legend",
-            props: &[Prop {
-                name: "show",
-                display: "Show",
-                kind: PropKind::Bool,
-                key: "showLegend",
-            }],
+            props: &[
+                Prop {
+                    name: "show",
+                    display: "Show",
+                    kind: PropKind::Bool,
+                    key: "showLegend",
+                },
+                Prop {
+                    name: "position",
+                    display: "Position",
+                    kind: PropKind::Enum(&[("Top", "Top"), ("Bottom", "Bottom")]),
+                    key: "legendPosition",
+                },
+            ],
         },
         Object {
             name: "range",
@@ -98,7 +106,7 @@ pub(crate) const DEF: Def = Def {
             ],
         },
     ],
-    text: &["x", "legend"],
+    text: &["labels", "x", "legend"],
     visual_ts: include_str!("calendar_visual.ts"),
     layout_ts: ("calendar.ts", include_str!("calendar.ts")),
     categorical,

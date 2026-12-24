@@ -14,7 +14,7 @@ use crate::actions::Call;
 use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const LIST: &str = "parameter.list";
 pub const SET: &str = "parameter.set";
@@ -211,7 +211,7 @@ pub fn call(d: &Dialog, l: Lang) -> Result<Option<Call>, String> {
 
 /// Draws the dialog when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.param_edit.clone() else {
+    let Some(mut d) = app.cmd.param_edit.take() else {
         return;
     };
     let l = app.lang;
@@ -229,7 +229,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             widgets::dialog_body(ui, "bicraft-param-edit-list", |ui| body(ui, &mut d, l));
             go = footer(ui, &mut d, l, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     let keep = open && !close;
@@ -287,12 +287,19 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang) {
             _ => {
                 let resp = ui.add_enabled(
                     r.editable,
-                    egui::TextEdit::singleline(&mut r.text)
+                    crate::text_box::TextEdit::singleline(&mut r.text)
                         .char_limit(4000)
                         .desired_width(300.0),
                 );
                 let editable = r.editable;
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, editable, &name));
+                resp.why(
+                    editable,
+                    l.t(
+                        "Computed by its query: change it in the Power Query editor.",
+                        "Calculé par sa requête : modifiez-le dans l'éditeur Power Query.",
+                    ),
+                );
             }
         }
         ui.add_space(6.0);

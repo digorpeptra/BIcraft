@@ -120,6 +120,61 @@ fn windows_read_a_tables_rows_past_the_snapshots() {
     assert_eq!(d["total_rows"], 5000);
 }
 
+/// `as_table`: the rows of any visual as a table lists them, one per row of its result past those
+/// the snapshot gives, without its subtotals, totals and highlights (Show as a table).
+#[test]
+fn any_visuals_rows_are_read_as_a_table_lists_them() {
+    let mut s = session(2500);
+    for (ty, group, value) in [
+        ("clusteredColumnChart", "Category", "Y"),
+        ("pieChart", "Category", "Y"),
+        ("pivotTable", "Rows", "Values"),
+        ("tableEx", "Values", "Values"),
+    ] {
+        let r = run(
+            &mut s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": ty, "x": 0, "y": 0, "width": 300, "height": 200,
+                   "fields": [{"role": group, "field": "Big[N]"}, {"role": value, "field": "Sum(Big[N])"}]}),
+        );
+        let name = r["visual"].as_str().unwrap_or_default().to_string();
+        for (field, down) in [("Big[N]", false), ("Sum(Big[N])", true)] {
+            run(
+                &mut s,
+                "visual.set_sort",
+                json!({"page": "Main", "visual": name, "field": field}),
+            );
+            let mut all: Vec<i64> = Vec::new();
+            for offset in (0..2500).step_by(1000) {
+                let w = run(
+                    &mut s,
+                    "visual.rows",
+                    json!({"page": "Main", "visual": name, "offset": offset, "as_table": true}),
+                );
+                let d = &w["data"];
+                assert_eq!(d["status"], "ok", "{ty} {field}: {d}");
+                assert_eq!(d["total_rows"], 2500, "{ty} {field}");
+                assert_eq!(d["truncated"], offset + 1000 < 2500, "{ty} {field}");
+                for k in ["subtotals", "totals", "highlights", "categories", "body"] {
+                    assert!(d.get(k).is_none(), "{ty} {field}: {k}");
+                }
+                all.extend(ns(d));
+            }
+            let mut want: Vec<i64> = (1..=2500).collect();
+            if down {
+                want.reverse();
+            }
+            assert_eq!(all, want, "{ty} {field}");
+        }
+    }
+    for p in [
+        json!({"page": "Main", "visual": "t", "as_table": "yes"}),
+        json!({"page": "Main", "visual": "t", "as_table": true, "search": "1"}),
+    ] {
+        assert!(s.execute("visual.rows", &p).is_err(), "{p}");
+    }
+}
+
 #[test]
 fn hostile_offsets_and_sizes_are_refused() {
     let mut s = session(50);
@@ -1424,8 +1479,7 @@ fn a_pdf_export_of_a_line_over_150000_numbers_draws_its_whole_range() {
     let png = rendered_texts(&mut s, json!({}));
     let last = png.last().cloned().unwrap_or_default();
     assert!(largest_label(&png) >= 140_000.0, "{png:?}");
-    let dir = std::env::temp_dir().join(format!("bicraft-export-windows-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("export-windows");
     let out = dir.join("line.pdf");
     run(
         &mut s,
@@ -1433,7 +1487,6 @@ fn a_pdf_export_of_a_line_over_150000_numbers_draws_its_whole_range() {
         json!({"out": out.display().to_string(), "pages": "all", "system_fonts": false}),
     );
     let info = bicraft_render::pdf_read::inspect(&std::fs::read(&out).unwrap()).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     let text: String = info.pages.iter().map(|p| p.text.as_str()).collect();
     let axis = text.lines().last().unwrap_or_default().trim().to_string();
     assert!(

@@ -95,18 +95,22 @@ fn bubble_maps_draw_offline_and_select_their_locations() {
 }
 
 #[test]
-fn place_names_alone_show_the_geocoding_placeholder() {
+fn place_names_nobody_knows_show_a_placeholder() {
     let v = json!({"name": "m", "type": "map", "x": 0, "y": 0, "width": 640, "height": 360,
         "fields": place_fields(),
         "data": ok(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"}]),
                    json!([["North depot"], ["Hillside"]]))});
     let img = render(&snap(json!([v.clone()]), ""));
     assert_eq!(img.visuals[0].status, "placeholder");
-    assert!(img.visuals[0].note.as_deref().unwrap_or("").contains("geocoding"));
+    let note = img.visuals[0].note.clone().unwrap_or_default();
+    assert!(
+        note.contains("2 location(s) not found") && note.contains("North depot, Hillside"),
+        "{note}"
+    );
     assert!(
         texts(&img)
             .iter()
-            .any(|t| t.contains("Offline, only countries and major cities are placed")),
+            .any(|t| t.contains("Offline, only countries, regions and major cities are placed")),
         "{:?}",
         texts(&img)
     );
@@ -114,7 +118,7 @@ fn place_names_alone_show_the_geocoding_placeholder() {
     assert!(
         texts(&fr)
             .iter()
-            .any(|t| t.contains("seuls les pays et les grandes villes")),
+            .any(|t| t.contains("seuls les pays, les régions et les grandes villes")),
         "{:?}",
         texts(&fr)
     );
@@ -362,7 +366,7 @@ fn city_names_are_placed_offline() {
     assert_eq!(m.status, "drawn");
     let note = m.note.as_deref().unwrap_or("");
     assert!(
-        note.contains("countries and cities") && note.contains("1 location(s)"),
+        note.contains("countries, regions and cities") && note.contains("1 location(s)"),
         "{note}"
     );
     let (p, l, s) = (
@@ -517,4 +521,274 @@ fn filled_maps_take_the_conditional_fill() {
     let set = raw_render(&snap(json!([v]), ""));
     assert_eq!(count(&plain), 0);
     assert!(count(&set) > 100, "{}", count(&set));
+}
+
+/// A map over `rows` of the columns `(name, role, data category)` of one table.
+fn placed(ty: &str, lang: &str, cols: &[(&str, &str, &str)], rows: Value) -> PageImage {
+    let field = |(name, role, _): &(&str, &str, &str)| json!({"role": role, "kind": "column", "table": "Places", "name": name, "data_type": "string"});
+    let v = json!({"name": "m", "type": ty, "x": 0, "y": 0, "width": 640, "height": 360,
+        "fields": cols.iter().map(field).collect::<Vec<_>>(),
+        "data": ok(cols.iter().map(field).collect(), rows)});
+    let mut s = snap(json!([v]), lang);
+    s["model"]["tables"] = json!([{"name": "Places", "columns": cols.iter()
+        .map(|(name, _, category)| json!({"name": name, "data_type": "string", "data_category": category}))
+        .collect::<Vec<_>>()}]);
+    raw_render(&s)
+}
+
+fn areas(img: &PageImage) -> Vec<&hits::Hit> {
+    let poly = |h: &&hits::Hit| matches!(h.shape, hits::HitShape::Polygon { .. });
+    img.hits.iter().filter(poly).collect()
+}
+
+/// The tooltip of the counts of places not found or to check.
+fn doubts(img: &PageImage) -> Vec<(String, String)> {
+    let mark = |h: &&hits::Hit| !h.tip.is_empty() && matches!(h.shape, hits::HitShape::Rect { .. });
+    img.hits
+        .iter()
+        .find(mark)
+        .map(|h| h.tip.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_filled_map_fills_the_regions_its_locations_name() {
+    let rows = json!([["Bretagne"], ["Normandie"], ["Occitanie"], ["Corse"]]);
+    let img = placed(
+        "filledMap",
+        "",
+        &[("Region", "Category", "StateOrProvince")],
+        rows,
+    );
+    assert_eq!(img.visuals[0].status, "drawn");
+    let found = areas(&img);
+    assert_eq!(found.len(), 4, "{:?}", img.visuals[0].note);
+    let at = |name: &str| {
+        let h = found
+            .iter()
+            .find(|h| h.tip.iter().any(|(_, v)| v == name))
+            .unwrap();
+        let (x, y, w, h) = h.shape.bounds();
+        (x + w / 2.0, y + h / 2.0)
+    };
+    let (bre, occ) = (at("Bretagne"), at("Occitanie"));
+    assert!(
+        bre.0 < occ.0 && bre.1 < occ.1,
+        "Brittany is north-west of Occitanie"
+    );
+    // Rennes' land takes the data colour, that of Lyon (no row) does not
+    let fill = pixel(&img, bre.0 + 8.0, bre.1);
+    let lyon = pixel(&img, (occ.0 + at("Corse").0) / 2.0, (occ.1 + bre.1) / 2.0);
+    assert_ne!(fill, lyon);
+    assert!(doubts(&img).is_empty());
+}
+
+#[test]
+fn the_data_category_and_the_columns_beside_settle_a_homonym() {
+    let georgia = |category: &str| {
+        let img = placed(
+            "map",
+            "",
+            &[("Place", "Category", category)],
+            json!([["Georgia"], ["Florida"]]),
+        );
+        (
+            circle_of(&img, "Georgia"),
+            circle_of(&img, "Florida"),
+            doubts(&img),
+        )
+    };
+    let (g, f, _) = georgia("StateOrProvince");
+    assert!(
+        (g.unwrap().0 - f.unwrap().0).abs() < 200.0,
+        "Georgia is next to Florida"
+    );
+    let (g, f, missed) = georgia("Country");
+    assert!(g.is_some() && f.is_none());
+    assert_eq!(missed, [("Florida".to_string(), "not found".to_string())]);
+
+    // a hierarchy's upper levels, a legend of countries
+    for beside in ["Category", "Series"] {
+        let cols = [("Country", beside, "Country"), ("City", "Category", "City")];
+        let rows = json!([
+            ["Spain", "Córdoba"],
+            ["Argentina", "Córdoba"],
+            ["United States", "Paris"]
+        ]);
+        let img = placed("map", "fr", &cols, rows);
+        let spots: Vec<f32> = img
+            .hits
+            .iter()
+            .filter(|h| matches!(h.shape, hits::HitShape::Circle { .. }))
+            .map(|h| h.shape.bounds().0)
+            .collect();
+        assert_eq!(
+            spots.len(),
+            2,
+            "{beside}: the Paris of the United States is not known"
+        );
+        assert!((spots[0] - spots[1]).abs() > 50.0, "{beside}: {spots:?}");
+        assert_eq!(
+            doubts(&img),
+            [("Paris".to_string(), "introuvable".to_string())],
+            "{beside}"
+        );
+    }
+}
+
+#[test]
+fn the_member_drilled_into_says_where_the_locations_are() {
+    let fields = json!([{"role": "Category", "kind": "column", "table": "Places", "name": "Region"}]);
+    let mut v = json!({"name": "m", "type": "map", "x": 0, "y": 0, "width": 640, "height": 360, "fields": fields,
+        "data": ok(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"}]),
+                   json!([["Punjab"]]))});
+    let lost = raw_render(&snap(json!([v]), ""));
+    assert_eq!(doubts(&lost)[0].1, "several places: add the country");
+    v["drill"] = json!({"path": [{"level": 0, "value": "India"}]});
+    let img = raw_render(&snap(json!([v]), ""));
+    assert!(circle_of(&img, "Punjab").is_some() && doubts(&img).is_empty());
+}
+
+#[test]
+fn the_places_not_found_are_counted_and_listed() {
+    let mut rows: Vec<Value> = (0..14).map(|i| json!([format!("Depot {i}")])).collect();
+    rows.extend([
+        json!(["Lyon"]),
+        json!(["Portland"]),
+        json!(["Depot 1"]),
+        json!([null]),
+    ]);
+    let img = placed("map", "", &[("Place", "Category", "")], json!(rows));
+    assert!(
+        texts(&img).iter().any(|t| t == "14 places not found, 1 to check"),
+        "{:?}",
+        texts(&img)
+    );
+    let tip = doubts(&img);
+    assert!(tip.contains(&("\u{2026}".into(), "and 4 more".into())), "{tip:?}");
+    assert!(
+        tip.iter().any(|(t, p)| t == "Portland" && p.contains("Oregon")),
+        "{tip:?}"
+    );
+    let note = img.visuals[0].note.clone().unwrap_or_default();
+    assert!(
+        note.contains("14 location(s) not found") && note.contains("Depot 0, Depot 1"),
+        "{note}"
+    );
+    // postal codes are never matched with a name or a code
+    let img = placed(
+        "map",
+        "",
+        &[("Code", "Category", "PostalCode")],
+        json!([["75001"], ["CA"]]),
+    );
+    assert_eq!(img.visuals[0].status, "placeholder");
+    assert!(
+        doubts(&img)
+            .iter()
+            .all(|(_, why)| why == "needs an online map service")
+    );
+}
+
+#[test]
+fn latitude_and_longitude_categories_place_the_points() {
+    let cols = [
+        ("Site", "Category", ""),
+        ("Lat", "Tooltips", "Latitude"),
+        ("Lon", "Tooltips", "Longitude"),
+    ];
+    let img = placed(
+        "map",
+        "",
+        &cols,
+        json!([["North depot", 48.0, 2.0], ["Hillside", 44.0, 4.0]]),
+    );
+    assert!(circle_of(&img, "North depot").unwrap().1 < circle_of(&img, "Hillside").unwrap().1);
+}
+
+/// A country without an outline at 1:110m is filled and clickable in a view of the world.
+#[test]
+fn small_countries_are_filled_too() {
+    let rows = json!([["Singapore"], ["Canada"], ["Australia"]]);
+    let img = placed("filledMap", "", &[("Country", "Category", "Country")], rows);
+    assert_eq!(areas(&img).len(), 3);
+}
+
+#[test]
+fn a_shape_map_counts_the_locations_on_no_area() {
+    let data = ok(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"}]),
+        json!([["WEST"], ["South Side"], ["Overseas"]]),
+    );
+    let img = render(&snap(json!([shape_visual(squares(), data)]), ""));
+    let why = "on no area of the map".to_string();
+    assert_eq!(
+        doubts(&img),
+        [
+            ("South Side".to_string(), why.clone()),
+            ("Overseas".to_string(), why)
+        ]
+    );
+    assert!(texts(&img).iter().any(|t| t == "2 places not found"));
+}
+
+/// Albers USA: Alaska and Hawaii are drawn in insets under the south-west, not at their place.
+#[test]
+fn albers_usa_draws_alaska_and_hawaii_in_insets() {
+    let square = |key: &str, lon: f64, lat: f64| json!({"keys": [key], "rings": [[lon, lat, lon + 2.0, lat, lon + 2.0, lat + 2.0, lon, lat + 2.0]]});
+    let sm = json!({"source": "custom", "name": "us", "projection": "albersUsa", "shapes": [
+        square("Washington", -122.0, 46.0), square("Florida", -82.0, 27.0), square("Maine", -70.0, 45.0),
+        square("Arizona", -112.0, 32.0), square("Alaska", -151.0, 64.0), square("Hawaii", -157.0, 20.0),
+        square("Attu", 172.0, 52.0)]});
+    let data = ok(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"}]),
+        json!([
+            ["Washington"],
+            ["Florida"],
+            ["Maine"],
+            ["Arizona"],
+            ["Alaska"],
+            ["Hawaii"],
+            ["Attu"]
+        ]),
+    );
+    let img = render(&snap(json!([shape_visual(sm, data)]), ""));
+    let at = |name: &str| {
+        let h = areas(&img)
+            .into_iter()
+            .find(|h| h.tip.iter().any(|(_, v)| v == name))
+            .unwrap();
+        h.shape.bounds()
+    };
+    let (wa, fl, az, ak, hi, attu) = (
+        at("Washington"),
+        at("Florida"),
+        at("Arizona"),
+        at("Alaska"),
+        at("Hawaii"),
+        at("Attu"),
+    );
+    assert!(ak.1 > az.1 && hi.1 > az.1, "below Arizona: {ak:?} {hi:?} {az:?}");
+    assert!(ak.0 < hi.0 && hi.0 < fl.0 && attu.0 < ak.0);
+    assert!(ak.3 < wa.3, "Alaska is drawn smaller");
+}
+
+/// A hierarchy's level keeps its column's data category under its own name.
+#[test]
+fn a_renamed_hierarchy_level_keeps_its_data_category() {
+    let v = json!({"name": "m", "type": "map", "x": 0, "y": 0, "width": 640, "height": 360,
+        "fields": [{"role": "Category", "kind": "hierarchy_level", "table": "Places", "hierarchy": "Geo", "name": "State"}],
+        "data": ok(json!([{"name": "State", "role": "Category", "kind": "column", "data_type": "string"}]),
+                   json!([["Georgia"]]))});
+    let mut s = snap(json!([v]), "");
+    s["model"]["tables"] = json!([{"name": "Places",
+        "columns": [{"name": "St", "data_type": "string", "data_category": "StateOrProvince"}],
+        "hierarchy_levels": [{"name": "Geo", "levels": [{"name": "State", "column": "St"}]}]}]);
+    let img = raw_render(&s);
+    // the state is sure; a lone Georgia without a category would be the country, to check
+    assert!(
+        circle_of(&img, "Georgia").is_some() && doubts(&img).is_empty(),
+        "{:?}",
+        doubts(&img)
+    );
 }

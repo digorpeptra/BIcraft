@@ -12,6 +12,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -232,15 +233,30 @@ impl Flat {
         }
     }
 
-    /// The bytes of the buffer its texts are in.
-    pub fn buffer_bytes(&self) -> usize {
-        self.text.capacity()
+    /// The buffer its texts are in.
+    pub fn buffer(&self) -> &Arc<String> {
+        &self.text
     }
 
-    /// The same cells, their texts alone in a buffer of their own.
+    /// The bytes it takes beside that buffer.
+    pub fn bytes(&self) -> usize {
+        let tags = match &self.tags {
+            Tags::All(_) => 0,
+            Tags::Each(tags) => tags.len(),
+        };
+        self.bits
+            .len()
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(tags)
+    }
+
+    /// The same cells, their texts alone in a buffer of their own, a text that repeats there once.
     pub fn compact(&self) -> Self {
-        let mut text = String::with_capacity(self.text_bytes());
+        let mut text = String::new();
+        // where each text met is; none any more once most of them are met once
+        let mut met: Option<HashMap<&str, u64>> = Some(HashMap::new());
         let view = self.view();
+        let mut texts = 0usize;
         let bits = self
             .bits
             .iter()
@@ -249,11 +265,25 @@ impl Flat {
                 if view.tag(row) != tag::TEXT {
                     return bits;
                 }
+                let t = text_at(&self.text, bits);
+                if let Some(at) = met.as_ref().and_then(|m| m.get(t)) {
+                    texts += 1;
+                    return *at;
+                }
                 let at = text.len();
-                text.push_str(text_at(&self.text, bits));
-                span(at, text.len() - at).unwrap_or(0)
+                text.push_str(t);
+                let at = span(at, t.len()).unwrap_or(0);
+                texts += 1;
+                if let Some(m) = &mut met {
+                    m.insert(t, at);
+                    if texts >= MANY_TEXTS && m.len() > texts / 2 {
+                        met = None;
+                    }
+                }
+                at
             })
             .collect();
+        text.shrink_to_fit();
         Self {
             tags: self.tags.clone(),
             bits,
@@ -261,6 +291,10 @@ impl Flat {
         }
     }
 }
+
+/// From this many texts on, [`Flat::compact`] no longer looks for those met before when more than half
+/// of them were not.
+const MANY_TEXTS: usize = if cfg!(test) { 8 } else { 4096 };
 
 impl Cells {
     /// The cells `flat`, whose odd values are `odd`.
@@ -481,6 +515,23 @@ impl Joined {
         if !Cell::of(v).is_some_and(|c| self.out.push(&c)) {
             self.out.push_odd(self.odd.len());
             self.odd.push(v.clone());
+        }
+    }
+
+    /// Appends `cell`.
+    pub fn push_cell(&mut self, cell: &Cell<'_>) {
+        if !self.out.push(cell) {
+            self.push(&cell.value());
+        }
+    }
+
+    /// Appends a whole number, as `Num::int` makes it.
+    pub fn push_int(&mut self, i: i64) {
+        // up to 15 digits it is a double
+        if (-999_999_999_999_999..=999_999_999_999_999).contains(&i) {
+            self.push_cell(&Cell::Double(i as f64));
+        } else {
+            self.push(&Value::Number(Num::int(i128::from(i))));
         }
     }
 
@@ -758,6 +809,12 @@ impl<'a> IntoIterator for &'a Rows {
 }
 
 impl Rows {
+    /// `len` rows whose columns were put together one row after the other.
+    pub fn of_joined(len: usize, cols: Vec<Joined>) -> Self {
+        let cols = cols.into_iter().map(|c| Rc::new(Col::Cells(c.finish())));
+        Self::of_cols(len, cols.collect())
+    }
+
     /// `len` rows held as columns.
     pub fn of_cols(len: usize, cols: Vec<Rc<Col>>) -> Self {
         Self {
@@ -871,6 +928,41 @@ impl Rows {
                 .filter_map(|&i| self.get(i).cloned())
                 .collect::<Vec<_>>()
                 .into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A column made to be kept has the same cells, its texts in a buffer of their own that holds a
+    /// repeated one once, until most of them are not repeated.
+    #[test]
+    fn a_compact_column_has_the_same_cells() {
+        for distinct in [1usize, 3, 40, 10_000] {
+            let mut out = Joined::default();
+            for i in 0..500usize {
+                match i % 7 {
+                    0 => out.push(&Value::Null),
+                    1 => out.push_int(i as i64),
+                    _ => out.push_cell(&Cell::Text(Cow::Owned(format!("é{}", i * 31 % distinct)))),
+                }
+            }
+            let cells = out.finish();
+            // a step that keeps some of the rows shares the buffer
+            let some = cells.gather(&(0..500).step_by(3).collect::<Vec<u32>>());
+            for c in [&cells, &some] {
+                let kept = Cells::new(Arc::new(c.flat().compact()), c.odd().to_vec());
+                assert_eq!(kept.len(), c.len());
+                for row in 0..c.len() {
+                    assert_eq!(format!("{:?}", kept.value(row)), format!("{:?}", c.value(row)));
+                }
+                assert!(kept.flat().buffer().len() <= c.flat().text_bytes());
+                if distinct <= 3 {
+                    assert!(kept.flat().buffer().len() <= distinct * 4);
+                }
+            }
         }
     }
 }

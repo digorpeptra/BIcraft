@@ -61,13 +61,12 @@ mod tests {
         p.add_recent(Path::new("f5.pbix"), 1);
         p.add_server("https://h", "a");
         p.show_gridlines = true;
-        let dir = std::env::temp_dir().join(format!("bicraft-desktop-prefs-{}", std::process::id()));
+        let dir = crate::tempdir::TempDir::new("desktop-prefs");
         let store = FileStore(dir.join("desktop.json"));
         store.save(&p.to_json()).unwrap();
         assert_eq!(Prefs::from_json(&store.load()), p);
         std::fs::write(&store.0, "{not json").unwrap();
         assert_eq!(Prefs::from_json(&store.load()), Prefs::default());
         assert_eq!(FileStore(dir.join("missing.json")).load(), Value::Null);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

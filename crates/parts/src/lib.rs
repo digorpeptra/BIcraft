@@ -1,5 +1,6 @@
 //! Data the browser app leaves out of its first download (docs/webui.md, "Parts loaded when asked
-//! for"): the icon gallery, the templates' pictures, the interface's languages. A native build
+//! for"): the icon gallery, the templates' pictures, the interface's languages,
+//! the maps' detailed layers, the faces that stand in for Calibri. A native build
 //! holds each part as it always did ([`embedded!`]); in the browser the first use of a part asks
 //! for it, the shell fetches it from the page's server and gives it here ([`provide`]).
 //!
@@ -16,12 +17,25 @@
 )]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The catalogue of Insert › Icons (`bicraft-lucide`).
 pub const ICONS: &str = "icons.bin";
 /// The names and pictures of the report templates (`bicraft-templates`).
 pub const TEMPLATES: &str = "templates.bin";
+/// The maps' detailed layers: 1:50m countries, lakes and cities (`bicraft-render`).
+pub const BASEMAP: &str = "basemap.bin";
+/// The maps' regions and states, and the countries' names (`bicraft-render`).
+pub const REGIONS: &str = "regions.bin";
+/// The faces with Calibri's widths, each asked for by the first text that needs it
+/// (`bicraft-render`): regular, bold, italic, bold italic.
+pub const CALIBRI_FACES: [&str; 4] = [
+    "metric-sans-regular.ttf",
+    "metric-sans-bold.ttf",
+    "metric-sans-italic.ttf",
+    "metric-sans-bold-italic.ttf",
+];
 /// Largest part accepted.
 pub const MAX_PART_BYTES: usize = 8 << 20;
 
@@ -37,6 +51,8 @@ pub enum State {
 
 /// Every part asked for, and whether the shell has taken the request.
 static PARTS: Mutex<BTreeMap<String, (State, bool)>> = Mutex::new(BTreeMap::new());
+/// The answers taken so far ([`answered`]).
+static ANSWERS: AtomicUsize = AtomicUsize::new(0);
 
 fn parts() -> MutexGuard<'static, BTreeMap<String, (State, bool)>> {
     PARTS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -50,6 +66,11 @@ pub fn state(name: &str) -> State {
     }
     parts.insert(name.to_string(), (State::Loading, false));
     State::Loading
+}
+
+/// Where part `name` is, `None` if nothing has asked for it; does not ask for it.
+pub fn asked(name: &str) -> Option<State> {
+    parts().get(name).map(|p| p.0)
 }
 
 /// Part `name` once it is here; the first call asks for it.
@@ -72,6 +93,17 @@ pub fn take_wanted() -> Vec<String> {
         .collect()
 }
 
+/// Whether a part asked for is still to be fetched ([`take_wanted`]).
+pub fn wanted() -> bool {
+    parts().values().any(|p| p.0 == State::Loading && !p.1)
+}
+
+/// How many answers have come, a second one for a part that had failed included: what was drawn
+/// without a part is drawn again when it changes.
+pub fn answered() -> usize {
+    ANSWERS.load(Ordering::Relaxed)
+}
+
 /// The shell's answer for part `name`: its bytes, or `None` when the server could not give it. A
 /// part already here stays as it is; its bytes are kept for the life of the app.
 pub fn provide(name: &str, bytes: Option<Vec<u8>>) {
@@ -84,6 +116,7 @@ pub fn provide(name: &str, bytes: Option<Vec<u8>>) {
         Some(b) => State::Here(Box::leak(b.into_boxed_slice())),
         None => State::Failed,
     };
+    ANSWERS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Asks again for a part that failed.
@@ -114,14 +147,19 @@ mod tests {
         let name = "a-part";
         let asked = || take_wanted().iter().any(|n| n == name);
         assert!(!asked());
+        assert_eq!(super::asked(name), None, "looking does not ask");
         assert_eq!(get(name), None);
+        assert!(wanted());
+        let before = answered();
         assert!(asked() && !asked(), "one request, however often it is read");
         provide(name, None);
         assert_eq!(state(name), State::Failed);
         assert!(!asked(), "a failure is not asked for again on its own");
+        let failed = answered();
         retry(name);
         assert!(asked());
         provide(name, Some(vec![7]));
+        assert!(before < failed && failed < answered(), "each answer counts");
         assert_eq!(get(name), Some(&[7][..]));
         // a late failure or a retry takes nothing back
         provide(name, None);

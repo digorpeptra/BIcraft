@@ -575,7 +575,7 @@ mod tests {
 
     #[test]
     fn variant_fact_is_split_in_partitions() {
-        let dir = std::env::temp_dir().join(format!("bicraft-variant-parts-{}", std::process::id()));
+        let dir = crate::tempdir::TempDir::new("variant-parts");
         generate(&dir, Variant::Skew, 1_001, 100, 3).unwrap();
         let lines: Vec<usize> = (0..3)
             .map(|i| {
@@ -595,7 +595,6 @@ mod tests {
         let last_of_1 = std::fs::read_to_string(dir.join(part_name(0))).unwrap();
         let order = |l: &str| l.split(',').nth(4).unwrap().to_string();
         assert!(order(first_of_2.lines().nth(1).unwrap()) >= order(last_of_1.lines().last().unwrap()));
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(default_parts(10_000_000), 3);
         assert_eq!(default_parts(10_000), 1);
     }

@@ -37,7 +37,7 @@ fn list_functions() {
     eq("List.Modes({\"A\", 1, 2, 3, 3, 4, 5, 5})", "{3, 5}");
     eq("List.Mode({\"A\", 1, 2, 3, 3, 4, 5})", "3");
     eq("List.Mode({\"A\", 1, 2, 3, 3, 4, 5, 5})", "5");
-    eq("List.Modes({})", "{}");
+    fails("List.Modes({})");
     fails("List.Mode({})");
     // List.Covariance: the population covariance.
     eq(
@@ -524,8 +524,10 @@ fn type_type_is_the_primitive_type_of_types() {
 /// an error, a count inside runs.
 #[test]
 fn argument_counts_follow_the_signature_corpus() {
-    // the count or condition of List.LastN is optional (the last item)
-    eq("List.LastN({1, 2, 3})", "{3}");
+    // the count or condition of List.LastN is optional, and an error is raised without it (its page)
+    fails("List.LastN({1, 2, 3})");
+    fails("List.LastN({1, 2, 3}, null)");
+    eq("List.LastN({1, 2, 3}, 1)", "{3}");
     // a culture comparer needs its culture
     fails("Comparer.FromCulture()");
     eq("Value.Is(Comparer.FromCulture(\"en-US\"), type function)", "true");

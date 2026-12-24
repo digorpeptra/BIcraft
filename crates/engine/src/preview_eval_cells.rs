@@ -20,7 +20,8 @@
 //!   the columns the inner expression still varies by.
 //! - **`RANKX`** among `ALL` of a table's columns finds what it ranks among
 //!   ([`Engine::rank_values`]) once per different context: the filters on the ranked columns do
-//!   not change it, so the rows of a ranking by product share one. The value ranked is a tree.
+//!   not change it (but through a filter argument of a `CALCULATE`, [`Engine::ranks_by_outer`]),
+//!   so the rows of a ranking by product share one. The value ranked is a tree.
 //! - **`HASONEVALUE`** and **`SELECTEDVALUE`** of a grouping column: its value in the cell, where
 //!   the count of its table's rows says that one is visible.
 //! - **Anything else** is evaluated by the evaluator itself, once per different context it can
@@ -40,8 +41,11 @@ use bicraft_dax::ast::Expr;
 
 use super::super::{
     Bind, MAX_EXPR_DEPTH, MAX_MEASURE_DEPTH, arg, arith, compares, divide, keyword, mem, need, negate, num,
-    rank_among, reads_data, strictly_equal, timed_out, to_date_args, truth, window,
+    place_of, rank_among, reads_data, strictly_equal, timed_out, to_date_args, truth, window,
 };
+#[path = "preview_eval_over.rs"]
+pub(in crate::preview::general) mod over;
+
 use super::{
     Agg, ColData, ColId, Combos, Engine, Entry, Env, FCtx, Fail, Lut, MAX_CACHE_BYTES, MAX_ENTRY_BYTES,
     MeasureDef, Ranked, Scope, TabId, V, VecPlan, entry_bytes, folds, pure_function, scan,
@@ -81,6 +85,9 @@ impl From<Fail> for Halt {
 }
 
 type Done<T> = Result<T, Halt>;
+
+/// What `RANKX` ranks among in each context it can see, once known.
+type Lists = (Rc<Keys>, Vec<Option<Arc<Ranked>>>);
 
 /// A filter context shared by cells: the filters they have in common, and the grouping columns
 /// whose code each cell adds (with their position in a combination of the grouping).
@@ -133,6 +140,7 @@ impl Names {
             Expr::Var { bindings, body, .. } => {
                 bindings.iter().any(|b| self.in_expr(&b.value)) || self.in_expr(body)
             }
+            Expr::Chain { operands, .. } => any(operands),
             Expr::TableCtor { rows, .. } => any(rows),
             Expr::Tuple { items, .. } => any(items),
             Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } | Expr::Column { .. } => false,
@@ -149,6 +157,9 @@ struct At {
     mdepth: usize,
     /// Inside a measure of the model ([`Engine::in_model_measure`]).
     in_model: bool,
+    /// In the rows of a table iterated, not turned into filters yet: its columns whose values the
+    /// codes give, with their positions ([`over`]). `level` is the context they would make.
+    row: Option<Rc<Vec<(ColId, usize)>>>,
 }
 
 impl At {
@@ -198,6 +209,22 @@ struct Cells<'c> {
     held: usize,
     /// Groups folded since the time allowed was last looked at.
     folded: usize,
+    /// Bytes reserved for what the tree holds.
+    charges: Vec<mem::Charge>,
+}
+
+impl<'c> Cells<'c> {
+    fn of(combos: &'c Combos) -> Cells<'c> {
+        Cells {
+            combos,
+            slots: Vec::new(),
+            keys: HashMap::new(),
+            entries: HashSet::new(),
+            held: 0,
+            folded: 0,
+            charges: Vec::new(),
+        }
+    }
 }
 
 /// One aggregation read from a scan shared by the contexts of a `CALCULATE`: grouped by the
@@ -266,6 +293,13 @@ struct Pure {
     mdepth: usize,
 }
 
+/// Whether a side of an operator is a whole number ([`Engine::is_whole`]).
+enum Side {
+    /// Not asked yet, of this expression.
+    Of(Box<Expr>),
+    Known(Option<bool>),
+}
+
 /// A measure's expression over the cells (see the module's notes).
 enum Node {
     Const(V),
@@ -278,11 +312,15 @@ enum Node {
     Calc(Box<Calc>),
     Rank(Box<Rank>),
     One(Box<One>),
+    Sole(Box<over::Sole>),
+    /// The value of the row's own column (its position in a combination).
+    Own(ColId, usize),
     /// An expression a cell may not need, made into a tree by the first that does.
     Later(Box<(Rc<Expr>, At)>),
     /// `-`, `+` or `NOT`.
     Unary(String, Box<Node>),
-    Arith(String, Box<Node>, Box<Node>),
+    /// An operator, its sides, and whether they are whole numbers.
+    Arith(String, Box<Node>, Box<Node>, Box<(Side, Side)>),
     Compare(String, Box<Node>, Box<Node>),
     /// `&&` (`true`) or `||`.
     Logic(bool, Box<Node>, Box<Node>),
@@ -320,20 +358,27 @@ impl Engine<'_, '_> {
         groups: &[ColId],
         combos: &Combos,
     ) -> bool {
+        combos.len() >= MIN_CELLS && self.cells_can(s, groups)
+    }
+
+    fn cells_can(&self, s: &Scope, groups: &[ColId]) -> bool {
         !off()
             && self.store.is_some()
             && self.groups.is_empty()
             && s.rc.is_empty()
             && !groups.is_empty()
-            && combos.len() >= MIN_CELLS
             && !self.reads_a_source()
     }
 
     /// Whether a table's rows come from a DirectQuery source, or are the groups it sent back: this
     /// form may read a table the cells one by one do not (one related to a filtered table, which
-    /// turns out to hold no filter), and there a table read is a statement sent.
+    /// turns out to hold no filter), and there a table read is a statement sent. Not when the cells
+    /// one by one were too many (`State::dq_groups`).
     pub(super) fn reads_a_source(&self) -> bool {
         let m = self.model;
+        if self.ctx.st.dq_groups {
+            return false;
+        }
         self.ctx.st.dq_model.is_some()
             || m.tables
                 .iter()
@@ -351,7 +396,10 @@ impl Engine<'_, '_> {
         groups: &[ColId],
         combos: &Combos,
     ) -> Result<Option<(Vec<V>, mem::Charge)>, Fail> {
-        if !self.cells_apply(s, groups, combos) {
+        // (each cell of a table iterated is as many as its rows)
+        let few = combos.len() < MIN_CELLS
+            && (combos.len() < 2 || !self.iterates_values(item, &mut HashSet::new(), 0));
+        if few || !self.cells_can(s, groups) {
             return Ok(None);
         }
         let (work, refused, began) = (self.work, self.mem.refused, Instant::now());
@@ -384,14 +432,7 @@ impl Engine<'_, '_> {
             &|| format!("the values of a measure over {n} combinations"),
             n.saturating_mul(std::mem::size_of::<V>()),
         )?;
-        let mut cells = Cells {
-            combos,
-            slots: Vec::new(),
-            keys: HashMap::new(),
-            entries: HashSet::new(),
-            held: 0,
-            folded: 0,
-        };
+        let mut cells = Cells::of(combos);
         let at = At {
             level: Rc::new(Level {
                 fc: fc.child(),
@@ -405,21 +446,14 @@ impl Engine<'_, '_> {
             depth: s.depth,
             mdepth: s.mdepth,
             in_model: false,
+            row: None,
         };
         let mut node = match item {
             CellItem::Expr(e) => self.node(e, &at, &mut cells)?,
             CellItem::Measure(def) => self.measure_node(def, &at, &mut cells)?,
             CellItem::Agg(agg, c) => self.leaf(agg, c, &at, &mut cells)?,
         };
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            if i % STEP == 0 {
-                let folded = std::mem::take(&mut cells.folded);
-                self.tick(n.saturating_sub(i).min(STEP).saturating_add(folded))?;
-            }
-            out.push(self.cell(&mut node, &mut cells, i)?);
-        }
-        Ok((out, charge))
+        Ok((self.cell_all(&mut node, &mut cells)?, charge))
     }
 
     /// The aggregations [`Engine::cell_form`] of `item` reads in the cells' own contexts, for one
@@ -467,6 +501,11 @@ impl Engine<'_, '_> {
                 self.cell_sums(CellItem::Expr(lhs), env, out, d);
                 self.cell_sums(CellItem::Expr(rhs), env, out, d);
             }
+            Expr::Chain { operands, .. } => {
+                for x in operands {
+                    self.cell_sums(CellItem::Expr(x), env, out, d);
+                }
+            }
             Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("DIVIDE") => {
                 for a in args.iter().take(2).flatten() {
                     self.cell_sums(CellItem::Expr(a), env, out, d);
@@ -482,6 +521,9 @@ impl Engine<'_, '_> {
     fn node(&mut self, e: &Expr, at: &At, cells: &mut Cells<'_>) -> Done<Node> {
         if at.depth >= MAX_EXPR_DEPTH {
             return Err(Halt::Leave);
+        }
+        if at.row.is_some() {
+            return self.row_node(e, at, cells);
         }
         match self.shaped(e, at, cells) {
             Err(Halt::Leave) => self.per_key(e, at, cells),
@@ -512,6 +554,7 @@ impl Engine<'_, '_> {
             depth: at.depth.saturating_add(1),
             mdepth: at.mdepth.saturating_add(1),
             in_model: at.in_model || def.in_model,
+            row: None,
         };
         self.node(body, &inner, cells)
     }
@@ -519,7 +562,9 @@ impl Engine<'_, '_> {
     /// The node made for the form of `e`, as [`Engine::scalar`], [`Engine::binary`] and
     /// [`Engine::call`] read it.
     fn shaped(&mut self, e: &Expr, at: &At, cells: &mut Cells<'_>) -> Done<Node> {
-        if let Some((agg, c)) = self.direct_agg(e, &at.names.env, 0) {
+        if at.row.is_none()
+            && let Some((agg, c)) = self.direct_agg(e, &at.names.env, 0)
+        {
             return self.leaf(agg, c, at, cells);
         }
         let d = at.deeper();
@@ -565,7 +610,9 @@ impl Engine<'_, '_> {
                     }
                     "+" | "-" | "*" | "/" | "^" | "&" => {
                         let a = self.boxed(lhs, &d, cells)?;
-                        Ok(Node::Arith(op, a, self.boxed(rhs, &d, cells)?))
+                        let b = self.boxed(rhs, &d, cells)?;
+                        let sides = (Side::Of(lhs.clone()), Side::Of(rhs.clone()));
+                        Ok(Node::Arith(op, a, b, Box::new(sides)))
                     }
                     _ => Err(Halt::Leave),
                 }
@@ -596,7 +643,11 @@ impl Engine<'_, '_> {
                         continue;
                     }
                     let x = self.node(&b.value, &here, cells)?;
-                    let seen = self.touched(&b.value, false, &here)?;
+                    let seen = match at.row {
+                        // (the value of the row's own column is not one a table gives)
+                        Some(_) => at.level.axes.iter().map(|(_, p)| *p).collect(),
+                        None => self.touched(&b.value, false, &here)?,
+                    };
                     let k = cells.slots.len();
                     cells.slots.push(V::Blank);
                     names.push(name, Bind::C(V::Blank), Some((k, seen)));
@@ -609,7 +660,10 @@ impl Engine<'_, '_> {
                 Ok(Node::Let(slots, self.boxed(body, &inner, cells)?))
             }
             Expr::Call { name, args, .. } => self.call_node(e, name, args, at, cells),
-            Expr::Column { .. } | Expr::TableCtor { .. } | Expr::Tuple { .. } => Err(Halt::Leave),
+            // (a long sum is evaluated operand by operand in each context)
+            Expr::Column { .. } | Expr::Chain { .. } | Expr::TableCtor { .. } | Expr::Tuple { .. } => {
+                Err(Halt::Leave)
+            }
         }
     }
 
@@ -669,10 +723,19 @@ impl Engine<'_, '_> {
                 };
                 self.calc_node(calc, at, cells)
             }
-            "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" => self.iterated(e, &d, cells),
+            "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" => {
+                match self.iterated(e, &d, cells) {
+                    Err(Halt::Leave) => self.over_node(&up, args, &d, cells),
+                    r => r,
+                }
+            }
+            "COUNTROWS" => self.over_node(&up, args, &d, cells),
             "RANKX" => self.rank_node(args, d, cells),
             "HASONEVALUE" | "SELECTEDVALUE" => match self.per_key(e, at, cells) {
-                Err(Halt::Leave) => self.one_node(e, &up, args, at, cells),
+                Err(Halt::Leave) => match self.one_node(e, &up, args, at, cells) {
+                    Err(Halt::Leave) => self.sole_node(e, &up, args, at, cells),
+                    r => r,
+                },
                 r => r,
             },
             _ if pure_function(&up, args.len()) => self.pure_node(e, name, args, at, cells),
@@ -979,7 +1042,6 @@ impl Engine<'_, '_> {
     /// `RANKX` with these arguments, as [`Engine::rankx`] reads them.
     fn rank_node(&mut self, args: &[Option<Expr>], at: At, cells: &mut Cells<'_>) -> Done<Node> {
         let (src, body) = (need(args, 0, "RANKX")?, need(args, 1, "RANKX")?);
-        let ranked = self.all_columns(src).ok_or(Halt::Leave)?;
         let asc = match arg(args, 3).map(keyword) {
             None => false,
             Some(Some(k)) if k == "ASC" || k == "DESC" => k == "ASC",
@@ -990,21 +1052,37 @@ impl Engine<'_, '_> {
             Some(Some(k)) if k == "SKIP" || k == "DENSE" => k == "DENSE",
             Some(_) => return Err(Halt::Leave),
         };
-        // each row ranked replaces the filters on the ranked columns by its own
-        let mut seen = self.touched(body, false, &at)?;
-        let axes = &at.level.axes;
-        seen.retain(|p| !axes.iter().any(|(c, q)| q == p && ranked.contains(c)));
-        let keys = self.few_keys(&seen, &at.level, cells)?;
+        let (keys, known) = match self.ranked_once(src, body, &at, cells) {
+            Err(Halt::Leave) => self.over_ranked(src, body, &at, cells)?,
+            r => r?,
+        };
         let value = self.node(arg(args, 2).unwrap_or(body), &at, cells)?;
         Ok(Node::Rank(Box::new(Rank {
             args: args.to_vec(),
-            known: vec![None; keys.count],
+            known,
             at,
             keys,
             value,
             asc,
             dense,
         })))
+    }
+
+    /// The contexts of `RANKX` among `ALL` of columns, each looked up when a cell needs it.
+    fn ranked_once(&mut self, src: &Expr, body: &Expr, at: &At, cells: &mut Cells<'_>) -> Done<Lists> {
+        let ranked = self.all_columns(src).ok_or(Halt::Leave)?;
+        // each row ranked replaces the filters on the ranked columns by its own, but in the filter
+        // arguments
+        let mut seen = self.touched(body, false, at)?;
+        if !self.ranks_by_outer(body, &at.names.env) {
+            let axes = &at.level.axes;
+            seen.retain(|p| !axes.iter().any(|(c, q)| q == p && ranked.contains(c)));
+        }
+        let keys = self.few_keys(&seen, &at.level, cells)?;
+        if keys.count > 1 && self.direct_agg(body, &at.names.env, 0).is_none() {
+            return Err(Halt::Leave);
+        }
+        Ok((Rc::clone(&keys), vec![None; keys.count]))
     }
 
     /// `HASONEVALUE` or `SELECTEDVALUE` (`up`) of a column each cell has one value of: that one,
@@ -1201,9 +1279,9 @@ impl Engine<'_, '_> {
                 bindings.iter().all(|b| self.reads(&b.value, names, out, d))
                     && self.reads(body, names, out, d)
             }
-            Expr::TableCtor { rows: items, .. } | Expr::Tuple { items, .. } => {
-                items.iter().all(|x| self.reads(x, names, out, d))
-            }
+            Expr::TableCtor { rows: items, .. }
+            | Expr::Tuple { items, .. }
+            | Expr::Chain { operands: items, .. } => items.iter().all(|x| self.reads(x, names, out, d)),
             Expr::Call { name, args, .. } => {
                 let up = name.to_ascii_uppercase();
                 match up.as_str() {
@@ -1312,15 +1390,20 @@ impl Engine<'_, '_> {
                     self.in_cell(&o.at, cells, i, |eng, s, _| eng.scalar(&o.e, s))?
                 }
             }
+            Node::Sole(o) => self.sole_value(o, cells, i)?,
+            Node::Own(c, p) => {
+                let combo = cells.combos.get(i).ok_or(Halt::Leave)?;
+                self.value_of_code(*c, combo.get(*p).copied().ok_or(Halt::Leave)?)?
+            }
             Node::Rank(r) => {
-                let x = num(&self.cell(&mut r.value, cells, i)?)?.unwrap_or(0.0);
+                let x = place_of(&self.cell(&mut r.value, cells, i)?)?;
                 let k = r.keys.at(i);
                 if let Some(None) = r.known.get(k) {
                     let among = self.in_cell(&r.at, cells, i, |eng, s, _| eng.rank_values(&r.args, s))?;
                     *r.known.get_mut(k).ok_or(Halt::Leave)? = Some(among.ok_or(Halt::Leave)?);
                 }
                 match r.known.get(k) {
-                    Some(Some(among)) if !x.is_nan() => rank_among(among, x, r.asc, r.dense),
+                    Some(Some(among)) if !x.0.is_nan() => rank_among(among, x, r.asc, r.dense),
                     _ => return Err(Halt::Leave),
                 }
             }
@@ -1338,9 +1421,21 @@ impl Engine<'_, '_> {
                     _ => return Err(Halt::Leave),
                 }
             }
-            Node::Arith(op, a, b) => {
+            Node::Arith(op, a, b, sides) => {
                 let a = self.cell(a, cells, i)?;
-                arith(op, &a, &self.cell(b, cells, i)?)?
+                let b = self.cell(b, cells, i)?;
+                arith(op, &a, &b, |left| {
+                    let (l, r) = &mut **sides;
+                    let side = if left { l } else { r };
+                    match side {
+                        Side::Of(e) => {
+                            let t = self.is_whole(e, &[]);
+                            *side = Side::Known(t);
+                            t
+                        }
+                        Side::Known(t) => *t,
+                    }
+                })?
             }
             Node::Compare(op, a, b) => {
                 let a = self.cell(a, cells, i)?;
@@ -1426,7 +1521,7 @@ fn iterates(up: &str) -> bool {
 /// The value of a literal.
 fn literal(e: &Expr) -> Option<V> {
     match e {
-        Expr::Number { text, .. } => text.parse().ok().map(V::Num),
+        Expr::Number { text, .. } => V::literal(text),
         Expr::Str { value, .. } => Some(V::Text(value.clone())),
         Expr::Bool { value, .. } => Some(V::Bool(*value)),
         _ => None,

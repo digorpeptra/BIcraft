@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::i18n::Lang;
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// Most cards and rows read from a snapshot (the pack's largest visual has about 20 and 40).
 const MAX_CARDS: usize = 60;
@@ -54,6 +54,8 @@ pub struct Ctx<'a> {
     pub visual: &'a str,
     /// Whether `visual.format` can run now.
     pub enabled: bool,
+    /// Why it cannot.
+    pub why: &'a str,
     /// The model's measures, (table, name), for the fx picker.
     pub measures: &'a [(String, String)],
     /// The colours bound to a measure (the snapshot's `chart_pack.rules`: `{"object.property":
@@ -119,11 +121,51 @@ fn s<'v>(v: &'v Value, k: &str) -> &'v str {
 
 /// The cards of a visual's snapshot entry (`chart_pack.cards`, or `bicraft_visual.cards` for
 /// BIcraft's chart visuals, G146), when it has some.
-pub fn cards_of(v: &Value) -> Option<&Vec<Value>> {
-    v.pointer("/chart_pack/cards")
+pub fn cards_of(v: &Value) -> Option<Vec<Value>> {
+    let mut cards = v
+        .pointer("/chart_pack/cards")
         .or_else(|| v.pointer("/bicraft_visual/cards"))
         .and_then(Value::as_array)
-        .filter(|c| !c.is_empty())
+        .filter(|c| !c.is_empty())?
+        .clone();
+    if v.pointer("/chart_pack/kind").and_then(Value::as_str) == Some("mekko") {
+        series_drawn(v, &mut cards);
+    }
+    Some(cards)
+}
+
+/// A Marimekko's series listed when it has fewer.
+const LEAST_SERIES: usize = 6;
+
+/// Leaves out the colours of the series a Marimekko does not have, past the first
+/// [`LEAST_SERIES`], as its format pane in Power BI does (`mekko_visual.ts`); a colour that is set
+/// keeps its row.
+fn series_drawn(v: &Value, cards: &mut [Value]) {
+    let list = |p: &str| v.pointer(p).and_then(Value::as_array).into_iter().flatten();
+    let role = list("/data/columns").position(|c| s(c, "role").eq_ignore_ascii_case("series"));
+    let names: BTreeSet<String> = role
+        .map(|c| {
+            list("/data/rows")
+                .take(bicraft_render::chart_pack::mekko::MAX_ROWS)
+                .filter_map(|r| r.get(c).map(Value::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let shown = names.len().max(LEAST_SERIES);
+    let set = |i: usize| {
+        v.pointer(&format!("/chart_pack/options/color{i}"))
+            .is_some_and(|c| !c.is_null())
+    };
+    for card in cards.iter_mut().filter(|c| s(c, "object") == "colors") {
+        if let Some(rows) = card.get_mut("props").and_then(Value::as_array_mut) {
+            rows.retain(|r| {
+                s(r, "name")
+                    .strip_prefix("series")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_none_or(|i| i <= shown || set(i))
+            });
+        }
+    }
 }
 
 /// The colours a measure sets row by row on a visual's snapshot entry (`chart_pack.rules` or
@@ -257,7 +299,7 @@ pub fn ui(
                 if !is_open {
                     return;
                 }
-                ui.add_enabled_ui(cx.enabled, |ui| {
+                let r = ui.add_enabled_ui(cx.enabled, |ui| {
                     for r in rows(card) {
                         if let Some(e) = row_ui(ui, cx, object, &title, r) {
                             out.push(e);
@@ -265,7 +307,8 @@ pub fn ui(
                     }
                     let label = l.t("Reset to default", "Rétablir les valeurs par défaut");
                     let b = ui.add(
-                        egui::Button::new(egui::RichText::new(label).small().color(t.accent)).frame(false),
+                        egui::Button::new(egui::RichText::new(label).small().color(t.contextual))
+                            .frame(false),
                     );
                     let a11y = format!("{label} {title}");
                     b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, cx.enabled, &a11y));
@@ -277,6 +320,7 @@ pub fn ui(
                         });
                     }
                 });
+                r.response.why(cx.enabled, cx.why);
             });
         ui.add_space(4.0);
     }
@@ -470,7 +514,7 @@ fn text_box(
     }
     let hint = cx.l.t("Default", "Par défaut");
     let resp = ui.add(
-        egui::TextEdit::singleline(&mut entry.1)
+        crate::text_box::TextEdit::singleline(&mut entry.1)
             .hint_text(hint)
             .char_limit(MAX_TEXT)
             .desired_width(if numeric { 70.0 } else { 140.0 }),
@@ -499,5 +543,40 @@ fn text_box(
             entry.1 = now;
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Marimekko's Colors card lists its series, six at least, and a colour that is set (G109).
+    #[test]
+    fn a_marimekko_lists_the_colours_of_its_series() {
+        let props: Vec<Value> = (1..=20)
+            .map(|i| json!({"name": format!("series{i}"), "control": "color"}))
+            .chain([json!({"name": "default", "control": "color"})])
+            .collect();
+        let listed = |series: usize, options: Value| -> Vec<String> {
+            let rows: Vec<Value> = (0..40)
+                .map(|i| json!(["A", format!("S{}", i % series), 1]))
+                .collect();
+            let v = json!({
+                "chart_pack": {"kind": "mekko", "options": options, "cards": [{"object": "colors", "props": props}]},
+                "data": {"columns": [{"role": "category"}, {"role": "Series"}, {"role": "value"}], "rows": rows}});
+            let cards = cards_of(&v).unwrap();
+            rows_names(&cards[0])
+        };
+        assert_eq!(listed(2, json!({})).len(), 6 + 1);
+        assert_eq!(listed(9, json!({})).len(), 9 + 1);
+        let set = listed(2, json!({"color12": "#112233"}));
+        assert!(
+            set.len() == 6 + 2 && set.contains(&"series12".to_string()),
+            "{set:?}"
+        );
+    }
+
+    fn rows_names(card: &Value) -> Vec<String> {
+        rows(card).iter().map(|r| s(r, "name").to_string()).collect()
     }
 }

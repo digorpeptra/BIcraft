@@ -1,0 +1,4 @@
+{"schema":[{"name":"k","type":"keyword"},{"name":"t","type":"text"},{"name":"l","type":"long"},{"name":"i","type":"integer"},{"name":"s","type":"short"},{"name":"b","type":"byte"},{"name":"d","type":"double"},{"name":"f","type":"float"},{"name":"ok","type":"boolean"},{"name":"at","type":"timestamp"},{"name":"day","type":"date"},{"name":"tm","type":"time"},{"name":"ip","type":"ip"},{"name":"o","type":"object"}],
+"datarows":[["a","b",9223372036854775807,-2147483648,32767,-128,1.5e308,0.25,true,"2026-01-02 03:04:05.123456789","2026-01-02","23:59:59","::1",{"x":1}],
+[null,null,null,null,null,null,null,null,null,null,null,null,null,null]],
+"total":2,"size":2,"status":200,"cursor":"d:eyJhIjoxfQ=="}

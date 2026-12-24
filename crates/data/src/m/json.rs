@@ -2,30 +2,63 @@
 //! records, arrays lists, numbers numbers.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::value::{Record, Value};
 
 pub(crate) struct JsonError(pub String);
 
+/// Fields of an object from which their names are looked up by hash.
+const MANY_FIELDS: usize = 32;
+
 struct P<'a> {
+    text: &'a str,
+    /// The bytes of `text`.
     s: &'a [u8],
     pos: usize,
     depth: usize,
     max_depth: usize,
     items: usize,
     max_items: usize,
+    /// The last object read at each depth: the next one there often has the same names.
+    shapes: Vec<Option<Rc<Shape>>>,
+}
+
+/// The names of an object's fields.
+struct Shape {
+    names: Rc<Vec<Rc<str>>>,
+    /// Each one as a key of the text, quotes included, up to the first one with an escape there.
+    keys: Vec<String>,
+}
+
+impl Shape {
+    fn new(names: Vec<Rc<str>>) -> Self {
+        let keys = names.iter().map_while(|n| key_text(n)).collect();
+        Self {
+            names: Rc::new(names),
+            keys,
+        }
+    }
+}
+
+/// `name` as a key of a JSON text; `None` when it has an escape there.
+pub(crate) fn key_text(name: &str) -> Option<String> {
+    let plain = !name.bytes().any(|c| c == b'"' || c == b'\\' || c < 0x20);
+    plain.then(|| format!("\"{name}\""))
 }
 
 /// Parses JSON text. `max_depth` bounds nesting and `max_items` the total number of values.
 pub(crate) fn parse(text: &str, max_depth: usize, max_items: usize) -> Result<Value, JsonError> {
     let mut p = P {
+        text,
         s: text.as_bytes(),
         pos: 0,
         depth: 0,
         max_depth,
         items: 0,
         max_items,
+        shapes: Vec::new(),
     };
     p.ws();
     let v = p.value()?;
@@ -36,7 +69,7 @@ pub(crate) fn parse(text: &str, max_depth: usize, max_items: usize) -> Result<Va
     Ok(v)
 }
 
-impl P<'_> {
+impl<'a> P<'a> {
     fn err(&self, m: &str) -> JsonError {
         JsonError(format!("{m} (at byte {})", self.pos))
     }
@@ -68,7 +101,7 @@ impl P<'_> {
         match self.peek() {
             Some(b'{') => self.nested(true),
             Some(b'[') => self.nested(false),
-            Some(b'"') => Ok(Value::text(self.string()?)),
+            Some(b'"') => Ok(Value::text(&*self.string_of()?)),
             Some(b't') => self.lit("true", Value::Logical(true)),
             Some(b'f') => self.lit("false", Value::Logical(false)),
             Some(b'n') => self.lit("null", Value::Null),
@@ -84,51 +117,136 @@ impl P<'_> {
         }
         self.pos += 1;
         self.ws();
-        let close = if object { b'}' } else { b']' };
-        let mut fields: Vec<(Rc<str>, Value)> = Vec::new();
+        let v = if object { self.object()? } else { self.array()? };
+        self.depth -= 1;
+        Ok(v)
+    }
+
+    /// After a value: whether another follows (after a `,`), else the `close` read.
+    fn more(&mut self, close: u8) -> Result<bool, JsonError> {
+        self.ws();
+        match self.peek() {
+            Some(b',') => self.pos += 1,
+            Some(c) if c == close => {
+                self.pos += 1;
+                return Ok(false);
+            }
+            _ => return Err(self.err("expected `,` or a closing bracket")),
+        }
+        self.ws();
+        Ok(true)
+    }
+
+    fn array(&mut self) -> Result<Value, JsonError> {
         let mut items: Vec<Value> = Vec::new();
-        if self.peek() == Some(close) {
+        if self.peek() == Some(b']') {
             self.pos += 1;
-        } else {
-            loop {
-                self.ws();
-                if object {
-                    if self.peek() != Some(b'"') {
-                        return Err(self.err("expected a field name"));
-                    }
-                    let k = self.string()?;
-                    self.ws();
-                    if self.peek() != Some(b':') {
-                        return Err(self.err("expected `:`"));
-                    }
-                    self.pos += 1;
-                    self.ws();
-                    let v = self.value()?;
-                    // A repeated key keeps the last value, in the first key's position.
-                    match fields.iter_mut().find(|(n, _)| **n == *k) {
-                        Some(slot) => slot.1 = v,
-                        None => fields.push((k.into(), v)),
-                    }
-                } else {
-                    items.push(self.value()?);
-                }
-                self.ws();
-                match self.peek() {
-                    Some(b',') => self.pos += 1,
-                    Some(c) if c == close => {
-                        self.pos += 1;
-                        break;
-                    }
-                    _ => return Err(self.err("expected `,` or a closing bracket")),
-                }
+            return Ok(Value::list(items));
+        }
+        loop {
+            items.push(self.value()?);
+            if !self.more(b']')? {
+                return Ok(Value::list(items));
             }
         }
-        self.depth -= 1;
-        Ok(if object {
-            Value::Record(Rc::new(Record::new(fields)))
-        } else {
-            Value::list(items)
-        })
+    }
+
+    fn object(&mut self) -> Result<Value, JsonError> {
+        let last = self.shapes.get(self.depth).cloned().flatten();
+        let expected = last.as_deref().map_or(&[][..], |l| l.keys.as_slice());
+        let mut values: Vec<Value> = Vec::with_capacity(expected.len());
+        // the names, once one is not the last object's in the same place
+        let mut names: Option<Vec<Rc<str>>> = None;
+        // their places, once there are too many to look through for each new one
+        let mut places: HashMap<Rc<str>, usize> = HashMap::new();
+        let mut more = self.peek() != Some(b'}');
+        if !more {
+            self.pos += 1;
+        }
+        while more {
+            if self.peek() != Some(b'"') {
+                return Err(self.err("expected a field name"));
+            }
+            let same = expected
+                .get(values.len())
+                .filter(|_| names.is_none())
+                .filter(|k| {
+                    self.s
+                        .get(self.pos..)
+                        .is_some_and(|s| s.starts_with(k.as_bytes()))
+                });
+            let k = match same {
+                Some(k) => {
+                    self.pos += k.len();
+                    None
+                }
+                None => Some(self.string_of()?),
+            };
+            self.ws();
+            if self.peek() != Some(b':') {
+                return Err(self.err("expected `:`"));
+            }
+            self.pos += 1;
+            self.ws();
+            let v = self.value()?;
+            match k {
+                None => values.push(v),
+                Some(k) => {
+                    let names = names.get_or_insert_with(|| {
+                        let before = last.iter().flat_map(|l| l.names.iter());
+                        before.take(values.len()).cloned().collect()
+                    });
+                    // A repeated key keeps the last value, in the first key's position.
+                    let place = if places.is_empty() {
+                        names.iter().position(|n| **n == *k)
+                    } else {
+                        places.get(&*k).copied()
+                    };
+                    match place {
+                        Some(i) => {
+                            if let Some(slot) = values.get_mut(i) {
+                                *slot = v;
+                            }
+                        }
+                        None => {
+                            let k: Rc<str> = Rc::from(&*k);
+                            if !places.is_empty() {
+                                places.insert(Rc::clone(&k), names.len());
+                            }
+                            names.push(k);
+                            values.push(v);
+                            if places.is_empty() && names.len() >= MANY_FIELDS {
+                                places = names.iter().cloned().zip(0..).collect();
+                            }
+                        }
+                    }
+                }
+            }
+            more = self.more(b'}')?;
+        }
+        let names = match (names, last) {
+            (None, Some(l)) if l.names.len() == values.len() => Rc::clone(&l.names),
+            (names, last) => {
+                let names = names.unwrap_or_else(|| {
+                    let before = last.iter().flat_map(|l| l.names.iter());
+                    before.take(values.len()).cloned().collect()
+                });
+                let shape = Rc::new(Shape::new(names));
+                let names = Rc::clone(&shape.names);
+                if self.shapes.len() <= self.depth {
+                    self.shapes.resize(self.depth + 1, None);
+                }
+                if let Some(slot) = self.shapes.get_mut(self.depth) {
+                    *slot = Some(shape);
+                }
+                names
+            }
+        };
+        Ok(Value::Record(Rc::new(Record {
+            names,
+            values,
+            view_error: false,
+        })))
     }
 
     fn hex4(&mut self) -> Result<u32, JsonError> {
@@ -215,6 +333,13 @@ pub(crate) enum Scalar<'a> {
     Str(Cow<'a, str>),
 }
 
+/// A field's key.
+pub(crate) enum Key<'a> {
+    /// The one expected at this place in the record.
+    Expected(usize),
+    Other(Cow<'a, str>),
+}
+
 /// Why [`Records`] stopped.
 pub(crate) enum Stop {
     /// Not a list of flat records: an object or an array as a field's value, an item that is not
@@ -239,12 +364,14 @@ impl<'a> Records<'a> {
     /// [`parse`]'s.
     pub(crate) fn new(text: &'a str, max_depth: usize, max_items: usize) -> Result<Self, Stop> {
         let mut p = P {
+            text,
             s: text.as_bytes(),
             pos: 0,
             depth: 0,
             max_depth,
             items: 0,
             max_items,
+            shapes: Vec::new(),
         };
         p.ws();
         if p.peek() != Some(b'[') {
@@ -263,11 +390,48 @@ impl<'a> Records<'a> {
         })
     }
 
+    /// The records from byte `at` of `text`, just after the `,` before one, as [`Records::next`]
+    /// reads them there; its values are counted from 0.
+    pub(crate) fn resume(text: &'a str, at: usize, max_items: usize) -> Self {
+        Records {
+            p: P {
+                text,
+                s: text.as_bytes(),
+                pos: at,
+                depth: 0,
+                max_depth: 0,
+                items: 0,
+                max_items,
+                shapes: Vec::new(),
+            },
+            first: false,
+            done: false,
+        }
+    }
+
+    /// Where the next record is read from: just after the `[` or a `,`; the end of the text once
+    /// the array is read.
+    pub(crate) fn position(&self) -> usize {
+        self.p.pos
+    }
+
+    /// The values counted so far.
+    pub(crate) fn items(&self) -> usize {
+        self.p.items
+    }
+
+    /// Whether the last record is read.
+    pub(crate) fn is_done(&self) -> bool {
+        self.done
+    }
+
     /// Reads the next record, giving each field (its key, its value) to `field`; `false` after
-    /// the last one (the text after the array checked).
+    /// the last one (the text after the array checked). `expected`: the text of the key, quotes
+    /// included and without escapes, that the n-th field usually has.
     pub(crate) fn next(
         &mut self,
-        mut field: impl FnMut(Cow<'a, str>, Scalar<'a>) -> Result<(), Stop>,
+        expected: &[String],
+        mut field: impl FnMut(Key<'a>, Scalar<'a>),
     ) -> Result<bool, Stop> {
         if self.done {
             return Ok(false);
@@ -293,12 +457,18 @@ impl<'a> Records<'a> {
         if p.peek() == Some(b'}') {
             p.pos += 1;
         } else {
-            loop {
+            for nth in 0usize.. {
                 p.ws();
                 if p.peek() != Some(b'"') {
                     return Err(Stop::Bad);
                 }
-                let k = p.string_cow()?;
+                let k = match expected.get(nth) {
+                    Some(k) if p.s.get(p.pos..).is_some_and(|s| s.starts_with(k.as_bytes())) => {
+                        p.pos += k.len();
+                        Key::Expected(nth)
+                    }
+                    _ => Key::Other(p.string_cow()?),
+                };
                 p.ws();
                 if p.peek() != Some(b':') {
                     return Err(Stop::Bad);
@@ -315,7 +485,7 @@ impl<'a> Records<'a> {
                     Some(b'-' | b'0'..=b'9') => Scalar::Num(p.number_text()),
                     _ => return Err(Stop::Bad),
                 };
-                field(k, v)?;
+                field(k, v);
                 p.ws();
                 match p.peek() {
                     Some(b',') => p.pos += 1,
@@ -375,16 +545,21 @@ impl<'a> P<'a> {
         while matches!(self.peek(), Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
             self.pos += 1;
         }
-        std::str::from_utf8(self.s.get(start..self.pos).unwrap_or(&[])).unwrap_or("")
+        self.text.get(start..self.pos).unwrap_or("")
     }
 
     /// A string, borrowed when it has no escape (read by [`P::string`] otherwise).
     fn string_cow(&mut self) -> Result<Cow<'a, str>, Stop> {
+        self.string_of().map_err(|_| Stop::Bad)
+    }
+
+    fn string_of(&mut self) -> Result<Cow<'a, str>, JsonError> {
         let start = self.pos + 1;
         let mut i = start;
         while let Some(&c) = self.s.get(i) {
             if c == b'"' {
-                let t = std::str::from_utf8(self.s.get(start..i).unwrap_or(&[])).map_err(|_| Stop::Bad)?;
+                // (both ends are ASCII: the slice is whole characters)
+                let t = self.text.get(start..i).unwrap_or_default();
                 self.pos = i + 1;
                 return Ok(Cow::Borrowed(t));
             }
@@ -393,6 +568,76 @@ impl<'a> P<'a> {
             }
             i += 1;
         }
-        self.string().map(Cow::Owned).map_err(|_| Stop::Bad)
+        self.string().map(Cow::Owned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::m::tests_fastexcel::Rng;
+
+    fn object(rng: &mut Rng, depth: usize) -> String {
+        const KEYS: &[&str] = &["a", "b", "c", "é", "a\\\"b", "\\u0061", "", "a b"];
+        let mut fields = Vec::new();
+        for usual in KEYS.iter().take(rng.below(5)) {
+            // most often the same names in the same places
+            let key = if rng.below(6) > 0 { usual } else { rng.pick(KEYS) };
+            let value = match rng.below(6) {
+                0 if depth < 3 => object(rng, depth + 1),
+                1 if depth < 3 => format!("[{}, 1,{}]", object(rng, depth + 1), object(rng, depth + 1)),
+                2 => "null".into(),
+                3 => "\"x\\n\"".into(),
+                _ => rng.below(9).to_string(),
+            };
+            let space = ["", " "][rng.below(2)];
+            fields.push(format!("{space}\"{key}\"{space}:{value}{space}"));
+        }
+        format!("{{{}}}", fields.join(","))
+    }
+
+    /// The objects of a list are those each gives read alone, whatever the names of the ones before:
+    /// other names, fewer, more, repeated or escaped ones, objects inside them; a text cut short is
+    /// refused at the same place.
+    #[test]
+    fn objects_after_others_are_those_read_alone() {
+        let shown = |r: Result<Value, JsonError>| match r {
+            Ok(v) => format!("{v:?}"),
+            Err(e) => e.0,
+        };
+        let mut rng = Rng(0x0bad_cafe_1234_5678);
+        let mut shared = 0;
+        for _ in 0..2_000 {
+            let objects: Vec<String> = (0..1 + rng.below(6)).map(|_| object(&mut rng, 0)).collect();
+            let text = format!("[{}]", objects.join(","));
+            let Ok(Value::List(all)) = parse(&text, 64, 10_000) else {
+                panic!("{text}")
+            };
+            assert_eq!(all.len(), objects.len());
+            for (v, o) in all.iter().zip(&objects) {
+                assert_eq!(format!("{v:?}"), shown(parse(o, 64, 10_000)), "{text}");
+            }
+            for pair in all.windows(2) {
+                if let [Value::Record(a), Value::Record(b)] = pair {
+                    shared += usize::from(Rc::ptr_eq(&a.names, &b.names));
+                }
+            }
+            // the last object cut short: refused as it is alone, that far further
+            let last = objects.last().unwrap();
+            let cut = (0..last.len()).filter(|i| last.is_char_boundary(*i));
+            let cut: Vec<usize> = cut.collect();
+            let cut = cut[rng.below(cut.len())];
+            let before = text.len() - 1 - last.len();
+            let alone = shown(parse(&last[..cut], 64, 10_000));
+            let (what, at) = alone.rsplit_once("(at byte ").unwrap();
+            let at: usize = at.trim_end_matches(')').parse().unwrap();
+            let expected = format!("{what}(at byte {})", before + at);
+            assert_eq!(
+                shown(parse(&text[..before + cut], 64, 10_000)),
+                expected,
+                "{text}"
+            );
+        }
+        assert!(shared > 300, "{shared}");
     }
 }

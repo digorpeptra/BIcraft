@@ -325,3 +325,70 @@ fn the_ends_of_a_column_are_kept_without_its_ranks() {
     assert_eq!(kept(&s), (true, false));
     assert_eq!(one(&mut s, "MIN(T[C])", true), first);
 }
+
+/// The first and last values of some rows come from the values those rows hold: a column is ranked
+/// once enough of them were asked for, not by the first.
+#[test]
+fn the_ends_of_some_rows_rank_nothing_at_first() {
+    let values: Vec<CellValue> = (0..2_000).map(|r| value(0, splitmix(r))).collect();
+    let (mut s, _) = table(&values, "en-US");
+    let ranked = |s: &Session| {
+        let st = s.preview.lock();
+        let (_, t) = st.literal.values().next().unwrap();
+        let d = &t.as_ref().ok().unwrap().columns["c"];
+        d.derived.get().ranks.get().is_some()
+    };
+    for storage in [true, false] {
+        let first = one(&mut s, "CALCULATE(MIN(T[C]), T[N] > 0)", storage);
+        assert!(first.is_string() && !ranked(&s), "storage {storage}: {first}");
+    }
+    let asked = |s: &mut Session| {
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        one(s, "CALCULATE(MAX(T[C]), T[G] = 1)", true)
+    };
+    let first = asked(&mut s);
+    assert!(!ranked(&s));
+    for _ in 0..20 {
+        assert_eq!(asked(&mut s), first);
+    }
+    assert!(ranked(&s));
+}
+
+/// The first and last values of few rows by group: those of the evaluator without the storage
+/// engine, and the column is not ranked for them.
+#[test]
+fn the_ends_of_few_rows_by_group_rank_those_rows_alone() {
+    for case in 0..7u64 {
+        let culture = ["en-US", "fr-FR", "tr-TR"][(case % 3) as usize];
+        let values: Vec<CellValue> = (0..3_000)
+            .map(|r| value(case, splitmix(r ^ (case << 20))))
+            .collect();
+        let (mut s, _) = table(&values, culture);
+        let ends = "\"lo\", MIN(T[C]), \"hi\", MAX(T[C])";
+        for q in [
+            format!("EVALUATE SUMMARIZECOLUMNS(T[G], TREATAS({{5, 102, 199}}, T[N]), {ends}) ORDER BY T[G]"),
+            // the total folds the groups
+            format!(
+                "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(T[G], \"all\"), FILTER(ALL(T[N]), T[N] > 1500), {ends}) \
+                 ORDER BY [all], T[G]"
+            ),
+        ] {
+            let got = evaluate(&mut s, &q, true).unwrap_or_else(|e| panic!("{q}: {e}"));
+            let ranked = {
+                let st = s.preview.lock();
+                let (_, t) = st.literal.values().next().unwrap();
+                t.as_ref().ok().unwrap().columns["c"]
+                    .derived
+                    .get()
+                    .ranks
+                    .get()
+                    .is_some()
+            };
+            let want = evaluate(&mut s, &q, false).unwrap();
+            agree(&got["results"], &want["results"], &format!("case {case}: {q}"));
+            if case == 0 {
+                assert!(!ranked, "{q}");
+            }
+        }
+    }
+}

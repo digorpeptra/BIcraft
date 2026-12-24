@@ -158,6 +158,14 @@ impl Wide {
         Wide(out)
     }
 
+    /// The value when it is below 2^96.
+    fn low(&self) -> Option<u128> {
+        let [a, b, c, rest @ ..] = &self.0;
+        rest.iter()
+            .all(|&x| x == 0)
+            .then(|| u128::from(*a) | u128::from(*b) << 32 | u128::from(*c) << 64)
+    }
+
     /// `(self / d, self % d)` for `0 < d < 2^96`.
     fn divrem(self, d: u128) -> (Self, u128) {
         let mut q = [0u32; 8];
@@ -608,6 +616,34 @@ impl Dec {
         Dec::raw(self.mant() / self.unit(), 0, self.neg)
     }
 
+    /// The whole part of `self / o`, toward zero, and the exact remainder, which has `self`'s sign.
+    /// `None` when `o` is 0, and for a quotient out of range.
+    pub fn div_rem(self, o: Dec) -> Option<(Option<Dec>, Dec)> {
+        let scale = self.scale.max(o.scale);
+        // both mantissas at the finer scale
+        let at = |d: Dec| {
+            Some(Wide::mul(
+                d.mant(),
+                pow10_u128(u32::from(scale.checked_sub(d.scale)?))?,
+            ))
+        };
+        let (x, y) = (at(self)?, at(o)?);
+        if o.is_zero() {
+            return None;
+        }
+        if x.cmp(&y).is_lt() {
+            return Some((Some(Dec::raw(0, 0, false)), self));
+        }
+        // o ≤ self, so o at self's scale is below self's mantissa: under 2^96, unless self was the
+        // one scaled up, and then o's mantissa is the one it had
+        let (q, r) = x.divrem(y.low()?);
+        let sign = |m: u128, neg: bool| neg && m != 0;
+        Some((
+            q.low().map(|q| Dec::raw(q, 0, sign(q, self.neg != o.neg))),
+            Dec::raw(r, scale, sign(r, self.neg)),
+        ))
+    }
+
     /// Whether the fractional part is exactly one half.
     pub fn is_half(&self) -> bool {
         self.scale > 0 && self.mant() % self.unit() * 2 == self.unit()
@@ -694,6 +730,14 @@ impl Dec {
     /// The text .NET writes for the decimal (`ToString()`): every digit of the scale, no
     /// exponent, and no sign on zero.
     pub fn to_text(self, decimal: char) -> String {
+        if self.scale == 0 {
+            let sign = if self.is_negative() { "-" } else { "" };
+            // most whole numbers take 64 bits, written faster
+            return match u64::try_from(self.mant()) {
+                Ok(n) => format!("{sign}{n}"),
+                Err(_) => format!("{sign}{}", self.mant()),
+            };
+        }
         let (d, point) = self.digits();
         let mut s = String::new();
         if self.is_negative() {

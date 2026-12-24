@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use bicraft_engine::Session;
+use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
@@ -393,4 +394,43 @@ fn a_contrast_change_while_running_is_followed() {
     changes.borrow_mut().push(false);
     steps(&mut h, 3);
     assert_eq!(h.state().prefs.theme, Brightness::Light);
+}
+
+/// The Visualizations pane's Theme tab edits the report's theme with nothing selected: Apply
+/// sends what changed, Reset takes it back, and a theme set elsewhere shows at once.
+#[test]
+fn the_theme_tab_edits_the_reports_theme() {
+    let mut h = app("en-US");
+    h.state_mut().prefs.panes.build = true;
+    steps(&mut h, 3);
+    h.get_by_label("Theme").click();
+    steps(&mut h, 3);
+    let greyed = |h: &Harness<'_, App>, name: &str| h.get_by_label(name).accesskit_node().is_disabled();
+    assert!(greyed(&h, "Apply") && greyed(&h, "Reset"));
+    retype(&mut h, "Color 1", "#12");
+    assert!(greyed(&h, "Apply") && !greyed(&h, "Reset"), "not a colour yet");
+    h.get_by_label("Reset").click();
+    steps(&mut h, 3);
+    assert!(greyed(&h, "Reset"));
+    retype(&mut h, "Color 1", "#123456");
+    h.get_by_label("Apply").click();
+    let first = |h: &Harness<'_, App>| {
+        let l = h.state().loaded.as_ref();
+        l.and_then(|l| l.snap.pointer("/report/theme/data_colors/0").cloned())
+    };
+    until(&mut h, |h| first(h) == Some(json!("#123456")));
+    steps(&mut h, 3);
+    assert!(greyed(&h, "Apply"), "the theme applied is the one shown");
+    // the gallery's theme replaces it
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "theme.set",
+            params: json!({"builtin": "harbor"}),
+        },
+        crate::app::Then::Nothing,
+    );
+    until(&mut h, |h| theme_name(h) == "BIcraft Harbor");
+    steps(&mut h, 3);
+    let name = h.get_by_role_and_label(Role::TextInput, "Name").value();
+    assert_eq!(name.as_deref(), Some("BIcraft Harbor"));
 }

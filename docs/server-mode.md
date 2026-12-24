@@ -150,6 +150,7 @@ command table.
 | `model.storage_stats` | `cache_abf` | path or null/"" | |
 | `model.export_vpax` | `path` | path | target |
 | `model.export_vpax` | `cache_abf` | path or null/"" | |
+| `query.export_template`, `source.export_pbids` | `path` | path | target |
 | `model.analyze` | `rules` | path or list of paths | inline rule objects untouched |
 | `model.usage`, `model.unused`, `model.remove_unused` | `reports` | path or list of paths | read only (report parts); PBIP folders tree-checked like `file.open`; results name a report by its file name, never by its path |
 | `table.import`, `table.set_data` | `csv` | path or text | see above |
@@ -386,11 +387,12 @@ several processes can serve the same folder at once (read replicas, docs/web-dep
   be serving the folder), no recovery journal and no autosave (`--read-only` refuses
   `--recovery-dir`, `BICRAFT_RECOVERY_DIR`, `--allow-autosave` and `--viewer-control`, which needs
   editor access). Viewer logins, and the embed tokens revoked by an owner ([embedding.md](embedding.md),
-  "Revoking a token"), stay in memory unless `--viewer-logins-dir` names a folder (outside
+  "Revoking a token"), and what readers left in their reports ([auth.md](auth.md), "The viewer in a
+  browser") stay in memory unless `--viewer-logins-dir` names a folder (outside
   the root, as always);
 - the server takes no lock on the workspace's files. Reading them from several processes is safe:
   a read view opens the saved file into memory. What sessions write besides goes outside the root,
-  per process: spill files and export temporaries under the process' temporary folder
+  per process: spill files and export temporaries, removed after use, under the process' temporary folder
   (`TMPDIR`, `BICRAFT_SPILL_DIR`), the kept aggregations in the user's cache folder (each written
   to a file named after the process id, then renamed into place).
 

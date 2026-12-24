@@ -1254,3 +1254,274 @@ fn filter_removal_columns_come_from_one_table() {
         "CALCULATE(SUM(Sales[Quantity]), REMOVEFILTERS(Sales), REMOVEFILTERS(Product[Category]))",
     );
 }
+
+/// The kind deviations of the signature corpus settled from the public function pages (G19). Each
+/// refusal has its valid counterparts beside it: a valid expression flagged is the worse mistake.
+#[test]
+fn add_missing_items_sections() {
+    let sc = "SUMMARIZECOLUMNS(Sales[Channel], \"x\", [Total])";
+    clean(
+        M,
+        &format!("COUNTROWS(ADDMISSINGITEMS(Sales[Channel], {sc}, Sales[Channel]))"),
+    );
+    clean(M, &format!("COUNTROWS(ADDMISSINGITEMS({sc}))"));
+    clean(M, &format!("COUNTROWS(ADDMISSINGITEMS({sc}, Sales[Channel]))"));
+    clean(
+        M,
+        &format!(
+            "VAR t = {sc} VAR f = TREATAS({{\"Web\"}}, Sales[Channel]) RETURN \
+             COUNTROWS(ADDMISSINGITEMS(Sales[Channel], t, Sales[Channel], f, Sales[Quantity], f))"
+        ),
+    );
+    clean(
+        M,
+        "COUNTROWS(ADDMISSINGITEMS(Sales[Channel], \
+         SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Channel], \"T\"), \"x\", [Total]), \
+         ROLLUPISSUBTOTAL(Sales[Channel], [T])))",
+    );
+    rejects(
+        M,
+        "COUNTROWS(ADDMISSINGITEMS(Sales[Channel], 1, Sales[Channel]))",
+        "table-expected",
+    );
+    rejects(
+        M,
+        &format!("COUNTROWS(ADDMISSINGITEMS(Sales[Channel], {sc}, [Total]))"),
+        "column-ref-expected",
+    );
+    rejects(
+        M,
+        &format!("COUNTROWS(ADDMISSINGITEMS(Sales[Channel], {sc}, Sales))"),
+        "section-order",
+    );
+    rejects(
+        M,
+        &format!("COUNTROWS(ADDMISSINGITEMS(Sales[Channel], {sc}, Sales[Channel], 1))"),
+        "table-expected",
+    );
+}
+
+#[test]
+fn start_at_values_come_in_pairs() {
+    for f in ["ISAFTER", "ISONORAFTER"] {
+        let on = |args: &str| format!("COUNTROWS(FILTER(Sales, {f}({args})))");
+        clean(M, &on("Sales[Quantity], 1"));
+        clean(M, &on("Sales[Quantity], 1, DESC, Sales[Channel], \"a\", ASC"));
+        clean(M, &on("Sales[Quantity], 1, Sales[Channel], \"a\""));
+        rejects(
+            M,
+            &on("Sales[Quantity], 1, ASC, Sales[Channel]"),
+            "unpaired-value",
+        );
+    }
+}
+
+#[test]
+fn topnskip_orders_and_ties() {
+    clean(M, "COUNTROWS(TOPNSKIP(2, 1, Sales))");
+    clean(M, "COUNTROWS(TOPNSKIP(2, 1, Sales, Sales[Quantity]))");
+    clean(
+        M,
+        "COUNTROWS(TOPNSKIP(2, 1, Sales, Sales[Quantity], DESC, Sales[Channel], ASC))",
+    );
+    clean(
+        M,
+        "COUNTROWS(TOPNSKIP(2, 1, Sales, Sales[Quantity], DESC, Sales[Channel]))",
+    );
+    clean(M, "COUNTROWS(TOPNSKIP(2, 1, Sales, Sales[Quantity], , 1))");
+    rejects(
+        M,
+        "COUNTROWS(TOPNSKIP(2, 1, Sales, Product, ASC))",
+        "scalar-expected",
+    );
+    rejects(
+        M,
+        "COUNTROWS(TOPNSKIP(2, 1, Sales, Sales[Quantity], \"a\"))",
+        "invalid-keyword",
+    );
+}
+
+#[test]
+fn rankx_ranks_the_value_where_it_is_called() {
+    rejects(M, "RANKX(Sales, Sales[Quantity])", "no-row-context");
+    rejects(M, "RANKX(ALL(Sales), Sales[Quantity], , DESC)", "no-row-context");
+    // one finding, on the column
+    assert_eq!(
+        codes(M, "RANKX(ALL(Sales), Sales[Quantity] + 1)", Severity::Error),
+        ["no-row-context"]
+    );
+    clean(M, "RANKX(ALL(Product), [Total])");
+    clean(M, "RANKX(ALL(Product), CALCULATE(SUM(Sales[Quantity])), , DESC)");
+    clean(M, "RANKX(Sales, Sales[Quantity], 1)");
+    clean(M, "RANKX(ALL(Sales), SUMX(Sales, Sales[Quantity]))");
+    clean(M, "SUMX(Sales, RANKX(ALL(Sales), Sales[Quantity]))");
+    clean(CC, "RANKX(Sales, Sales[Quantity])");
+    clean(CC, "RANKX(ALL(Sales), Sales[Quantity], , DESC, DENSE)");
+    clean(
+        M,
+        "VAR t = ADDCOLUMNS(VALUES(Product[Category]), \"q\", [Total]) RETURN \
+         MAXX(t, RANKX(t, [q]))",
+    );
+    clean(
+        CT,
+        "ADDCOLUMNS(Product, \"r\", RANKX(Product, Product[Category]))",
+    );
+}
+
+#[test]
+fn text_search_reads_the_row_s_text() {
+    for f in ["TEXTCONTAINS", "TEXTSIMILARITY"] {
+        rejects(M, &format!("{f}(Sales[Channel], \"web\")"), "no-row-context");
+        clean(CC, &format!("{f}(Sales[Channel], \"web\")"));
+        clean(M, &format!("MAXX(Sales, {f}(Sales[Channel], \"web\"))"));
+    }
+    clean(
+        M,
+        "COUNTROWS(FILTER(Sales, TEXTCONTAINS(Sales[Channel], \"web\")))",
+    );
+    // its column is the one the boolean filter is on
+    clean(M, "CALCULATE([Total], TEXTCONTAINS(Sales[Channel], \"web\"))");
+}
+
+#[test]
+fn issubtotal_belongs_to_summarize() {
+    rejects(M, "IF(ISSUBTOTAL(Sales[Channel]), 1)", "no-row-context");
+    clean(
+        CT,
+        "SUMMARIZE(Sales, ROLLUP(Sales[Channel]), \"q\", SUM(Sales[Quantity]), \"t\", ISSUBTOTAL(Sales[Channel]))",
+    );
+    clean(
+        M,
+        "COUNTROWS(FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Channel]), \"t\", ISSUBTOTAL(Sales[Channel])), [t]))",
+    );
+}
+
+#[test]
+fn arguments_read_when_the_object_is_defined() {
+    rejects(
+        CC,
+        "PATH(Sales[ProductKey], Sales[ProductKey])",
+        "path-same-column",
+    );
+    clean(CC, "PATH(Sales[ProductKey], Sales[CustomerKey])");
+    rejects(M, "TOCSV(Sales, \"a\")", "number-expected");
+    rejects(M, "TOJSON(Sales, \"a\")", "number-expected");
+    clean(M, "TOCSV(Sales, 5, \";\")");
+    clean(M, "TOJSON(Sales)");
+}
+
+/// `SAMPLEAXISWITHLOCALMINMAX`'s sections, as its public page lists them and as Desktop's line
+/// charts write them (an empty series, then the criterion).
+#[test]
+fn sample_axis_sections() {
+    let call = |rest: &str| {
+        format!(
+            "COUNTROWS(SAMPLEAXISWITHLOCALMINMAX(10, SELECTCOLUMNS(Sales, \"x\", Sales[Quantity], \
+             \"y\", [Total], \"s\", Sales[Channel]), {rest}))"
+        )
+    };
+    clean(M, &call("[x], [y], 10"));
+    clean(M, &call("[x], [y], [y], 10, [s], ALPHABETICAL, ASC, 100, 5, 3"));
+    clean(M, &call("[x], [y], 350, , ALPHABETICAL, DESC, 105, 1"));
+    rejects(M, &call("1, [y], 10"), "column-ref-expected");
+    rejects(M, &call("[x], 1, 10"), "column-ref-expected");
+    // the numbers of the last section are checked, not taken for measures
+    rejects(M, &call("[x], [y], Sales, [s]"), "scalar-expected");
+}
+
+/// Every branch of a long `SWITCH` is checked in one pass over its arguments.
+#[test]
+fn a_switch_of_many_branches_is_checked_once() {
+    let n = 40_000;
+    let mut text = String::from("SWITCH(MAX(Sales[Quantity])");
+    for i in 0..n {
+        text.push_str(&format!(", {i}, {i}"));
+    }
+    text.push_str(", \"text\", 1)");
+    let t0 = std::time::Instant::now();
+    warns(M, &text, "runtime-incompatible-comparison");
+    let took = t0.elapsed().as_secs_f64();
+    println!("SWITCH of {n} branches: {took:.2} s");
+    // quadratic work took over a minute in a test build
+    assert!(took < 15.0, "{took:.1} s");
+}
+
+/// `EXTERNALMEASURE` needs a connection to a remote model; one of any kind is enough.
+#[test]
+fn external_measures_need_a_remote_model() {
+    let text = "EXTERNALMEASURE(\"Total Sales\", CURRENCY, \"DirectQuery to AS - Shop\")";
+    rejects(M, text, "no-remote-model");
+    let mut m = model();
+    m.expressions.push(bicraft_model::NamedExpression {
+        name: "DirectQuery to AS - Shop".into(),
+        expression: "let Source = AnalysisServices.Database(\"powerbi://x\", \"Shop\") in Source".into(),
+        ..Default::default()
+    });
+    assert!(run_on(&m, M, text).valid);
+    let mut m = model();
+    m.tables[1].partitions[0].source_type = "entity".into();
+    assert!(run_on(&m, M, text).valid);
+    // without a model nothing is known
+    assert!(validate_as(text, &Context::default(), M).valid);
+}
+
+/// The width of a table counts its new columns' names, not the texts among their values.
+#[test]
+fn texts_among_the_values_are_no_columns() {
+    let city = "VALUES(Customer[City])";
+    for one in [
+        "ROW(\"City\", \"Nice\")",
+        "SELECTCOLUMNS(Customer, \"City\", \"Nice\")",
+        "SELECTCOLUMNS(Customer, Customer[City])",
+        "SUMMARIZE(Customer, Customer[City])",
+        "DISTINCT(SELECTCOLUMNS(Customer, \"c\", Customer[City] & \"x\"))",
+    ] {
+        clean(CT, &format!("UNION({city}, {one})"));
+        clean(CT, &format!("UNION({one}, {city})"));
+        rejects(CT, &format!("UNION({one}, Customer)"), "table-width-mismatch");
+    }
+    clean(
+        CT,
+        "UNION(ADDCOLUMNS(VALUES(Customer[City]), \"kind\", \"city\"), ROW(\"a\", \"x\", \"b\", \"y\"))",
+    );
+    clean(
+        CT,
+        "UNION(SUMMARIZE(Customer, Customer[City], \"kind\", \"city\"), {(\"a\", \"b\")})",
+    );
+    // the subtotal modifiers' columns are not counted: nothing is said of such a table's width
+    clean(
+        CT,
+        "UNION(SUMMARIZE(Sales, ROLLUP(Sales[Channel]), \"q\", SUM(Sales[Quantity])), {(\"a\", 1)})",
+    );
+}
+
+/// `ISERROR` and `IFERROR` are there for what fails.
+#[test]
+fn a_handled_error_is_not_announced() {
+    clean(M, "IFERROR(VALUE(\"x\"), -1)");
+    clean(M, "IF(ISERROR(VALUE(\"x\") + MOD(1, 0)), 0, 1)");
+    warns(M, "VALUE(\"x\")", "runtime-conversion");
+    warns(M, "IFERROR([Total], 0) + VALUE(\"x\")", "runtime-conversion");
+}
+
+/// The is-subtotal columns of `ROLLUPADDISSUBTOTAL` are columns of the result.
+#[test]
+fn subtotal_columns_are_known_to_order_by() {
+    let m = model();
+    let ctx = Context {
+        model: Some(&m),
+        table: None,
+    };
+    let rolled = "SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Sales[Channel], Customer[City]), \"IsT\"), \"q\", [Total])";
+    for table in [
+        rolled.to_string(),
+        format!(
+            "ADDMISSINGITEMS(Sales[Channel], {rolled}, ROLLUPISSUBTOTAL(ROLLUPGROUP(Sales[Channel]), [IsT]))"
+        ),
+    ] {
+        let q = format!("EVALUATE {table} ORDER BY [IsT], [q], Customer[City]");
+        let v = validate_query(&q, &ctx);
+        assert!(v.valid && v.diagnostics.is_empty(), "{q}: {:#?}", v.diagnostics);
+        assert!(!validate_query(&format!("EVALUATE {table} ORDER BY [Nope]"), &ctx).valid);
+    }
+}

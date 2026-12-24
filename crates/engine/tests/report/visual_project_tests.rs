@@ -242,6 +242,188 @@ fn a_project_of_several_modules_and_an_out_path() {
     run(&mut s, "visual.pack", json!({"folder": dir.join("d")}));
 }
 
+/// A project of `edits` over a fresh scaffold (guid `packed1`).
+fn project(s: &mut Session, folder: &Path, edits: &[(&str, &str)]) {
+    run(
+        s,
+        "visual.scaffold",
+        json!({"folder": folder, "name": "packed", "guid": "packed1"}),
+    );
+    for (rel, text) in edits {
+        let path = folder.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+/// The `.pbiviz.json` of a package, through the reader of `visual.import_custom`, and the
+/// package's size.
+fn packed_body(s: &mut Session, folder: &Path, options: Value) -> (Value, Value) {
+    let out = folder.join("dist/x.pbiviz");
+    let mut p = json!({"folder": folder, "out": out});
+    for (k, v) in options.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    let answer = run(s, "visual.pack", p);
+    let read = bicraft_pbix::pbiviz::read_pbiviz(&std::fs::read(&out).unwrap()).unwrap();
+    let (_, body) = read
+        .files
+        .iter()
+        .find(|(n, _)| n.ends_with(".pbiviz.json"))
+        .unwrap();
+    (answer, serde_json::from_slice(body).unwrap())
+}
+
+fn manifest_with(extra: &str) -> String {
+    format!(
+        "{{\n  \"visual\": {{\"guid\": \"packed1\", \"name\": \"b\"}},\n  \"style\": \"style/visual.css\",\n  {extra}\n}}"
+    )
+}
+
+/// The texts of `pbiviz.json` `stringResources` files and of the locale folders, a folder's
+/// taking the place of a file's of the same key (Microsoft Learn, "Add the locale in Power BI for
+/// Power BI visuals").
+#[test]
+fn a_package_carries_the_texts_of_both_kinds_of_resource_files() {
+    let dir = TempDir::new("engine-vp-strings");
+    let mut s = Session::new();
+    let manifest = manifest_with("\"stringResources\": [\"./texts/fr.json\", \"texts/ru.json\"]");
+    project(
+        &mut s,
+        dir.path(),
+        &[
+            ("pbiviz.json", manifest.as_str()),
+            (
+                "texts/fr.json",
+                "{\"locale\": \"fr-FR\", \"values\": {\"Role_A\": \"du fichier\", \"Role_B\": \"Mesure\", \"n\": 3}}",
+            ),
+            (
+                "texts/ru.json",
+                "{\"locale\": \"ru-RU\", \"values\": {\"Role_A\": \"Задача\"}}",
+            ),
+            (
+                "stringResources/fr-FR/resources.resjson",
+                "{\"Role_A\": \"Catégorie\"}",
+            ),
+            (
+                "stringResources/en-US/resources.resjson",
+                "{\"Role_A\": \"Category\"}",
+            ),
+            ("stringResources/xx-YY/resources.resjson", "{\"Role_A\": \"?\"}"),
+        ],
+    );
+    let (answer, body) = packed_body(&mut s, dir.path(), json!({}));
+    assert_eq!(
+        body["stringResources"],
+        json!({
+            "en-US": {"Role_A": "Category"},
+            "fr-FR": {"Role_A": "Catégorie", "Role_B": "Mesure"},
+            "ru-RU": {"Role_A": "Задача"},
+            "xx-YY": {"Role_A": "?"},
+        })
+    );
+    assert_eq!(answer["locales"], json!(["en-US", "fr-FR", "ru-RU", "xx-YY"]));
+    let warnings = answer["warnings"].as_array().unwrap();
+    let about = |t: &str| {
+        warnings
+            .iter()
+            .filter(|w| w.as_str().unwrap().contains(t))
+            .count()
+    };
+    assert_eq!((about("xx-YY"), about("fr-FR`")), (1, 0), "{warnings:?}");
+}
+
+/// `externalJS`: the project's own scripts, in their order, before the visual's.
+#[test]
+fn external_scripts_of_the_project_are_packed_before_the_visual() {
+    let dir = TempDir::new("engine-vp-external");
+    let mut s = Session::new();
+    let manifest = manifest_with("\"externalJS\": [\"./lib/b.js\", \"lib/a.js\", \"lib/b.js\"]");
+    project(
+        &mut s,
+        dir.path(),
+        &[
+            ("pbiviz.json", manifest.as_str()),
+            ("lib/a.js", "/*! A | MIT */\nvar fromA = fromB + 1;\n"),
+            ("lib/b.js", "var fromB = 1"),
+            (
+                "src/visual.ts",
+                "declare const fromA: number;\nexport class Visual { update() { return fromA; } }\n",
+            ),
+        ],
+    );
+    for options in [json!({}), json!({"minify": true})] {
+        let (answer, body) = packed_body(&mut s, dir.path(), options.clone());
+        assert_eq!(
+            answer["external_js"],
+            json!(["lib/b.js", "lib/a.js"]),
+            "{options}"
+        );
+        let twice = answer["warnings"].to_string();
+        assert!(twice.contains("named twice"), "{twice}");
+        let js = body["content"]["js"].as_str().unwrap();
+        let at = |t: &str| js.find(t).unwrap_or_else(|| panic!("`{t}` not in {js}"));
+        assert!(
+            at("var fromB") < at("A | MIT") && at("var fromA") < at("var packed1"),
+            "{js}"
+        );
+        assert!(js.contains("return fromA"), "{js}");
+    }
+}
+
+/// Smaller files and a source map are asked for: neither changes the package otherwise.
+#[test]
+fn a_smaller_package_and_a_source_map_are_options() {
+    let dir = TempDir::new("engine-vp-small");
+    let mut s = Session::new();
+    project(&mut s, dir.path(), &[]);
+    let (plain, body) = packed_body(&mut s, dir.path(), json!({}));
+    let (small, less) = packed_body(&mut s, dir.path(), json!({"minify": true}));
+    assert_eq!(plain["source_map_bytes"], Value::Null);
+    let n = |v: &Value, k: &str| v[k].as_u64().unwrap();
+    assert!(n(&small, "bytes") < n(&plain, "bytes"), "{small} {plain}");
+    assert!(n(&small, "js_bytes") < n(&plain, "js_bytes"), "{small} {plain}");
+    let text = |b: &Value, k: &str| b["content"][k].as_str().unwrap().to_string();
+    assert!(text(&less, "css").len() < text(&body, "css").len());
+    assert!(
+        text(&less, "css").contains(".bicraft-visual p{margin: 4px 8px;}"),
+        "{less}"
+    );
+    for same in ["visual", "capabilities", "apiVersion", "author"] {
+        assert_eq!(less[same], body[same], "{same}");
+    }
+    // what the host looks for is there under its own name
+    for kept in [
+        "var packed1=",
+        "getFormattingModel()",
+        "visuals.plugins",
+        "update(",
+    ] {
+        assert!(text(&less, "js").contains(kept), "{kept}: {less}");
+    }
+    // the map ends the script: Power BI loads no .map file
+    for minify in [false, true] {
+        let (answer, mapped) = packed_body(&mut s, dir.path(), json!({"minify": minify, "source_map": true}));
+        let js = text(&mapped, "js");
+        let without = text(if minify { &less } else { &body }, "js");
+        let (script, map) = js
+            .split_once("//# sourceMappingURL=data:application/json;charset=utf-8;base64,")
+            .unwrap();
+        assert_eq!(script.trim_end(), without.trim_end());
+        assert!(!map.trim_end().contains('\n'));
+        assert!(n(&answer, "source_map_bytes") > 0);
+        let built = run(
+            &mut s,
+            "visual.build",
+            json!({"folder": dir.path(), "minify": minify, "source_map": true}),
+        );
+        assert_eq!(
+            built["js_bytes"], answer["js_bytes"],
+            "build and pack write alike"
+        );
+    }
+}
+
 /// Writes `rel` = `text` in the project (after a fresh scaffold) and returns the build's error.
 /// A malformed project: its name, the files written over a fresh scaffold, the error expected.
 type Case<'a> = (&'a str, Vec<(&'a str, String)>, &'a str);
@@ -273,18 +455,31 @@ fn malformed_projects_are_refused_with_their_reason() {
         |guid: &str, extra: &str| format!("{{\"visual\": {{\"guid\": \"{guid}\", \"name\": \"b\"}}{extra}}}");
     let cases: Vec<Case> = vec![
         ("syntax", vec![("src/visual.ts", "export class Visual {\n  update() { let x = ; }\n}\n".into())], "src/visual.ts:2:"),
-        ("npm", vec![("src/visual.ts", "import * as d3 from \"d3\";\nexport class Visual { u() { return d3; } }\n".into())], "`d3`, a package"),
+        ("npm", vec![("src/visual.ts", "import * as d3 from \"d3\";\nexport class Visual { u() { return d3; } }\n".into())], "src/visual.ts:1:1: imports `d3`, a package"),
         ("missing-import", vec![("src/visual.ts", "import { x } from \"./x\";\nexport class Visual { u() { return x; } }\n".into())], "`./x`"),
         ("cycle", vec![
             ("src/visual.ts", "import { b } from \"./b\";\nexport const a = 1;\nexport class Visual { u() { return b; } }\n".into()),
             ("src/b.ts", "import { a } from \"./visual\";\nexport const b = a;\n".into()),
-        ], "import cycle"),
+        ], "src/b.ts:1:1: import cycle"),
         ("no-class", vec![("src/visual.ts", "export class Other {}\n".into())], "does not export the class `Visual`"),
-        ("no-entry", vec![("tsconfig.json", "{\"files\": [\"src/nope.ts\"]}".into())], "src/nope.ts"),
+        ("no-entry", vec![("tsconfig.json", "{\"files\": [\n\"src/nope.ts\"]}".into())], "tsconfig.json:2:1: `files` names `src/nope.ts`"),
+        ("jsx-entry", vec![("src/visual.tsx", "export class Visual {}".into()), ("tsconfig.json", "{\"files\": [\"src/visual.tsx\"]}".into())], "tsconfig.json:1:12: `files` names `src/visual.tsx`, JSX"),
+        ("jsx-import", vec![("src/view.tsx", "<a/>".into()), ("src/visual.ts", "\nimport { v } from \"./view\";\nexport class Visual { u() { return v; } }\n".into())], "src/visual.ts:2:1: imports `./view`, JSX"),
         ("bad-guid", vec![("pbiviz.json", manifest("../evil", ""))], "visual.guid"),
         ("no-guid", vec![("pbiviz.json", "{\"visual\": {}}".into())], "no `visual.guid`"),
         ("not-json", vec![("pbiviz.json", "{nope".into())], "not valid JSON"),
         ("less", vec![("pbiviz.json", manifest("b1", ", \"style\": \"style/visual.less\""))], "LESS is not compiled"),
+        ("less-line", vec![("pbiviz.json", manifest_with("\"style\": \"style/visual.less\""))], "pbiviz.json:4:12: `style` is `style/visual.less`"),
+        ("js-npm", vec![("pbiviz.json", manifest_with("\"externalJS\": [\"lib/a.js\",\n    \"node_modules/d3/dist/d3.js\"]")), ("lib/a.js", "1".into())], "pbiviz.json:5:5: `externalJS` names `node_modules/d3/dist/d3.js`, an npm package"),
+        ("js-web", vec![("pbiviz.json", manifest_with("\"externalJS\": [\"https://example.com/a.js\"]"))], "pbiviz.json:4:18: `externalJS` names `https://example.com/a.js`, a web address"),
+        ("js-out", vec![("pbiviz.json", manifest_with("\"externalJS\": [\"../a.js\"]"))], "inside the project folder"),
+        ("js-missing", vec![("pbiviz.json", manifest_with("\"externalJS\": [\"lib/none.js\"]"))], "pbiviz.json:4:18: `externalJS` names `lib/none.js`, which cannot be read"),
+        ("js-kind", vec![("pbiviz.json", manifest_with("\"externalJS\": [\"lib/a.css\"]"))], "not a .js file"),
+        ("js-type", vec![("pbiviz.json", manifest_with("\"externalJS\": {\"a\": 1}"))], "pbiviz.json:4:17: `externalJS` must be a list"),
+        ("js-item", vec![("pbiviz.json", manifest_with("\"externalJS\": [3]"))], "pbiviz.json:4:18: `externalJS` must be a list"),
+        ("js-module", vec![("pbiviz.json", manifest_with("\"externalJS\": [\"lib/m.js\"]")), ("lib/m.js", "let a = 1;\nexport { a };\n".into())], "lib/m.js:2:1: "),
+        ("text-shape", vec![("pbiviz.json", manifest_with("\"stringResources\": [\"t.json\"]")), ("t.json", "{\"Role\": \"a\"}".into())], "pbiviz.json:4:23: t.json must be an object of `locale` and `values`"),
+        ("text-out", vec![("pbiviz.json", manifest_with("\"stringResources\": [\"/etc/t.json\"]"))], "inside the project folder"),
         ("escape", vec![("pbiviz.json", manifest("b1", ", \"capabilities\": \"../caps.json\""))], "inside the project folder"),
         ("absolute", vec![("pbiviz.json", manifest("b1", ", \"assets\": {\"icon\": \"/etc/icon.png\"}"))], "inside the project folder"),
         ("icon", vec![("assets/icon.png", "not a png".into())], "not a PNG"),
@@ -386,6 +581,8 @@ fn hostile_parameters_give_errors() {
             json!({"folder": ""}),
             json!({"folder": "\u{0}"}),
             json!({"folder": "x", "out": 5}),
+            json!({"folder": "x", "minify": "yes"}),
+            json!({"folder": "x", "source_map": 1}),
             json!({"folder": "x", "name": {"a": 1}}),
         ] {
             assert!(s.execute(id, &params).is_err(), "{id} {params}");

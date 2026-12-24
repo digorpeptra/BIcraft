@@ -195,6 +195,11 @@ fn yaml_limits_depth_nodes_and_size() {
     }
     let e = crate::citest_yaml::parse(&block).unwrap_err();
     assert!(e.contains("nested deeper"), "{e}");
+    // as deep as the text is long: refused at the limit, before the parser goes on calling itself
+    for level in ["- ", "? "] {
+        let e = crate::citest_yaml::parse(&level.repeat(200_000)).unwrap_err();
+        assert!(e.contains("nested deeper"), "{e}");
+    }
     let many = "- 1\n".repeat(crate::citest_yaml::MAX_NODES + 1);
     assert!(
         crate::citest_yaml::parse(&many)

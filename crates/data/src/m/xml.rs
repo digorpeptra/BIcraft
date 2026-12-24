@@ -74,6 +74,76 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// A worksheet cell written in the usual form ([`Lexer::plain_cell`]).
+pub(crate) struct PlainCell<'a> {
+    /// 0-based.
+    pub row: usize,
+    pub col: usize,
+    /// The `s` attribute.
+    pub style: Option<usize>,
+    /// The `t` attribute.
+    pub ctype: Option<&'a str>,
+    /// The text of its `v` element, which is not empty and has no entity.
+    pub val: &'a str,
+}
+
+/// The number that starts `b` (at most 9 digits, not starting with a 0) and its length.
+fn index(b: &[u8]) -> Option<(usize, usize)> {
+    let digits = b.iter().take(10).take_while(|c| c.is_ascii_digit());
+    let (v, n) = digits.fold((0, 0), |(v, n), c| (v * 10 + usize::from(c - b'0'), n + 1));
+    (n > 0 && n < 10 && b.first() != Some(&b'0')).then_some((v, n))
+}
+
+impl<'a> Lexer<'a> {
+    /// The cell `<c r="A1" s="1" t="s"><v>7</v></c>` (`s` or `t` or both left out) when the next
+    /// tokens are just that, read whole; `None`, nothing read, for anything else.
+    pub fn plain_cell(&mut self) -> Option<PlainCell<'a>> {
+        let b = self.s.as_bytes().get(self.pos..)?;
+        let r = b.strip_prefix(b"<c r=\"")?;
+        let letters = r.iter().take(4).take_while(|c| c.is_ascii_uppercase());
+        let (col, n) = letters.fold((0, 0), |(v, n), c| (v * 26 + usize::from(c - b'A') + 1, n + 1));
+        if n == 0 || n > 3 {
+            return None;
+        }
+        let (row, digits) = index(r.get(n..)?)?;
+        let mut rest = r.get(n + digits..)?.strip_prefix(b"\"")?;
+        let mut style = None;
+        if let Some(s) = rest.strip_prefix(b" s=\"") {
+            let (v, n) = match s {
+                [b'0', b'"', ..] => (0, 1),
+                _ => index(s)?,
+            };
+            style = Some(v);
+            rest = s.get(n..)?.strip_prefix(b"\"")?;
+        }
+        let mut ctype = None;
+        if let Some(t) = rest.strip_prefix(b" t=\"") {
+            let n = t.iter().take(16).take_while(|c| c.is_ascii_alphabetic()).count();
+            ctype = Some((b.len() - t.len(), n));
+            rest = t.get(n..)?.strip_prefix(b"\"")?;
+        }
+        let val = rest.strip_prefix(b"><v>")?;
+        let n = val.iter().position(|c| matches!(c, b'<' | b'&'))?;
+        let end = val.get(n..)?.strip_prefix(b"</v></c>")?;
+        if n == 0 {
+            return None;
+        }
+        let at = |(from, len): (usize, usize)| self.s.get(self.pos + from..self.pos + from + len);
+        let cell = PlainCell {
+            row: row - 1,
+            col: col - 1,
+            style,
+            ctype: match ctype {
+                Some(t) => Some(at(t)?),
+                None => None,
+            },
+            val: at((b.len() - val.len(), n))?,
+        };
+        self.pos += b.len() - end.len();
+        Some(cell)
+    }
+}
+
 /// Where a token of [`Lexer`] is in its text: its kind and the byte range of its content (a
 /// tag's text between `<` and `>`).
 #[derive(Clone, Copy)]

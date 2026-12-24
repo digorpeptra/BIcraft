@@ -3,7 +3,7 @@
 // `hide`, with the `VisualTooltipDataItem` fields of the public `powerbi-visuals-api` types).
 "use strict";
 
-import { Table } from "./data";
+import { Table, rowFormat } from "./data";
 import { formatValue } from "./format";
 
 /** A tooltip line (the API's `VisualTooltipDataItem`). */
@@ -23,7 +23,7 @@ export function tooltipItems(table: Table, row: number, locale?: string | null):
         out.push({ displayName: table.category.name, value: formatValue(table.category.values[row], table.category.format, locale) });
     }
     for (const c of table.values) {
-        out.push({ displayName: c.name, value: formatValue(c.values[row], c.format, locale) });
+        out.push({ displayName: c.name, value: formatValue(c.values[row], rowFormat(c.source, row) || c.format, locale) });
     }
     return out;
 }

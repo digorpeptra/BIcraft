@@ -1,0 +1,1 @@
+Provider=MSDASQL;Driver={ODBC Driver 18 for SQL Server};Server=db;Database=x

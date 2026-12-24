@@ -69,12 +69,16 @@ const FIND_H: f32 = 34.0;
 pub enum Step {
     /// A script of model objects, for the tab shown when it is empty, else a new one.
     Script,
+    /// A script of model objects, for the clipboard.
+    Copy,
     /// Apply of the tab (by id).
     Apply(u64),
     /// Format of the tab (by id) whose text had this hash.
     Format(u64, u64),
     /// `tmdl.check` of the tab (by id) whose text had this hash.
     Check(u64, u64),
+    /// The same after an Apply was refused: does the script need a higher compatibility level?
+    Refused(u64, u64),
     /// The tabs handed to the session.
     Sync,
 }
@@ -102,8 +106,10 @@ pub struct Change {
     pub kind: String,
     pub name: String,
     pub table: Option<String>,
-    /// `added`, `replaced` or `renamed`.
+    /// `added`, `replaced`, `renamed` or `removed`.
     pub action: String,
+    /// Replaced by the same definition.
+    pub unchanged: bool,
     /// The old name of a renamed object.
     pub from: Option<String>,
     /// The object as the model has it, and as Apply would leave it.
@@ -118,6 +124,18 @@ pub struct Checked {
     pub changes: Vec<Change>,
     /// Apply would succeed without `force`.
     pub applies: bool,
+    /// The compatibility level the script needs, when it is above the model's.
+    pub upgrade: Option<Upgrade>,
+}
+
+/// `tmdl.check`'s `compatibility`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upgrade {
+    pub from: u64,
+    pub to: u64,
+    /// The objects that need it, and where the first one is in the script.
+    pub objects: Vec<String>,
+    pub at: (usize, usize),
 }
 
 /// The answer of the last Apply.
@@ -179,6 +197,9 @@ pub struct TmdlView {
     pub paste: Option<(u64, crate::canvas::ClipSlot)>,
     /// The Problems or Preview pane shown.
     pub pane: Option<Pane>,
+    /// The model's tree at the right: closed, its own view state, the object clicked last.
+    pub tree_hidden: bool,
+    pub tree: Tree,
     /// The snapshot's `tmdl_scripts.generation` the tabs were loaded from (`None`: not yet; the
     /// tabs are then not handed to the session).
     pub loaded: Option<u64>,
@@ -188,6 +209,21 @@ pub struct TmdlView {
     changed_at: f64,
     /// The editor's coloured text, by the hash of what it was laid out from.
     job: Option<(u64, egui::text::LayoutJob)>,
+}
+
+/// The view's tree of the model ([`crate::model_explorer`]), on its Model tab at first.
+#[derive(Debug, Clone)]
+pub struct Tree {
+    pub explorer: crate::model_explorer::Explorer,
+    sel: Option<crate::model_view::Sel>,
+}
+
+impl Default for Tree {
+    fn default() -> Tree {
+        let mut explorer = crate::model_explorer::Explorer::default();
+        explorer.tab = crate::model_explorer::Tab::Model;
+        Tree { explorer, sel: None }
+    }
 }
 
 impl TmdlView {
@@ -522,12 +558,28 @@ fn checked_of(v: &Value) -> Checked {
                 name: s(c, "name").unwrap_or_default(),
                 table: s(c, "table"),
                 action: s(c, "action").unwrap_or_default(),
+                unchanged: c.get("unchanged").and_then(Value::as_bool) == Some(true),
                 from: s(c, "from"),
                 before: s(c, "before"),
                 after: s(c, "after"),
             })
             .collect(),
         applies: v.get("applies").and_then(Value::as_bool).unwrap_or(false),
+        upgrade: v.get("compatibility").map(|c| {
+            let objects = c.get("objects").and_then(Value::as_array);
+            let first = objects.and_then(|o| o.first()).cloned().unwrap_or_default();
+            Upgrade {
+                from: c.get("current").and_then(Value::as_u64).unwrap_or(0),
+                to: c.get("required").and_then(Value::as_u64).unwrap_or(0),
+                objects: objects
+                    .into_iter()
+                    .flatten()
+                    .take(MAX_PROBLEMS)
+                    .filter_map(|o| Some(format!("{} ({})", s(o, "object")?, o.get("level")?)))
+                    .collect(),
+                at: (n(&first, "line"), n(&first, "column")),
+            }
+        }),
     }
 }
 
@@ -575,6 +627,16 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
     }
 }
 
+/// Copy TMDL script: the script of the objects `params` names goes to the clipboard.
+pub fn copy_script(app: &mut App, params: Value) {
+    match crate::ribbon::state(app, SCRIPT) {
+        Ok(()) => {
+            app.run(Call { id: SCRIPT, params }, Then::Tmdl(Step::Copy));
+        }
+        Err(why) => app.status = crate::app::clip(&why, 300),
+    }
+}
+
 /// Applies the tab shown (nothing for an empty script, with a word in the status bar).
 pub fn apply(app: &mut App) {
     let l = app.lang;
@@ -593,12 +655,20 @@ pub fn apply(app: &mut App) {
         return;
     }
     let (id, script) = (tab.id, tab.text.clone());
-    tab.applying = true;
-    tab.note = None;
+    apply_script(app, id, script, false);
+}
+
+/// Applies `script`, the text of tab `id`; without `upgrade`, one that needs a higher
+/// compatibility level is refused, and [`answer`] then asks.
+pub fn apply_script(app: &mut App, id: u64, script: String, upgrade: bool) {
+    if let Some(tab) = app.cmd.tmdl.by_id(id) {
+        tab.applying = true;
+        tab.note = None;
+    }
     let sent = app.run(
         Call {
             id: APPLY,
-            params: json!({"script": script}),
+            params: json!({"script": script, "upgrade": upgrade}),
         },
         Then::Tmdl(Step::Apply(id)),
     );
@@ -646,7 +716,35 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 app.status = crate::app::clip(&e, 400);
             }
         }
-        Step::Check(id, h) => {
+        Step::Check(id, h) | Step::Refused(id, h) => {
+            let Some(t) = app.cmd.tmdl.by_id(id) else {
+                return;
+            };
+            if matches!(step, Step::Refused(..))
+                && crate::dax_query::hash_of(&t.text) == h
+                && let Ok(v) = &r
+                && let Some(u) = checked_of(v).upgrade
+            {
+                let (from, to) = (u.from, u.to);
+                t.note = Some(Note {
+                    ok: false,
+                    text: crate::tr!(
+                        l,
+                        "Nothing was applied: the script needs compatibility level {to}, the model has {from}.",
+                        "Rien n'a été appliqué : le script demande le niveau de compatibilité {to}, le modèle a {from}.",
+                        to,
+                        from
+                    ),
+                    at: Some(u.at),
+                });
+                app.confirm = Some(crate::app::Confirm::TmdlUpgrade {
+                    tab: id,
+                    script: t.text.clone(),
+                    from,
+                    to,
+                    objects: u.objects,
+                });
+            }
             let Some(t) = app.cmd.tmdl.by_id(id) else {
                 return;
             };
@@ -668,6 +766,13 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 }
             }
         }
+        Step::Copy => match r {
+            Ok(v) => {
+                app.copy_out = v.get("script").and_then(Value::as_str).map(str::to_string);
+                app.status = l.t("Script copied.", "Script copié.").to_string();
+            }
+            Err(e) => app.status = crate::app::clip(&e, 300),
+        },
         Step::Script => match r {
             Ok(v) => {
                 adopt(app);
@@ -719,12 +824,32 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     text: crate::app::clip(&e, 2000),
                 },
             };
-            if note.ok {
+            let ok = note.ok;
+            if ok {
                 app.status = note.text.clone();
             }
-            if let Some(t) = app.cmd.tmdl.by_id(id) {
-                t.applying = false;
-                t.note = Some(note);
+            let Some(t) = app.cmd.tmdl.by_id(id) else {
+                return;
+            };
+            t.applying = false;
+            t.note = Some(note);
+            let (h, script) = (crate::dax_query::hash_of(&t.text), t.text.clone());
+            if ok {
+                // the model changed: what the tabs' scripts would do is checked again
+                for t in &mut app.cmd.tmdl.tabs {
+                    t.checking = None;
+                    t.check = None;
+                }
+            } else {
+                // the problems as they are now, and the question when only the level is missing
+                t.checking = Some(h);
+                app.run(
+                    Call {
+                        id: CHECK,
+                        params: json!({"script": script}),
+                    },
+                    Then::Tmdl(Step::Refused(id, h)),
+                );
             }
         }
     }
@@ -740,6 +865,7 @@ fn applied_text(v: &Value, l: Lang) -> String {
             .count()
     };
     let (added, replaced) = (count("added"), count("replaced"));
+    let removed = v.get("removed").and_then(Value::as_array).map_or(0, Vec::len);
     let warnings = v.get("warnings").and_then(Value::as_array).map_or(0, Vec::len);
     let mut s = crate::tr!(
         l,
@@ -748,6 +874,14 @@ fn applied_text(v: &Value, l: Lang) -> String {
         added,
         replaced
     );
+    if removed > 0 {
+        s.push_str(&crate::trn!(
+            l,
+            removed,
+            [" {n} object removed.", " {n} objects removed."],
+            [" {n} objet supprimé.", " {n} objets supprimés."]
+        ));
+    }
     if warnings > 0 {
         s.push_str(&crate::trn!(
             l,
@@ -798,7 +932,12 @@ enum Act {
     Format,
     Preview,
     Problems,
+    Tree,
 }
+
+/// Width of the model's tree, and the narrowest view that shows it.
+const TREE_W: f32 = 260.0;
+const TREE_MIN_VIEW: f32 = 760.0;
 
 /// The view: the tool bar, the editor, the last Apply's answer, the tab strip.
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -810,8 +949,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     tick(app, now, ui.ctx());
     crate::dax_query_tools::poll_paste(app, crate::dax_query_tools::Pad::Tmdl);
     let find_h = if app.cmd.tmdl.find.is_some() { FIND_H } else { 0.0 };
-    let rect = ui.max_rect();
-    let bar = Rect::from_min_size(rect.min, vec2(rect.width(), BAR_H));
+    let whole = ui.max_rect();
+    let bar = Rect::from_min_size(whole.min, vec2(whole.width(), BAR_H));
+    let tree_w = if !app.cmd.tmdl.tree_hidden && whole.width() >= TREE_MIN_VIEW {
+        TREE_W
+    } else {
+        0.0
+    };
+    // what the tree leaves
+    let rect = Rect::from_min_max(whole.min, pos2(whole.max.x - tree_w, whole.max.y));
     let strip = Rect::from_min_max(pos2(rect.min.x, rect.max.y - TABS_H), rect.max);
     let pane_h = if app.cmd.tmdl.pane.is_some() {
         PANE_H.min((rect.height() * 0.45).max(60.0))
@@ -870,8 +1016,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .hline(strip.x_range(), strip.min.y + 0.5, Stroke::new(1.0, t.separator));
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(strip.shrink2(vec2(8.0, 2.0))));
     tab_strip(app, &mut sui);
+    if tree_w > 0.0 {
+        let r = Rect::from_min_max(pos2(rect.max.x, bar.max.y), whole.max);
+        ui.painter().rect_filled(r, CornerRadius::ZERO, t.chrome);
+        ui.painter()
+            .vline(r.min.x + 0.5, r.y_range(), Stroke::new(1.0, t.separator));
+        let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(10.0, 8.0))));
+        tree_ui(app, &mut tui);
+        crate::keyboard::pane(app, ui, crate::keyboard::Region::Data, r);
+    }
     match act {
         Act::None => {}
+        Act::Tree => app.cmd.tmdl.tree_hidden = !app.cmd.tmdl.tree_hidden,
         Act::Preview => preview(app),
         Act::Problems => {
             let v = &mut app.cmd.tmdl;
@@ -890,6 +1046,41 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 app.status = l.t("Script copied.", "Script copié.").to_string();
             }
         }
+    }
+}
+
+/// The model's tree: its menus script an object into a tab or onto the clipboard, and run the
+/// Model view's commands on it.
+fn tree_ui(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let Some(snap) = app.loaded.as_ref().map(|x| x.snap.clone()) else {
+        return;
+    };
+    let Some(model) = snap.get("model").filter(|m| m.is_object()) else {
+        ui.label(l.t("This file has no model.", "Ce fichier n'a pas de modèle."));
+        return;
+    };
+    let states = crate::menus::model_states(app);
+    let editable = crate::ribbon::state(app, "diagram.move").is_ok();
+    let mut out = crate::model_explorer::Out::default();
+    let tree = &mut app.cmd.tmdl.tree;
+    let cx = crate::model_explorer::Cx {
+        model,
+        sel: tree.sel.as_ref(),
+        picked: &[],
+        states: &states,
+        editable,
+        l,
+        layout: None,
+    };
+    tree.explorer.ui(ui, &cx, &mut out);
+    if let Some(sel) = out.sel {
+        tree.sel = sel;
+    }
+    app.explorer_run(out.run);
+    app.explorer_form(out.form, out.picked);
+    if let Some(x) = out.extra {
+        crate::object_menus::run_extra(app, x);
     }
 }
 
@@ -952,9 +1143,17 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
         if r.on_hover_text(tip).clicked() && script_ok.is_ok() {
             *act = Act::ScriptModel;
         }
+        let empty_why = l.t(
+            "Script objects or write a TMDL script first.",
+            "Scriptez des objets ou écrivez d'abord un script TMDL.",
+        );
         let r = widgets::small_button(ui, Icon::Copy, l.t("Copy", "Copier"), !empty, false);
-        if r.on_hover_text(l.t("Copy the script", "Copier le script"))
-            .clicked()
+        if r.on_hover_text(if empty {
+            empty_why
+        } else {
+            l.t("Copy the script", "Copier le script")
+        })
+        .clicked()
             && !empty
         {
             *act = Act::Copy;
@@ -963,6 +1162,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
         let r = widgets::small_button(ui, Icon::Format, l.t("Format", "Mettre en forme"), can, false);
         let tip = match &format_ok {
             Err(e) => e.clone(),
+            Ok(()) if empty => empty_why.to_string(),
             Ok(()) => l
                 .t(
                     "Lay the script out anew, as Script TMDL writes one",
@@ -983,6 +1183,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
         );
         let tip = match &check_ok {
             Err(e) => e.clone(),
+            Ok(()) if empty => empty_why.to_string(),
             Ok(()) => l
                 .t(
                     "What Apply would change in the model, object by object",
@@ -1005,6 +1206,16 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
             *act = Act::Problems;
         }
         crate::dax_query_tools::edit_buttons(app, ui, crate::dax_query_tools::Pad::Tmdl);
+        let shown = !app.cmd.tmdl.tree_hidden;
+        let r = widgets::small_button(ui, Icon::Model, l.t("Model tree", "Arbre du modèle"), true, shown);
+        if r.on_hover_text(l.t(
+            "Show or hide the model's objects",
+            "Afficher ou masquer les objets du modèle",
+        ))
+        .clicked()
+        {
+            *act = Act::Tree;
+        }
         if applying {
             ui.spinner();
             ui.label(RichText::new(l.t("Applying…", "Application…")).color(t.text_dim));
@@ -1051,6 +1262,8 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     let ctx = ui.ctx().clone();
+    let known = crate::formula::functions(app);
+    let snap = app.loaded.as_ref().map(|x| x.snap.clone());
     let v = &mut app.cmd.tmdl;
     let Some(tab_id) = v.active_tab().map(|q| q.id) else {
         return;
@@ -1119,7 +1332,7 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         let laid = job.as_ref().map(|(_, j)| j.clone()).unwrap_or_default();
                         ui.fonts_mut(|f| f.layout_job(laid))
                     };
-                    let o = egui::TextEdit::multiline(&mut tab.text)
+                    let o = crate::text_box::TextEdit::multiline(&mut tab.text)
                         .id(id)
                         .font(crate::formula::mono())
                         .code_editor()
@@ -1139,6 +1352,12 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         let (a, b) = (r.secondary.index.0, r.primary.index.0);
                         *sel = Some((tab_id, a.min(b)..a.max(b)));
                     }
+                    let look = crate::dax_help::Lookup {
+                        text: &tab.text,
+                        snap: snap.as_deref(),
+                        known: &known.0,
+                    };
+                    crate::dax_help::editor_ui(&o, &look, focused, id, &t, l);
                     if let Some(c) = goto {
                         let mut st = o.state.clone();
                         st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(c))));
@@ -1281,12 +1500,31 @@ pub fn change_title(c: &Change, l: Lang) -> String {
     let mut s = match c.action.as_str() {
         "added" => crate::tr!(l, "Added {kind} {name}", "Ajouté {kind} {name}", kind, name),
         "renamed" => crate::tr!(l, "Renamed {kind} {name}", "Renommé {kind} {name}", kind, name),
+        "removed" => crate::tr!(l, "Removed {kind} {name}", "Supprimé {kind} {name}", kind, name),
+        _ if c.unchanged => crate::tr!(l, "Unchanged {kind} {name}", "Inchangé {kind} {name}", kind, name),
         _ => crate::tr!(l, "Replaced {kind} {name}", "Remplacé {kind} {name}", kind, name),
     };
     if let Some(from) = &c.from {
         s.push_str(&crate::tr!(l, " (was {from})", " (avant : {from})", from));
     }
     s
+}
+
+/// `Added 1, changed 2, removed 1, unchanged 3.`: what the preview's changes come to.
+pub fn change_summary(changes: &[Change], l: Lang) -> String {
+    let count = |f: &dyn Fn(&Change) -> bool| changes.iter().filter(|c| f(c)).count();
+    let (added, removed) = (count(&|c| c.action == "added"), count(&|c| c.action == "removed"));
+    let unchanged = count(&|c| c.unchanged);
+    let changed = changes.len() - added - removed - unchanged;
+    crate::tr!(
+        l,
+        "Added {added}, changed {changed}, removed {removed}, unchanged {unchanged}.",
+        "Ajoutés : {added}, modifiés : {changed}, supprimés : {removed}, inchangés : {unchanged}.",
+        added,
+        changed,
+        removed,
+        unchanged
+    )
 }
 
 /// The Problems or the Preview pane of the tab shown: its header (the two panes and Close),
@@ -1412,7 +1650,22 @@ fn pane_ui(app: &mut App, ui: &mut Ui) {
                             );
                         });
                     }
-                    if c.changes.is_empty() && c.applies {
+                    if let Some(u) = &c.upgrade {
+                        let (from, to) = (u.from, u.to);
+                        ui.label(
+                            RichText::new(crate::tr!(
+                                l,
+                                "Apply will ask to raise the compatibility level from {from} to {to}.",
+                                "Appliquer demandera de passer le niveau de compatibilité de {from} à {to}.",
+                                from,
+                                to
+                            ))
+                            .color(t.text),
+                        );
+                    }
+                    if !c.changes.is_empty() {
+                        ui.label(RichText::new(change_summary(&c.changes, l)).color(t.text_dim));
+                    } else if c.applies {
                         ui.label(RichText::new(l.t("No change.", "Aucune modification.")).color(t.text_dim));
                     }
                     for ch in &c.changes {
@@ -1421,6 +1674,9 @@ fn pane_ui(app: &mut App, ui: &mut Ui) {
                                 .font(theme::bold(12.0))
                                 .color(t.text),
                         );
+                        if ch.unchanged {
+                            continue;
+                        }
                         let before = ch.before.as_deref().unwrap_or("");
                         let after = ch.after.as_deref().unwrap_or("");
                         for (sign, line) in diff_lines(before, after) {
@@ -1481,7 +1737,7 @@ fn tab_strip(app: &mut App, ui: &mut Ui) {
                         && *rid == q.id
                     {
                         let mut name = name.clone();
-                        let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0));
+                        let r = ui.add(crate::text_box::TextEdit::singleline(&mut name).desired_width(140.0));
                         let r = r.on_hover_text(l.t(
                             "Enter to rename, Esc to cancel",
                             "Entrée pour renommer, Échap pour annuler",

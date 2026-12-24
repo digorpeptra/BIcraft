@@ -325,3 +325,104 @@ fn manage_relationships_speaks_french() {
     steps(&mut h, 6);
     assert_eq!(rels(&h).len(), 2);
 }
+
+/// [`session`] with Notes → Region (many to one, both directions) and Sales ↔ Notes (many to
+/// many, inactive).
+fn three() -> Session {
+    let mut s = session();
+    for p in [
+        json!({"from": "Notes[Region]", "to": "Region[Region]", "name": "NotesRegion", "cross_filter": "both"}),
+        json!({"from": "Sales[Region]", "to": "Notes[Region]", "name": "SalesNotes",
+               "from_cardinality": "many", "to_cardinality": "many", "active": false}),
+    ] {
+        s.execute("relationship.add", &p).unwrap();
+    }
+    s.dirty = false;
+    s
+}
+
+/// The From cells of the list, from top to bottom.
+fn listed(h: &Harness<'_, App>) -> Vec<String> {
+    let mut rows: Vec<(f32, String)> = ["Sales (ProductKey)", "Notes (Region)", "Sales (Region)"]
+        .iter()
+        .filter_map(|x| {
+            let n = h.query_all_by_role_and_label(Role::Button, x).next()?;
+            Some((n.rect().min.y, (*x).to_string()))
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.into_iter().map(|r| r.1).collect()
+}
+
+/// A header sorts the list (again: from the last; a third time: the model's order), and the two
+/// lists above it keep one cardinality or one direction; a row they hide is no longer selected.
+#[test]
+fn manage_sorts_and_filters_the_list() {
+    let mut h = app_with("en-US", three);
+    manage(&mut h, "Manage relationships");
+    let model = ["Sales (ProductKey)", "Notes (Region)", "Sales (Region)"];
+    assert_eq!(listed(&h), model);
+    click(&mut h, "From: Table (Column)");
+    assert_eq!(
+        listed(&h),
+        ["Notes (Region)", "Sales (ProductKey)", "Sales (Region)"]
+    );
+    click(&mut h, "From: Table (Column), sorted ascending");
+    assert_eq!(
+        listed(&h),
+        ["Sales (Region)", "Sales (ProductKey)", "Notes (Region)"]
+    );
+    click(&mut h, "From: Table (Column), sorted descending");
+    assert_eq!(listed(&h), model);
+    // the row selected is the relationship, wherever the sort puts it
+    click(&mut h, "Sales (ProductKey)");
+    pick(&mut h, "Cross filter shown", "Both");
+    assert_eq!(listed(&h), ["Notes (Region)"]);
+    h.get_by_label("1 of 3 relationships");
+    assert_eq!(h.state().cmd.rels.as_ref().unwrap().sel, None);
+    click(&mut h, "Delete");
+    assert_eq!(
+        last_sent(&h, "relationship.remove"),
+        None,
+        "nothing hidden is deleted"
+    );
+    pick(&mut h, "Cross filter shown", "All");
+    pick(&mut h, "Cardinality shown", "Many to many (*:*)");
+    assert_eq!(listed(&h), ["Sales (Region)"]);
+}
+
+/// A row's menu acts on that row: Make active, Edit, Delete.
+#[test]
+fn a_relationships_menu_acts_on_its_row() {
+    let mut h = app_with("en-US", three);
+    manage(&mut h, "Manage relationships");
+    click(&mut h, "To: Table (Column)");
+    let menu = |h: &mut Harness<'_, App>, row: &str, item: &str| {
+        let at = h.get_by_role_and_label(Role::Button, row).rect().center();
+        super::backstage_tests::right_click(h, at);
+        // Edit… and Delete are in the footer too: the menu is above it
+        let r = h
+            .get_all_by_label(item)
+            .map(|n| n.rect())
+            .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+            .unwrap();
+        click_at(h, r.center());
+        steps(h, 6);
+    };
+    menu(&mut h, "Sales (ProductKey)", "Make inactive");
+    assert_eq!(
+        last_sent(&h, "relationship.set"),
+        Some(json!({"name": "SalesProduct", "active": false}))
+    );
+    menu(&mut h, "Notes (Region)", "Edit…");
+    let old = h.state().cmd.rel_edit.as_ref().and_then(|e| e.old.clone());
+    assert_eq!(old.map(|r| r.name).as_deref(), Some("NotesRegion"));
+    h.state_mut().cmd.rel_edit = None;
+    steps(&mut h, 3);
+    menu(&mut h, "Sales (Region)", "Delete");
+    assert_eq!(
+        last_sent(&h, "relationship.remove"),
+        Some(json!({"name": "SalesNotes"}))
+    );
+    assert_eq!(listed(&h).len(), 2);
+}

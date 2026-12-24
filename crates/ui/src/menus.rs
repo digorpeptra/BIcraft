@@ -18,6 +18,7 @@ use crate::i18n::Lang;
 use crate::model_view::Sel;
 use crate::registry;
 use crate::ribbon::{self, VisualSel};
+use crate::widgets::Why;
 
 /// The visual's menu.
 pub const VISUAL: &[&str] = &[
@@ -32,6 +33,7 @@ pub const VISUAL: &[&str] = &[
     "visual.explain_anomaly",
     "visual.group_points",
     "textbox.set",
+    crate::icon_gallery::SET,
     "visual.set_action",
     "visual.cut",
     "visual.copy",
@@ -78,8 +80,8 @@ pub const MODEL: &[&str] = &[
     "role.remove",
     "culture.remove",
 ];
-/// A layout tab's menu (under the model diagram).
-pub const LAYOUT_TAB: &[&str] = &["diagram.rename", "diagram.remove", "diagram.add"];
+/// A layout tab's menu (under the model diagram), and its cards' options on the background's.
+pub const LAYOUT_TAB: &[&str] = &["diagram.rename", "diagram.remove", "diagram.add", "diagram.set"];
 
 /// Every command id the context menus run (the coverage test reads it).
 pub fn ids() -> Vec<&'static str> {
@@ -242,8 +244,8 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
     // the header before the menu: a right click selects the visual and opens its menu in the
     // same frame, and the area shown first lies under the other (the header took the clicks on
     // the menu items it covered)
-    if app.cmd.visual.is_some() && !header_hidden(app) {
-        header(app, ui, rect, zoom);
+    if !header_hidden(app) {
+        headers(app, ui, rect, zoom);
     }
     let ids = if app.cmd.visual.is_some() { VISUAL } else { EMPTY };
     crate::keyboard::context_menu(resp, |ui| {
@@ -275,6 +277,7 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
             crate::rich::snap_visual(app, &s.page, &s.visual)
                 .is_some_and(|v| app.cmd.point.as_ref().is_some_and(|p| is_anomaly(v, p)))
         });
+        let icon = icon_selected(app);
         let paused = crate::optimize_ui::paused(app);
         let ids: Vec<&'static str> = ids
             .iter()
@@ -283,6 +286,7 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
             .filter(|id| *id != crate::optimize_ui::REFRESH_ONE || paused)
             .filter(|id| *id != "textbox.set" || textbox)
             .filter(|id| *id != "visual.set_action" || action)
+            .filter(|id| *id != crate::icon_gallery::SET || icon)
             .filter(|id| *id != "visual.expand" || matrix)
             // Analyze only on a data point
             .filter(|id| *id != "visual.analyze" || point)
@@ -413,16 +417,26 @@ fn action_on(app: &App, visual: &str) -> bool {
         == Some(true)
 }
 
+/// Whether the selected visual is an icon of Insert › Icons.
+fn icon_selected(app: &App) -> bool {
+    app.cmd
+        .visual
+        .as_ref()
+        .is_some_and(|sel| crate::icon_gallery::icon_on(app, sel).is_some())
+}
+
 fn visual_menu(app: &mut App, ui: &mut Ui, visual: &str) {
     ui.set_min_width(180.0);
     crate::focus::menu(app, ui, visual);
     let paused = crate::optimize_ui::paused(app);
     let action = action_on(app, visual);
+    let icon = icon_selected(app);
     let ids: Vec<&'static str> = VISUAL
         .iter()
         .copied()
         .filter(|id| *id != crate::optimize_ui::REFRESH_ONE || paused)
         .filter(|id| *id != "visual.set_action" || action)
+        .filter(|id| *id != crate::icon_gallery::SET || icon)
         // Include and Exclude act on a data point: its own right click
         .filter(|id| !POINT_FILTERS.contains(id))
         .collect();
@@ -442,15 +456,61 @@ pub fn header_hidden(app: &App) -> bool {
             == Some(true)
 }
 
-/// The selected visual's header: a focus mode button and a More options button (⋯) at its top
-/// right, opening the visual's menu, as Power BI's visual header does.
-fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
-    // a drag moving or resizing the visual: no header at its old place
+/// The headers of the page's visuals: the selected one's (the visual the keyboard is on is
+/// selected, `crate::visual_focus`) and the one's under the pointer.
+fn headers(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
+    // a drag moving or resizing a visual: no header at its old place
     if crate::canvas::moving(app) {
         return;
     }
-    let Some(sel) = app.cmd.visual.clone() else { return };
-    let Some(r) = visual_rect(app, &sel) else { return };
+    if let Some(sel) = app.cmd.visual.clone() {
+        header(app, ui, rect, zoom, &sel);
+    }
+    let id = egui::Id::unique("bicraft-visual-header-hover");
+    let under = hovered(app, ui, rect, zoom, id);
+    match under.and_then(|sel| Some((header(app, ui, rect, zoom, &sel)?, sel))) {
+        Some((place, sel)) => {
+            ui.data_mut(|d| d.insert_temp(id, (sel.page, sel.visual, place)));
+        }
+        None => {
+            ui.data_mut(|d| d.remove::<(String, String, Rect)>(id));
+        }
+    }
+}
+
+/// The visual whose header the pointer shows, when it is not the selected one: the topmost visual
+/// with fields under it (a text box or a shape shows its header once selected), or the one whose
+/// header (kept at `id`) it is on.
+fn hovered(app: &App, ui: &Ui, rect: Rect, zoom: f32, id: egui::Id) -> Option<VisualSel> {
+    if app.cmd.edit_interactions || zoom <= 0.0 {
+        return None;
+    }
+    let p = ui.ctx().pointer_hover_pos()?;
+    let shown = ui.data(|d| d.get_temp::<(String, String, Rect)>(id));
+    let sel = match shown {
+        Some((page, visual, place)) if place.expand(2.0).contains(p) => VisualSel { page, visual },
+        _ => {
+            // not through a window, a menu or a list over the page, nor while a button is down
+            if !ui.rect_contains_pointer(rect) || app.popup.is_some() || ui.input(|i| i.pointer.any_down()) {
+                return None;
+            }
+            let (page, _, items) = crate::canvas::page_items(app)?;
+            let at = ((p - rect.min) / zoom).to_pos2();
+            let visual = crate::canvas::hit(&items, at)?.name.clone();
+            VisualSel { page, visual }
+        }
+    };
+    let bound = |v: &Value| v.get("fields").and_then(Value::as_array).map(|f| !f.is_empty());
+    (app.cmd.visual.as_ref() != Some(&sel)
+        && sel.visual != crate::focus::TABLE_VISUAL
+        && crate::rich::snap_visual(app, &sel.page, &sel.visual).and_then(bound) == Some(true))
+    .then_some(sel)
+}
+
+/// The header of visual `sel`: a focus mode button and a More options button (⋯) at its top
+/// right, opening the visual's menu, as Power BI's visual header does. Returns its place.
+fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32, sel: &VisualSel) -> Option<Rect> {
+    let r = visual_rect(app, sel)?;
     let screen = Rect::from_min_size(rect.min + r.min.to_vec2() * zoom, r.size() * zoom);
     // above the visual's top right; a visual at the page's top keeps it inside its top right, as
     // Power BI's header sits, clear of the title at its top left and of the drill icons
@@ -499,7 +559,9 @@ fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
     };
     let at = egui::pos2(at.x.max(rect.min.x), at.y.max(top));
     let l = app.lang;
-    egui::Area::new(egui::Id::unique("bicraft-visual-header"))
+    // (one area per visual: the header under the pointer stays the same one once its visual is
+    // selected, with the menu it opened)
+    let area = egui::Area::new(egui::Id::unique("bicraft-visual-header").with(&sel.visual))
         .pivot(pivot)
         .fixed_pos(at)
         // over the canvas, under every window and menu
@@ -515,17 +577,18 @@ fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if above {
-                            crate::focus::header_button(app, ui, &sel);
+                            crate::focus::header_button(app, ui, sel);
                         }
-                        more_options(app, ui, l, &sel.visual);
+                        more_options(app, ui, l, sel);
                     });
                 });
         });
+    Some(area.response.rect)
 }
 
 /// The header's More options button and its menu. The three dots are drawn (the UI's fonts have
 /// no "⋯" glyph: the button showed as an empty frame).
-fn more_options(app: &mut App, ui: &mut Ui, l: Lang, visual: &str) {
+fn more_options(app: &mut App, ui: &mut Ui, l: Lang, sel: &VisualSel) {
     let b = crate::widgets::icon_toggle(
         ui,
         crate::icons::Icon::More,
@@ -533,7 +596,11 @@ fn more_options(app: &mut App, ui: &mut Ui, l: Lang, visual: &str) {
         true,
         false,
     );
-    egui::Popup::menu(&b).show(|ui| visual_menu(app, ui, visual));
+    // the menu acts on the selected visual: the one whose header it is
+    if b.clicked() && app.cmd.visual.as_ref() != Some(sel) {
+        crate::canvas::select(app, &sel.page, std::slice::from_ref(&sel.visual));
+    }
+    egui::Popup::menu(&b).show(|ui| visual_menu(app, ui, &sel.visual));
 }
 
 /// The menu items `ids` with their state; returns the one clicked (the menu closes).
@@ -556,7 +623,7 @@ pub fn item(ui: &mut Ui, text: &str, st: &Result<(), String>, l: Lang) -> bool {
     match st {
         Ok(()) => r.clicked(),
         Err(why) => {
-            r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
+            r.why_disabled(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
             false
         }
     }

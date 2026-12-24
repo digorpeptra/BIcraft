@@ -14,7 +14,7 @@
 use super::table::{col, make};
 use super::{conv_err, tbl};
 use crate::connect::{Connector, RemoteColumn, RemoteRows, RemoteType, RemoteValue, ScriptRun};
-use crate::m::eval::{Interp, MS_PER_DAY, arity_text};
+use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MS, arity_text};
 use crate::m::remote::{column_of, flow, force_value, m_value};
 use crate::m::value::{Facet, Kind, MType, Res, Value, expr_err};
 
@@ -183,9 +183,9 @@ fn remote_value(ty: RemoteType, v: &Value) -> Option<RemoteValue> {
             let (year, month, day) = ymd(*d)?;
             RemoteValue::Date { year, month, day }
         }
-        (RemoteType::DateTime, Value::DateTime(ms)) => {
-            let (year, month, day) = ymd(ms.div_euclid(MS_PER_DAY))?;
-            let millis = u32::try_from(ms.rem_euclid(MS_PER_DAY)).ok()?;
+        (RemoteType::DateTime, Value::DateTime(t)) => {
+            let (year, month, day) = ymd(t.div_euclid(TICKS_PER_DAY))?;
+            let millis = u32::try_from(t.rem_euclid(TICKS_PER_DAY) / TICKS_PER_MS).ok()?;
             RemoteValue::DateTime {
                 year,
                 month,
@@ -193,18 +193,18 @@ fn remote_value(ty: RemoteType, v: &Value) -> Option<RemoteValue> {
                 millis,
             }
         }
-        (RemoteType::DateTimeZone, Value::DateTimeZone(ms, offset)) => {
-            let (year, month, day) = ymd(ms.div_euclid(MS_PER_DAY))?;
+        (RemoteType::DateTimeZone, Value::DateTimeZone(t, offset)) => {
+            let (year, month, day) = ymd(t.div_euclid(TICKS_PER_DAY))?;
             RemoteValue::DateTimeZone {
                 year,
                 month,
                 day,
-                millis: u32::try_from(ms.rem_euclid(MS_PER_DAY)).ok()?,
+                millis: u32::try_from(t.rem_euclid(TICKS_PER_DAY) / TICKS_PER_MS).ok()?,
                 offset_minutes: i16::try_from(*offset).ok()?,
             }
         }
-        (RemoteType::Time, Value::Time(ms)) => RemoteValue::Time {
-            millis: u32::try_from(*ms).ok()?,
+        (RemoteType::Time, Value::Time(t)) => RemoteValue::Time {
+            millis: u32::try_from(t / TICKS_PER_MS).ok()?,
         },
         _ => return None,
     })

@@ -16,11 +16,12 @@
 //! mod tempdir;
 //! ```
 //!
-//! [`TempDir::new`] creates a fresh, unique directory under [`std::env::temp_dir`]; dropping the
-//! guard removes it with everything inside, so a test cleans up on success and on panic alike
+//! [`TempDir::new`] creates a fresh, unique directory under [`std::env::temp_dir`], and
+//! [`TempPath::new`] gives the path of one file in such a directory; dropping the guard removes it with everything inside, so a test cleans up on success and on panic alike
 //! (only a test killed without unwinding leaves its directory behind). Removal errors are ignored.
 //!
-//! Every test that needs scratch space uses this guard. Deliberate exceptions, which keep files
+//! Every test that needs scratch space uses this guard (`cargo xtask temp-dirs` refuses a direct
+//! `temp_dir()`; the shipped code has its own guard, `bicraft_env::scratch`). Deliberate exceptions, which keep files
 //! because a later step reads them:
 //! - the `fuzz_smoke` tests save the input of a failing case as
 //!   `<temp>/bicraft-fuzz-smoke-<target>-<kind>.bin` (fixed names, only on failure) so it can be
@@ -68,8 +69,8 @@ impl TempDir {
             })
             .collect();
         let path = std::env::temp_dir().join(format!("bicraft-{safe}-{}-{n}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        if let Err(e) = std::fs::create_dir_all(&path) {
+        // `create_dir` refuses a directory that is already there: only one made here is removed
+        if let Err(e) = std::fs::create_dir(&path) {
             panic!("create temp dir {}: {e}", path.display());
         }
         TempDir { path }
@@ -97,6 +98,42 @@ impl AsRef<Path> for TempDir {
 impl AsRef<std::ffi::OsStr> for TempDir {
     fn as_ref(&self) -> &std::ffi::OsStr {
         self.path.as_os_str()
+    }
+}
+
+/// The path of a file (or folder) to write in a [`TempDir`] of its own, which goes with this guard.
+#[derive(Debug)]
+pub struct TempPath {
+    path: PathBuf,
+    _dir: TempDir,
+}
+
+impl TempPath {
+    /// `file` in a new [`TempDir::new`]`(name)`. Nothing is written.
+    pub fn new(name: &str, file: &str) -> TempPath {
+        let dir = TempDir::new(name);
+        TempPath {
+            path: dir.join(file),
+            _dir: dir,
+        }
+    }
+
+    /// The path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::ops::Deref for TempPath {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempPath {
+    fn as_ref(&self) -> &Path {
+        &self.path
     }
 }
 

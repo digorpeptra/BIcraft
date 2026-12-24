@@ -5,6 +5,8 @@
 //! (`file.redact`). Both follow the lexical grammar of the M specification (Microsoft Learn,
 //! "Power Query M language specification", *Lexical structure* and *Sections*).
 
+use std::rc::Rc;
+
 use super::lexer::{Tok, tokenize};
 use crate::{Error, Limits};
 
@@ -15,6 +17,25 @@ pub struct SectionMember {
     /// The member's expression, as written (between `=` and the closing `;`).
     pub expression: String,
     pub shared: bool,
+    /// The attribute record before the member, as written (`[Description = "…"]`).
+    pub attributes: Option<String>,
+}
+
+/// Whether `src` is a section document: its first token, after comments and the section's own
+/// attribute record (`[StagingDefinition = …] section Section1;`), is `section`.
+pub fn is_section(src: &str, limits: &Limits) -> bool {
+    if src.len() > limits.max_bytes {
+        return false;
+    }
+    let Ok(toks) = tokenize(src, limits) else {
+        // not M the lexer reads: a leading keyword is enough, for its error to be reported
+        return src.trim_start().starts_with("section");
+    };
+    let at = match toks.first() {
+        Some(t) if t.tok == Tok::Punct("[") => skip_group(&toks, 0, limits).unwrap_or(0),
+        _ => 0,
+    };
+    matches!(toks.get(at).map(|t| &t.tok), Some(Tok::Ident(s)) if s == "section")
 }
 
 /// A section document's name and members. Text that is not a section document (no leading
@@ -36,9 +57,12 @@ pub fn section_members(src: &str, limits: &Limits) -> Result<(String, Vec<Sectio
         message: m.to_string(),
     };
     let mut i = 0usize;
-    // optional section attributes `[ … ]` before `section` are skipped with the members'
-    // bracket counting below
     let at = |i: usize| toks.get(i);
+    // the section's own attributes (`[StagingDefinition = [Kind = "FastCopy"]] section …`, as a
+    // Dataflow Gen2's mashup.pq starts) come before `section`
+    if at(0).is_some_and(|t| t.tok == Tok::Punct("[")) {
+        i = skip_group(&toks, 0, limits)?;
+    }
     let Some(first) = at(i) else {
         return Err(bad(1, 1, "empty document"));
     };
@@ -59,13 +83,16 @@ pub fn section_members(src: &str, limits: &Limits) -> Result<(String, Vec<Sectio
         None => return Err(bad(1, 1, "unexpected end")),
     }
     let mut members = Vec::new();
+    let mut attributes: Option<String> = None;
     while let Some(t) = at(i) {
         if t.tok == Tok::Eof {
             break;
         }
-        // member attributes `[ … ]` are skipped
         if t.tok == Tok::Punct("[") {
+            let from = t.start;
             i = skip_group(&toks, i, limits)?;
+            let to = i.checked_sub(1).and_then(at).map_or(from, |t| t.end);
+            attributes = src.get(from..to).map(str::to_string);
             continue;
         }
         let shared = matches!(&t.tok, Tok::Ident(s) if s == "shared");
@@ -112,6 +139,7 @@ pub fn section_members(src: &str, limits: &Limits) -> Result<(String, Vec<Sectio
             name,
             expression,
             shared,
+            attributes: attributes.take(),
         });
     }
     Ok((name, members))
@@ -274,6 +302,172 @@ pub fn text_literals(src: &str, limits: &Limits) -> Result<(Vec<TextLiteral>, Ve
         }
     }
     Ok((lits, idents))
+}
+
+/// A text literal or a name of an M text, with what it is written inside of
+/// ([`placed`]): the bindings, record fields and calls around it, innermost last.
+#[derive(Debug, Clone)]
+pub struct Placed {
+    /// The literal's value (escapes resolved), or the name.
+    pub value: String,
+    /// Whether it is a text literal, else a name.
+    pub text: bool,
+    pub span: (usize, usize),
+    /// The groups around it, outermost first.
+    pub around: Vec<Around>,
+}
+
+/// What a token is inside of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Around {
+    /// The value of a record field (`[Password = …]`).
+    Field(Rc<str>),
+    /// The value of a `let` step or of a section member (`Source = …`, `shared Server = …;`).
+    Binding(Rc<str>),
+    /// An argument of a call.
+    Call(Rc<str>),
+}
+
+/// The comments of an M text (what lies between two tokens and is not space), without their
+/// marks: they often keep an older version of the query. Empty for a text that does not read.
+pub fn comments(src: &str, limits: &Limits) -> Vec<String> {
+    let Ok(toks) = tokenize(src, limits) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    for t in &toks {
+        let gap = if t.tok == Tok::Eof {
+            src.get(from..)
+        } else {
+            src.get(from..t.start)
+        };
+        let gap = gap.unwrap_or_default();
+        if gap.contains("//") || gap.contains("/*") {
+            let text: Vec<&str> = gap
+                .lines()
+                .map(|l| {
+                    let l = l.trim();
+                    let l = l.trim_start_matches("//").trim_start_matches("/*");
+                    l.trim_end_matches("*/").trim()
+                })
+                .filter(|l| !l.is_empty())
+                .collect();
+            out.push(text.join("\n"));
+        }
+        from = t.end;
+    }
+    out
+}
+
+/// Most groups kept around a token; deeper ones are left out from the outside.
+const MAX_AROUND: usize = 32;
+
+/// The text literals and names of `src` with what is around them. `src` is an expression or a
+/// section document.
+pub fn placed(src: &str, limits: &Limits) -> Result<Vec<Placed>, Error> {
+    if src.len() > limits.max_bytes {
+        return Err(Error::LimitExceeded(format!(
+            "the M text is {} bytes (limit {})",
+            src.len(),
+            limits.max_bytes
+        )));
+    }
+    #[derive(Default)]
+    struct Frame {
+        call: Option<Rc<str>>,
+        record: bool,
+        /// The field or binding whose value is being read.
+        name: Option<Rc<str>>,
+    }
+    let toks = tokenize(src, limits)?;
+    let mut stack = vec![Frame::default()];
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|j| toks.get(j)).map(|t| &t.tok);
+        let next = toks.get(i + 1).map(|t| &t.tok);
+        match &t.tok {
+            Tok::Punct(p @ ("(" | "[" | "{")) => {
+                if stack.len() > limits.max_depth {
+                    return Err(Error::LimitExceeded(format!(
+                        "M nesting deeper than {}",
+                        limits.max_depth
+                    )));
+                }
+                let call = match (p, prev) {
+                    (&"(", Some(Tok::Ident(n) | Tok::Quoted(n))) if !is_keyword(n) => {
+                        Some(Rc::from(n.as_str()))
+                    }
+                    _ => None,
+                };
+                stack.push(Frame {
+                    call,
+                    record: *p == "[",
+                    name: None,
+                });
+            }
+            Tok::Punct(")" | "]" | "}") => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            Tok::Punct("," | ";") => {
+                if let Some(f) = stack.last_mut() {
+                    f.name = None;
+                }
+            }
+            Tok::Ident(w) if w == "in" => {
+                if let Some(f) = stack.last_mut() {
+                    f.name = None;
+                }
+            }
+            Tok::Ident(n) | Tok::Quoted(n) if next == Some(&Tok::Punct("=")) => {
+                let record = stack.last().is_some_and(|f| f.record);
+                let starts = match prev {
+                    Some(Tok::Punct("," | "[" | ";" | "]")) => true,
+                    Some(Tok::Ident(w)) => w == "let" || w == "shared",
+                    _ => false,
+                };
+                // `[x] = 1` compares a field: its name is before `]`, not before `=`
+                if starts
+                    && !is_keyword(n)
+                    && let Some(f) = stack.last_mut()
+                {
+                    f.name = Some(Rc::from(n.as_str()));
+                    f.record = record;
+                }
+            }
+            tok @ (Tok::Text(value) | Tok::Ident(value) | Tok::Quoted(value)) => {
+                let text = matches!(tok, Tok::Text(_));
+                if !text && (is_keyword(value) || next == Some(&Tok::Punct("("))) {
+                    continue;
+                }
+                let mut around = Vec::new();
+                for f in &stack {
+                    if let Some(c) = &f.call {
+                        around.push(Around::Call(Rc::clone(c)));
+                    }
+                    if let Some(n) = &f.name {
+                        around.push(if f.record {
+                            Around::Field(Rc::clone(n))
+                        } else {
+                            Around::Binding(Rc::clone(n))
+                        });
+                    }
+                }
+                let cut = around.len().saturating_sub(MAX_AROUND);
+                around.drain(..cut);
+                out.push(Placed {
+                    value: value.clone(),
+                    text,
+                    span: (t.start, t.end),
+                    around,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 /// `src` with its literal data rewritten (`file.redact {data}`), or `None` when nothing changed:

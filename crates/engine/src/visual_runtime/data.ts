@@ -78,6 +78,24 @@ export function missingRoles(dataView: any, required: string[]): string[] {
     return required.filter((r) => bound.indexOf(r) < 0);
 }
 
+/**
+ * The format string of a value whose measure has a dynamic one, from its data view objects
+ * (`objects.general.formatString`, Learn's "Custom visual dynamic format API"), null without one;
+ * its literal text in double quotes, as DAX often writes it in single ones.
+ */
+export function ownFormat(objects: any): string | null {
+    const g = objects ? objects.general : null;
+    if (!g || typeof g.formatString !== "string" || g.formatString === "") {
+        return null;
+    }
+    return g.formatString.slice(0, 200).replace(/\\.|"[^"]*"|'/g, (x: string) => (x === "'" ? "\"" : x));
+}
+
+/** The own format string of row `row` of a categorical data view's column `c`, null without one. */
+export function rowFormat(c: any, row: number): string | null {
+    return c && Array.isArray(c.objects) ? ownFormat(c.objects[row]) : null;
+}
+
 /** A value of the visual's format objects (`metadata.objects[object][property]`), else `fallback`. */
 export function objectValue<T>(dataView: any, object: string, property: string, fallback: T): T {
     const objects = dataView && dataView.metadata ? dataView.metadata.objects : undefined;

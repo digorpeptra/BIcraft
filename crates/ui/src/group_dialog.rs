@@ -12,17 +12,19 @@
 //! error bar). On a group column it edits that group (`replace`), starting from the definition
 //! the snapshot reads back (`group`).
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
+
+use bicraft_locale::collation::{EquivalenceKey, TextIdentity};
 
 use crate::App;
 use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const GROUP: &str = "column.group";
 /// Most values the dialog lists.
@@ -320,7 +322,7 @@ pub fn call(d: &GroupDialog, l: Lang) -> Result<Call, String> {
 
 /// Draws the open dialog.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.group.clone() else {
+    let Some(mut d) = app.cmd.group.take() else {
         return;
     };
     let l = app.lang;
@@ -342,15 +344,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             widgets::dialog_body(ui, "bicraft-groups-body", |ui| body(app, ui, &mut d, l));
             footer(app, ui, &mut d, l, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
-    }
-    // the answer to column.values may have come while drawing from the clone
-    if let Some(cur) = &app.cmd.group
-        && d.values.is_none()
-    {
-        d.values.clone_from(&cur.values);
-        d.truncated = cur.truncated;
     }
     app.cmd.group = (open && !close).then_some(d);
 }
@@ -386,7 +381,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut GroupDialog, l: Lang) {
     let t = Tokens::of(app.prefs.theme);
     labelled(ui, l.t("Name", "Nom"), |ui, id| {
         ui.add(
-            egui::TextEdit::singleline(&mut d.name)
+            crate::text_box::TextEdit::singleline(&mut d.name)
                 .char_limit(512)
                 .desired_width(300.0),
         )
@@ -395,6 +390,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut GroupDialog, l: Lang) {
     labelled(ui, l.t("Field", "Champ"), |ui, _| {
         ui.label(RichText::new(format!("{}[{}]", d.table, d.column)).font(theme::bold(13.0)));
     });
+    let same = crate::data_view::text_identity(app);
     let binnable = is_number(&d.data_type) || d.data_type == "dateTime";
     labelled(ui, l.t("Group type", "Type de groupe"), |ui, id| {
         let text = |k: Kind| match k {
@@ -415,7 +411,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut GroupDialog, l: Lang) {
     });
     ui.add_space(6.0);
     match d.kind {
-        Kind::List => list_ui(ui, d, l, &t),
+        Kind::List => list_ui(ui, d, same, l, &t),
         Kind::Bin => bin_ui(ui, d, l, &t),
     }
     if let Some(p) = &d.problem {
@@ -448,18 +444,33 @@ fn toggle(list: &mut Vec<Value>, v: &Value) {
     }
 }
 
-fn list_ui(ui: &mut Ui, d: &mut GroupDialog, l: Lang, t: &Tokens) {
-    let grouped: BTreeSet<String> = d
+/// What tells one value of the column from another: texts as the model stores them, so that a
+/// group which lists `NORD` holds the value `Nord`.
+#[derive(PartialEq, Eq, Hash)]
+enum Key {
+    Text(EquivalenceKey),
+    Other(String),
+}
+
+fn key(same: TextIdentity, v: &Value) -> Key {
+    match v {
+        Value::String(s) => Key::Text(same.key(s)),
+        _ => Key::Other(v.to_string()),
+    }
+}
+
+fn list_ui(ui: &mut Ui, d: &mut GroupDialog, same: TextIdentity, l: Lang, t: &Tokens) {
+    let grouped: HashSet<Key> = d
         .groups
         .iter()
-        .flat_map(|(_, v)| v.iter().map(Value::to_string))
+        .flat_map(|(_, v)| v.iter().map(|v| key(same, v)))
         .collect();
     let ungrouped: Vec<Value> = d
         .values
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .filter(|v| !grouped.contains(&v.to_string()))
+        .filter(|v| !grouped.contains(&key(same, v)))
         .cloned()
         .collect();
     let mut make_group = false;
@@ -506,6 +517,10 @@ fn list_ui(ui: &mut Ui, d: &mut GroupDialog, l: Lang, t: &Tokens) {
                     can_group,
                     egui::Button::new(format!("{} ›", l.t("Group", "Grouper"))),
                 )
+                .why(
+                    can_group,
+                    l.t("Select values first.", "Sélectionnez d'abord des valeurs."),
+                )
                 .on_hover_text(l.t(
                     "A new group of the selected values (or add them to the selected group)",
                     "Un nouveau groupe des valeurs sélectionnées (ou les ajouter au groupe sélectionné)",
@@ -516,6 +531,13 @@ fn list_ui(ui: &mut Ui, d: &mut GroupDialog, l: Lang, t: &Tokens) {
                 .add_enabled(
                     can_ungroup,
                     egui::Button::new(format!("‹ {}", l.t("Ungroup", "Dissocier"))),
+                )
+                .why(
+                    can_ungroup,
+                    l.t(
+                        "Select a group or a member first.",
+                        "Sélectionnez d'abord un groupe ou un membre.",
+                    ),
                 )
                 .clicked();
         });
@@ -557,7 +579,7 @@ fn list_ui(ui: &mut Ui, d: &mut GroupDialog, l: Lang, t: &Tokens) {
     {
         labelled(ui, l.t("Group name", "Nom du groupe"), |ui, id| {
             ui.add(
-                egui::TextEdit::singleline(name)
+                crate::text_box::TextEdit::singleline(name)
                     .char_limit(512)
                     .desired_width(300.0),
             )
@@ -626,7 +648,7 @@ fn bin_ui(ui: &mut Ui, d: &mut GroupDialog, l: Lang, t: &Tokens) {
     if d.unit != "number" && d.by_count {
         // dates: the span from the first to the last date divided by the count
         labelled(ui, l.t("Bin count", "Nombre de bins"), |ui, id| {
-            ui.add(egui::TextEdit::singleline(&mut d.bin_count).desired_width(120.0))
+            ui.add(crate::text_box::TextEdit::singleline(&mut d.bin_count).desired_width(120.0))
                 .labelled_by(id);
         });
     } else if d.unit == "number" {
@@ -642,18 +664,18 @@ fn bin_ui(ui: &mut Ui, d: &mut GroupDialog, l: Lang, t: &Tokens) {
         });
         if d.by_count {
             labelled(ui, l.t("Bin count", "Nombre de bins"), |ui, id| {
-                ui.add(egui::TextEdit::singleline(&mut d.bin_count).desired_width(120.0))
+                ui.add(crate::text_box::TextEdit::singleline(&mut d.bin_count).desired_width(120.0))
                     .labelled_by(id);
             });
         } else {
             labelled(ui, l.t("Bin size", "Taille des bins"), |ui, id| {
-                ui.add(egui::TextEdit::singleline(&mut d.bin_size).desired_width(120.0))
+                ui.add(crate::text_box::TextEdit::singleline(&mut d.bin_size).desired_width(120.0))
                     .labelled_by(id);
             });
         }
     } else {
         labelled(ui, l.t("Bin size", "Taille des bins"), |ui, id| {
-            ui.add(egui::TextEdit::singleline(&mut d.bin_size).desired_width(80.0))
+            ui.add(crate::text_box::TextEdit::singleline(&mut d.bin_size).desired_width(80.0))
                 .labelled_by(id);
             let current = UNITS.iter().find(|u| u.0 == d.unit).map_or("", |u| l.t(u.1, u.2));
             egui::ComboBox::from_id_salt("bicraft-group-unit")

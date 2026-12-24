@@ -14,7 +14,7 @@
 //! renderer leaves them out).
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use bicraft_dax::ast::Expr;
@@ -22,9 +22,12 @@ use bicraft_dax::visual_calc;
 use bicraft_locale::collation::TextOrder;
 use bicraft_report::query::{self, projection_meta, visual_calc as calc_of};
 use bicraft_report::{FieldRef, Visual};
+use bicraft_vertipaq::CellValue;
+use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
-use super::{Ctx, Item, matrix, number_order, out_json, show};
+use super::store::Key;
+use super::{Ctx, Item, general, matrix, number_order, out_json, show, whole};
 
 /// Most levels of the visual matrix evaluated for navigation (`COLLAPSE`, `EXPAND`…).
 const MAX_LEVELS: usize = 36;
@@ -151,7 +154,10 @@ pub(super) fn split(v: &Visual) -> Option<Split> {
 #[derive(Debug, Clone, PartialEq)]
 enum V {
     Blank,
+    /// A decimal number, or a whole one below [`whole::FROM`].
     Num(f64),
+    /// A whole number a double may not hold, as the evaluator's (`general::V`).
+    Whole(i64),
     Text(String),
     Bool(bool),
 }
@@ -161,7 +167,10 @@ impl V {
         match j {
             Value::Null => V::Blank,
             Value::Bool(b) => V::Bool(*b),
-            Value::Number(n) => n.as_f64().map_or(V::Blank, V::Num),
+            Value::Number(n) => match n.as_i64().filter(|n| !whole::is_small(*n)) {
+                Some(n) => V::Whole(n),
+                None => n.as_f64().map_or(V::Blank, V::Num),
+            },
             Value::String(s) => V::Text(s.clone()),
             other => V::Text(other.to_string()),
         }
@@ -172,6 +181,7 @@ impl V {
             V::Blank => Value::Null,
             V::Num(x) if x.is_finite() => json!(x),
             V::Num(_) => Value::Null,
+            V::Whole(n) => json!(n),
             V::Text(s) => json!(s),
             V::Bool(b) => json!(b),
         }
@@ -180,9 +190,29 @@ impl V {
     fn num(&self) -> Option<f64> {
         match self {
             V::Num(x) => Some(*x),
+            V::Whole(n) => Some(*n as f64),
             V::Bool(b) => Some(f64::from(u8::from(*b))),
             V::Text(s) => s.trim().parse().ok(),
             V::Blank => None,
+        }
+    }
+
+    /// The whole number it is, or may be: a small one may be a decimal number without a fraction.
+    fn as_whole(&self) -> Option<i64> {
+        match self {
+            V::Whole(n) => Some(*n),
+            V::Num(x) => whole::of_f64(*x),
+            V::Bool(b) => Some(i64::from(*b)),
+            V::Text(_) | V::Blank => None,
+        }
+    }
+
+    /// The evaluator's number it is, for its rules on whole numbers.
+    fn wide(&self) -> general::V {
+        match self {
+            V::Whole(n) => general::V::Whole(*n),
+            V::Bool(b) => general::V::Bool(*b),
+            v => v.num().map_or(general::V::Blank, general::V::Num),
         }
     }
 
@@ -191,6 +221,7 @@ impl V {
             V::Blank => Ok(false),
             V::Bool(b) => Ok(*b),
             V::Num(x) => Ok(*x != 0.0),
+            V::Whole(n) => Ok(*n != 0),
             V::Text(s) => match s.to_ascii_lowercase().as_str() {
                 "true" => Ok(true),
                 "false" => Ok(false),
@@ -209,21 +240,72 @@ impl V {
                     x.to_string()
                 }
             }
+            V::Whole(n) => n.to_string(),
             V::Text(s) => s.clone(),
             V::Bool(b) => if *b { "True" } else { "False" }.to_string(),
         }
     }
 
-    /// The key of a member of an axis: a text without its ASCII case, which no culture tells
-    /// apart in a column (en-US stores `Ωmega` beside `ωmega`: two members).
-    fn key(&self) -> String {
+    /// The key of a member of an axis: a text as its column stores it (en-US: ASCII case only, so
+    /// `Ωmega` and `ωmega` are two members, as `ILIK` and `ilik` are in tr-TR).
+    fn key(&self, texts: &TextStorage) -> Option<Key> {
         match self {
-            V::Blank => "b".into(),
-            V::Num(x) => format!("n{x}"),
-            V::Text(s) => format!("s{}", s.to_ascii_lowercase()),
-            V::Bool(b) => format!("l{b}"),
+            V::Blank => None,
+            V::Num(x) => Key::of(&CellValue::Real(*x)),
+            V::Whole(n) => Key::of(&CellValue::Int(*n)),
+            V::Text(s) => Some(Key::Related(texts.equivalence_key(s))),
+            V::Bool(b) => Some(Key::Bool(*b)),
         }
     }
+}
+
+// What numbers a double may not hold need, kept out of `eval` and `call`, which call themselves.
+
+/// `f`, the evaluator's arithmetic on [`V::wide`] numbers.
+#[cold]
+#[inline(never)]
+fn large(f: impl FnOnce() -> Result<general::V, super::Fail>) -> Result<V, Fail> {
+    match f() {
+        Ok(general::V::Num(x)) => Ok(V::Num(x)),
+        Ok(general::V::Whole(n)) => Ok(V::Whole(n)),
+        Ok(general::V::Bool(b)) => Ok(V::Bool(b)),
+        Ok(general::V::Blank) => Ok(V::Blank),
+        _ => Err(Fail::Error("a number out of range".into())),
+    }
+}
+
+/// The number literal `text`, whose double is `x`.
+#[cold]
+#[inline(never)]
+fn large_literal(text: &str, x: f64) -> V {
+    match text.parse::<i64>() {
+        Ok(n) if !whole::is_small(n) => V::Whole(n),
+        _ => V::Num(x),
+    }
+}
+
+/// `MOD(a, b)` of whole numbers (`is` as in [`binary`]), of the sign of `b`; `None`: decimal ones,
+/// or `b` is 0.
+#[cold]
+#[inline(never)]
+fn large_mod(a: &V, b: &V, is: impl FnMut(bool) -> Option<bool>) -> Option<V> {
+    let (n, m) = (i128::from(a.as_whole()?), i128::from(b.as_whole()?));
+    if !general::whole_operands(&a.wide(), &b.wide(), is) {
+        return None;
+    }
+    let r = n.checked_rem(m)?;
+    let r = if r != 0 && (r < 0) != (m < 0) {
+        r.checked_add(m)?
+    } else {
+        r
+    };
+    // (less than a divisor of 64 bits)
+    let r = i64::try_from(r).ok()?;
+    Some(if whole::is_small(r) {
+        V::Num(r as f64)
+    } else {
+        V::Whole(r)
+    })
 }
 
 /// Why a calculation (or one cell of it) has no value.
@@ -248,7 +330,11 @@ fn cmp_v(lang: TextOrder, a: &V, b: &V, blanks: Blanks) -> Ordering {
             let blank_first = match blanks {
                 Blanks::First => true,
                 Blanks::Last => false,
-                Blanks::Default => !matches!(other, V::Num(x) if *x < 0.0 || x.is_nan()),
+                Blanks::Default => match other {
+                    V::Num(x) => *x >= 0.0,
+                    V::Whole(n) => *n >= 0,
+                    _ => true,
+                },
             };
             let o = if blank_first {
                 Ordering::Less
@@ -258,18 +344,121 @@ fn cmp_v(lang: TextOrder, a: &V, b: &V, blanks: Blanks) -> Ordering {
             if matches!(a, V::Blank) { o } else { o.reverse() }
         }
         (V::Num(x), V::Num(y)) => number_order(*x, *y),
+        (V::Whole(x), V::Whole(y)) => x.cmp(y),
+        (V::Whole(x), V::Num(y)) => order_places(whole::place(*x), whole::place_f64(*y)),
+        (V::Num(x), V::Whole(y)) => order_places(whole::place_f64(*x), whole::place(*y)),
         (V::Text(x), V::Text(y)) => lang.compare(x, y),
         (V::Bool(x), V::Bool(y)) => x.cmp(y),
         (x, y) => rank(x).cmp(&rank(y)),
     }
 }
 
+fn order_places(a: whole::Place, b: whole::Place) -> Ordering {
+    number_order(a.0, b.0).then(a.1.cmp(&b.1))
+}
+
 fn rank(v: &V) -> u8 {
     match v {
         V::Blank => 0,
-        V::Num(_) => 1,
+        V::Num(_) | V::Whole(_) => 1,
         V::Text(_) => 2,
         V::Bool(_) => 3,
+    }
+}
+
+/// A sum of numbers, as doubles and, while they may all be whole, exact.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sum {
+    x: f64,
+    exact: i128,
+    /// How many numbers it adds, how many of them are surely decimal, and how many surely whole
+    /// ([`V::Whole`]).
+    n: u32,
+    decimal: u32,
+    whole: u32,
+    /// Its numbers add up within what a double holds: `exact` is not kept.
+    held: bool,
+}
+
+impl Sum {
+    /// The sum `x` of `n` numbers, which a double holds.
+    fn held(x: f64, n: usize) -> Sum {
+        Sum {
+            x,
+            n: u32::try_from(n).unwrap_or(u32::MAX),
+            held: true,
+            ..Sum::default()
+        }
+    }
+
+    /// Adds `v` when it is a number.
+    #[inline]
+    fn add(&mut self, v: &V) {
+        let (x, n) = match v {
+            // (`whole::of_f64` without its call to round)
+            V::Num(x) => {
+                let n = *x as i64;
+                (*x, (n as f64 == *x && !whole::is_past(*x)).then_some(n))
+            }
+            V::Blank => return,
+            v => match v.num() {
+                Some(x) => (x, v.as_whole()),
+                None => return,
+            },
+        };
+        self.x += x;
+        self.n = self.n.saturating_add(1);
+        match n {
+            Some(n) => self.exact = self.exact.saturating_add(i128::from(n)),
+            None => self.decimal = self.decimal.saturating_add(1),
+        }
+        if matches!(v, V::Whole(_)) {
+            self.whole = self.whole.saturating_add(1);
+        }
+    }
+
+    /// What it adds after `first`, a sum of its first numbers.
+    fn after(&self, first: &Sum) -> Sum {
+        Sum {
+            x: self.x - first.x,
+            exact: self.exact.saturating_sub(first.exact),
+            n: self.n.saturating_sub(first.n),
+            decimal: self.decimal.saturating_sub(first.decimal),
+            whole: self.whole.saturating_sub(first.whole),
+            held: self.held,
+        }
+    }
+
+    /// The exact sum when a double may not give it and its numbers are whole (`is` tells by their
+    /// expression, when their values do not).
+    fn past(&self, is: impl FnOnce() -> Option<bool>) -> Option<i128> {
+        if self.held {
+            return None;
+        }
+        let past = self.whole > 0 || self.exact as f64 != self.x || whole::is_past(self.x);
+        (past && self.decimal == 0 && (self.whole > 0 || is() == Some(true))).then_some(self.exact)
+    }
+
+    /// `SUM`: blank over no number.
+    fn total(&self, is: impl FnOnce() -> Option<bool>) -> V {
+        if self.n == 0 {
+            return V::Blank;
+        }
+        match self.past(is) {
+            None => V::Num(self.x),
+            Some(n) => match i64::try_from(n) {
+                Ok(n) if !whole::is_small(n) => V::Whole(n),
+                _ => V::Num(n as f64),
+            },
+        }
+    }
+
+    /// `AVERAGE`: blank over no number.
+    fn average(&self, is: impl FnOnce() -> Option<bool>) -> V {
+        if self.n == 0 {
+            return V::Blank;
+        }
+        V::Num(self.past(is).map_or(self.x, |n| n as f64) / f64::from(self.n))
     }
 }
 
@@ -297,10 +486,13 @@ enum Blanks {
 /// `LOOKUPWITHTOTALS` reach the levels across them.
 type Lv = (usize, usize, usize);
 
+/// The [`V::key`]s of a cell's members.
+type MemberKey = Vec<Option<Key>>;
+
 #[derive(Debug, Clone, Default)]
 struct Level {
     rows: Vec<Vec<V>>,
-    index: HashMap<String, usize>,
+    index: HashMap<MemberKey, usize>,
 }
 
 /// The visual matrix: the fields' positions on each axis and the levels' cells (one row of
@@ -309,6 +501,8 @@ struct Level {
 struct Matrix {
     /// The order of texts in the model's language.
     lang: TextOrder,
+    /// Which texts are one member.
+    texts: TextStorage,
     /// Row-axis grouping fields, top level first (positions among the visual's fields).
     rows: Vec<usize>,
     /// Column-axis grouping fields.
@@ -320,14 +514,18 @@ struct Matrix {
     one_row_level: bool,
     /// Per field: the names it is referred to by.
     names: Vec<Vec<String>>,
+    /// Per field: whether its values are whole numbers, by its type (`None`: not known).
+    whole: Vec<Option<bool>>,
     levels: HashMap<Lv, Level>,
     /// Per grouping field whose model column has a sort-by column: the sort-by value of each of
     /// its values (by [`V::key`]); the axes are ordered by it.
-    sort_keys: HashMap<usize, HashMap<String, V>>,
+    sort_keys: HashMap<usize, HashMap<Option<Key>, V>>,
     /// The visual's own sort by its grouping fields (field, descending), in sort order: a walk
     /// without `ORDERBY` follows it (Power BI Desktop 2.160.1233.0; a sort by a measure is not
     /// here and leaves the walks in the axis order).
     visual_sort: Vec<(usize, bool)>,
+    /// The levels and orders a query's `WITH VISUAL SHAPE` gives, instead of the visual's.
+    given: Option<shape::Axes>,
 }
 
 impl Matrix {
@@ -343,6 +541,9 @@ impl Matrix {
     /// sorted by Region, descending, walked F to A across the groups).
     fn walk_order(&self, mut axis: Vec<usize>) -> (Vec<usize>, Vec<bool>) {
         let mut desc = vec![false; axis.len()];
+        if let Some(given) = &self.given {
+            return given.order(&axis);
+        }
         if self.one_row_level {
             for (f, d) in self.visual_sort.iter().rev() {
                 if let Some(i) = axis.iter().position(|x| x == f) {
@@ -369,7 +570,7 @@ impl Matrix {
         let v = self.cell(lv, row, f);
         self.sort_keys
             .get(&f)
-            .and_then(|m| m.get(&v.key()))
+            .and_then(|m| m.get(&v.key(&self.texts)))
             .cloned()
             .unwrap_or(v)
     }
@@ -386,7 +587,9 @@ impl Matrix {
     /// The fields of axis `ax` that its level `d` keeps.
     fn fields_at(&self, ax: Ax, d: usize) -> &[usize] {
         let all = self.axis_fields(ax);
-        let n = if ax == Ax::Rows && self.one_row_level {
+        let n = if let Some(given) = &self.given {
+            given.fields_through(ax, d)
+        } else if ax == Ax::Rows && self.one_row_level {
             if d > 0 { all.len() } else { 0 }
         } else {
             d.min(all.len())
@@ -394,12 +597,16 @@ impl Matrix {
         all.get(..n).unwrap_or(&[])
     }
 
-    fn key(&self, lv: Lv, row: &[V]) -> String {
-        self.kept(lv)
+    fn key(&self, lv: Lv, row: &[V]) -> MemberKey {
+        self.members(&self.kept(lv), row)
+    }
+
+    /// The [`V::key`] of each of `fields` in `row`.
+    fn members(&self, fields: &[usize], row: &[V]) -> MemberKey {
+        fields
             .iter()
-            .map(|i| row.get(*i).map_or_else(|| "b".to_string(), V::key))
-            .collect::<Vec<_>>()
-            .join("\u{1}")
+            .map(|f| row.get(*f).and_then(|v| v.key(&self.texts)))
+            .collect()
     }
 
     fn add(&mut self, lv: Lv, rows: Vec<Vec<V>>) {
@@ -435,6 +642,9 @@ impl Matrix {
 
     /// How many levels axis `ax` has below its total.
     fn depth(&self, ax: Ax) -> usize {
+        if let Some(given) = &self.given {
+            return given.depth(ax);
+        }
         match ax {
             Ax::Rows if self.one_row_level => usize::from(!self.rows.is_empty()),
             Ax::Rows => self.rows.len(),
@@ -460,6 +670,12 @@ impl Matrix {
 
     /// The axis and level (0-based) of grouping field `f` (a small multiple's on `ROWPAGES`).
     fn axis_of(&self, f: usize) -> Option<(Ax, usize)> {
+        if let Some(given) = &self.given {
+            return [Ax::Rows, Ax::Cols, Ax::Pages].into_iter().find_map(|ax| {
+                let k = self.axis_fields(ax).iter().position(|x| *x == f)?;
+                Some((ax, given.level_at(ax, k)))
+            });
+        }
         if let Some(k) = self.rows.iter().position(|x| *x == f) {
             return Some((Ax::Rows, if self.one_row_level { 0 } else { k }));
         }
@@ -503,8 +719,8 @@ fn densify(m: &mut Matrix) -> bool {
         let col_fields: Vec<usize> = m.fields_at(Ax::Cols, lv.1).to_vec();
         let mut row_members: Vec<Vec<V>> = Vec::new();
         let mut col_members: Vec<Vec<V>> = Vec::new();
-        let mut seen_r = std::collections::HashSet::new();
-        let mut seen_c = std::collections::HashSet::new();
+        let mut seen_r = HashSet::new();
+        let mut seen_c = HashSet::new();
         for r in &level.rows {
             let pick = |fs: &[usize]| -> Vec<V> {
                 fs.iter()
@@ -512,12 +728,10 @@ fn densify(m: &mut Matrix) -> bool {
                     .collect()
             };
             let (a, b) = (pick(&row_fields), pick(&col_fields));
-            let ka: Vec<String> = a.iter().map(V::key).collect();
-            let kb: Vec<String> = b.iter().map(V::key).collect();
-            if seen_r.insert(ka) {
+            if seen_r.insert(m.members(&row_fields, r)) {
                 row_members.push(a);
             }
-            if seen_c.insert(kb) {
+            if seen_c.insert(m.members(&col_fields, r)) {
                 col_members.push(b);
             }
         }
@@ -541,7 +755,7 @@ fn densify(m: &mut Matrix) -> bool {
         added.push((lv, rows));
     }
     for (lv, rows) in added {
-        let keys: Vec<String> = rows.iter().map(|r| m.key(lv, r)).collect();
+        let keys: Vec<MemberKey> = rows.iter().map(|r| m.key(lv, r)).collect();
         if let Some(level) = m.levels.get_mut(&lv) {
             for (r, k) in rows.into_iter().zip(keys) {
                 level.index.insert(k, level.rows.len());
@@ -673,6 +887,57 @@ struct Running {
     vals: Vec<Option<f64>>,
     run: Vec<f64>,
     cnt: Vec<usize>,
+    /// The sum of the numbers' magnitudes.
+    size: f64,
+    /// The running sums with their exact value, from when a double may not hold one: most
+    /// partitions never need them.
+    exact: Option<Vec<Sum>>,
+}
+
+impl Running {
+    fn push(&mut self, v: &V) {
+        let x = v.num();
+        let (run, cnt) = (
+            self.run.last().copied().unwrap_or(0.0),
+            self.cnt.last().copied().unwrap_or(0),
+        );
+        self.size += x.map_or(0.0, f64::abs);
+        if self.exact.is_none() && whole::is_past(self.size) {
+            self.exact = Some(self.sums());
+        }
+        if let Some(exact) = &mut self.exact {
+            let mut sum = exact.last().copied().unwrap_or_default();
+            sum.add(v);
+            exact.push(sum);
+        }
+        self.vals.push(x);
+        self.run.push(x.map_or(run, |x| run + x));
+        self.cnt.push(cnt.saturating_add(usize::from(x.is_some())));
+    }
+
+    /// The exact running sums of the numbers so far, none of them a [`V::Whole`].
+    #[cold]
+    fn sums(&self) -> Vec<Sum> {
+        let mut sum = Sum::default();
+        let with = |x: &Option<f64>| {
+            if let Some(x) = x {
+                sum.add(&V::Num(*x));
+            }
+            sum
+        };
+        self.vals.iter().map(with).collect()
+    }
+
+    /// The sum through position `i`.
+    fn at(&self, i: usize) -> Sum {
+        match &self.exact {
+            Some(exact) => exact.get(i).copied().unwrap_or_default(),
+            None => Sum::held(
+                self.run.get(i).copied().unwrap_or(0.0),
+                self.cnt.get(i).copied().unwrap_or(0),
+            ),
+        }
+    }
 }
 
 /// The positions `lo..hi` a window covers along its walk (of a level), `None` when empty.
@@ -701,7 +966,10 @@ struct Eval<'m> {
     /// only for expressions evaluated without variables.
     sums: HashMap<(usize, usize, usize), Running>,
     /// Per (level, deeper level): the cells of the deeper level under each cell's key.
-    children: HashMap<(Lv, Lv), HashMap<String, Vec<usize>>>,
+    children: HashMap<(Lv, Lv), HashMap<MemberKey, Vec<usize>>>,
+    /// Whether each variable of the calculation (lower case) holds whole numbers, by its type; a
+    /// name defined twice with two types is not known.
+    vars: HashMap<String, Option<bool>>,
 }
 
 fn number(e: &Expr) -> Option<f64> {
@@ -743,9 +1011,122 @@ fn arg(args: &[Option<Expr>], i: usize) -> Option<&Expr> {
     args.get(i).and_then(Option::as_ref)
 }
 
+/// Whether the values of `e` over `m` are whole numbers, by its type (a condition counts as one,
+/// as in arithmetic); `None`: its type is not known.
+fn is_whole(m: &Matrix, vars: &HashMap<String, Option<bool>>, e: &Expr, depth: usize) -> Option<bool> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let of = |e: &Expr| is_whole(m, vars, e, depth.saturating_add(1));
+    // whole when each is; one that is not decides
+    let all = |es: &mut dyn Iterator<Item = &Expr>| {
+        let mut known = None;
+        for e in es {
+            match of(e) {
+                Some(true) => known = Some(true),
+                other => return other,
+            }
+        }
+        known
+    };
+    // one of several results: of one type, or not known, as for the evaluator
+    let one = |mut es: &mut dyn Iterator<Item = &Expr>| {
+        let first = es.next().and_then(of);
+        first.filter(|_| Iterator::all(&mut es, |e| of(e) == first))
+    };
+    match e {
+        Expr::Number { text, .. } => Some(text.bytes().all(|b| b.is_ascii_digit())),
+        Expr::Bool { .. } => Some(true),
+        Expr::Str { .. } => Some(false),
+        Expr::Name { name, .. } => vars.get(&name.to_lowercase()).copied().flatten(),
+        Expr::Column {
+            table: None, name, ..
+        } => m.field(name).and_then(|f| m.whole.get(f)).copied().flatten(),
+        Expr::Unary { op, .. } if op.eq_ignore_ascii_case("NOT") => Some(true),
+        Expr::Unary { operand, .. } => of(operand),
+        Expr::Binary { op, lhs, rhs, .. } => match op.as_str() {
+            "+" | "-" | "*" => all(&mut [&**lhs, &**rhs].into_iter()),
+            "/" | "^" | "&" => Some(false),
+            _ => Some(true),
+        },
+        Expr::Chain { ops, .. } if ops.contains(&"/") => Some(false),
+        Expr::Chain { operands, .. } => all(&mut operands.iter()),
+        Expr::Var { body, .. } => of(body),
+        Expr::Call { name, args, .. } => {
+            let nth = |i: usize| arg(args, i).and_then(of);
+            match name.to_ascii_uppercase().as_str() {
+                "COUNT" | "COUNTA" | "COUNTX" | "COUNTAX" | "COUNTBLANK" | "COUNTROWS" | "DISTINCTCOUNT"
+                | "RANK" | "ROWNUMBER" | "INT" | "SIGN" | "ISBLANK" | "ISATLEVEL" | "TRUE" | "FALSE"
+                | "NOT" | "AND" | "OR" => Some(true),
+                "MIN" | "MAX" | "MOD" => all(&mut args.iter().flatten()),
+                "SUM" | "ABS" | "ROUND" | "CALCULATE" | "COALESCE" | "RUNNINGSUM" | "FIRST" | "LAST"
+                | "PREVIOUS" | "NEXT" | "COLLAPSE" | "COLLAPSEALL" | "EXPAND" | "EXPANDALL" | "LOOKUP"
+                | "LOOKUPWITHTOTALS" => nth(0),
+                "SUMX" | "MINX" | "MAXX" => nth(1),
+                "IF" | "IF.EAGER" => one(&mut args.iter().skip(1).flatten()),
+                "SWITCH" => {
+                    // a value, then pairs of a case and its result, and the last alone: the others'
+                    let n = args.len();
+                    let result = |i: usize| i > 1 && (i.is_multiple_of(2) || i.saturating_add(1) == n);
+                    one(&mut args
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| result(*i))
+                        .filter_map(|(_, a)| a.as_ref()))
+                }
+                "AVERAGE" | "AVERAGEX" | "MOVINGAVERAGE" | "DIVIDE" | "SQRT" | "EXP" | "LN" | "POWER" => {
+                    Some(false)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// [`Eval::vars`] of the calculation `e`, inner variables included.
+fn variables(m: &Matrix, e: &Expr, vars: &mut HashMap<String, Option<bool>>, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let d = depth.saturating_add(1);
+    match e {
+        Expr::Var { bindings, body, .. } => {
+            for b in bindings {
+                variables(m, &b.value, vars, d);
+                let is = is_whole(m, vars, &b.value, d);
+                vars.entry(b.name.to_lowercase())
+                    .and_modify(|v| *v = if *v == is { is } else { None })
+                    .or_insert(is);
+            }
+            variables(m, body, vars, d);
+        }
+        Expr::Unary { operand, .. } => variables(m, operand, vars, d),
+        Expr::Binary { lhs, rhs, .. } => {
+            variables(m, lhs, vars, d);
+            variables(m, rhs, vars, d);
+        }
+        Expr::Chain { operands, .. } => {
+            for x in operands {
+                variables(m, x, vars, d);
+            }
+        }
+        Expr::Call { args, .. } => {
+            for a in args.iter().flatten() {
+                variables(m, a, vars, d);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl<'m> Eval<'m> {
-    fn new(m: &'m Matrix) -> Self {
+    /// To evaluate the calculation `e` over `m`.
+    fn new(m: &'m Matrix, e: &Expr) -> Self {
+        let mut vars = HashMap::new();
+        variables(m, e, &mut vars, 0);
         Eval {
+            vars,
             m,
             visits: 0,
             walk_ids: HashMap::new(),
@@ -753,6 +1134,11 @@ impl<'m> Eval<'m> {
             sums: HashMap::new(),
             children: HashMap::new(),
         }
+    }
+
+    /// Whether the values of `e` are whole numbers, by its type ([`is_whole`]).
+    fn is_whole(&self, e: &Expr) -> Option<bool> {
+        is_whole(self.m, &self.vars, e, 0)
     }
 
     fn tick(&mut self, n: usize) -> Result<(), Fail> {
@@ -1039,15 +1425,10 @@ impl<'m> Eval<'m> {
             pos: vec![0; n],
             ..Parts::default()
         };
-        let mut ids: HashMap<String, usize> = HashMap::new();
+        let mut ids: HashMap<MemberKey, usize> = HashMap::new();
         for (i, r) in level.rows.iter().enumerate() {
-            let k = part
-                .iter()
-                .map(|f| r.get(*f).map_or_else(|| "b".to_string(), V::key))
-                .collect::<Vec<_>>()
-                .join("\u{1}");
             let next = out.members.len();
-            let p = *ids.entry(k).or_insert(next);
+            let p = *ids.entry(m.members(&part, r)).or_insert(next);
             if p == next {
                 out.members.push(Vec::new());
                 out.sorted.push(None);
@@ -1188,20 +1569,14 @@ impl<'m> Eval<'m> {
             }
             let Some(r) = wk.cell(have) else { break };
             self.tick(1)?;
-            let x = self.eval(e, &Cx::Cell(lv, r), env, d)?.num();
+            let x = self.eval(e, &Cx::Cell(lv, r), env, d)?;
             let s = self.sums.entry(key).or_default();
-            let (run, cnt) = (
-                s.run.last().copied().unwrap_or(0.0),
-                s.cnt.last().copied().unwrap_or(0),
-            );
-            s.vals.push(x);
-            s.run.push(x.map_or(run, |x| run + x));
-            s.cnt.push(cnt.saturating_add(usize::from(x.is_some())));
+            s.push(&x);
         }
         Ok(Some(key))
     }
 
-    /// The sum and count of the numbers of `e` at positions `lo..hi` of walk `wk`: cell by cell
+    /// The sum of the numbers of `e` at positions `lo..hi` of walk `wk`: cell by cell
     /// up to [`DIRECT_WINDOW`] cells, else as the difference of the running sums (a window from
     /// the first position is its running sum: the same additions in the same order).
     fn window_sum(
@@ -1212,42 +1587,32 @@ impl<'m> Eval<'m> {
         (lo, hi): (usize, usize),
         env: &[(String, Val)],
         d: usize,
-    ) -> Result<(f64, usize), Fail> {
+    ) -> Result<Sum, Fail> {
         let hi = hi.min(wk.cells().len());
+        let mut sum = Sum::default();
         if lo >= hi {
-            return Ok((0.0, 0));
+            return Ok(sum);
         }
         let key = self.running(wk, lv, e, hi, env, d)?;
-        let (mut sum, mut n) = (0.0, 0usize);
         match key.and_then(|k| self.sums.get(&k)) {
-            Some(s) if hi - lo > DIRECT_WINDOW || lo == 0 => {
-                let at = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
-                let c = |i: usize| s.cnt.get(i).copied().unwrap_or(0);
-                sum = at(&s.run, hi - 1);
-                n = c(hi - 1);
-                if lo > 0 {
-                    sum -= at(&s.run, lo - 1);
-                    n = n.saturating_sub(c(lo - 1));
-                }
-            }
             Some(s) => {
-                for x in s.vals.get(lo..hi).into_iter().flatten().flatten() {
-                    sum += x;
-                    n = n.saturating_add(1);
+                sum = s.at(hi - 1);
+                if lo > 0 {
+                    sum = sum.after(&s.at(lo - 1));
+                    if hi - lo <= DIRECT_WINDOW {
+                        sum.x = s.vals.get(lo..hi).into_iter().flatten().flatten().sum();
+                    }
                 }
             }
             None => {
                 for i in lo..hi {
                     let Some(r) = wk.cell(i) else { continue };
                     self.tick(1)?;
-                    if let Some(x) = self.eval(e, &Cx::Cell(lv, r), env, d)?.num() {
-                        sum += x;
-                        n = n.saturating_add(1);
-                    }
+                    sum.add(&self.eval(e, &Cx::Cell(lv, r), env, d)?);
                 }
             }
         }
-        Ok((sum, n))
+        Ok(sum)
     }
 
     fn cell_of(cx: &Cx) -> Result<(Lv, usize), Fail> {
@@ -1264,10 +1629,11 @@ impl<'m> Eval<'m> {
         }
         let d = depth.saturating_add(1);
         match e {
-            Expr::Number { text, .. } => text
-                .parse::<f64>()
-                .map(V::Num)
-                .map_err(|_| Fail::Error(format!("bad number {text}"))),
+            Expr::Number { text, .. } => match text.parse::<f64>() {
+                Ok(x) if whole::is_past(x) => Ok(large_literal(text, x)),
+                Ok(x) => Ok(V::Num(x)),
+                Err(_) => Err(Fail::Error(format!("bad number {text}"))),
+            },
             Expr::Str { value, .. } => Ok(V::Text(value.clone())),
             Expr::Bool { value, .. } => Ok(V::Bool(*value)),
             Expr::Name { name, .. } => match env.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
@@ -1290,6 +1656,7 @@ impl<'m> Eval<'m> {
                 match op.to_ascii_uppercase().as_str() {
                     "-" => Ok(match v {
                         V::Blank => V::Blank,
+                        V::Whole(_) => return large(|| general::negate(&v.wide())),
                         other => V::Num(-other.num().ok_or_else(|| Fail::Error("not a number".into()))?),
                     }),
                     "+" => Ok(v),
@@ -1308,7 +1675,37 @@ impl<'m> Eval<'m> {
                 }
                 let a = self.eval(lhs, cx, env, d)?;
                 let b = self.eval(rhs, cx, env, d)?;
-                binary(self.m.lang, &up, &a, &b)
+                binary(self.m.lang, &up, &a, &b, |left| {
+                    self.is_whole(if left { lhs } else { rhs })
+                })
+            }
+            Expr::Chain { operands, ops, .. } => {
+                let mut rest = operands.iter();
+                let mut v = match rest.next() {
+                    Some(x) => self.eval(x, cx, env, d)?,
+                    None => V::Blank,
+                };
+                // whether the first `told` operands make a whole number, as [`is_whole`] tells it of
+                // the tree this stands for
+                let (mut told, mut so_far) = (0usize, Some(true));
+                for (i, (op, x)) in ops.iter().zip(rest).enumerate() {
+                    let b = self.eval(x, cx, env, d)?;
+                    v = binary(self.m.lang, op, &v, &b, |left| {
+                        if !left {
+                            return self.is_whole(x);
+                        }
+                        while told <= i {
+                            if told.checked_sub(1).and_then(|k| ops.get(k)) == Some(&"/") {
+                                so_far = Some(false);
+                            } else if so_far == Some(true) {
+                                so_far = operands.get(told).and_then(|e| self.is_whole(e));
+                            }
+                            told = told.saturating_add(1);
+                        }
+                        so_far
+                    })?;
+                }
+                Ok(v)
             }
             Expr::Var { bindings, body, .. } => {
                 let mut env: Vec<(String, Val)> = env.to_vec();
@@ -1334,7 +1731,8 @@ impl<'m> Eval<'m> {
         let Some(first) = it.next() else {
             return Ok(V::Blank);
         };
-        if it.all(|x| x.key() == first.key()) {
+        let key = first.key(&self.m.texts);
+        if it.all(|x| x.key(&self.m.texts) == key) {
             Ok(first)
         } else {
             Err(Fail::Error(
@@ -1451,11 +1849,11 @@ impl<'m> Eval<'m> {
         if wk.at.is_none() || hi.saturating_sub(lo) <= DIRECT_WINDOW {
             return Ok(None);
         }
-        let (sum, n) = self.window_sum(&wk, lv, e, (lo, hi), env, d)?;
+        let sum = self.window_sum(&wk, lv, e, (lo, hi), env, d)?;
         Ok(Some(match agg {
-            "SUM" if n > 0 => V::Num(sum),
-            "AVERAGE" if n > 0 => V::Num(sum / n as f64),
-            "COUNT" => count(n),
+            "SUM" => sum.total(|| self.is_whole(e)),
+            "AVERAGE" => sum.average(|| self.is_whole(e)),
+            "COUNT" => count(sum.n as usize),
             _ => V::Blank,
         }))
     }
@@ -1465,7 +1863,7 @@ impl<'m> Eval<'m> {
     fn descendants(&mut self, lv: Lv, row: usize, to: Lv) -> Result<Vec<usize>, Fail> {
         let m = self.m;
         if !self.children.contains_key(&(lv, to)) {
-            let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut index: HashMap<MemberKey, Vec<usize>> = HashMap::new();
             if let Some(level) = m.levels.get(&to) {
                 self.tick(level.rows.len())?;
                 for (i, r) in level.rows.iter().enumerate() {
@@ -1769,9 +2167,7 @@ impl<'m> Eval<'m> {
             let m = self.m;
             current.retain(|f| {
                 let on_axis = axes.iter().any(|ax| m.axis_fields(*ax).contains(f));
-                let mut values = matching
-                    .iter()
-                    .map(|c| c.get(*f).map_or_else(|| "b".to_string(), V::key));
+                let mut values = matching.iter().map(|c| c.get(*f).and_then(|v| v.key(&m.texts)));
                 let determined = values.next().is_some_and(|first| values.all(|x| x == first));
                 !(on_axis && determined)
             });
@@ -1846,8 +2242,8 @@ impl<'m> Eval<'m> {
                 let pos = wk.pos;
                 match up {
                     "RUNNINGSUM" => {
-                        let (sum, n) = self.window_sum(&wk, lv, e, (0, pos.saturating_add(1)), env, d)?;
-                        Ok(if n == 0 { V::Blank } else { V::Num(sum) })
+                        let sum = self.window_sum(&wk, lv, e, (0, pos.saturating_add(1)), env, d)?;
+                        Ok(sum.total(|| self.is_whole(e)))
                     }
                     "MOVINGAVERAGE" => {
                         let size = steps.clamp(0.0, 1e9) as usize;
@@ -1856,8 +2252,8 @@ impl<'m> Eval<'m> {
                         } else {
                             (pos.saturating_sub(size), pos)
                         };
-                        let (sum, n) = self.window_sum(&wk, lv, e, span, env, d)?;
-                        Ok(if n == 0 { V::Blank } else { V::Num(sum / n as f64) })
+                        let sum = self.window_sum(&wk, lv, e, span, env, d)?;
+                        Ok(sum.average(|| self.is_whole(e)))
                     }
                     _ => {
                         let target = match up {
@@ -1937,7 +2333,8 @@ impl<'m> Eval<'m> {
                     .ok_or_else(|| Fail::Unsupported(format!("no field [{name}]")))?;
                 let lv = cx.lv();
                 let vals: Vec<V> = cx.cells().into_iter().map(|r| self.m.cell(lv, r, f)).collect();
-                Ok(aggregate(self.m.lang, up, &vals))
+                let is = || self.m.whole.get(f).copied().flatten();
+                Ok(aggregate(self.m.lang, &self.m.texts, up, &vals, is))
             }
             "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" => {
                 if matches!(up, "SUMX" | "AVERAGEX" | "COUNTX")
@@ -1958,8 +2355,10 @@ impl<'m> Eval<'m> {
                 let base = up.trim_end_matches('X');
                 Ok(aggregate(
                     self.m.lang,
+                    &self.m.texts,
                     if base == "COUNTA" { "COUNTA" } else { base },
                     &vals,
+                    || self.is_whole(e),
                 ))
             }
             "COUNTROWS" => {
@@ -1983,7 +2382,7 @@ impl<'m> Eval<'m> {
                 let mut i = 1usize;
                 while let (Some(w), Some(r)) = (arg(args, i), arg(args, i.saturating_add(1))) {
                     let wv = self.eval(w, cx, env, d)?;
-                    if binary(self.m.lang, "=", &v, &wv)? == V::Bool(true) {
+                    if binary(self.m.lang, "=", &v, &wv, |_| None)? == V::Bool(true) {
                         return self.eval(r, cx, env, d);
                     }
                     i = i.saturating_add(2);
@@ -2046,11 +2445,14 @@ impl<'m> Eval<'m> {
                     None => return unsupported(format!("{up} with one argument")),
                 };
                 let vals = [a, b];
-                Ok(aggregate(self.m.lang, up, &vals))
+                Ok(aggregate(self.m.lang, &self.m.texts, up, &vals, || None))
             }
             "ABS" | "SQRT" | "INT" | "SIGN" | "EXP" | "LN" => {
                 let v = self.eval(need0()?, cx, env, d)?;
                 let Some(x) = v.num() else { return Ok(V::Blank) };
+                if matches!(up, "ABS" | "INT" | "SIGN") && whole::is_past(x) {
+                    return large(|| general::abs_int_sign(up, &v.wide()));
+                }
                 Ok(V::Num(match up {
                     "ABS" => x.abs(),
                     "SQRT" => x.sqrt(),
@@ -2069,6 +2471,17 @@ impl<'m> Eval<'m> {
                 let (Some(x), Some(y)) = (a.num(), b.num().or(Some(0.0))) else {
                     return Ok(V::Blank);
                 };
+                if up == "ROUND" && matches!(a, V::Whole(_)) {
+                    return large(|| general::round(&a.wide(), &b.wide()));
+                }
+                if up == "MOD"
+                    && (matches!(a, V::Whole(_)) || matches!(b, V::Whole(_)))
+                    && let Some(v) = large_mod(&a, &b, |left| {
+                        arg(args, usize::from(!left)).and_then(|e| self.is_whole(e))
+                    })
+                {
+                    return Ok(v);
+                }
                 Ok(V::Num(match up {
                     "ROUND" => {
                         let p = 10f64.powi(y.clamp(-15.0, 15.0) as i32);
@@ -2133,27 +2546,26 @@ fn lookup_eq(cell: &V, want: &V) -> bool {
     match (cell, want) {
         (V::Blank, V::Blank) => true,
         (V::Blank, _) | (_, V::Blank) => false,
-        _ => binary(TextOrder::default(), "=", cell, want).is_ok_and(|v| v == V::Bool(true)),
+        _ => binary(TextOrder::default(), "=", cell, want, |_| None).is_ok_and(|v| v == V::Bool(true)),
     }
 }
 
-fn aggregate(lang: TextOrder, f: &str, vals: &[V]) -> V {
-    let nums: Vec<f64> = vals.iter().filter_map(V::num).collect();
+/// `f` of `vals`; `is` tells whether they are whole numbers, by their expression.
+fn aggregate(
+    lang: TextOrder,
+    texts: &TextStorage,
+    f: &str,
+    vals: &[V],
+    is: impl FnOnce() -> Option<bool>,
+) -> V {
+    let sum = || {
+        let mut sum = Sum::default();
+        vals.iter().for_each(|v| sum.add(v));
+        sum
+    };
     match f {
-        "SUM" => {
-            if nums.is_empty() {
-                V::Blank
-            } else {
-                V::Num(nums.iter().sum())
-            }
-        }
-        "AVERAGE" => {
-            if nums.is_empty() {
-                V::Blank
-            } else {
-                V::Num(nums.iter().sum::<f64>() / nums.len() as f64)
-            }
-        }
+        "SUM" => sum().total(is),
+        "AVERAGE" => sum().average(is),
         "MIN" | "MAX" => {
             let it = vals.iter().filter(|v| **v != V::Blank);
             let best = if f == "MIN" {
@@ -2163,15 +2575,12 @@ fn aggregate(lang: TextOrder, f: &str, vals: &[V]) -> V {
             };
             best.cloned().unwrap_or(V::Blank)
         }
-        "COUNT" => count(nums.len()),
+        "COUNT" => count(vals.iter().filter(|v| v.num().is_some()).count()),
         "COUNTA" => count(vals.iter().filter(|v| **v != V::Blank).count()),
         "COUNTBLANK" => count(vals.iter().filter(|v| **v == V::Blank).count()),
         _ => {
             // DISTINCTCOUNT
-            let mut keys: Vec<String> = vals.iter().map(V::key).collect();
-            keys.sort();
-            keys.dedup();
-            count(keys.len())
+            count(vals.iter().map(|v| v.key(texts)).collect::<HashSet<_>>().len())
         }
     }
 }
@@ -2180,7 +2589,8 @@ fn count(n: usize) -> V {
     if n == 0 { V::Blank } else { V::Num(n as f64) }
 }
 
-fn binary(lang: TextOrder, op: &str, a: &V, b: &V) -> Result<V, Fail> {
+/// `a op b`; `is(left)` tells whether a side is a whole number, by its expression.
+fn binary(lang: TextOrder, op: &str, a: &V, b: &V, is: impl FnMut(bool) -> Option<bool>) -> Result<V, Fail> {
     let num = |v: &V| -> Result<f64, Fail> {
         match v {
             V::Blank => Ok(0.0),
@@ -2189,19 +2599,27 @@ fn binary(lang: TextOrder, op: &str, a: &V, b: &V) -> Result<V, Fail> {
                 .ok_or_else(|| Fail::Error(format!("cannot convert \"{}\" to a number", other.text()))),
         }
     };
+    // a double's result, or the evaluator's when a double may not hold it
+    let held = |r: f64| {
+        if whole::is_past(r) || matches!(a, V::Whole(_)) || matches!(b, V::Whole(_)) {
+            large(|| general::arith(op, &a.wide(), &b.wide(), is))
+        } else {
+            Ok(V::Num(r))
+        }
+    };
     match op {
         "+" | "-" => {
             if *a == V::Blank && *b == V::Blank {
                 return Ok(V::Blank);
             }
             let (x, y) = (num(a)?, num(b)?);
-            Ok(V::Num(if op == "+" { x + y } else { x - y }))
+            held(if op == "+" { x + y } else { x - y })
         }
         "*" => {
             if *a == V::Blank || *b == V::Blank {
                 return Ok(V::Blank);
             }
-            Ok(V::Num(num(a)? * num(b)?))
+            held(num(a)? * num(b)?)
         }
         "/" => {
             if *a == V::Blank {
@@ -2228,6 +2646,8 @@ fn binary(lang: TextOrder, op: &str, a: &V, b: &V) -> Result<V, Fail> {
                     };
                     lang.compare_without_case(&a.text(), &b.text())
                 }
+                // (beside a decimal number, a whole one is compared as a double)
+                (V::Whole(x), V::Whole(y)) => x.cmp(y),
                 _ => {
                     if op == "==" && (*a == V::Blank) != (*b == V::Blank) {
                         return Ok(V::Bool(false));
@@ -2260,6 +2680,7 @@ fn navigates(e: &Expr) -> bool {
         }
         Expr::Unary { operand, .. } => navigates(operand),
         Expr::Binary { lhs, rhs, .. } => navigates(lhs) || navigates(rhs),
+        Expr::Chain { operands, .. } => operands.iter().any(navigates),
         Expr::Var { bindings, body, .. } => bindings.iter().any(|b| navigates(&b.value)) || navigates(body),
         _ => false,
     }
@@ -2278,18 +2699,18 @@ const PAGE_ROLES: [&str; 1] = ["SmallMultiple"];
 /// none.
 type Results = Vec<Result<HashMap<Lv, Vec<V>>, String>>;
 
-/// The calculations of `sp` evaluated over matrix `m` (whose rows already hold a slot per
+/// The calculations `calcs` evaluated over matrix `m` (whose rows already hold a slot per
 /// field), in reference order; each calculation's values are written into `m` for the next.
 /// Beside them, per calculation, whether it failed on an error in a cell (the engine then fails
 /// the visual's query, so Desktop shows the whole visual in error), not on something BIcraft
 /// does not evaluate.
-fn evaluate(m: &mut Matrix, sp: &Split) -> (Results, Vec<bool>) {
+fn evaluate(m: &mut Matrix, calcs: &[Calc]) -> (Results, Vec<bool>) {
     let all_names: Vec<&str> = m.names.iter().flatten().map(String::as_str).collect();
-    let mut out: Results = sp.calcs.iter().map(|_| Err(String::new())).collect();
-    let mut cell_errors = vec![false; sp.calcs.len()];
+    let mut out: Results = calcs.iter().map(|_| Err(String::new())).collect();
+    let mut cell_errors = vec![false; calcs.len()];
     let mut parsed: Vec<Option<Expr>> = Vec::new();
     let mut refs: Vec<(String, Vec<String>)> = Vec::new();
-    for (k, c) in sp.calcs.iter().enumerate() {
+    for (k, c) in calcs.iter().enumerate() {
         let ch = visual_calc::check(&c.expression, &all_names, &c.name);
         if !ch.valid {
             let why = ch
@@ -2319,19 +2740,19 @@ fn evaluate(m: &mut Matrix, sp: &Split) -> (Results, Vec<bool>) {
     let order = match visual_calc::order(&refs) {
         Ok(o) => o,
         Err(why) => {
-            return (sp.calcs.iter().map(|_| Err(why.clone())).collect(), cell_errors);
+            return (calcs.iter().map(|_| Err(why.clone())).collect(), cell_errors);
         }
     };
     let mut levels: Vec<Lv> = m.levels.keys().copied().collect();
     levels.sort_unstable();
     for k in order {
-        let (Some(c), Some(Some(expr))) = (sp.calcs.get(k), parsed.get(k)) else {
+        let (Some(c), Some(Some(expr))) = (calcs.get(k), parsed.get(k)) else {
             continue;
         };
         // a calculation over a failed one fails too
         let failed_dep = refs.get(k).is_some_and(|(_, rs)| {
             rs.iter().any(|r| {
-                sp.calcs
+                calcs
                     .iter()
                     .position(|x| x.name.eq_ignore_ascii_case(r))
                     .is_some_and(|j| out.get(j).is_some_and(Result::is_err))
@@ -2345,8 +2766,10 @@ fn evaluate(m: &mut Matrix, sp: &Split) -> (Results, Vec<bool>) {
         }
         let mut values: HashMap<Lv, Vec<V>> = HashMap::new();
         let mut why: Option<String> = None;
+        let whole;
         {
-            let mut ev = Eval::new(m);
+            let mut ev = Eval::new(m, expr);
+            whole = ev.is_whole(expr);
             'levels: for lv in &levels {
                 let n = ev.m.levels.get(lv).map_or(0, |l| l.rows.len());
                 let mut col = Vec::with_capacity(n);
@@ -2376,6 +2799,9 @@ fn evaluate(m: &mut Matrix, sp: &Split) -> (Results, Vec<bool>) {
                 *slot = Err(w);
             }
             continue;
+        }
+        if let Some(slot) = m.whole.get_mut(c.at) {
+            *slot = whole;
         }
         for (lv, col) in &values {
             if let Some(level) = m.levels.get_mut(lv) {
@@ -2482,6 +2908,7 @@ pub(super) fn apply(
     // the axes, by role
     let mut m = Matrix {
         lang: ctx.text_order(),
+        texts: crate::datasrc::relationship_keys(ctx.model),
         names: sp.names.clone(),
         ..Matrix::default()
     };
@@ -2504,6 +2931,13 @@ pub(super) fn apply(
     }
     // the axes follow the model's sort-by columns (a month name by its month number)
     if !sp.calcs.is_empty() {
+        let fields: Vec<FieldRef> = sp.base.fields.iter().map(|b| b.field.clone()).collect();
+        let whole = general::whole_fields(ctx, &fields);
+        m.whole = sp
+            .map
+            .iter()
+            .map(|b| b.and_then(|i| whole.get(i)).copied().flatten())
+            .collect();
         let axis: Vec<usize> = m.rows.iter().chain(&m.cols).chain(&m.pages).copied().collect();
         for full in axis {
             let Some(bi) = sp.map.get(full).copied().flatten() else {
@@ -2513,9 +2947,9 @@ pub(super) fn apply(
                 continue;
             };
             if let Some(pairs) = super::sort_by_cells(ctx, table, column) {
-                let map: HashMap<String, V> = pairs
+                let map: HashMap<Option<Key>, V> = pairs
                     .iter()
-                    .map(|(value, by)| (V::of(value).key(), V::of(by)))
+                    .map(|(value, by)| (V::of(value).key(&m.texts), V::of(by)))
                     .collect();
                 m.sort_keys.insert(full, map);
             }
@@ -2619,7 +3053,7 @@ pub(super) fn apply(
         ));
     }
     let (results, cell_errors) = if aligned {
-        evaluate(&mut m, sp)
+        evaluate(&mut m, &sp.calcs)
     } else {
         (
             sp.calcs
@@ -2657,7 +3091,14 @@ pub(super) fn apply(
         }
     }
     let new_index = |base: usize| -> usize { sp.map.iter().position(|b| *b == Some(base)).unwrap_or(base) };
-    for key in ["cell_styles", "error_bars"] {
+    for key in ["anomalies", "forecast"] {
+        if let Some(e) = o.get_mut(key)
+            && let Some(x) = e.get("column").and_then(Value::as_u64)
+        {
+            e["column"] = json!(new_index(x as usize));
+        }
+    }
+    for key in ["cell_styles", "error_bars", super::analytics::LINES] {
         let field = if key == "cell_styles" { "c" } else { "column" };
         if let Some(list) = o.get_mut(key).and_then(Value::as_array_mut) {
             for s in list {
@@ -2677,7 +3118,7 @@ pub(super) fn apply(
                 Some(Ok(values)) => values
                     .values()
                     .flatten()
-                    .all(|x| matches!(x, V::Num(_) | V::Blank)),
+                    .all(|x| matches!(x, V::Num(_) | V::Whole(_) | V::Blank)),
                 _ => true,
             };
             let boolean = match results.get(k) {
@@ -2734,6 +3175,13 @@ pub(super) fn apply(
     }
 }
 
+#[path = "preview_viscalc_shape.rs"]
+pub(super) mod shape;
+
 #[cfg(test)]
 #[path = "preview_viscalc_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "preview_viscalc_whole_tests.rs"]
+mod whole_tests;

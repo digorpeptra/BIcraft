@@ -36,7 +36,7 @@ use bicraft_model::{Column, DataType, SemanticModel, Table};
 use crate::ast::Expr;
 use crate::binder::{Resolved, Scope, collect_declared_columns, resolve};
 use crate::functions::{declares_columns, is_keyword_argument};
-use crate::index::Names;
+use crate::index::{Names, Variables};
 use crate::types::{ParamKind, Returns, ScalarType, Signature, ValueType};
 use crate::{ExprKind, Raw, Span, lexer, parser};
 
@@ -274,8 +274,8 @@ struct Checker<'s, 'm> {
     kind: ExprKind,
     report: bool,
     diags: Vec<Raw>,
-    /// Variables in scope, innermost last (upper-case name, value info).
-    vars: Vec<(String, Info)>,
+    /// Variables in scope, with their value's info.
+    vars: Variables<Info>,
     rows: Vec<Row>,
     declared: HashSet<String>,
     /// Scalar types known for certain of the variables in scope (parallel to `vars`).
@@ -286,6 +286,8 @@ struct Checker<'s, 'm> {
     slots: Vec<(Span, modifiers::Slot)>,
     /// The calls being visited, outermost first (upper-case names).
     callers: Vec<String>,
+    /// Whether `RANKX`'s expression is being read again where the call stands.
+    in_rankx_value: bool,
 }
 
 fn object_key(prefix: char, table: &str, name: &str) -> String {
@@ -319,13 +321,14 @@ impl<'s, 'm> Checker<'s, 'm> {
             kind,
             report,
             diags: Vec::new(),
-            vars: Vec::new(),
+            vars: Variables::default(),
             rows: Vec::new(),
             declared,
             sure_vars: Vec::new(),
             currentgroup_ok: Vec::new(),
             slots: Vec::new(),
             callers: Vec::new(),
+            in_rankx_value: false,
         }
     }
 
@@ -462,6 +465,23 @@ impl<'s, 'm> Checker<'s, 'm> {
                 self.check_operands(op, lhs, rhs, *span);
                 Info::scalar(binary_type(op, l.ty, r.ty))
             }
+            Expr::Chain { operands, ops, .. } => {
+                let mut ty: Option<ValueType> = None;
+                for (i, x) in operands.iter().enumerate() {
+                    let info = self.infer(x, true);
+                    self.expect_scalar(info, x.span(), "scalar-expected", "an operator");
+                    self.check_arithmetic_operand(x);
+                    let op = i.checked_sub(1).and_then(|k| ops.get(k)).copied();
+                    ty = Some(match (ty, op) {
+                        (Some(t), Some(op)) => ValueType::Scalar(binary_type(op, t, info.ty)),
+                        _ => info.ty,
+                    });
+                }
+                match ty {
+                    Some(ValueType::Scalar(t)) => Info::scalar(t),
+                    _ => Info::scalar(ScalarType::Variant),
+                }
+            }
             Expr::Tuple { items, .. } => {
                 for i in items {
                     self.infer(i, true);
@@ -500,6 +520,8 @@ impl<'s, 'm> Checker<'s, 'm> {
                 for b in bindings {
                     self.mark_slot(&b.value, modifiers::Slot::Var);
                     let mut info = self.infer(&b.value, true);
+                    // Its slot is read while it is visited only.
+                    self.slots.truncate(slots);
                     // A variable holds a value, never a column or measure reference.
                     info.shape = Shape::Other;
                     let sure = if self.report {
@@ -507,7 +529,7 @@ impl<'s, 'm> Checker<'s, 'm> {
                     } else {
                         None
                     };
-                    self.vars.push((b.name.to_ascii_uppercase(), info));
+                    self.vars.push(&b.name, info);
                     self.sure_vars.push(sure);
                 }
                 self.inherit_slot(*span, body);
@@ -522,11 +544,7 @@ impl<'s, 'm> Checker<'s, 'm> {
     }
 
     fn var(&self, name: &str) -> Option<Info> {
-        self.vars
-            .iter()
-            .rev()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, i)| *i)
+        self.vars.get(name).copied()
     }
 
     /// Whether the qualifier `t` of `t[c]` denotes a variable: a qualifier names a model table
@@ -564,6 +582,10 @@ impl<'s, 'm> Checker<'s, 'm> {
             multi_row: false,
         };
         let Some(model) = self.sh.names else {
+            // without a model it may be a column: a boolean filter over it is one
+            if let Some(Row::Filter { other, .. }) = self.rows.last_mut() {
+                *other = true;
+            }
             return local;
         };
         let table_is_var = table.is_some_and(|t| self.qualifier_is_var(t));
@@ -630,6 +652,9 @@ impl<'s, 'm> Checker<'s, 'm> {
             multi_row: false,
         };
         let Some(model) = self.sh.names else {
+            if let Some(Row::Filter { other, .. }) = self.rows.last_mut() {
+                *other = true;
+            }
             return unknown;
         };
         let table_is_var = table.is_some_and(|t| self.qualifier_is_var(t));
@@ -1015,7 +1040,7 @@ impl<'s, 'm> Checker<'s, 'm> {
         let ty = refine_return(&up, ty, args, &infos);
         self.call_shape_rules(&up, args, &kinds, &infos, span);
         match ty {
-            ValueType::Table => Info::table(call_width(&up, args, &infos)),
+            ValueType::Table => Info::table(call_width(&up, args, &kinds, &infos)),
             ty => Info {
                 ty,
                 width: None,
@@ -1244,7 +1269,7 @@ impl<'s, 'm> Checker<'s, 'm> {
             }
         }
         // New column names must be unique within the call (and new to ADDCOLUMNS' table).
-        let mut names: Vec<String> = Vec::new();
+        let mut names: HashSet<String> = HashSet::new();
         if up == "ADDCOLUMNS"
             && let Some(Some(Expr::Name { name, .. })) = args.first()
             && self.var(name).is_none()
@@ -1260,14 +1285,12 @@ impl<'s, 'm> Checker<'s, 'm> {
         for (arg, kind) in args.iter().zip(kinds) {
             if let (Some(Expr::Str { value, span }), Some(ParamKind::NewColumnName)) = (arg, kind) {
                 let upper = value.to_ascii_uppercase();
-                if names.contains(&upper) {
+                if !names.insert(upper) {
                     self.error(
                         "duplicate-column-name",
                         *span,
                         format!("{up}: a column named \"{value}\" already exists in the result"),
                     );
-                } else {
-                    names.push(upper);
                 }
             }
         }
@@ -1284,7 +1307,7 @@ impl<'s, 'm> Checker<'s, 'm> {
             }
             "SELECTCOLUMNS" => {
                 // (name, expression) pairs, or bare column references named after the column.
-                let mut seen: Vec<String> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
                 let mut i = 1;
                 while let Some(arg) = args.get(i) {
                     let (name, at, step) = match arg {
@@ -1295,20 +1318,18 @@ impl<'s, 'm> Checker<'s, 'm> {
                         _ => break,
                     };
                     let upper = name.to_ascii_uppercase();
-                    if seen.contains(&upper) {
+                    if !seen.insert(upper) {
                         self.error(
                             "duplicate-column-name",
                             at,
                             format!("{up}: a column named \"{name}\" already exists in the result"),
                         );
-                    } else {
-                        seen.push(upper);
                     }
                     i = i.saturating_add(step);
                 }
             }
             "CROSSJOIN" | "GENERATE" | "GENERATEALL" => {
-                let mut seen: Vec<(String, String)> = Vec::new();
+                let mut seen: HashSet<(String, String)> = HashSet::new();
                 for arg in args.iter().flatten() {
                     let Some(cols) = self.lineage(arg) else { continue };
                     if let Some((t, c)) = cols.iter().find(|x| seen.contains(x)) {
@@ -1469,7 +1490,18 @@ impl<'s, 'm> Checker<'s, 'm> {
             Some(ParamKind::Scalar(t)) => {
                 let info = self.infer(arg, true);
                 self.expect_scalar(info, span, "scalar-expected", fname);
-                if let Some(t) = t {
+                // The engine reads TOCSV's and TOJSON's number of rows when the measure is
+                // defined (M11.40 signature probes), so text there is no run-time failure.
+                if matches!(fname, "TOCSV" | "TOJSON")
+                    && i == 1
+                    && matches!(arg, Expr::Str { value, .. } if runtime::not_numeric(value))
+                {
+                    self.error(
+                        "number-expected",
+                        span,
+                        format!("{fname} expects a number of rows here, not text"),
+                    );
+                } else if let Some(t) = t {
                     self.check_literal_conversion(arg, t, fname);
                 }
                 info
@@ -1523,7 +1555,16 @@ impl<'s, 'm> Checker<'s, 'm> {
                 info
             }
             Some(ParamKind::ColumnRef) => {
-                let info = self.unchecked(arg);
+                // These read the column's value in the current row, not the column (their public
+                // pages; M11.40 signature probes): ISSUBTOTAL's belongs to SUMMARIZE, whose
+                // columns are not all known, so only a call with no row context is refused.
+                let by_row = matches!(fname, "TEXTCONTAINS" | "TEXTSIMILARITY")
+                    || (fname == "ISSUBTOTAL" && self.rows.is_empty());
+                let info = if by_row && matches!(arg, Expr::Column { .. }) {
+                    self.infer(arg, true)
+                } else {
+                    self.unchecked(arg)
+                };
                 // These aggregations also take a measure reference (M11.40 signature probes).
                 let measure_ok = matches!(
                     fname,
@@ -1837,6 +1878,7 @@ impl<'s, 'm> Checker<'s, 'm> {
                         .is_some_and(|v| matches!(v.ty, ValueType::Scalar(_)))
             }
             Expr::Binary { .. }
+            | Expr::Chain { .. }
             | Expr::Unary { .. }
             | Expr::Column { .. }
             | Expr::Bool { .. }
@@ -1909,6 +1951,7 @@ impl<'s, 'm> Checker<'s, 'm> {
             | Expr::Bool { .. }
             | Expr::Unary { .. }
             | Expr::Binary { .. }
+            | Expr::Chain { .. }
             | Expr::Tuple { .. } => Some("an expression"),
         };
         if let Some(got) = got {
@@ -2028,7 +2071,12 @@ fn table_width(t: &Table) -> Option<usize> {
 }
 
 /// Number of columns of a table-valued call, when it can be told from its arguments.
-fn call_width(up: &str, args: &[Option<Expr>], infos: &[Option<Info>]) -> Option<usize> {
+fn call_width(
+    up: &str,
+    args: &[Option<Expr>],
+    kinds: &[Option<ParamKind>],
+    infos: &[Option<Info>],
+) -> Option<usize> {
     let is_table = |i: &Info| i.ty == ValueType::Table;
     let is_column = |i: &Info| matches!(i.shape, Shape::Column | Shape::LocalColumn);
     let table_widths: Vec<Option<usize>> = infos
@@ -2038,11 +2086,22 @@ fn call_width(up: &str, args: &[Option<Expr>], infos: &[Option<Info>]) -> Option
         .map(|i| i.width)
         .collect();
     let columns = infos.iter().flatten().filter(|i| is_column(i)).count();
+    // New columns, by their names: a text elsewhere (`ROW("City", "Nice")`) is a value.
     let names = args
         .iter()
-        .flatten()
-        .filter(|a| matches!(a, Expr::Str { .. }))
+        .zip(kinds)
+        .filter(|(a, k)| matches!((a, k), (Some(Expr::Str { .. }), Some(ParamKind::NewColumnName))))
         .count();
+    let grouped = args
+        .iter()
+        .zip(kinds)
+        .filter(|(a, k)| matches!((a, k), (Some(Expr::Column { .. }), Some(ParamKind::ColumnRef))))
+        .count();
+    // `ROLLUPADDISSUBTOTAL(…)` and the like group by columns, and add some, that are not counted.
+    let modified = args
+        .iter()
+        .zip(kinds)
+        .any(|(a, k)| matches!((a, k), (Some(Expr::Call { .. }), None)));
     let first_table = || table_widths.first().copied().flatten();
     match up {
         "FILTER" | "CALCULATETABLE" | "KEEPFILTERS" | "RELATEDTABLE" | "TOPN" | "SAMPLE" | "UNION"
@@ -2058,18 +2117,19 @@ fn call_width(up: &str, args: &[Option<Expr>], infos: &[Option<Info>]) -> Option
         "CROSSJOIN" | "GENERATE" | "GENERATEALL" => table_widths
             .iter()
             .try_fold(0usize, |acc, w| w.map(|w| acc.saturating_add(w))),
-        "ROW" | "DATATABLE" | "SELECTCOLUMNS" => (names > 0).then_some(names),
-        "SUMMARIZE" | "GROUPBY" => {
-            // The first argument is the table being grouped; it is not a column of the result.
-            let skip_first = infos.first().copied().flatten().is_some_and(|i| is_column(&i));
-            let n = columns
-                .saturating_sub(usize::from(skip_first))
-                .saturating_add(names);
+        "ROW" | "DATATABLE" => (names > 0).then_some(names),
+        // A column without a name is a plain column reference, taken as an expression.
+        "SELECTCOLUMNS" => {
+            let n = kinds
+                .iter()
+                .skip(1)
+                .filter(|k| matches!(k, Some(k) if *k != ParamKind::NewColumnName))
+                .count();
             (n > 0).then_some(n)
         }
-        "SUMMARIZECOLUMNS" => {
-            let n = columns.saturating_add(names);
-            (n > 0).then_some(n)
+        "SUMMARIZE" | "GROUPBY" | "SUMMARIZECOLUMNS" => {
+            let n = grouped.saturating_add(names);
+            (n > 0 && !modified).then_some(n)
         }
         "GENERATESERIES" | "CALENDAR" | "CALENDARAUTO" => Some(1),
         _ if declares_columns(up) => None,

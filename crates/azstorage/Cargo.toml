@@ -27,6 +27,8 @@ base64 = "0.22"
 aws-lc-rs.workspace = true
 # The XML listings of the Blob service, read-only, no DTD (as crates/webdata reads OData metadata).
 roxmltree = "0.21"
+# the size check before an XML text is parsed
+bicraft-opc.workspace = true
 # The same blocking HTTP(S) client as crates/kusto and crates/bigquery (rustls with aws-lc-rs,
 # webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }

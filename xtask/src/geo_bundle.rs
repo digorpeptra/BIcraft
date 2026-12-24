@@ -1,7 +1,8 @@
 //! `cargo xtask geo-bundle SRC.geojson`: the renderer's bundled country outlines
 //! (`crates/render/geo/`, docs/formats/maps.md "Bundled country outlines"); `cargo xtask
 //! geo-bundle --basemap DIR`: the open basemap's 1:50m layers (format below, docs/formats/maps.md
-//! "The open basemap's detailed layers").
+//! "The open basemap's detailed layers"); `cargo xtask geo-bundle --regions DIR`: the regions and
+//! states ([`crate::geo_regions`]).
 //!
 //! The source is Natural Earth's 1:110m Admin 0 countries (public domain), the GeoJSON file of
 //! the `nvkelso/natural-earth-vector` repository at [`COMMIT`]; its SHA-256 is checked. Each
@@ -35,9 +36,14 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     {
         return basemap_cmd(dir);
     }
+    if let [flag, dir] = args
+        && flag == "--regions"
+    {
+        return crate::geo_regions::cmd(dir);
+    }
     let [src] = args else {
         return Err(format!(
-            "usage: cargo xtask geo-bundle SRC.geojson | --basemap DIR\n  SRC: https://raw.githubusercontent.com/nvkelso/natural-earth-vector/{COMMIT}/{PATH}\n  DIR: a folder holding the files of {COMMIT}/geojson/ named in xtask/src/geo_bundle.rs (BASEMAP_SRC)"
+            "usage: cargo xtask geo-bundle SRC.geojson | --basemap DIR | --regions DIR\n  SRC: https://raw.githubusercontent.com/nvkelso/natural-earth-vector/{COMMIT}/{PATH}\n  DIR: a folder holding the files of {COMMIT}/geojson/ named in xtask/src/geo_bundle.rs (BASEMAP_SRC), or the shapefiles named in xtask/src/geo_regions.rs (SRC)"
         ));
     };
     let bytes = std::fs::read(src).map_err(|e| format!("cannot read {src}: {e}"))?;
@@ -92,20 +98,20 @@ fn code(props: &Value, fields: &[&str]) -> String {
         .to_string()
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+pub(crate) fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
     let n = u8::try_from(s.len()).map_err(|_| format!("name too long: {s}"))?;
     out.push(n);
     out.extend_from_slice(s.as_bytes());
     Ok(())
 }
 
-fn put_u16(out: &mut Vec<u8>, n: usize) -> Result<(), String> {
+pub(crate) fn put_u16(out: &mut Vec<u8>, n: usize) -> Result<(), String> {
     let n = u16::try_from(n).map_err(|_| format!("count {n} over 65535"))?;
     out.extend_from_slice(&n.to_le_bytes());
     Ok(())
 }
 
-fn put_var(out: &mut Vec<u8>, v: i32) {
+pub(crate) fn put_var(out: &mut Vec<u8>, v: i32) {
     let mut z = ((v << 1) ^ (v >> 31)) as u32;
     loop {
         let b = (z & 0x7f) as u8;
@@ -390,7 +396,7 @@ fn line(coords: &Value) -> Vec<(i32, i32)> {
     r
 }
 
-fn put_points(out: &mut Vec<u8>, pts: &[(i32, i32)]) -> Result<usize, String> {
+pub(crate) fn put_points(out: &mut Vec<u8>, pts: &[(i32, i32)]) -> Result<usize, String> {
     put_u16(out, pts.len())?;
     let mut prev = (0, 0);
     for &pt in pts {

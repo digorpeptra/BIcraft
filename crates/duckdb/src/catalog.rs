@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use crate::block::{Header, Image, MetaReader};
-use crate::serial::{C, De, Node};
+use crate::groups::Groups;
+use crate::serial::{C, De, Node, path_names};
 use crate::table::Rows;
 use crate::value::{Phys, Ty, Type, ty_of};
 use crate::wal::Changes;
@@ -20,6 +21,8 @@ pub struct ColumnInfo {
     pub ty: Type,
     /// Why BIcraft cannot read this column, when it cannot.
     pub unsupported: Option<String>,
+    /// The collation a VARCHAR column declares (`COLLATE NOCASE`), which DuckDB compares it by.
+    pub collation: Option<String>,
     pub(crate) ty_full: Ty,
     /// The column's position among the stored columns (generated columns are not stored).
     pub(crate) stored: Option<usize>,
@@ -34,8 +37,19 @@ pub struct TableInfo {
     /// The row count the catalog records (deleted rows included until the next vacuum).
     pub rows: u64,
     pub(crate) pointer: (u64, u64),
+    /// The row id of the first row a `.wal` adds: the file's row count, or past it when rows
+    /// were vacuumed (storage version 69 keeps the ids of the rows that stay).
+    pub(crate) next_row_id: u64,
     /// What a replayed `.wal` changed: rows added, deleted or updated.
     pub(crate) changes: Arc<Changes>,
+}
+
+impl TableInfo {
+    /// One past the last row id: the file's rows, then the rows a `.wal` added.
+    pub(crate) fn end_row_id(&self) -> u64 {
+        self.next_row_id
+            .saturating_add(self.changes.appended.len() as u64)
+    }
 }
 
 /// A view.
@@ -95,8 +109,16 @@ pub(crate) fn column(node: &Node, stored: &mut usize) -> ColumnInfo {
     if ty_full.phys == Phys::Other && unsupported.is_none() {
         unsupported = Some(format!("column {name} has a type BIcraft does not read yet"));
     }
+    // StringTypeInfo: {100 its kind, 200 the collation}
+    let collation = node
+        .field(101)
+        .filter(|_| ty_full.ty == Type::Varchar)
+        .and_then(|t| t.field(101))
+        .map(|extra| extra.fs(200))
+        .filter(|c| !c.is_empty());
     ColumnInfo {
         name,
+        collation,
         ty: ty_full.ty.clone(),
         unsupported,
         ty_full,
@@ -145,10 +167,13 @@ fn trivial_view(query: &Node) -> Option<(String, String)> {
     if !from.fs(203).is_empty() {
         return None;
     }
-    Some((from.fs(200), from.fs(201)))
+    Some(match from.field(205).map(|p| path_names(p.fl(100))) {
+        Some((schema, name)) if !name.is_empty() => (schema, name),
+        _ => (from.fs(200), from.fs(201)),
+    })
 }
 
-/// A table from its CreateInfo: {102 schema, 200 name, 201 columns}.
+/// A table from its CreateInfo: {102 schema, 200 name (or 111 their path), 201 columns}.
 pub(crate) fn table_info(info: &Node, pointer: (u64, u64), rows: u64) -> TableInfo {
     let mut stored = 0;
     let columns = info
@@ -158,23 +183,39 @@ pub(crate) fn table_info(info: &Node, pointer: (u64, u64), rows: u64) -> TableIn
         .iter()
         .map(|c| column(c, &mut stored))
         .collect();
+    let (schema, name) = info.qualified(111, 102, 200);
     TableInfo {
-        schema: info.fs(102),
-        name: info.fs(200),
+        schema,
+        name,
         columns,
         rows,
+        next_row_id: rows,
         pointer,
         changes: Arc::default(),
     }
 }
 
+/// A schema's name from its CreateInfo: {102 schema}, or {111 its path}, a schema inside others
+/// named with them (`outer.inner`). The path ends with an empty name.
+pub(crate) fn schema_name(info: &Node) -> String {
+    info.qualified(111, 102, 102).0
+}
+
 /// A view from its CreateInfo: {102 schema, 106 SQL, 200 name, 201 aliases, 203 query, 204
 /// column names}.
 pub(crate) fn view_info(info: &Node) -> ViewInfo {
+    let (schema, name) = info.qualified(111, 102, 200);
+    // the query's own column names, the first ones replaced by the names the view gives
+    let mut columns: Vec<String> = info.fl(204).iter().filter_map(Node::str).collect();
+    for (column, alias) in columns.iter_mut().zip(info.fl(201)) {
+        if let Some(alias) = alias.str() {
+            *column = alias;
+        }
+    }
     ViewInfo {
-        schema: info.fs(102),
-        name: info.fs(200),
-        columns: info.fl(204).iter().filter_map(Node::str).collect(),
+        schema,
+        name,
+        columns,
         reads: info
             .field(203)
             .filter(|q| !q.is_null())
@@ -208,13 +249,20 @@ impl Database {
                 return Err(corrupt("a catalog entry without its description"));
             };
             match entry.fu(99) {
-                2 => db.schemas.push(info.fs(102)),
+                2 => db.schemas.push(schema_name(info)),
                 1 => {
                     let pointer = entry
                         .field(101)
                         .map(|p| (p.fu(100), p.fu(101)))
                         .unwrap_or((u64::MAX, 0));
-                    db.tables.push(table_info(info, pointer, entry.fu(102)));
+                    let mut table = table_info(info, pointer, entry.fu(102));
+                    if let Some(next) = entry.field(105).and_then(Node::u) {
+                        if next < table.rows {
+                            return Err(corrupt(format!("the next row id of table {}", table.name)));
+                        }
+                        table.next_row_id = next;
+                    }
+                    db.tables.push(table);
                 }
                 3 => db.views.push(view_info(info)),
                 // indexes, sequences, types and macros: nothing to load
@@ -277,5 +325,10 @@ impl Database {
     /// A column BIcraft cannot read is refused with its reason.
     pub fn rows<'a>(&'a self, table: &TableInfo, columns: &[usize]) -> Result<Rows<'a>> {
         Rows::open(&self.img, table, columns)
+    }
+
+    /// The same rows by row group, as typed columns; the groups may be read by several threads.
+    pub fn groups<'a>(&'a self, table: &TableInfo, columns: &[usize]) -> Result<Groups<'a>> {
+        Groups::open(&self.img, table, columns)
     }
 }

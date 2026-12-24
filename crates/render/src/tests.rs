@@ -185,6 +185,68 @@ fn a_custom_visual_is_its_icon_and_name() {
     assert_eq!(img.visuals.len(), 2);
 }
 
+/// The placeholder says which fields the visual holds, a line per data role in the package's
+/// order and words, as many as fit; without a field it is the icon and name alone.
+#[test]
+fn a_custom_visual_says_which_fields_it_holds() {
+    let cv = json!({"name": "tinyGuid", "display_name": "Tiny", "icon": null});
+    let roles = json!([
+        {"name": "measure", "kind": "measure", "display_name": "Amounts"},
+        {"name": "category", "kind": "grouping", "display_name": "Split by"},
+        {"name": "empty", "kind": "grouping", "display_name": "Nothing here"}
+    ]);
+    let fields = json!([
+        {"role": "category", "kind": "column", "name": "Region", "label": "Region"},
+        {"role": "measure", "kind": "aggregation", "name": "Amount", "label": "Sum of Amount"},
+        {"role": "Category", "kind": "column", "name": "Year", "label": null},
+        {"role": "old role", "kind": "measure", "text": "[Total]"}
+    ]);
+    let visual = |name: &str, x: u32, height: u32, fields: &Value| {
+        json!({"name": name, "type": "tinyGuid", "x": x, "y": 0, "width": 200, "height": height,
+               "custom_visual": cv, "roles": roles, "fields": fields})
+    };
+    let s = snap(json!([
+        visual("all", 0, 160, &fields),
+        visual("none", 220, 160, &json!([])),
+        visual("low", 440, 64, &fields),
+        visual("flat", 660, 24, &fields),
+    ]));
+    let o = RenderOptions {
+        text_dump: true,
+        ..opts()
+    };
+    let img = render_page(
+        &s,
+        0,
+        &HashMap::<String, Vec<u8>>::new(),
+        &FontBook::bundled_only(),
+        &o,
+    )
+    .unwrap();
+    let drawn = |i: usize| -> Vec<&str> {
+        img.texts[img.visuals[i].texts.clone()]
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect()
+    };
+    assert_eq!(
+        drawn(0),
+        [
+            "Tiny",
+            "Amounts: Sum of Amount",
+            "Split by: Region, Year",
+            "old role: [Total]"
+        ]
+    );
+    assert_eq!(drawn(1), ["Tiny"]);
+    // no room for all of them: the last line drawn says there are more
+    let low = drawn(2);
+    assert!(low.len() > 1 && low.len() < 4, "{low:?}");
+    assert_eq!((low[0], *low.last().unwrap()), ("Tiny", "…"));
+    // and none at all where even the name has no room
+    assert!(drawn(3).iter().all(|t| *t == "Tiny"), "{:?}", drawn(3));
+}
+
 #[test]
 fn a_hidden_group_hides_its_members() {
     let s = snap(json!([
@@ -1187,7 +1249,7 @@ fn date_axis_labels_thin_out_and_scrolled_labels_turn_upright() {
     let b = axes::Bands::new(28, 560.0, axes::INNER_PAD, axes::MIN_CATEGORY);
     assert!(b.scrolls() && b.step > px * 1.9, "{b:?}");
     let shown = names.get(..b.n).unwrap_or_default();
-    let cl = axes::cat_labels(&ctx, shown, b.step, px, 300.0, &f);
+    let cl = axes::cat_labels(&ctx, shown, (b.step, b.scrolls()), px, 300.0, &f);
     assert_eq!(cl.mode, axes::CatMode::Turn(90.0));
 }
 
@@ -3407,6 +3469,9 @@ fn a_waterfall_moves_its_plot_for_its_first_turned_label() {
         );
         let mut wf = vis("wf", "waterfallChart", 0.0, f("width") as f64, d);
         wf["height"] = json!(330);
+        // the padding and the category gap the base theme gives
+        wf["format"] = json!({"padding": {"top": 14, "bottom": 16, "left": 16, "right": 16},
+            "x_axis": {"inner_padding": 50}});
         wf["fields"] = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": "Region"},
                               {"role": "Breakdown", "kind": "column", "table": "Sales", "name": "Category"},
                               {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
@@ -6741,7 +6806,7 @@ fn a_table_that_only_says_it_has_more_rows_scrolls_past_those_it_gives() {
     let (view, text) = further_view(&page, "t", 1500, Some(rows(1300, 2300, 2800)));
     assert_eq!(view["count"], 2801, "{view}");
     assert!(text.contains(&"T1500".into()), "{text:?}");
-    let words = crate::words::text_tables(&page, 0, &FontBook::bundled_only(), None, 5);
+    let words = crate::words::text_tables(&page, 0, &FontBook::bundled_only(), None, 5, &HashMap::new());
     let words = &words["t"];
     assert!(words.more && words.total > words.rows.len(), "{words:?}");
 }

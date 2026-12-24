@@ -1089,6 +1089,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, lenses: usize, act: &mut Act) {
         let r = widgets::small_button(ui, Icon::Format, l.t("Format", "Mettre en forme"), enabled, false);
         let tip = match &format_ok {
             Err(e) => e.clone(),
+            Ok(()) if empty => l.t("The query is empty.", "La requête est vide.").to_string(),
             Ok(()) => l
                 .t(
                     "Lay the query out: one clause per line, long calls broken (comments kept)",
@@ -1110,10 +1111,11 @@ fn tool_bar(app: &mut App, ui: &mut Ui, lenses: usize, act: &mut Act) {
             *act = Act::DataPane;
         }
         if running {
-            let cancel_ok = crate::ribbon::state(app, CANCEL).is_ok();
+            let cancel_state = crate::ribbon::state(app, CANCEL);
+            let cancel_ok = cancel_state.is_ok();
             let r = widgets::small_button(ui, Icon::Close, l.t("Cancel", "Annuler"), cancel_ok, false);
-            if r
-                .on_hover_text(l.t("Stop the running query", "Arrêter la requête en cours"))
+            let r = crate::panes::reason(r, l, &cancel_state);
+            if r.on_hover_text(l.t("Stop the running query", "Arrêter la requête en cours"))
                 .clicked()
                 && cancel_ok
             {
@@ -1133,6 +1135,8 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
     let t = Tokens::of(app.prefs.theme);
     let ctx = ui.ctx().clone();
     let apply_ok = crate::ribbon::state(app, APPLY).is_ok();
+    let known = crate::formula::functions(app);
+    let snap = app.loaded.as_ref().map(|x| x.snap.clone());
     let v = &mut app.cmd.dax_query;
     let Some(tab_id) = v.active_tab().map(|q| q.id) else {
         return;
@@ -1217,7 +1221,7 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
                 .max_height(rect.height() - 14.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let o = egui::TextEdit::multiline(&mut tab.text)
+                    let o = crate::text_box::TextEdit::multiline(&mut tab.text)
                         .id(id)
                         .font(crate::formula::mono())
                         .code_editor()
@@ -1241,10 +1245,16 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
                         let at = o.galley.pos_from_cursor(CCursor::new(c));
                         ui.scroll_to_rect(at.translate(o.galley_pos.to_vec2()).expand(8.0), None);
                     }
+                    let look = crate::dax_help::Lookup {
+                        text: &tab.text,
+                        snap: snap.as_deref(),
+                        known: &known.0,
+                    };
+                    crate::dax_help::editor_ui(&o, &look, focused, id, &t, l);
                     // a Data pane field dragged in: a caret where it would land, and dropped,
                     // its reference inserted there
                     let resp = &o.response.response;
-                    let at_pointer = |p: egui::Pos2| o.galley.cursor_from_pos(p - o.galley_pos);
+                    let at_pointer = |p: egui::Pos2| crate::caret::cursor_at(&o.galley, p - o.galley_pos);
                     if resp
                         .dnd_hover_payload::<crate::dax_query_tools::FieldDrag>()
                         .is_some()
@@ -1307,7 +1317,7 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
             Stroke::new(1.0, t.border),
             egui::StrokeKind::Inside,
         );
-        let ink = if apply_ok { t.accent_text } else { t.text_faint };
+        let ink = if apply_ok { t.text } else { t.disabled };
         icons::paint(
             &p,
             Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(12.0, 12.0)),
@@ -1540,7 +1550,7 @@ fn tab_strip(app: &mut App, ui: &mut Ui) {
                         && *rid == q.id
                     {
                         let mut name = name.clone();
-                        let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0));
+                        let r = ui.add(crate::text_box::TextEdit::singleline(&mut name).desired_width(140.0));
                         let r = r.on_hover_text(l.t(
                             "Enter to rename, Esc to cancel",
                             "Entrée pour renommer, Échap pour annuler",

@@ -21,6 +21,8 @@ pub enum Value<'a> {
     Text(&'a str),
     Bool(bool),
     Number(f64),
+    /// A whole number, shown with all its digits (a double holds 15 to 17).
+    Whole(i64),
     /// An OLE date serial (days since 1899-12-30).
     Date(f64),
 }
@@ -62,6 +64,7 @@ pub fn format(v: Value, f: &str, loc: &Locale) -> Option<String> {
                 _ => format_number(if b { -1.0 } else { 0.0 }, f, loc)?,
             });
         }
+        Value::Whole(n) => return format_whole(n, f, loc),
         Value::Number(x) | Value::Date(x) => x,
     };
     let is_date = matches!(v, Value::Date(_));
@@ -82,7 +85,7 @@ pub fn format(v: Value, f: &str, loc: &Locale) -> Option<String> {
         "long time" => return format_date(x, "ttttt", loc),
         "medium time" => return named_date(x, loc.vb.medium_time, loc, false),
         "short time" => return named_date(x, "HH:mm", loc, false),
-        "currency" => return currency(x, loc),
+        "currency" => return currency(x, None, loc),
         "fixed" => return format_number(x, "0.00", loc),
         "standard" => return format_number(x, "#,0.00", loc),
         "percent" => return format_number(x, "0.00%", loc),
@@ -101,6 +104,33 @@ pub fn format(v: Value, f: &str, loc: &Locale) -> Option<String> {
     }
 }
 
+/// [`format`] of a whole number: its own digits where the format shows it as it is, neither scaled
+/// (`%`, a comma after the digits) nor in scientific notation.
+fn format_whole(n: i64, f: &str, loc: &Locale) -> Option<String> {
+    let x = n as f64;
+    let digits = Some(n.unsigned_abs());
+    match f.trim().to_ascii_lowercase().as_str() {
+        "" | "general number" => Some(n.to_string()),
+        "currency" => currency(x, digits, loc),
+        "fixed" => format_sections(x, digits, "0.00", loc),
+        "standard" => format_sections(x, digits, "#,0.00", loc),
+        "percent" | "scientific" | "yes/no" | "true/false" | "on/off" | "general date" | "long date"
+        | "medium date" | "short date" | "long time" | "medium time" | "short time" => {
+            format(Value::Number(x), f, loc)
+        }
+        _ if is_date_format(f) => format(Value::Number(x), f, loc),
+        _ => format_sections(x, digits, f, loc),
+    }
+}
+
+/// The digits of `x` before and after the point, or those of the whole number `whole` it stands for.
+fn digits_of(x: f64, whole: Option<u64>, places: usize) -> Option<(String, String)> {
+    match whole {
+        Some(n) if n > 0 => Some((n.to_string(), "0".repeat(places.min(MAX_OUT)))),
+        _ => number::fixed_digits(x, places),
+    }
+}
+
 /// Stands for the group separator in [`format_ungrouped`], then removed (a noncharacter, so
 /// no culture or format string uses it).
 const NO_GROUP: char = '\u{FFFF}';
@@ -116,9 +146,9 @@ pub fn format_ungrouped(v: Value, f: &str, loc: &Locale) -> Option<String> {
 }
 
 /// The culture's currency format.
-fn currency(x: f64, loc: &Locale) -> Option<String> {
+fn currency(x: f64, whole: Option<u64>, loc: &Locale) -> Option<String> {
     let c = &loc.currency;
-    let (int, frac) = number::fixed_digits(x, usize::from(c.digits))?;
+    let (int, frac) = digits_of(x, whole, usize::from(c.digits))?;
     let int = if int.is_empty() { "0".to_string() } else { int };
     let zero = int.bytes().chain(frac.bytes()).all(|b| b == b'0');
     let affix = if x < 0.0 && !zero { c.negative } else { c.positive };
@@ -678,7 +708,9 @@ fn parse_section(f: &str) -> Option<Section> {
     })
 }
 
-fn render(x: f64, sec: &Section, sign: bool, loc: &Locale) -> Option<String> {
+/// `x` (or the whole number of digits `whole` it stands for) in section `sec`.
+fn render(x: f64, whole: Option<u64>, sec: &Section, sign: bool, loc: &Locale) -> Option<String> {
+    let whole = whole.filter(|_| !sec.percent && sec.scale_commas == 0 && sec.exponent.is_none());
     let mut x = x;
     if sec.percent {
         x *= 100.0;
@@ -712,7 +744,7 @@ fn render(x: f64, sec: &Section, sign: bool, loc: &Locale) -> Option<String> {
         }
         exp_text.push_str(&format!("{:0width$}", e.unsigned_abs(), width = digits));
     }
-    let (int, mut frac) = number::fixed_digits(x, places)?;
+    let (int, mut frac) = digits_of(x, whole, places)?;
     while frac.len() > sec.frac_zeros && frac.ends_with('0') {
         frac.pop();
     }
@@ -789,28 +821,33 @@ fn layout_int(int: &str, sec: &Section, loc: &Locale) -> String {
 
 /// A custom number format: up to three sections (positive; negative; zero).
 pub fn format_number(x: f64, f: &str, loc: &Locale) -> Option<String> {
+    format_sections(x, None, f, loc)
+}
+
+/// [`format_number`] of `x`, or of the whole number of digits `whole` it stands for.
+fn format_sections(x: f64, whole: Option<u64>, f: &str, loc: &Locale) -> Option<String> {
     if !x.is_finite() || f.len() > MAX_FORMAT {
         return None;
     }
     let parts = split_sections(f);
     let sections: Vec<Section> = parts.iter().map(|p| parse_section(p)).collect::<Option<_>>()?;
     match sections.as_slice() {
-        [one] => render(x, one, true, loc),
+        [one] => render(x, whole, one, true, loc),
         // A value that rounds to zero takes the zero section, or the positive one unsigned.
         [pos, neg] if x < 0.0 => {
             if rounds_to_zero(-x, neg) {
-                render(0.0, pos, true, loc)
+                render(0.0, None, pos, true, loc)
             } else {
-                render(-x, neg, false, loc)
+                render(-x, whole, neg, false, loc)
             }
         }
-        [pos, _] => render(x, pos, true, loc),
+        [pos, _] => render(x, whole, pos, true, loc),
         [pos, neg, zero] => {
             let (abs, sec) = if x < 0.0 { (-x, neg) } else { (x, pos) };
             if rounds_to_zero(abs, sec) {
-                render(0.0, zero, true, loc)
+                render(0.0, None, zero, true, loc)
             } else {
-                render(abs, sec, x >= 0.0, loc)
+                render(abs, whole, sec, x >= 0.0, loc)
             }
         }
         _ => None,

@@ -286,6 +286,10 @@ and `project.new` (`bicraft_pbip::blank_report` and the created project) now wri
 does. BIcraft's renderer draws such a report with its own measurements of Desktop's Fluent 2
 look (2026-12-14, [render.md](../render.md), "Fluent 2 base theme").
 
+`report.new {base_theme: "none"}` writes `themeCollection: {}` as before, the table's first row, for
+a report whose own theme was drawn over that look: the built-in report templates
+([templates.md](../templates.md#the-look)).
+
 ## Safety rules
 
 - The name must be non-empty, ≤ 128 bytes, without `/ \ : * ? " < > |`, control characters or

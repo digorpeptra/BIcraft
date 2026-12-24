@@ -1,0 +1,8 @@
+: hello
+
+event: snapshot
+data: {"rev": 1}
+
+data: a
+data: b
+

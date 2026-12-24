@@ -363,3 +363,176 @@ fn bad_shape_map_params_are_errors() {
     }
     assert_eq!(s.report, before);
 }
+
+/// The regions of a country as a custom map: keyed by ISO code or by the property chosen, with
+/// the report of what the visual's locations match.
+#[test]
+fn a_map_of_a_countrys_regions_is_keyed_and_matched() {
+    let mut s = session();
+    let p = page(&s);
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Sales", "m": "let Source = #table(type table [Land = text, Amount = Int64.Type], {{\"Bayern\", 5}, {\"DE-BE\", 7}, {\"Tyrol\", 2}}) in Source"}),
+    );
+    let sm = add(
+        &mut s,
+        "shapeMap",
+        json!([{"role": "Category", "field": "Sales[Land]"}]),
+    );
+    let set = |s: &mut Session, more: Value| {
+        let mut params = json!({"page": p, "visual": sm});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        s.execute("shape_map.set_map", &params)
+    };
+    let germany = json!({"builtin": "country_regions", "country": "Allemagne"});
+    let out = set(&mut s, germany.clone()).unwrap();
+    assert_eq!(out["shapes"], 16);
+    let m = &out["matching"];
+    assert_eq!(
+        (&m["locations"], &m["matched"], &m["areas_with_data"]),
+        (&json!(3), &json!(2), &json!(2))
+    );
+    assert_eq!(m["unmatched"], json!(["Tyrol"]));
+    let names: Vec<&str> = out["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["name"].as_str())
+        .collect();
+    assert_eq!(names[..3], ["id", "name", "iso_3166_2"], "{names:?}");
+    let shot = snap_visual(&s, &sm)["shape_map"].clone();
+    assert_eq!(shot["name"], "Regions of Germany (Natural Earth).topojson");
+    // Berlin is a hole of Brandenburg and an area of its own
+    let area = |key: &str| {
+        let all = shot["shapes"].as_array().unwrap();
+        all.iter().find(|x| x["keys"][0] == key).unwrap()["rings"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert!(area("DE-BB") > area("DE-BE"));
+
+    // one property chosen: the ISO codes match no more
+    let mut keyed = germany;
+    keyed["key"] = json!("name");
+    let out = set(&mut s, keyed).unwrap();
+    assert_eq!(out["matching"]["unmatched"], json!(["DE-BE", "Tyrol"]));
+    assert_eq!(
+        snap_visual(&s, &sm)["shape_map"]["shapes"][0]["keys"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // France: its regions, or its departments
+    let count = |s: &mut Session, level: Value| {
+        set(
+            s,
+            json!({"builtin": "country_regions", "country": "FR", "level": level}),
+        )
+        .unwrap()["shapes"]
+            .clone()
+    };
+    assert_eq!(
+        (count(&mut s, json!(null)), count(&mut s, json!(1))),
+        (json!(13), json!(13))
+    );
+    assert!(count(&mut s, json!(2)).as_u64().unwrap() > 90);
+    for bad in [
+        json!({"builtin": "country_regions"}),
+        json!({"builtin": "country_regions", "country": "Atlantis"}),
+        json!({"builtin": "country_regions", "country": "DE", "level": 1}),
+        json!({"builtin": "country_regions", "country": "DE", "level": 3}),
+        json!({"builtin": "world_countries", "country": "DE"}),
+        json!({"data": GEO, "key": "nope"}),
+        json!({"remove": true, "key": "name"}),
+    ] {
+        let before = s.report.clone();
+        assert!(set(&mut s, bad.clone()).is_err(), "{bad}");
+        assert_eq!(s.report, before);
+    }
+}
+
+/// A model's data categories, on columns and on the levels of a hierarchy, decide where the map
+/// drawn from the engine's snapshot puts its locations; the level above settles homonyms.
+#[test]
+fn data_categories_and_drilling_place_the_locations_of_a_map() {
+    let mut s = session();
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Shops", "m": "let Source = #table(type table [Pays = text, Ville = text, Amount = Int64.Type], {{\"Spain\", \"Córdoba\", 5}, {\"Argentina\", \"Córdoba\", 7}, {\"Argentina\", \"Georgia\", 1}}) in Source"}),
+    );
+    for (column, category) in [("Pays", "Country"), ("Ville", "City")] {
+        run(
+            &mut s,
+            "column.set",
+            json!({"table": "Shops", "name": column, "data_category": category}),
+        );
+    }
+    let v = add(
+        &mut s,
+        "map",
+        json!([{"role": "Category", "field": "Shops[Pays]"}, {"role": "Category", "field": "Shops[Ville]"},
+               {"role": "Size", "field": "Sum(Shops[Amount])"}]),
+    );
+    let page = page(&s);
+    // (the bubbles' longitudes in pixels, the render note)
+    let drawn = |s: &Session| {
+        let fonts = bicraft_render::FontBook::bundled_only();
+        let o = bicraft_render::RenderOptions {
+            system_fonts: false,
+            hits: true,
+            ..bicraft_render::RenderOptions::default()
+        };
+        let none = std::collections::HashMap::<String, Vec<u8>>::new();
+        let img = bicraft_render::render_page(&s.snapshot(), 0, &none, &fonts, &o).unwrap();
+        let x: Vec<f32> = img
+            .hits
+            .iter()
+            .filter(|h| matches!(h.shape, bicraft_render::hits::HitShape::Circle { .. }))
+            .map(|h| h.shape.bounds().0)
+            .collect();
+        let note = img.visuals.last().and_then(|v| v.note.clone());
+        (x, note.unwrap_or_default())
+    };
+    // a new map shows both levels: each Córdoba in its country; Georgia is no city, whatever
+    // country has the name
+    let (cities, note) = drawn(&s);
+    assert_eq!(cities.len(), 2, "{note}");
+    assert!((cities[0] - cities[1]).abs() > 50.0, "{cities:?}");
+    assert!(
+        note.contains("1 location(s) not found") && note.contains("Georgia"),
+        "{note}"
+    );
+    // the countries alone, then down to both levels again
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "drill_up", "page": page, "visual": v}),
+    );
+    let (countries, note) = drawn(&s);
+    assert_eq!(countries.len(), 2, "{note}");
+    assert!(!note.contains("not found"), "{note}");
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "drill_expand", "page": page, "visual": v}),
+    );
+    assert_eq!(drawn(&s).0, cities);
+    // the cities without their countries: only the column's category says Georgia is no country
+    add(
+        &mut s,
+        "map",
+        json!([{"role": "Category", "field": "Shops[Ville]"}, {"role": "Size", "field": "Sum(Shops[Amount])"}]),
+    );
+    let (_, note) = drawn(&s);
+    assert!(
+        note.contains("1 location(s) not found") && note.contains("Georgia"),
+        "{note}"
+    );
+}

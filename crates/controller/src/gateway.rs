@@ -20,8 +20,9 @@
 //! no access group, so a pod too old to read the scope opens nothing even if it answers in between.
 //!
 //! **Embedding** (docs/embedding.md), when the workspace pods take it (`pod.embedOrigins` or
-//! `pod.embedSecret`): the embed page `/w/<id>/view/embed/` and its files go to the pod without
-//! credentials, and a view request carrying an embed token (`Authorization: Bearer bce_…`) goes
+//! `pod.embedSecret`): the embed page `/w/<id>/view/embed/` and its files go to a running pod
+//! without credentials (they wake none and count as no activity: a workspace that does not run is
+//! answered with the page of [`crate::waiting`]), and a view request carrying an embed token (`Authorization: Bearer bce_…`) goes
 //! with that header once the gateway has checked the token's signature and workspace with the
 //! same secret (`BICRAFT_EMBED_SECRET_FILE`), so a forged token never wakes a pod; the pod checks
 //! it again, with its revocations and routes ([`embed_request`]). Owners then reach the pod as
@@ -51,6 +52,7 @@ use crate::kube::Resource;
 use crate::reconcile::{Controller, Phase};
 use crate::render;
 use crate::spec::{Object, WorkspaceSpec, claim_name, recovery_claim_name, resolve};
+use crate::waiting;
 
 /// The protected resource metadata path (RFC 9728), as `bicraft-cli serve` serves it.
 pub const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
@@ -322,9 +324,12 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
     }
     if let Some((ws, tail)) = workspace_of(&head.path) {
         match embed_request(ctx, &head, ws, tail) {
-            Some(Ok(forward)) => {
-                let ws = ws.to_string();
-                proxy(ctx, stream, &raw, rest, forward, &ws);
+            Some(Ok(EmbedRequest::Page)) => {
+                embed_page(ctx, stream, &raw, rest, &head, ws, tail);
+                return;
+            }
+            Some(Ok(EmbedRequest::Token)) => {
+                proxy(ctx, stream, &raw, rest, Forward::EmbedToken, ws);
                 return;
             }
             Some(Err((status, why))) => {
@@ -378,9 +383,16 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
 enum Forward<'a> {
     /// With the identity the gateway checked, in its headers.
     As(&'a Identity),
-    /// Without an identity (the embed page); `bearer`: with its `Authorization` header (an embed
-    /// token the gateway checked).
-    Embed { bearer: bool },
+    /// Without an identity, with its `Authorization` header: an embed token the gateway checked.
+    EmbedToken,
+}
+
+/// An embed request ([`embed_request`]).
+enum EmbedRequest {
+    /// The embed page or one of its files: no credentials.
+    Page,
+    /// A view request with an embed token whose signature and workspace hold.
+    Token,
 }
 
 /// Whether the workspace pods take embedding (docs/embedding.md).
@@ -391,20 +403,20 @@ fn embedding(ctx: &Ctx) -> bool {
 
 /// An embed request for workspace `ws` (path `/w/<ws>/<tail>`), when the pods take embedding: the
 /// embed page and its files (forwarded without credentials: the page reads its token from its
-/// address), or a view request with an embed token, forwarded with it once its signature and
+/// address, [`embed_page`]), or a view request with an embed token, forwarded with it once its signature and
 /// workspace hold (else the refusal, with a coarse reason). `None`: any other request, which
 /// authenticates as usual.
-fn embed_request<'a>(
+fn embed_request(
     ctx: &Ctx,
     head: &Head,
     ws: &str,
     tail: &str,
-) -> Option<Result<Forward<'a>, (Status, &'static str)>> {
+) -> Option<Result<EmbedRequest, (Status, &'static str)>> {
     if !embedding(ctx) || !tail.starts_with("view/") {
         return None;
     }
     if tail == "view/embed" || tail.starts_with("view/embed/") {
-        return Some(Ok(Forward::Embed { bearer: false }));
+        return Some(Ok(EmbedRequest::Page));
     }
     let mut values = head.headers_named("authorization");
     let value = values.next()?;
@@ -423,7 +435,7 @@ fn embed_request<'a>(
         )));
     };
     Some(match bicraft_auth::embed::verify(key, token, ws) {
-        Ok(_) => Ok(Forward::Embed { bearer: true }),
+        Ok(_) => Ok(EmbedRequest::Token),
         Err(d) if d.status() == 403 => Err((Status::Forbidden, d.describe())),
         Err(d) => Err((Status::Unauthorized, d.describe())),
     })
@@ -502,26 +514,27 @@ fn reader_scope(acl: &Acl, id: &Identity, ws: &str) -> Result<Scope, &'static st
     Ok(Scope { header, restricted })
 }
 
-fn can_open(ctx: &Ctx, id: &Identity, ws: &str) -> bool {
-    access(ctx, id, ws).is_some()
+/// The access `id` has on a workspace object, which may not be in the controller's state (yet).
+fn object_access(ctx: &Ctx, id: &Identity, o: &Object) -> Option<Access> {
+    access(ctx, id, &o.name).or_else(|| {
+        let spec = o.spec.as_ref().ok()?;
+        let w = resolve(&ctx.ctl.cfg, &o.name, &o.uid, o.generation, spec).ok()?;
+        Acl { grants: w.grants }.access(id, &o.name)
+    })
 }
 
-/// Grants of a workspace object that is not (yet) in the controller's state.
-fn can_open_object(ctx: &Ctx, id: &Identity, o: &Object) -> bool {
-    if can_open(ctx, id, &o.name) {
-        return true;
-    }
-    let Ok(spec) = &o.spec else { return false };
-    resolve(&ctx.ctl.cfg, &o.name, &o.uid, o.generation, spec)
-        .is_ok_and(|w| Acl { grants: w.grants }.access(id, &o.name).is_some())
-}
-
-/// The API's view of a workspace.
-fn view(o: &Object) -> Value {
-    let spec = o
+/// The API's view of a workspace for a caller of access `level`: a reader is not told the readers,
+/// whose model roles and custom data are not theirs to know.
+fn view(o: &Object, level: Option<Access>) -> Value {
+    let mut spec = o
         .spec
         .as_ref()
         .map_or(Value::Null, |s| serde_json::to_value(s).unwrap_or(Value::Null));
+    if level < Some(Access::Editor)
+        && let Some(fields) = spec.as_object_mut()
+    {
+        fields.remove("readers");
+    }
     json!({
         "name": o.name,
         "phase": o.status.get("phase").cloned().unwrap_or(json!("Pending")),
@@ -557,8 +570,7 @@ fn api(ctx: &Ctx, stream: &mut TcpStream, head: &Head, rest: Vec<u8>, id: &Ident
                 let list: Vec<Value> = items
                     .iter()
                     .filter_map(Object::from_json)
-                    .filter(|o| can_open_object(ctx, id, o))
-                    .map(|o| view(&o))
+                    .filter_map(|o| object_access(ctx, id, &o).map(|level| view(&o, Some(level))))
                     .collect();
                 json_response(stream, Status::Ok, &json!({"workspaces": list}), &[]);
             }
@@ -567,8 +579,10 @@ fn api(ctx: &Ctx, stream: &mut TcpStream, head: &Head, rest: Vec<u8>, id: &Ident
         ("", None, "POST") => create(ctx, stream, head, rest, id),
         ("", None, _) => error(stream, Status::MethodNotAllowed, "GET or POST"),
         (n, None, "GET") => match get_object(ctx, n) {
-            Ok(Some(o)) if can_open_object(ctx, id, &o) => json_response(stream, Status::Ok, &view(&o), &[]),
-            Ok(_) => error(stream, Status::NotFound, "no such workspace"),
+            Ok(o) => match o.and_then(|o| object_access(ctx, id, &o).map(|level| view(&o, Some(level)))) {
+                Some(body) => json_response(stream, Status::Ok, &body, &[]),
+                None => error(stream, Status::NotFound, "no such workspace"),
+            },
             Err(e) => error(stream, Status::InternalError, &e),
         },
         (n, None, "DELETE") => {
@@ -630,7 +644,7 @@ fn api(ctx: &Ctx, stream: &mut TcpStream, head: &Head, rest: Vec<u8>, id: &Ident
                 );
             }
             match get_object(ctx, n) {
-                Ok(Some(o)) => json_response(stream, Status::Ok, &view(&o), &[]),
+                Ok(Some(o)) => json_response(stream, Status::Ok, &view(&o, Some(level)), &[]),
                 Ok(None) => error(stream, Status::NotFound, "no such workspace"),
                 Err(e) => error(stream, Status::InternalError, &e),
             }
@@ -684,7 +698,9 @@ fn create(ctx: &Ctx, stream: &mut TcpStream, head: &Head, rest: Vec<u8>, id: &Id
                 .ok()
                 .flatten()
                 .or_else(|| Object::from_json(&v));
-            let body = o.as_ref().map_or_else(|| json!({"name": name}), view);
+            let body = o
+                .as_ref()
+                .map_or_else(|| json!({"name": name}), |o| view(o, Some(Access::Editor)));
             json_response(stream, Status::Created, &body, &[]);
         }
         Err(e) if e.status == Some(409) => error(stream, Status::Conflict, "the workspace exists"),
@@ -780,7 +796,8 @@ struct Scope {
 enum Who<'a> {
     Editor(&'a Identity, Access),
     Reader(&'a Identity, Scope),
-    Embed { bearer: bool },
+    EmbedPage,
+    EmbedToken,
 }
 
 /// The request head sent to the pod.
@@ -789,7 +806,7 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], who: &Who<'_>, host: &str) -> Vec<u8> {
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     let request_line = lines.next().unwrap_or_default();
     let mut drop: Vec<String> = ctx.cfg.auth.unique_headers();
-    if matches!(who, Who::Embed { bearer: true }) {
+    if matches!(who, Who::EmbedToken) {
         // the embed token the gateway checked: the pod checks it again
         drop.retain(|h| h != "authorization");
     }
@@ -826,7 +843,7 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], who: &Who<'_>, host: &str) -> Vec<u8> {
         out.push_str("\r\n");
     }
     let (id, group) = match who {
-        Who::Embed { .. } => {
+        Who::EmbedPage | Who::EmbedToken => {
             // no identity: the pod's embed page and embed tokens need none
             out.push_str("\r\n");
             return out.into_bytes();
@@ -861,6 +878,43 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], who: &Who<'_>, host: &str) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// The embed page or one of its files, asked without credentials: from the workspace's pod when it
+/// runs, else [`waiting::answer`]. Nobody proved anything, so the request wakes nothing, waits for
+/// nothing and does not put the idle stop off.
+fn embed_page(
+    ctx: &Ctx,
+    mut stream: TcpStream,
+    raw: &[u8],
+    rest: Vec<u8>,
+    head: &Head,
+    ws: &str,
+    tail: &str,
+) {
+    let addr = (ctx.cfg.upstream)(ws);
+    let up = ctx
+        .ctl
+        .workspace(ws)
+        .filter(|w| w.awake && (w.phase == Phase::Running || upstream_ready(&addr).ok))
+        .and_then(|_| connect(&addr));
+    match up {
+        Some(up) => send_upstream(ctx, stream, up, raw, &rest, &Who::EmbedPage, ws),
+        None => {
+            waiting::answer(
+                &mut stream,
+                &head.method,
+                ws,
+                tail,
+                &ctx.ctl.cfg.pod.embed_origins,
+            );
+            finish(stream);
+        }
+    }
+}
+
+fn connect(addr: &str) -> Option<TcpStream> {
+    TcpStream::connect_timeout(&resolve_addr(addr)?, Duration::from_secs(10)).ok()
+}
+
 fn proxy(ctx: &Arc<Ctx>, mut stream: TcpStream, raw: &[u8], rest: Vec<u8>, forward: Forward<'_>, ws: &str) {
     let who = match forward {
         Forward::As(id) => {
@@ -884,7 +938,7 @@ fn proxy(ctx: &Arc<Ctx>, mut stream: TcpStream, raw: &[u8], rest: Vec<u8>, forwa
                 }
             }
         }
-        Forward::Embed { bearer } => Who::Embed { bearer },
+        Forward::EmbedToken => Who::EmbedToken,
     };
     // Counted as activity from now on (before the state is read): the idle stop never races a
     // request.
@@ -917,12 +971,10 @@ fn proxy(ctx: &Arc<Ctx>, mut stream: TcpStream, raw: &[u8], rest: Vec<u8>, forwa
         finish(stream);
         return;
     }
-    let connect =
-        || resolve_addr(&addr).and_then(|sa| TcpStream::connect_timeout(&sa, Duration::from_secs(10)).ok());
-    let upstream = match connect() {
+    let upstream = match connect(&addr) {
         Some(u) => u,
         // The pod may be restarting: wait for it once.
-        None if wait_ready(ctx, ws) => match connect() {
+        None if wait_ready(ctx, ws) => match connect(&addr) {
             Some(u) => u,
             None => {
                 error(&mut stream, Status::Unavailable, "the workspace is unreachable");
@@ -946,16 +998,24 @@ fn proxy(ctx: &Arc<Ctx>, mut stream: TcpStream, raw: &[u8], rest: Vec<u8>, forwa
         finish(stream);
         return;
     }
+    send_upstream(ctx, stream, upstream, raw, &rest, &who, ws);
+}
+
+/// Sends the request to the pod at `up` as `who`, and its answer back.
+fn send_upstream(
+    ctx: &Ctx,
+    mut stream: TcpStream,
+    mut up: TcpStream,
+    raw: &[u8],
+    rest: &[u8],
+    who: &Who<'_>,
+    ws: &str,
+) {
     let host = render::upstream_host(&ctx.ctl.cfg, ws);
-    let mut up = upstream;
     let _ = up.set_nodelay(true);
     let _ = up.set_write_timeout(Some(ctx.cfg.upstream_idle));
-    let new_head = upstream_head(ctx, raw, &who, &host);
-    if up
-        .write_all(&new_head)
-        .and_then(|()| up.write_all(&rest))
-        .is_err()
-    {
+    let new_head = upstream_head(ctx, raw, who, &host);
+    if up.write_all(&new_head).and_then(|()| up.write_all(rest)).is_err() {
         error(
             &mut stream,
             Status::Unavailable,
@@ -1511,7 +1571,13 @@ mod tests {
         e.ctl.reconcile_all(Instant::now(), 0).unwrap();
         e.pod.ready.store(true, Ordering::SeqCst);
         let last = || e.pod.seen.lock().unwrap().last().cloned().unwrap_or_default();
-        // the page, without credentials or identity
+        // a checked token, with its header and no identity
+        let (s, b) = send(&e.gw, "GET", "/w/sales/view/api/state?v=x", Some(&t), "", "");
+        assert_eq!(s, 200, "{b}");
+        let req = last();
+        assert!(req.contains(&format!("Authorization: Bearer {t}\r\n")), "{req}");
+        assert!(!req.contains("X-Bicraft-Gateway-User"), "{req}");
+        // the page of the workspace it woke, without credentials or identity
         let (s, b) = send(&e.gw, "GET", "/w/sales/view/embed/?tabs=0", None, "", "");
         assert_eq!(s, 200, "{b}");
         let req = last();
@@ -1523,12 +1589,6 @@ mod tests {
             !req.contains("X-Bicraft-Gateway-User") && !req.contains("Authorization"),
             "{req}"
         );
-        // a checked token, with its header and no identity
-        let (s, b) = send(&e.gw, "GET", "/w/sales/view/api/state?v=x", Some(&t), "", "");
-        assert_eq!(s, 200, "{b}");
-        let req = last();
-        assert!(req.contains(&format!("Authorization: Bearer {t}\r\n")), "{req}");
-        assert!(!req.contains("X-Bicraft-Gateway-User"), "{req}");
         // forged, for another workspace, or outside the view: never forwarded as a token
         let before = e.pod.seen.lock().unwrap().len();
         let other_key = EmbedKey::new(b"another secret, as after a rotation of the key").unwrap();
@@ -1556,6 +1616,131 @@ mod tests {
             "{req}"
         );
         assert!(!req.contains("Authorization"), "{req}");
+    }
+
+    /// The embed page of a workspace that does not run: the page that waits, for anyone, and nothing
+    /// wakes; an embed token wakes it, and the page then comes from the pod.
+    #[test]
+    fn the_embed_page_wakes_nothing_and_keeps_nothing_awake() {
+        use bicraft_auth::embed::{EmbedKey, EmbedRequest};
+        let secret = b"an embed secret of the gateway tests, long enough";
+        let e = env_with(|cfg, ac| {
+            cfg.pod.embed_origins = vec!["https://portal.example.com".into()];
+            ac.embed_key = Some(EmbedKey::new(secret).unwrap());
+        });
+        e.kube
+            .create(
+                Resource::Workspace,
+                &json!({"metadata": {"name": "sales"}, "spec": {"idleTimeoutSeconds": 60}}),
+            )
+            .unwrap();
+        e.ctl.reconcile_all(Instant::now(), 0).unwrap();
+        e.pod.ready.store(true, Ordering::SeqCst);
+        let page = |ws: &str| {
+            let (s, b) = send(&e.gw, "GET", &format!("/w/{ws}/view/embed/?tabs=0"), None, "", "");
+            assert_eq!(s, 200, "{b}");
+            b
+        };
+        let without_nonce = |b: String| -> String { b.lines().filter(|l| !l.contains("nonce")).collect() };
+        let waiting = page("sales");
+        assert!(waiting.contains("Opening the report"), "{waiting}");
+        // a workspace that does not exist is not told from one that sleeps
+        assert_eq!(without_nonce(waiting), without_nonce(page("nowhere")));
+        assert_eq!(send(&e.gw, "GET", "/w/sales/view/embed", None, "", "").0, 308);
+        for (method, file) in [("GET", "boot.js"), ("POST", ""), ("PUT", "../../files/a")] {
+            let (s, _) = send(
+                &e.gw,
+                method,
+                &format!("/w/sales/view/embed/{file}"),
+                None,
+                "",
+                "",
+            );
+            assert!(s == 503 || s == 405, "{method} {file}: {s}");
+        }
+        // a forged token is no better than none
+        let forged = "bce_e30.AAAA";
+        let (s, _) = send(
+            &e.gw,
+            "GET",
+            "/w/sales/view/api/state?v=waiting",
+            Some(forged),
+            "",
+            "",
+        );
+        assert_eq!(s, 401);
+        assert!(!e.ctl.workspace("sales").unwrap().awake);
+        assert!(e.pod.seen.lock().unwrap().is_empty());
+
+        let request = EmbedRequest {
+            workspace: "sales".into(),
+            file: "a.pbip".into(),
+            roles: Vec::new(),
+            user: None,
+            custom_data: None,
+            exports: Default::default(),
+            ttl_secs: 600,
+        };
+        let token = bicraft_auth::embed::issue(&EmbedKey::new(secret).unwrap(), &request)
+            .unwrap()
+            .token;
+        let (s, _) = send(
+            &e.gw,
+            "GET",
+            "/w/sales/view/api/state?v=waiting",
+            Some(&token),
+            "",
+            "",
+        );
+        assert_eq!(s, 200);
+        assert!(e.ctl.workspace("sales").unwrap().awake);
+        assert!(page("sales").starts_with("echo"));
+        // asking for the page again and again does not put the idle stop off
+        let t = Instant::now();
+        while e.ctl.workspace("sales").unwrap().inflight > 0 && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let last = e.ctl.workspace("sales").unwrap().last;
+        assert!(page("sales").starts_with("echo"));
+        assert_eq!(e.ctl.workspace("sales").unwrap().last, last);
+    }
+
+    /// The page that waits is framed by the origins the embed page is, and runs its own script only.
+    #[test]
+    fn the_waiting_page_is_framed_by_the_allowed_origins_only() {
+        for (origins, ancestors) in [
+            (vec![], "frame-ancestors 'none'\r\n"),
+            (
+                vec!["https://portal.example.com".to_string()],
+                "frame-ancestors https://portal.example.com\r\n",
+            ),
+        ] {
+            let e = env_with(|cfg, _| {
+                cfg.pod.embed_origins = origins;
+                cfg.pod.embed_secret = Some(crate::config::SecretKey {
+                    name: "embed".into(),
+                    key: "secret".into(),
+                });
+            });
+            let answer = || {
+                let mut s = TcpStream::connect(e.gw.addr()).unwrap();
+                write!(s, "GET /w/sales/view/embed/ HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+                let mut out = String::new();
+                let _ = s.read_to_string(&mut out);
+                out
+            };
+            let nonce = |out: &str| {
+                let n = out.split("script-src 'nonce-").nth(1).unwrap();
+                n.split('\'').next().unwrap().to_string()
+            };
+            let (one, two) = (answer(), answer());
+            assert!(one.contains(ancestors), "{one}");
+            assert!(
+                one.contains(&format!("<script nonce=\"{}\">", nonce(&one))),
+                "{one}"
+            );
+            assert_ne!(nonce(&one), nonce(&two));
+        }
     }
 
     /// An awake workspace `sales` with editor `token:agent`, and controller-wide grants `grants`.
@@ -1646,6 +1831,61 @@ mod tests {
             let scope = GatewayScope::decode(values(&req, SCOPE_HEADER)[0]).unwrap();
             assert!(scope.roles.is_empty() && scope.workspace == "sales");
         }
+    }
+
+    /// Roles from the workspace's own `spec.readers`: applied as the controller's, united with them,
+    /// and told to no reader.
+    #[test]
+    fn a_workspace_holds_its_own_readers_to_model_roles() {
+        let e = env_with(|_, ac| {
+            let g = reader("token:other", json!(["North"]), None);
+            ac.acl.grants.push(Grant::parse_json(&g).unwrap());
+        });
+        let readers = json!([
+            {"subject": "token:other", "modelRoles": ["West"], "customData": "t7"},
+            {"subject": "token:viewer", "modelRoles": ["East"]},
+            // no roles: lifts none that another entry names
+            "token:viewer",
+        ]);
+        let workspace = |readers: &Value| json!({"metadata": {"name": "sales"}, "spec": {"grants": ["token:agent"], "readers": readers}});
+        e.kube.create(Resource::Workspace, &workspace(&readers)).unwrap();
+        e.ctl.reconcile_all(Instant::now(), 0).unwrap();
+        e.pod.ready.store(true, Ordering::SeqCst);
+        let sent = |token: &str| {
+            let (s, b) = send(&e.gw, "GET", "/w/sales/view/", Some(token), "", "");
+            assert_eq!(s, 200, "{b}");
+            let req = e.pod.seen.lock().unwrap().last().cloned().unwrap();
+            assert!(!req.contains(ACCESS_GROUP_PREFIX), "{req}");
+            GatewayScope::decode(values(&req, SCOPE_HEADER)[0]).unwrap()
+        };
+        let scope = sent(OTHER);
+        assert_eq!(scope.roles, ["North", "West"]);
+        assert_eq!(scope.custom_data.as_deref(), Some("t7"));
+        assert_eq!(sent(VIEWER).roles, ["East"]);
+        // the editor reads the entries back, a reader is told none, their own included
+        for path in ["/api/v1/workspaces", "/api/v1/workspaces/sales"] {
+            let (_, b) = send(&e.gw, "GET", path, Some(AGENT), "", "");
+            assert!(b.contains("\"West\"") && b.contains("\"t7\""), "{b}");
+            let (s, b) = send(&e.gw, "GET", path, Some(VIEWER), "", "");
+            assert_eq!(s, 200);
+            assert!(
+                b.contains("sales") && !b.contains("West") && !b.contains("t7"),
+                "{b}"
+            );
+        }
+        let (s, b) = send(
+            &e.gw,
+            "POST",
+            "/api/v1/workspaces/sales/wake",
+            Some(VIEWER),
+            "",
+            "",
+        );
+        assert!(s == 200 && !b.contains("West"), "{b}");
+        // an entry that lost its roles closes the workspace to its readers, and says no value
+        let bad = r#"{"name": "hr", "readers": [{"subject": "token:other", "customData": "t7"}]}"#;
+        let (s, b) = send(&e.gw, "POST", "/api/v1/workspaces", Some(ADMIN), "", bad);
+        assert!(s == 400 && b.contains("modelRoles") && !b.contains("t7"), "{b}");
     }
 
     /// A rollout: the pod answers from the old version, then the new one, then the old one again.

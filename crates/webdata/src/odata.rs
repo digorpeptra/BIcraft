@@ -27,7 +27,7 @@ use bicraft_data::connect::{
 use serde_json::Value;
 
 use crate::csdl::{self, Metadata, Property};
-use crate::http::{self, Client, Request, net, source, unsupported};
+use crate::http::{self, Client, Handling, Request, net, source, unsupported};
 use crate::odata_nav::{self, Service};
 
 /// JSON light first; a v2 or v3 service without it answers in verbose JSON or Atom XML
@@ -46,7 +46,13 @@ pub struct Options {
     /// Custom query options (`Query = [...]`), sent with every request.
     pub query: Vec<(String, String)>,
     pub timeout: Option<Duration>,
+    /// `MoreColumns = true`: the [`MORE`] column of the entity sets of open types.
+    pub more_columns: bool,
 }
+
+/// The column of the fields an entity set's type does not declare (Learn, *OData.Feed*,
+/// `MoreColumns`).
+pub const MORE: &str = "More Columns";
 
 fn texts(a: &Arg, what: &str) -> Result<Vec<(String, String)>, ConnectError> {
     let Arg::Record(fields) = a else {
@@ -66,7 +72,7 @@ fn texts(a: &Arg, what: &str) -> Result<Vec<(String, String)>, ConnectError> {
 /// Checks a call's arguments.
 pub fn options(args: &[Arg]) -> Result<Options, ConnectError> {
     let url = match args.first() {
-        Some(Arg::Text(u)) => u.trim().to_string(),
+        Some(Arg::Text(u)) => http::escape(u),
         _ => return Err(unsupported("OData.Feed: the service URL must be text")),
     };
     if args.len() > 3 {
@@ -80,6 +86,7 @@ pub fn options(args: &[Arg]) -> Result<Options, ConnectError> {
         headers: Vec::new(),
         query: Vec::new(),
         timeout: None,
+        more_columns: false,
     };
     match args.get(1) {
         None | Some(Arg::Null) => {}
@@ -104,7 +111,12 @@ pub fn options(args: &[Arg]) -> Result<Options, ConnectError> {
                         }
                         _ => return Err(unsupported("OData.Feed: `Timeout` must be a positive duration")),
                     },
-                    "MoreColumns" if matches!(v, Arg::Logical(false)) => {}
+                    "MoreColumns" => match v {
+                        Arg::Logical(b) => out.more_columns = *b,
+                        _ => return Err(unsupported("OData.Feed: `MoreColumns` must be true or false")),
+                    },
+                    // the cache is an evaluation's, and nothing is sent that long
+                    "ExcludedFromCacheKey" | "MaxUriLength" => {}
                     other => {
                         return Err(unsupported(format!(
                             "OData.Feed: the option `{other}` is not supported by bicraft"
@@ -137,8 +149,20 @@ struct Entry {
 const RECORD: &str = "Record";
 const FUNCTION: &str = "Function";
 
+/// The value at a feed's URL that is no list of entities.
+enum Single {
+    /// An entity of the entity set.
+    Entity { set: String, entity: Value },
+    /// A raw value (`…/$count`, `…/Name/$value`).
+    Plain(RemoteValue),
+    /// A value of the type or the property that the context's fragment names.
+    Property { fragment: String, doc: Value },
+}
+
 enum Root {
     Service(Vec<Entry>),
+    /// The feed is one value (an entity, a property's value, a `$count`), read at [`Feed::open`].
+    Value(Single),
     /// The feed is an entity set: its name in `$metadata` and its first page.
     Table {
         set: String,
@@ -187,28 +211,18 @@ fn base(url: &str) -> String {
     b
 }
 
-/// The folder of a URL (up to the last `/` of its path), for relative references.
-pub(crate) fn folder(url: &str) -> String {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    let host_end = path
-        .find("://")
-        .map(|i| i + 3)
-        .and_then(|i| path.get(i..).and_then(|r| r.find('/')).map(|j| i + j));
-    match (host_end, path.rfind('/')) {
-        (Some(h), Some(last)) if last >= h => path.get(..=last).unwrap_or(path).to_string(),
-        _ => format!("{path}/"),
-    }
-}
-
 fn context(v: &Value) -> Option<&str> {
     v.get("@odata.context")
         .or_else(|| v.get("odata.metadata"))
+        // OData 4.01 lets a service leave `odata.` out of its annotations' names
+        .or_else(|| v.get("@context"))
         .and_then(Value::as_str)
 }
 
 pub(crate) fn next_link(v: &Value) -> Option<&str> {
     v.get("@odata.nextLink")
         .or_else(|| v.get("odata.nextLink"))
+        .or_else(|| v.get("@nextLink"))
         .and_then(Value::as_str)
 }
 
@@ -231,7 +245,11 @@ fn error_message(body: &[u8]) -> Option<String> {
             .find(|n| n.is_element() && n.tag_name().name() == "message")?;
         return m.text().map(http::clip);
     }
-    let v: Value = serde_json::from_slice(body).ok()?;
+    error_text(&serde_json::from_slice(body).ok()?)
+}
+
+/// The message of a JSON error object ([`error_message`]).
+fn error_text(v: &Value) -> Option<String> {
     let m = v
         .pointer("/error/message")
         .or_else(|| v.pointer("/odata.error/message/value"))?;
@@ -242,45 +260,87 @@ fn error_message(body: &[u8]) -> Option<String> {
     }
 }
 
+/// An error the service wrote into an answer it had begun with a success status (OData v4
+/// *Part 1: Protocol*, 9.4, in-stream errors): beside the entities, or in place of one.
+pub(crate) fn stopped(page: &Value, url: &str) -> Result<(), ConnectError> {
+    // a property may have that name: the service's error stands alone, or beside the entities
+    let alone = |v: &&Value| {
+        let annotation = |k: &String| k.contains('@') || k.starts_with("odata.");
+        v.as_object()
+            .is_some_and(|o| o.keys().all(|k| k == "error" || annotation(k)))
+    };
+    let rows = page.get("value").and_then(Value::as_array);
+    let whole = Some(page).filter(|p| rows.is_some() || alone(p));
+    let last = rows.and_then(|l| l.last()).filter(alone);
+    match whole.and_then(error_text).or_else(|| last.and_then(error_text)) {
+        Some(m) => Err(interrupted(url, &m)),
+        None => Ok(()),
+    }
+}
+
+fn interrupted(url: &str, message: &str) -> ConnectError {
+    source(format!(
+        "OData.Feed: {} stopped with an error: {message}",
+        http::clip(url)
+    ))
+}
+
+/// The message of the error object that ends a body cut short by it (not JSON as a whole).
+fn error_at_end(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let at = ["{\"error\"", "{\"odata.error\""]
+        .iter()
+        .filter_map(|e| text.rfind(e))
+        .max()?;
+    let v = serde_json::Deserializer::from_str(text.get(at..)?)
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    error_text(&v)
+}
+
 impl Feed {
     /// Opens a feed: reads the document at its URL to tell a service from an entity set.
-    pub fn open(client: Arc<Client>, opts: Options) -> Result<Self, ConnectError> {
+    pub fn open(client: Arc<Client>, mut opts: Options) -> Result<Self, ConnectError> {
+        opts.timeout.get_or_insert(client.settings().odata_timeout);
         let url = http::with_query(&opts.url, &custom(&opts.query));
-        let doc = get_json(&client, &opts, &url)?;
-        let legacy = doc.get("@odata.context").is_none();
-        let ctx = context(&doc).map(str::to_string);
+        let resp = client.send_with(&json_request(&opts, &url), usize::MAX, Handling::default())?;
+        check_status(&resp, &url)?;
+        if resp.url != url {
+            // the service lives where it redirects to: its links are there
+            let own = opts.url.split_once('?').map(|(_, q)| q);
+            let path = resp.url.split(['?', '#']).next().unwrap_or(&resp.url);
+            opts.url = own.map_or_else(|| path.to_string(), |q| format!("{path}?{q}"));
+            if http::origin(&resp.url) != http::origin(&url) {
+                http::leave_credentials(&mut opts.headers);
+            }
+        }
+        let media = resp.content_type.split(';').next().unwrap_or("").trim();
+        let root = |root| (root, false, None);
+        // a raw value (`…/$count`, `…/Name/$value`) is plain text
+        let (root, legacy, ctx) = if media.eq_ignore_ascii_case("text/plain") {
+            root(Root::Value(Single::Plain(plain(&resp.body)?)))
+        } else {
+            let doc = parse_payload(&resp.body, &opts.url)?;
+            stopped(&doc, &opts.url)?;
+            let ctx = context(&doc).map(str::to_string);
+            let legacy = doc
+                .get("@odata.context")
+                .or_else(|| doc.get("@context"))
+                .is_none();
+            (document(doc, ctx.as_deref(), &opts.url)?, legacy, ctx)
+        };
         let metadata_url = match ctx.as_deref().map(|c| c.split('#').next().unwrap_or(c)) {
-            Some(c) if c.starts_with("http://") || c.starts_with("https://") => c.to_string(),
-            // relative to the request URL's folder
-            Some(c) if !c.is_empty() && !c.starts_with('/') => format!("{}{c}", folder(&opts.url)),
-            Some(c) if !c.is_empty() => format!("{}{c}", http::origin(&opts.url)),
+            Some(c) if !c.is_empty() => http::resolve(&opts.url, &http::escape(c)),
             _ => http::join_path(&base(&opts.url), "$metadata"),
         };
-        http::check_url(&metadata_url)?;
-        if http::origin(&metadata_url) != http::origin(&opts.url) {
-            return Err(net(format!(
+        let metadata_url = http::on_origin(&metadata_url, &opts.url).ok_or_else(|| {
+            net(format!(
                 "OData.Feed: the metadata of {} is on another host",
                 http::clip(&opts.url)
-            )));
-        }
-        let fragment = ctx
-            .as_deref()
-            .and_then(|c| c.split_once('#'))
-            .map(|(_, f)| f.to_string());
-        let root = match fragment {
-            Some(f) => {
-                // `Products`, `Products(ID,Name)`, `Products/$entity`
-                let set = f.split(['(', '/']).next().unwrap_or("").to_string();
-                if set.is_empty() {
-                    return Err(net(format!(
-                        "OData.Feed: {} is neither a service document nor an entity set",
-                        http::clip(&opts.url)
-                    )));
-                }
-                Root::Table { set, first: doc }
-            }
-            None => Root::Service(entries(&doc, &opts.url)?),
-        };
+            ))
+        })?;
+        http::check_url(&metadata_url)?;
         Ok(Self {
             client,
             opts,
@@ -335,7 +395,7 @@ impl Feed {
                 .filter(|e| !e.singleton)
                 .map(|e| e.name.clone())
                 .collect(),
-            Root::Table { .. } => Vec::new(),
+            Root::Table { .. } | Root::Value(_) => Vec::new(),
         }
     }
 
@@ -369,7 +429,7 @@ impl Feed {
                 timeout: self.opts.timeout,
                 api_key_name: None,
             };
-            let resp = self.client.send(&r, usize::MAX, false)?;
+            let resp = self.client.send_with(&r, usize::MAX, Handling::default())?;
             check_status(&resp, &r.url)?;
             let text = std::str::from_utf8(&resp.body)
                 .map_err(|_| net("OData.Feed: the metadata is not UTF-8 text"))?;
@@ -394,6 +454,10 @@ impl Feed {
             .ok_or_else(|| net("OData.Feed: the metadata could not be read"))?;
         let mut opts = self.opts.clone();
         opts.query = custom(&opts.query);
+        if matches!(self.root, Root::Service(_)) {
+            // relative links are under the service's root
+            opts.url = base(&opts.url);
+        }
         let s = Arc::new(Service {
             client: Arc::clone(&self.client),
             opts,
@@ -421,11 +485,14 @@ impl Feed {
             .filter(Property::is_navigation)
             .map(|p| p.name)
             .collect();
+        let mut sent = selected(&self.sent(set, q), &navigation, &keys);
+        // the undeclared fields have no names to select
+        let more = |c: &String| self.opts.more_columns && c == MORE;
+        if q.columns.as_ref().is_some_and(|l| l.iter().any(more)) {
+            sent.columns = None;
+        }
         let mut pairs = custom(&self.opts.query);
-        pairs.extend(system_options_for(
-            &selected(&self.sent(set, q), &navigation, &keys),
-            self.legacy,
-        ));
+        pairs.extend(system_options_for(&sent, self.legacy));
         pairs.extend(self.opts.query.iter().filter(|(k, _)| k == EXPAND).cloned());
         Ok(pairs)
     }
@@ -464,6 +531,16 @@ impl Feed {
                 .collect();
             props.extend(added);
         }
+        let ty = self.metadata()?.set(set).map(|s| s.entity_type.clone());
+        let open = |m: &Metadata| ty.is_some_and(|t| m.entities.get(&t).is_some_and(|t| t.open));
+        if self.opts.more_columns && open(self.metadata()?) && !props.iter().any(|p| p.name == MORE) {
+            props.push(Property {
+                name: MORE.into(),
+                edm: "Edm.Untyped".into(),
+                ty: RemoteType::Record,
+                shape: csdl::Shape::Undeclared,
+            });
+        }
         if self.sorted {
             props.sort_by(|a, b| a.name.cmp(&b.name));
         }
@@ -473,6 +550,12 @@ impl Feed {
     /// The annotation columns of `set`.
     fn annotated_of(&self, set: &str) -> &[Annotated] {
         self.annotated.get(set).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// Whether `column` is no property of the service: the undeclared fields, or an annotation.
+    fn is_made(&self, column: &str) -> bool {
+        (self.opts.more_columns && column == MORE)
+            || self.annotated.values().flatten().any(|a| a.column == column)
     }
 
     /// `q` as sent: an annotation column selects its property.
@@ -557,7 +640,7 @@ pub(crate) fn check_status(r: &http::Response, url: &str) -> Result<(), ConnectE
 }
 
 pub(crate) fn get_json(client: &Client, opts: &Options, url: &str) -> Result<Value, ConnectError> {
-    let resp = client.send(&json_request(opts, url), usize::MAX, false)?;
+    let resp = client.send_with(&json_request(opts, url), usize::MAX, Handling::default())?;
     check_status(&resp, url)?;
     parse_payload(&resp.body, url)
 }
@@ -578,12 +661,79 @@ fn json_request(opts: &Options, url: &str) -> Request {
 /// The entity at `url` (a single-valued navigation property's): `None` when the service
 /// answers 204 No Content (no related entity, OData v4 *Part 1: Protocol*, §11.2.7).
 pub(crate) fn get_entity(client: &Client, opts: &Options, url: &str) -> Result<Option<Value>, ConnectError> {
-    let resp = client.send(&json_request(opts, url), usize::MAX, false)?;
+    let resp = client.send_with(&json_request(opts, url), usize::MAX, Handling::default())?;
     if resp.status == 204 {
         return Ok(None);
     }
     check_status(&resp, url)?;
     parse_payload(&resp.body, url).map(Some)
+}
+
+/// What the document `doc` at `url` is, by its context `ctx` (OData v4 *Part 1: Protocol*,
+/// 10 *Context URL*).
+fn document(doc: Value, ctx: Option<&str>, url: &str) -> Result<Root, ConnectError> {
+    let Some((_, fragment)) = ctx.and_then(|c| c.split_once('#')) else {
+        return Ok(Root::Service(entries(&doc, url)?));
+    };
+    // `Products`, `Products(ID,Name)`, `Products/$entity`, `Products(1)/Name`, `Edm.Int32`
+    let steps = odata_nav::steps(fragment);
+    let set = steps.first().cloned().unwrap_or_default();
+    // `Products(1)/Name`, `Me/Home`: a property; `Orders(1)/Lines`: entities that live in another one,
+    // whose set (`Orders`) does not describe them
+    let within = steps.iter().skip(1).any(|s| odata_nav::is_property(s));
+    let typed = fragment.starts_with("Edm.") || fragment.starts_with("Collection(");
+    if within || typed {
+        if doc.get("value").is_some() && next_link(&doc).is_some() {
+            return Err(unsupported(format!(
+                "OData.Feed: {} has more than one page of values, which bicraft does not read: read them \
+                 through the navigation property of their entity",
+                http::clip(url)
+            )));
+        }
+        return Ok(Root::Value(Single::Property {
+            fragment: fragment.to_string(),
+            doc,
+        }));
+    }
+    // an entity is the document itself; a singleton's context is only its name (`Me`)
+    let entity = fragment.ends_with("/$entity") || doc.get("value").is_none();
+    if entity && !set.is_empty() {
+        return Ok(Root::Value(Single::Entity { set, entity: doc }));
+    }
+    if set.is_empty() {
+        return Err(net(format!(
+            "OData.Feed: {} is neither a service document nor an entity set",
+            http::clip(url)
+        )));
+    }
+    Ok(Root::Table { set, first: doc })
+}
+
+/// The domains of Dataverse environments (Microsoft Learn, *Power Platform and Dynamics 365
+/// datacenter regions*).
+const DATAVERSE: [&str; 4] = [
+    ".dynamics.com",
+    ".dynamics.cn",
+    ".microsoftdynamics.us",
+    ".microsoftdynamics.de",
+];
+
+/// Whether the service at `url` counts all the rows it has: Dataverse stops at 5,000, or 500 for an
+/// elastic table, and answers that number (Microsoft Learn, *Count table rows*).
+fn counts_every_row(url: &str) -> bool {
+    let host = http::origin(url);
+    let host = host.strip_suffix(":443").unwrap_or(&host);
+    !DATAVERSE.iter().any(|d| host.ends_with(d))
+}
+
+/// A raw value: a whole number (`$count`), else its text.
+fn plain(body: &[u8]) -> Result<RemoteValue, ConnectError> {
+    let text = std::str::from_utf8(body).map_err(|_| net("OData.Feed: a raw value is not UTF-8 text"))?;
+    let text = text.trim_start_matches('\u{feff}');
+    Ok(text
+        .trim()
+        .parse()
+        .map_or_else(|_| RemoteValue::Text(text.to_string()), RemoteValue::Int))
 }
 
 /// A response body from `url` in any format a service may answer with (JSON light, verbose
@@ -592,7 +742,10 @@ pub fn parse_payload(body: &[u8], url: &str) -> Result<Value, ConnectError> {
     if crate::legacy::is_xml(body) {
         return crate::legacy::from_atom(body, url).map_err(|e| net(format!("OData.Feed: {e}")));
     }
-    Ok(crate::legacy::from_verbose(parse_json(body)?, url))
+    match parse_json(body) {
+        Ok(v) => Ok(crate::legacy::from_verbose(v, url)),
+        Err(e) => Err(error_at_end(body).map_or(e, |m| interrupted(url, &m))),
+    }
 }
 
 /// A JSON response body.
@@ -610,7 +763,6 @@ fn entries(doc: &Value, feed: &str) -> Result<Vec<Entry>, ConnectError> {
             http::clip(feed)
         )));
     };
-    let origin = http::origin(feed);
     let mut out = Vec::new();
     for e in list.iter().take(bicraft_data::m::navigate::MAX_ITEMS) {
         let kind = e.get("kind").and_then(Value::as_str).unwrap_or("EntitySet");
@@ -624,10 +776,10 @@ fn entries(doc: &Value, feed: &str) -> Result<Vec<Entry>, ConnectError> {
             continue;
         };
         let url = if url.starts_with("http://") || url.starts_with("https://") {
-            if http::origin(url) != origin {
+            let Some(url) = http::on_origin(&http::escape(url), feed) else {
                 continue;
-            }
-            url.to_string()
+            };
+            url
         } else {
             http::join_path(&base(feed), url)
         };
@@ -643,7 +795,7 @@ fn entries(doc: &Value, feed: &str) -> Result<Vec<Entry>, ConnectError> {
 /// A literal in the OData URL syntax (v2 and v3 have no date type: a date is a `datetime`).
 /// A `datetimezone` is a v4 `dateTimeOffset` (v2/v3 `datetimeoffset'…'`), its offset kept; a
 /// `datetime` exists only in v2 and v3 (`datetime'…'`): [`Feed`] folds none into a v4 filter.
-fn literal(l: &Literal, legacy: bool) -> String {
+pub(crate) fn literal(l: &Literal, legacy: bool) -> String {
     match l {
         Literal::Logical(b) => b.to_string(),
         Literal::Int(i) => i.to_string(),
@@ -666,7 +818,34 @@ fn literal(l: &Literal, legacy: bool) -> String {
                 Some(o) => format!("{at}{}", zone(*o)),
             }
         }
+        // v4 only: a v2 or v3 `Edm.Time` property is a duration
+        Literal::Time(ms) => clock(*ms),
+        Literal::Duration(ms) if legacy => format!("time'{}'", iso_duration(*ms)),
+        Literal::Duration(ms) => format!("duration'{}'", iso_duration(*ms)),
     }
+}
+
+/// A duration in the `dayTimeDuration` form of XML Schema: `P1DT2H3M4.005S`, `-PT5M`, `PT0S`.
+fn iso_duration(ms: i64) -> String {
+    let sign = if ms < 0 { "-" } else { "" };
+    let all = ms.unsigned_abs();
+    let (s, ms) = (all / 1000, all % 1000);
+    let (d, h, m, s) = (s / 86_400, s / 3600 % 24, s / 60 % 60, s % 60);
+    let days = if d > 0 { format!("{d}D") } else { String::new() };
+    let mut time = String::new();
+    if h > 0 {
+        time.push_str(&format!("{h}H"));
+    }
+    if m > 0 {
+        time.push_str(&format!("{m}M"));
+    }
+    if ms > 0 {
+        time.push_str(&format!("{s}.{ms:03}S"));
+    } else if s > 0 || all == 0 {
+        time.push_str(&format!("{s}S"));
+    }
+    let t = if time.is_empty() { "" } else { "T" };
+    format!("{sign}P{days}{t}{time}")
 }
 
 /// Milliseconds since midnight as `hh:mm:ss`, then `.fff` when they are not whole seconds.
@@ -754,6 +933,16 @@ pub fn filter_for(p: &Pred, legacy: bool) -> String {
     }
 }
 
+/// Whether `p` compares with null a column of `of`.
+fn tests_null(p: &Pred, of: &impl Fn(&str) -> bool) -> bool {
+    match p {
+        Pred::IsNull(c) | Pred::NotNull(c) => of(c),
+        Pred::And(v) | Pred::Or(v) => v.iter().any(|p| tests_null(p, of)),
+        Pred::Collated { pred, .. } => tests_null(pred, of),
+        Pred::Compare { .. } | Pred::In { .. } => false,
+    }
+}
+
 /// Whether `p` compares only `properties` (in any case) with `lt le eq ge gt`, joined by `and`
 /// ([`Feed::filter_only`]).
 fn accepted(p: &Pred, properties: &[&str]) -> bool {
@@ -814,16 +1003,18 @@ pub(crate) fn column(p: &Property) -> RemoteColumn {
     RemoteColumn {
         name: p.name.clone(),
         ty: p.ty,
-        // texts: the service's collation is unknown; singles: M compares doubles
-        comparable: !matches!(
-            p.ty,
-            RemoteType::Text
-                | RemoteType::Single
-                | RemoteType::Binary
-                | RemoteType::Any
-                | RemoteType::Record
-                | RemoteType::Table
-        ),
+        // texts: the service's collation is unknown; singles: M compares doubles; a duration has
+        // no type of its own
+        comparable: matches!(p.shape, csdl::Shape::Duration)
+            || !matches!(
+                p.ty,
+                RemoteType::Text
+                    | RemoteType::Single
+                    | RemoteType::Binary
+                    | RemoteType::Any
+                    | RemoteType::Record
+                    | RemoteType::Table
+            ),
         padded_text: false,
         binary_collation: None,
     }
@@ -858,7 +1049,10 @@ fn signature(f: &csdl::FunctionImport) -> String {
         .params
         .iter()
         .map(|p| {
-            let ty = odata_nav::type_name(p.ty.unwrap_or(RemoteType::Any));
+            let ty = match p.edm.as_str() {
+                "Edm.Duration" | "Edm.Time" => "duration",
+                _ => odata_nav::type_name(p.ty.unwrap_or(RemoteType::Any)),
+            };
             let nullable = if p.nullable && ty != "any" {
                 "nullable "
             } else {
@@ -891,8 +1085,14 @@ impl Source for Feed {
             return Ok(None);
         }
         if self.metadata()?.actions.iter().any(|a| a == name) {
+            // a bound action is named after what it is bound to: `Orders/Sales.Close`
+            let what = if name.contains('/') {
+                "action"
+            } else {
+                "action import"
+            };
             return Err(source(format!(
-                "OData.Feed: `{name}` is an action import: an action changes the service's data, and a query does not run it"
+                "OData.Feed: `{name}` is an {what}: an action changes the service's data, and a query does not run it"
             )));
         }
         Ok(None)
@@ -961,7 +1161,7 @@ impl Source for Feed {
                 let svc = self.service()?;
                 let root = match &self.root {
                     Root::Service(_) => base(&self.opts.url),
-                    Root::Table { .. } => return Ok(None),
+                    Root::Table { .. } | Root::Value(_) => return Ok(None),
                 };
                 Ok(Some(NavData::Function(Lazy(Arc::new(odata_nav::Function::new(
                     svc, f, root,
@@ -969,6 +1169,10 @@ impl Source for Feed {
             }
             _ => Ok(None),
         }
+    }
+
+    fn may_hold_binary(&self) -> bool {
+        true
     }
 
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
@@ -1013,10 +1217,71 @@ impl Source for Feed {
     fn folds_filter(&self, pred: &Pred) -> bool {
         self.filter_only.is_none_or(|props| accepted(pred, props))
             && (self.legacy || !compares_local_datetime(pred))
+            && !tests_null(pred, &|c| self.is_made(c))
     }
 
     fn root_is_table(&self) -> bool {
         matches!(self.root, Root::Table { .. })
+    }
+
+    fn root_value(&mut self) -> Result<Option<RemoteValue>, ConnectError> {
+        let (set, entity) = match &self.root {
+            Root::Value(Single::Plain(v)) => return Ok(Some(v.clone())),
+            Root::Value(Single::Property { fragment, doc }) => {
+                let (fragment, doc) = (fragment.clone(), doc.clone());
+                // (a service that does not give its metadata: the value as JSON has it)
+                let svc = self.service().ok();
+                let url = self.opts.url.clone();
+                return odata_nav::value_at(&doc, &fragment, svc.as_ref(), url).map(Some);
+            }
+            Root::Value(Single::Entity { set, entity }) => (set.clone(), entity.clone()),
+            _ => return Ok(None),
+        };
+        let svc = self.service()?;
+        let ty = svc.metadata.set(&set).map(|s| s.entity_type.clone()).or_else(|| {
+            let s = svc.metadata.singleton(&set)?;
+            Some(s.entity_type.clone())
+        });
+        let ty = ty.ok_or_else(|| {
+            net(format!(
+                "OData.Feed: the metadata does not describe the entity set `{set}`"
+            ))
+        })?;
+        let url = self.opts.url.clone();
+        odata_nav::entity_value(&entity, &ty, &svc, url).map(Some)
+    }
+
+    /// `<set>/$count` with the filter (OData v4 *Part 2: URL Conventions*, 4.8; v2 and v3 have it
+    /// too). A service without it answers an error, or anything else: the rows are then read. So are
+    /// those of a service whose counts are capped ([`counts_every_row`]).
+    fn count(&mut self, q: &RemoteQuery) -> Result<Option<u64>, ConnectError> {
+        let (set, Some(url)) = self.set_at(&q.table)? else {
+            return Ok(None);
+        };
+        if !counts_every_row(&url) {
+            return Ok(None);
+        }
+        let plain = RemoteQuery {
+            table: q.table.clone(),
+            filter: q.filter.clone(),
+            ..RemoteQuery::default()
+        };
+        let mut pairs = self.pairs(&set, &plain)?;
+        pairs.retain(|(k, _)| k != EXPAND);
+        let url = http::with_query(&http::join_path(&url, "$count"), &pairs);
+        let mut r = json_request(&self.opts, &url);
+        r.headers = with_header(&r.headers, "Accept", "text/plain");
+        let resp = match self.client.send(&r, 1 << 16, false) {
+            Err(e) if e.kind == ConnectErrorKind::Limit => return Ok(None),
+            resp => resp?,
+        };
+        if !(200..300).contains(&resp.status) {
+            return Ok(None);
+        }
+        let Ok(RemoteValue::Int(n)) = self::plain(&resp.body) else {
+            return Ok(None);
+        };
+        Ok(u64::try_from(n).ok().map(|n| q.limit.map_or(n, |l| n.min(l))))
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
@@ -1070,11 +1335,11 @@ impl Source for Feed {
                 (get_json(&self.client, &self.opts, &u)?, u)
             }
             (Root::Table { first, .. }, None) => (first.clone(), self.opts.url.clone()),
-            (Root::Service(_), None) => {
+            (Root::Service(_) | Root::Value(_), None) => {
                 return Err(source("OData.Feed: the service document is not a table"));
             }
         };
-        let origin = http::origin(&self.opts.url);
+        let mut seen = std::collections::HashSet::new();
         let limit = q
             .limit
             .and_then(|l| usize::try_from(l).ok())
@@ -1084,6 +1349,7 @@ impl Source for Feed {
         let mut pages = 0usize;
         loop {
             pages = pages.saturating_add(1);
+            stopped(&page, &at)?;
             let values = page.get("value").and_then(Value::as_array).ok_or_else(|| {
                 net(format!(
                     "OData.Feed: the entity set `{set}` did not return a list of entities"
@@ -1134,20 +1400,18 @@ impl Source for Feed {
             if rows.len() >= limit {
                 break;
             }
-            let Some(next) = next_link(&page) else { break };
-            let next = if next.starts_with("http://") || next.starts_with("https://") {
-                next.to_string()
-            } else if next.starts_with('/') {
-                format!("{origin}{next}")
-            } else {
-                format!("{}{next}", folder(&at))
+            let what = format!("`{set}`");
+            let Some(next) = odata_nav::next_page(next_link(&page), &at, &self.opts.url, &what)? else {
+                break;
             };
-            http::check_url(&next)?;
-            if http::origin(&next) != origin {
-                return Err(net(format!(
-                    "OData.Feed: the next page of `{set}` is on another host ({})",
-                    http::clip(&next)
-                )));
+            if !seen.insert(next.clone()) {
+                return Err(ConnectError::new(
+                    ConnectErrorKind::Limit,
+                    format!(
+                        "OData.Feed: the pages of `{set}` link back to {}",
+                        http::clip(&next)
+                    ),
+                ));
             }
             if pages >= self.client.settings().max_pages {
                 return Err(ConnectError::new(
@@ -1496,6 +1760,52 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The literals of durations and times, which [`duration`] reads back.
+    /// Dataverse answers 5,000 for a table of more rows: its rows are counted, not asked for.
+    #[test]
+    fn a_capped_count_is_not_taken() {
+        for (url, counts) in [
+            ("https://org.crm4.dynamics.com/api/data/v9.2/accounts", false),
+            ("https://ORG.crm.dynamics.com:443/api/data/v9.2/accounts", false),
+            ("https://org.crm.dynamics.cn/api/data/v9.2/accounts", false),
+            (
+                "https://org.crm.microsoftdynamics.us/api/data/v9.2/accounts",
+                false,
+            ),
+            (
+                "https://org.crm.microsoftdynamics.de/api/data/v9.2/accounts",
+                false,
+            ),
+            ("https://example.com/org.crm.dynamics.com/accounts", true),
+        ] {
+            assert_eq!(counts_every_row(url), counts, "{url}");
+        }
+    }
+
+    #[test]
+    fn duration_and_time_literals() {
+        for ms in [
+            0,
+            1,
+            90_000,
+            -5_000,
+            86_400_000,
+            3 * 86_400_000 + 3_723_004,
+            -86_400_001,
+        ] {
+            let text = iso_duration(ms);
+            assert_eq!(duration(&text), Some(ms), "{text}");
+        }
+        assert_eq!(literal(&Literal::Duration(5_400_000), false), "duration'PT1H30M'");
+        assert_eq!(literal(&Literal::Duration(5_400_000), true), "time'PT1H30M'");
+        let p = Pred::Compare {
+            column: "Opens".into(),
+            op: CmpOp::Ge,
+            value: Literal::Time(30_600_500),
+        };
+        assert_eq!(filter(&p), "Opens ge 08:30:00.500");
+    }
+
     #[test]
     fn values() {
         assert_eq!(
@@ -1625,6 +1935,8 @@ mod tests {
             group: None,
             joins: Vec::new(),
             union: Vec::new(),
+            having: vec![],
+            join_limits: vec![],
         };
         // a v2/v3 service has no date literal: a date compares as a datetime at midnight
         let date = Pred::Compare {

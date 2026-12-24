@@ -7,6 +7,7 @@
 //! `small_icon`. New for BIcraft: `primary`, `pill`, `tab`, `error_bar`, `card`, `switch`,
 //! `ribbon_card`, the groups' names.
 
+use egui::accesskit;
 use egui::{Align2, Color32, CornerRadius, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::i18n::Lang;
@@ -89,7 +90,7 @@ fn big(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, toggle: Option<bool>
     }
     let icon_rect = Rect::from_center_size(pos2(rect.center().x, rect.min.y + 19.0), vec2(30.0, 30.0));
     icons::paint(&painter, icon_rect, icon, t.text, !enabled);
-    let col = if enabled { t.text } else { t.text_faint };
+    let col = if enabled { t.text } else { t.disabled };
     let mut y = rect.min.y + 39.0;
     for l in &lines {
         painter.text(
@@ -113,7 +114,7 @@ fn big(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, toggle: Option<bool>
 pub fn menu_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Response {
     let r = big(ui, icon, label, enabled, None);
     let t = Tokens::get(ui.ctx());
-    let col = if enabled { t.text_dim } else { t.text_faint };
+    let col = if enabled { t.text_dim } else { t.disabled };
     chevron(
         ui.painter(),
         pos2(r.rect.center().x + 20.0, r.rect.min.y + 20.0),
@@ -136,7 +137,8 @@ pub fn split_arrow(ui: &mut Ui, label: &str, height: f32) -> Response {
     resp.on_hover_text(label)
 }
 
-/// Splits a label on its explicit `\n`, else near the middle when it has several words.
+/// Splits a label on its explicit `\n`, else near the middle when it has several words, or is a long
+/// Japanese or Chinese text, which has no spaces ([`split_unspaced`]).
 pub fn wrap_label(label: &str) -> Vec<&str> {
     if let Some((a, b)) = label.split_once('\n') {
         return vec![a, b];
@@ -164,7 +166,63 @@ pub fn wrap_label(label: &str) -> Vec<&str> {
             return vec![a, b];
         }
     }
+    if words.len() == 1
+        && let Some((a, b)) = split_unspaced(label)
+    {
+        return vec![a, b];
+    }
     vec![label]
+}
+
+/// How a character counts where a text without spaces is split.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Script {
+    Hiragana,
+    Katakana,
+    Han,
+    Other,
+}
+
+fn script(c: char) -> Script {
+    match c {
+        '\u{3041}'..='\u{309f}' => Script::Hiragana,
+        '\u{30a0}'..='\u{30ff}' => Script::Katakana,
+        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' => Script::Han,
+        _ => Script::Other,
+    }
+}
+
+/// A long Japanese or Chinese label in two: where a word seems to start (the script changes, but
+/// not into hiragana, which ends words), nearest the middle; else at the middle.
+fn split_unspaced(label: &str) -> Option<(&str, &str)> {
+    let chars: Vec<(usize, char)> = label.char_indices().collect();
+    let n = chars.len();
+    if n < 7 || !chars.iter().all(|(_, c)| script(*c) != Script::Other) {
+        return None;
+    }
+    let cost = |k: usize, before: char, at: char| {
+        let (a, b) = (script(before), script(at));
+        let word = a != b && b != Script::Hiragana;
+        k.saturating_mul(2).abs_diff(n) + if word { 0 } else { n }
+    };
+    let (_, at) = chars
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, w)| match w {
+            // a long vowel mark or a small kana never starts a line
+            [
+                (_, _),
+                (
+                    _,
+                    'ー' | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'っ' | 'ゃ' | 'ゅ'
+                    | 'ょ',
+                ),
+            ] => None,
+            [(_, before), (at, c)] => Some((cost(i + 1, *before, *c), *at)),
+            _ => None,
+        })
+        .min()?;
+    label.split_at_checked(at)
 }
 
 /// A painted chevron (the UI font has no ▾).
@@ -209,7 +267,7 @@ pub fn small_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, selecte
             Align2::LEFT_CENTER,
             label,
             font,
-            if enabled { t.text } else { t.text_faint },
+            if enabled { t.text } else { t.disabled },
         );
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label));
@@ -256,7 +314,7 @@ pub fn switch(ui: &mut Ui, on: bool, enabled: bool, label: &str) -> Response {
     let p = ui.painter();
     let track = match (on, enabled) {
         (true, true) => t.accent,
-        (true, false) => t.text_faint,
+        (true, false) => t.disabled,
         (false, _) => t.field_bg,
     };
     p.rect_filled(rect, CornerRadius::same(9), track);
@@ -500,13 +558,69 @@ pub fn primary(ui: &mut Ui, label: &str, enabled: bool, reason: &str) -> Respons
         Align2::CENTER_CENTER,
         label,
         font,
-        if enabled { t.accent_text } else { t.text_faint },
+        if enabled { t.accent_text } else { t.disabled },
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if enabled || reason.is_empty() {
         resp
     } else {
         resp.on_hover_text(reason)
+    }
+}
+
+/// `text` cut with an ellipsis where a drop-down `width` wide ends: egui widens a drop-down to its
+/// text, which pushes what stands beside it.
+pub fn choice(ui: &Ui, text: &str, width: f32) -> String {
+    let room = width - ui.spacing().icon_width - 4.0 * ui.spacing().button_padding.x;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    crate::pq_deps::fit_text(ui, text, font, room.max(20.0))
+}
+
+/// The reason a greyed control gives: its tooltip, and its description in the accessibility tree.
+pub trait Why {
+    /// `why`, unless the control is `on`.
+    fn why(self, on: bool, why: impl Into<String>) -> Self;
+    /// `why`, when the control is greyed by `add_enabled` (or in a greyed part).
+    fn why_disabled(self, why: impl Into<String>) -> Self;
+    /// Why the command behind the control cannot run (`st`, [`crate::ribbon::state`]).
+    fn why_state(self, l: Lang, st: &Result<(), String>) -> Self;
+}
+
+impl Why for Response {
+    fn why(self, on: bool, why: impl Into<String>) -> Self {
+        let why = why.into();
+        if on || why.is_empty() {
+            return self;
+        }
+        self.ctx.accesskit_node_builder(self.id, |n| {
+            // a greyed part of a dialog: a container has no role of its own to say it with
+            if n.role() == accesskit::Role::GenericContainer {
+                n.set_role(accesskit::Role::Group);
+                n.set_disabled();
+            }
+            n.set_description(why.as_str());
+        });
+        // the controls painted here are greyed in an enabled `Ui`
+        if self.enabled() {
+            self.on_hover_text(why)
+        } else {
+            self.on_disabled_hover_text(why)
+        }
+    }
+
+    fn why_disabled(self, why: impl Into<String>) -> Self {
+        let on = self.enabled();
+        self.why(on, why)
+    }
+
+    fn why_state(self, l: Lang, st: &Result<(), String>) -> Self {
+        match st {
+            Ok(()) => self,
+            Err(why) => {
+                let why = crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why);
+                self.why(false, why)
+            }
+        }
     }
 }
 
@@ -583,6 +697,20 @@ pub fn dialog_footer(
 /// How wide [`primary`] draws `label`.
 fn primary_width(ui: &Ui, label: &str) -> f32 {
     (text_w(ui, label, theme::bold(13.0)) + 28.0).max(84.0)
+}
+
+/// What button `r` acts on, where several of one name stand in a list: read after its name.
+pub fn about(r: &Response, what: &str) {
+    r.ctx.accesskit_node_builder(r.id, |n| n.set_description(what));
+}
+
+/// A part of a pane or a dialog under a title drawn above it: assistive technologies read its
+/// controls inside a group of that name, which tells two "Remove" buttons apart.
+pub fn part<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let group = egui::UiBuilder::new()
+        .accessibility_role(accesskit::Role::Group)
+        .accessibility_label(name);
+    ui.scope_builder(group, add).inner
 }
 
 /// A pill: 20 high, 11 pt, an optional leading dot. With `strong`, the text is `text`, else
@@ -669,7 +797,10 @@ pub fn error_bar(ui: &mut Ui, msg: &str, close_tip: &str) -> bool {
                         .max_height(ERROR_MAX_H)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(msg).color(t.err_text)).wrap());
+                            let text = egui::RichText::new(msg).color(t.err_text);
+                            let r = ui.add(egui::Label::new(text).wrap());
+                            // read as it appears, wherever the focus is
+                            crate::keyboard::live_region(ui.ctx(), r.id, msg);
                         });
                 });
                 let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
@@ -700,5 +831,20 @@ mod tests {
         assert_eq!(wrap_label("Fit\npage"), vec!["Fit", "page"]);
         assert_eq!(wrap_label(""), vec![""]);
         assert_eq!(wrap_label("Ouvrir dans Power BI Desktop").len(), 2);
+    }
+
+    /// Japanese and Chinese have no spaces: a long label is split where a word starts.
+    #[test]
+    fn labels_without_spaces_wrap_where_a_word_starts() {
+        assert_eq!(wrap_label("新しい計算グループ"), vec!["新しい計算", "グループ"]);
+        assert_eq!(
+            wrap_label("リレーションシップの管理"),
+            vec!["リレーションシップの", "管理"]
+        );
+        assert_eq!(wrap_label("新しい列"), vec!["新しい列"], "short");
+        assert_eq!(wrap_label("Sicherheitsrollen"), vec!["Sicherheitsrollen"]);
+        // one script only: the middle, but not before a small kana or a long vowel mark
+        assert_eq!(wrap_label("数据模型关系管理"), vec!["数据模型", "关系管理"]);
+        assert_eq!(wrap_label("クイッメジャー"), vec!["クイッ", "メジャー"]);
     }
 }

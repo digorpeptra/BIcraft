@@ -172,7 +172,7 @@ pub(super) fn add_items_with_no_data(
         outer.push(Vec::new());
     }
     let width = grid.is_group.len();
-    let mut added = 0usize;
+    let mut added: Vec<Vec<Out>> = Vec::new();
     for o in &outer {
         for c in &combos {
             let mut row = vec![Out::Blank; width];
@@ -187,14 +187,14 @@ pub(super) fn add_items_with_no_data(
                 }
             }
             if present.insert(key_of(groups.iter().map(|i| row.get(*i).unwrap_or(&Out::Blank)))) {
-                grid.rows.push(row);
-                added = added.saturating_add(1);
-                if added > MAX_ITEMS {
+                added.push(row);
+                if added.len() > MAX_ITEMS {
                     return Err(format!("more than {MAX_ITEMS} items with no data"));
                 }
             }
         }
     }
+    grid.rows.append(&mut added);
     Ok(())
 }
 
@@ -282,7 +282,10 @@ fn cells(row: &Value) -> Vec<Out> {
         .flatten()
         .map(|x| match x {
             Value::Null => Out::Blank,
-            Value::Number(n) => Out::Num(n.as_f64().unwrap_or(0.0)),
+            Value::Number(n) => match n.as_i64() {
+                Some(n) => super::whole_out(n.into()),
+                None => Out::Num(n.as_f64().unwrap_or(0.0)),
+            },
             other => Out::Cell(CellValue::Text(other.to_string())),
         })
         .collect()

@@ -251,3 +251,51 @@ The energy template's carbon intensity line (12 text months on a 584 px chart) p
 almost no outer padding; BIcraft spaces them 43.7 px with the column charts' outer padding of 0.4
 categories, the first point 32 px inside. Not changed yet: one chart measured, the rule (outer
 padding by chart type, width or count) needs more widths and category counts (G156).
+
+## Bars without a value axis: labels, their room and the theme's sizes (2026-12-23)
+
+Source: one page of an invented report opened in Power BI Desktop 2.161 (French UI) and captured
+at 69 %; read on the capture's anti-aliased edges, 1.0288 capture pixels for a page pixel. The
+report's theme is a custom theme over the base theme Fluent2-CY26SU11. Two charts of two series,
+value axis hidden, labels on (14 px) without a position: a `clusteredBarChart` of five categories
+(560 × 680 px inside its padding) and a `clusteredColumnChart` of eight.
+
+- **An automatic label goes inside its bar's end when it has no room outside.** "29 012 €" is
+  inside its bar, its last glyph 9.4 px from the end; the nine other labels are outside, 8.7 px
+  from theirs. Outside, the first would have ended 1.7 px before the edge of the visual's
+  content; the next longest ends 20 px before it. So the room a label needs past its text is
+  between 1.7 and 20 px. BIcraft asks 8 px each side, the padding of a label's box
+  (`OUTSIDE_PAD` in `crates/render/src/charts.rs`); 8 px is its choice within that range. The label
+  keeps its colour there: `#5A6572` on `#8A94A0`, 1.9:1, hardly readable. `report.validate` says so.
+- **The value axis keeps about the label's width.** 1,000 is 11.726 px long. With the axis ending
+  at the nice 30,000, 51 to 52 px are left past it for labels 53 px wide; BIcraft kept the label's
+  width and 19 px. It now keeps the width alone when the axis is hidden under a Fluent 2 base theme.
+  An axis ending at the data (29,012) with 63 px kept, the label's width and 10 px, gives the
+  same picture; the column chart, whose 10,000 are as high as BIcraft's with the nice end, is why
+  the first was taken.
+- **Bars thinner than 12.3 px** hold no inside label (above): BIcraft keeps the whole room there. It
+  does so too for a series whose position is set (`'OutsideEnd'`), which was not observed.
+- **A custom theme's axis sizes count over a Fluent 2 base theme.** Its `*` `categoryAxis.fontSize`
+  of 10.5 pt drew 14 px category labels in both charts. Desktop 2.158 ignored such a size
+  under Fluent2-CY26SU08. BIcraft follows 2.161, for the value axis too (hidden here).
+- **No gridlines without the value axis, whatever the theme says.** The theme's `*` valueAxis has
+  `gridlineShow` true; the column chart sets `valueAxis.show` false alone, and has none. BIcraft
+  drew them, taking the theme's setting for the visual's own. A visual's own `gridlineShow` true
+  still draws them.
+- **Places drawn since (2026-12-23, G334).** From the measures of the same page, under Fluent 2:
+
+  | | Desktop | BIcraft before | BIcraft now |
+  |---|---|---|---|
+  | Bars start, from the names' width | 21.4 px | 13.9 px | 21.4 px |
+  | Room past the axis' end, for labels 53 px wide | 51.3 px | 55 px | 53 px |
+  | Bars: 29,012, worked out from the two rows above | 340.2 px | 343.9 px | 338.5 px |
+  | First column from the content's edge, 135.3 px categories | 53.9 px | 56 px | 54.1 px |
+  | A pair's gap, for 61.8 px from one column to the next | 6.2 px | 5.6 px | 6.2 px |
+  | Label's digits above the column | 9.3 px | 3.4 px | 9.3 px |
+  | Middle of 14 px names under the plot | 8 px | 12 px | 8 px |
+
+  The names' column is *wider* in Desktop: 147.4 px for names 135.5 px wide, where BIcraft kept 139.9.
+  The 7.5 px added (`BAR_NAMES_MORE`) and the 4 px of the names' row (`ROW_RISE`) are each read on
+  one chart at 14 px and applied at every size; the label's place is its line's height, so it
+  follows the size. The labels under negative columns were not measured and did not move.
+- **A card's accent bar** is cut to the card's rounded corners (radius 8 px), as Desktop draws it.

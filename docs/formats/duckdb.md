@@ -4,12 +4,12 @@
 |---|---|
 | Used for | Users' own DuckDB database files in Get data (issue #30), read through `Odbc.DataSource` and `Odbc.Query` when the connection string names DuckDB's ODBC driver ([As a data source](#as-a-data-source)) |
 | Crate | `bicraft-duckdb` (layer L0, no workspace dependencies) |
-| Sources | DuckDB's own source code, MIT licence, release v1.5.6 (commit `069cc9f9b5be802405797faecc284961b07c70ef` of `duckdb/duckdb`), read as documentation of the file format: `src/storage/storage_info.cpp` and `src/include/duckdb/storage/storage_info.hpp` (headers, storage versions), `src/storage/single_file_block_manager.cpp` (database headers, blocks, checksums), `src/storage/metadata/metadata_reader.cpp` (metadata blocks), `src/common/serializer/binary_serializer.cpp` and `binary_deserializer.cpp` (field encoding), `src/storage/serialization/serialize_*.cpp` (the catalog, types, statistics and table data), `src/storage/checkpoint_manager.cpp`, `src/storage/table/row_group.cpp`, `column_data.cpp`, `row_version_manager.cpp`, `list_column_data.cpp`, `array_column_data.cpp` and `struct_column_data.cpp` (nested columns), `src/common/types/uuid.cpp`, `src/include/duckdb/common/types/interval.hpp` and `src/include/duckdb/common/extra_type_info.hpp` (UUID, INTERVAL and ENUM values), `src/include/duckdb/common/types/datetime.hpp` (TIME_NS and TIME WITH TIME ZONE), `src/common/types/bit.cpp`, `src/common/types/bignum.cpp` and `src/include/duckdb/common/types/bignum.hpp` (BIT and BIGNUM values), `src/storage/statistics/geometry_stats.cpp` (GEOMETRY statistics), `src/storage/data_pointer.cpp`, `src/storage/serialization/serialize_storage.cpp` and `src/storage/table/column_data_checkpointer.cpp` (what serialization versions 4 to 7 change), and `src/storage/compression/` (`uncompressed.cpp`, `fixed_size_uncompressed.cpp`, `validity_uncompressed.cpp`, `string_uncompressed.cpp`, `numeric_constant.cpp`, `rle.cpp`, `bitpacking.cpp`, `bitpacking_hugeint.cpp`, `dictionary_compression.cpp`, `fsst.cpp`, `dict_fsst.cpp`, `dict_fsst/compression.cpp` and `dict_fsst/decompression.cpp` with `src/include/duckdb/storage/compression/dict_fsst/common.hpp`, `empty_validity.cpp` with `src/include/duckdb/storage/compression/empty_validity.hpp`, `roaring/common.cpp`, `roaring/metadata.cpp`, `roaring/scan.cpp` and `roaring/compress.cpp` with `src/include/duckdb/storage/compression/roaring/roaring.hpp`, `zstd.cpp` with `src/include/duckdb/storage/compression/zstd/zstd.hpp`), with `third_party/fsst` (MIT) for the FSST symbol table, and `src/include/duckdb/storage/compression/alp/` (`alp_constants.hpp`, `alp_compress.hpp`, `alp_scan.hpp`, `algorithm/alp.hpp`) and `alprd/` (`alprd_constants.hpp`, `alprd_compress.hpp`, `alprd_scan.hpp`, `algorithm/alprd.hpp`) for the ALP and ALPRD segments, whose algorithms are those of the ALP paper (Afroozeh, Kuffó and Boncz, *ALP: Adaptive Lossless floating-Point Compression*, SIGMOD 2024), and `src/include/duckdb/storage/compression/chimp/` (`chimp.hpp`, `chimp_scan.hpp`, `algorithm/chimp128.hpp`, `bit_reader.hpp`, `flag_buffer.hpp`, `leading_zero_buffer.hpp`, `packed_data.hpp`, `ring_buffer.hpp`, `chimp_utils.hpp`, `byte_reader.hpp`) and `patas/` (`shared.hpp`, `patas_scan.hpp`, `algorithm/patas.hpp`) for the Chimp and Patas segments, whose algorithm is that of the Chimp paper (Liakos, Papakonstantinopoulou and Kotidis, *Chimp: Efficient Lossless Floating Point Compression for Time Series Databases*, VLDB 2022); for the data source, the name DuckDB's ODBC driver registers (DuckDB's ODBC documentation) and Microsoft Learn's *ODBC* connector page for Power BI / Power Query (the ODBC Navigator, `HierarchicalNavigation`), with the Power Query M reference for `Odbc.DataSource` and `Odbc.Query`; for the write-ahead log, `src/storage/write_ahead_log.cpp`, `src/storage/wal_replay.cpp`, `src/include/duckdb/common/enums/wal_type.hpp`, `src/storage/storage_manager.cpp` (the log's file names), `src/common/checksum.cpp`, `src/common/types/data_chunk.cpp`, `src/common/types/vector.cpp` (serialized vectors) and `src/storage/table/column_data.cpp` (row groups a log names), with `src/storage/serialization/serialize_parse_info.cpp`, `serialize_parsed_expression.cpp`, `src/include/duckdb/parser/parsed_data/alter_info.hpp` and `alter_table_info.hpp` for its ALTER entries |
+| Sources | DuckDB's own source code, MIT licence, release v1.5.6 (commit `069cc9f9b5be802405797faecc284961b07c70ef` of `duckdb/duckdb`), and release v2.0.1 (commit `8d78114e90`, from the source package of `duckdb` 2.0.1 on PyPI) for storage version 69, read as documentation of the file format: `src/storage/storage_info.cpp` and `src/include/duckdb/storage/storage_info.hpp` (headers, storage versions), `src/storage/single_file_block_manager.cpp` (database headers, blocks, checksums), `src/storage/metadata/metadata_reader.cpp` (metadata blocks), `src/common/serializer/binary_serializer.cpp` and `binary_deserializer.cpp` (field encoding), `src/storage/serialization/serialize_*.cpp` (the catalog, types, statistics and table data), `src/storage/checkpoint_manager.cpp`, `src/storage/table/row_group.cpp`, `column_data.cpp`, `row_version_manager.cpp`, `list_column_data.cpp`, `array_column_data.cpp` and `struct_column_data.cpp` (nested columns), `src/common/types/uuid.cpp`, `src/include/duckdb/common/types/interval.hpp` and `src/include/duckdb/common/extra_type_info.hpp` (UUID, INTERVAL and ENUM values), `src/include/duckdb/common/types/datetime.hpp` (TIME_NS and TIME WITH TIME ZONE), `src/common/types/bit.cpp`, `src/common/types/bignum.cpp` and `src/include/duckdb/common/types/bignum.hpp` (BIT and BIGNUM values), `src/storage/statistics/geometry_stats.cpp` (GEOMETRY statistics), `src/storage/data_pointer.cpp`, `src/storage/serialization/serialize_storage.cpp` and `src/storage/table/column_data_checkpointer.cpp` (what serialization versions 4 to 7 change), and `src/storage/compression/` (`uncompressed.cpp`, `fixed_size_uncompressed.cpp`, `validity_uncompressed.cpp`, `string_uncompressed.cpp`, `numeric_constant.cpp`, `rle.cpp`, `bitpacking.cpp`, `bitpacking_hugeint.cpp`, `dictionary_compression.cpp`, `fsst.cpp`, `dict_fsst.cpp`, `dict_fsst/compression.cpp` and `dict_fsst/decompression.cpp` with `src/include/duckdb/storage/compression/dict_fsst/common.hpp`, `empty_validity.cpp` with `src/include/duckdb/storage/compression/empty_validity.hpp`, `roaring/common.cpp`, `roaring/metadata.cpp`, `roaring/scan.cpp` and `roaring/compress.cpp` with `src/include/duckdb/storage/compression/roaring/roaring.hpp`, `zstd.cpp` with `src/include/duckdb/storage/compression/zstd/zstd.hpp`), with `third_party/fsst` (MIT) for the FSST symbol table, and `src/include/duckdb/storage/compression/alp/` (`alp_constants.hpp`, `alp_compress.hpp`, `alp_scan.hpp`, `algorithm/alp.hpp`) and `alprd/` (`alprd_constants.hpp`, `alprd_compress.hpp`, `alprd_scan.hpp`, `algorithm/alprd.hpp`) for the ALP and ALPRD segments, whose algorithms are those of the ALP paper (Afroozeh, Kuffó and Boncz, *ALP: Adaptive Lossless floating-Point Compression*, SIGMOD 2024), and `src/include/duckdb/storage/compression/chimp/` (`chimp.hpp`, `chimp_scan.hpp`, `algorithm/chimp128.hpp`, `bit_reader.hpp`, `flag_buffer.hpp`, `leading_zero_buffer.hpp`, `packed_data.hpp`, `ring_buffer.hpp`, `chimp_utils.hpp`, `byte_reader.hpp`) and `patas/` (`shared.hpp`, `patas_scan.hpp`, `algorithm/patas.hpp`) for the Chimp and Patas segments, whose algorithm is that of the Chimp paper (Liakos, Papakonstantinopoulou and Kotidis, *Chimp: Efficient Lossless Floating Point Compression for Time Series Databases*, VLDB 2022); for the data source, the name DuckDB's ODBC driver registers (DuckDB's ODBC documentation) and Microsoft Learn's *ODBC* connector page for Power BI / Power Query (the ODBC Navigator, `HierarchicalNavigation`), with the Power Query M reference for `Odbc.DataSource` and `Odbc.Query`; for the write-ahead log, `src/storage/write_ahead_log.cpp`, `src/storage/wal_replay.cpp`, `src/include/duckdb/common/enums/wal_type.hpp`, `src/storage/storage_manager.cpp` (the log's file names), `src/common/checksum.cpp`, `src/common/types/data_chunk.cpp`, `src/common/types/vector.cpp` (serialized vectors) and `src/storage/table/column_data.cpp` (row groups a log names), with `src/storage/serialization/serialize_parse_info.cpp`, `serialize_parsed_expression.cpp`, `src/include/duckdb/parser/parsed_data/alter_info.hpp` and `alter_table_info.hpp` for its ALTER entries |
 | Method | BIcraft's own Rust reader written from the layouts in those files; no DuckDB code is ported. ZSTD frames (RFC 8878) are decoded by the `ruzstd` crate (MIT, crates.io), as in the Parquet reader. DuckDB's command-line shell v1.5.6 wrote the test fixtures from synthetic SQL (`crates/duckdb/tests/fixtures/make.sql`, `SOURCE.txt`), and its shell v0.9.2 (commit `3c695d7ba94d95d9facee48d395f46ed0bd72b46`, the last release that writes Chimp and Patas) wrote `chimp.duckdb` (`make-v0.9.2.sql`); neither is a dependency, and no v0.9.2 source was read |
-| Date | 2026-12-16; nested, ENUM, INTERVAL, UUID and TIMESTAMP_NS columns, Chimp, Patas and 128-bit BitPacking, storage versions 65 to 68 with DictFSST, Empty, Roaring and ZSTD, the write-ahead log, its ALTER entries and STRUCT field updates 2026-12-17; TIME_NS, TIME WITH TIME ZONE, BIT, BIGNUM and GEOMETRY statistics 2026-12-21 |
+| Date | 2026-12-16; nested, ENUM, INTERVAL, UUID and TIMESTAMP_NS columns, Chimp, Patas and 128-bit BitPacking, storage versions 65 to 68 with DictFSST, Empty, Roaring and ZSTD, the write-ahead log, its ALTER entries and STRUCT field updates 2026-12-17; TIME_NS, TIME WITH TIME ZONE, BIT, BIGNUM and GEOMETRY statistics 2026-12-21; storage version 69 (DuckDB 2.0) and TIMESTAMPTZ_NS 2026-12-23 |
 
 The reader works on an in-memory image of the whole file (at most 4 GiB, `MAX_FILE_BYTES`; the
-M evaluator's byte cap applies first). It reads what a checkpoint wrote, then applies the changes
+memory a load may take, `Limits::max_load_bytes`, applies first). It reads what a checkpoint wrote, then applies the changes
 still in the `.wal` file next to the database ([Write-ahead log](#write-ahead-log)); a change it
 does not apply makes it refuse the log by name, with a message saying to run `CHECKPOINT` in
 DuckDB (or close it) first, rather than give rows the log has changed.
@@ -24,9 +24,10 @@ db.views();                          // &[ViewInfo]: schema, name, columns, the 
 db.replay_wal(&wal_bytes)?;          // the .wal's committed changes, before reading rows
 let t = db.table("main", "people")?; // names compared without regard to case
 for row in db.rows(t, &[0, 1, 2])? { let row: Vec<Value> = row?; }
+let groups = db.groups(t, &[0, 1, 2])?; // row group by row group, as typed columns, from any thread
 ```
 
-## File layout (storage versions 64 to 68)
+## File layout (storage versions 64 to 69)
 
 | Part | Layout |
 |---|---|
@@ -36,8 +37,8 @@ for row in db.rows(t, &[0, 1, 2])? { let row: Vec<Value> = row?; }
 | Checksum | start at 5381; for each little-endian 8-byte word of the data (a whole number of words in every header and block), `h ^= word × 0xbf58476d1ce4e5b9` (wrapping) |
 | Metadata | a block split into 64 sub-blocks; a pointer holds the block id in its low 56 bits and the sub-block in its top 8; each sub-block starts with the pointer of the next (`u64::MAX` ends the chain) |
 
-The storage version is 64 for files written by DuckDB v0.9.0 to v1.1.3 and by every later release
-by default. A file attached with `STORAGE_VERSION 'v1.2.0'` or later holds 65 (v1.2), 66 (v1.3),
+The storage version is 64 for files written by DuckDB v0.9.0 to v1.1.3 and, by default, by v1.2 to
+v1.5; DuckDB 2.0 writes 69 by default, and keeps the version of a file it opens. A file attached with `STORAGE_VERSION 'v1.2.0'` or later holds 65 (v1.2), 66 (v1.3),
 67 (v1.4) or 68 (v1.5) (`storage_info.cpp`). The headers keep their layout; from version 65 the
 database header's last field is the serialization version of the catalog and table data, 4, 5,
 6 or 7 (version 64 has none and serializes as version 1). What those versions change for the
@@ -50,7 +51,24 @@ reader:
 | 6 (v1.4) | a row group's pointer may add fields 104 to 107 (extra metadata blocks), which the reader skips |
 | 7 (v1.5) | a data pointer no longer holds its first row (field 100), which the reader does not need; a view's column comments move from field 205 to 206; BOOLEAN may be Roaring |
 
-The reader reads versions 64 to 68 and refuses a higher one by number. Files encrypted by DuckDB
+### Storage version 69 (DuckDB 2.0)
+
+The main header's version is 999 whatever the version, which the database header's last field
+holds in the serialization version's place (69; `SetStorageVersionInDatabaseHeader`). The
+compressions and their layouts are those of version 68. What changes in the catalog and the table data
+(`serialize_*.cpp`, `string_stats.cpp`, `numeric_stats.cpp`, `table_data_writer.cpp`):
+
+| Where | Change |
+|---|---|
+| Names of tables, views, schemas | one path, {100 a list of names}: field 111 of a create info in place of 101 and 102 (the catalog, the schemas from the outermost, the name; a schema's own path ends with an empty name), 206 of an ALTER statement, 205 of a table reference. Schemas may lie inside others: BIcraft names one with its parents, `outer.inner`, where DuckDB's own lists give `inner` alone, so that two of the same name stay apart |
+| String statistics | 204 the longest length, 205 the minimum and maximum in one blob, 206 flags and lengths packed in one number, 207 the total length, in place of 200 to 203 |
+| INTERVAL statistics | 200 and 201, a minimum and a maximum {1 months, 2 days, 3 microseconds}, so an INTERVAL column may be Constant |
+| Data pointer | 106 the segment's size in bytes, optional |
+| Table entry | 105 the next row id. Row ids are no longer positions: whole row groups of deleted rows go away at a checkpoint and the rows after them keep their ids, each row group starting at its field 100 |
+| Expressions | a constant is a literal, {100 kind, 101 text} in field 201; a cast names its type (field 203, a type expression); function and window arguments are {100 name, 101 expression} (209, 218) |
+| Triggers | catalog kind 11, their action a query of kind 7 (UPDATE), 8 (DELETE) or 9 (INSERT): read past, since what a trigger wrote is in the tables |
+
+The reader reads versions 64 to 69 and refuses a higher one by number. Files encrypted by DuckDB
 are refused.
 
 ## Serialization
@@ -357,6 +375,7 @@ Every compression it holds is one the reader decodes: no column of this table is
 | TIME WITH TIME ZONE | `TimeTz`: one 64-bit word, the microseconds since midnight in its top 40 bits and, in its low 24, 15:59:59 minus the offset from UTC in seconds (`dtime_tz_t`), so that the offset is `57599 - low` | `time`, the time as written; the offset is dropped (M times have none) |
 | TIMESTAMP, TIMESTAMP_S, TIMESTAMP_MS | microseconds since 1970-01-01 | `datetime` (to the millisecond) |
 | TIMESTAMPTZ | microseconds since 1970-01-01 UTC | `datetimezone` at +00:00 |
+| TIMESTAMPTZ_NS (DuckDB 2.0) | `TimestampTzNs`, nanoseconds since 1970-01-01 UTC | `datetimezone` at +00:00 (to the millisecond, rounded down) |
 | TIMESTAMP_NS | `TimestampNs`, nanoseconds since 1970-01-01 | `datetime` (to the millisecond, rounded down) |
 | INTERVAL | `Interval`: months (`i32`), days (`i32`), microseconds (`i64`), 16 bytes in that order | `duration`, a month counted as 30 days as DuckDB counts one (`Interval::DAYS_PER_MONTH`), to the millisecond |
 | BIT | `Bit`, stored as a string: a first byte counting the padding bits (0 to 7) at the top of the next byte, then the bits, most significant first (`bit.cpp`); read as its bits, `0` and `1`, as DuckDB prints them | `text` |
@@ -371,22 +390,40 @@ Every compression it holds is one the reader decodes: no column of this table is
 DuckDB's infinite dates and timestamps, any value outside M's years 1 to 9999, and a time of
 24:00:00 (which DuckDB allows) are error cells. The M types of TIME_NS, TIME WITH TIME ZONE, BIT
 and BIGNUM are BIcraft's choice: what DuckDB's ODBC driver hands Desktop for them was not
-observed. A BIT string or BIGNUM whose layout does not hold makes the file damaged. GEOMETRY
-values (WKB, or for some columns DuckDB 1.5's shredded layouts) are not read: a GEOMETRY column,
-or a nested type holding one, keeps its place and each of its cells is an error naming the column
-and its type, the table's other columns reading as usual; its statistics (storage version 68: an
-extent of eight doubles, then the kinds of geometry and flags as varints; earlier, a string's)
-are skipped. VARIANT and other types are not read either, and a table holding a VARIANT column is
+observed. A BIT string or BIGNUM whose layout does not hold makes the file damaged. VARIANT and other types are not read either, and a table holding a VARIANT column is
 refused whole, by name: its statistics follow the shredded type DuckDB chose for the column,
 which this reader does not parse. A generated column's cells say BIcraft does not compute
 it. An ENUM index past its dictionary makes the file damaged.
+
+### GEOMETRY
+
+Read since 2026-12-23 as the well-known text DuckDB prints (`crates/duckdb/src/geometry.rs`; the M type
+`text` is BIcraft's choice). Sources: DuckDB's own source, release v1.5.6 (`geometry.cpp`,
+`geometry.hpp`, `geo_column_data.cpp`, `column_data.cpp`, `vector.cpp`, MIT), read as documentation
+of the layouts. The type is id 60, or, before storage version 68 (v1.5), a BLOB (26) whose extra
+information names it GEOMETRY (101), as the `spatial` extension wrote it. A row group's column holds
+one of three layouts, named by the column's extra data ({100 its kind, 2, 101 the layout}):
+
+| Layout | Values |
+|---|---|
+| none given, or 0 | one blob per value, of the `spatial` extension: a byte, flags (1 Z, 2 M, 4 a bounding box; 64 and 128 another version, refused), 6 bytes, the box as two `f32` per axis, then each geometry as its kind less one (`u32`) and a count (`u32`): a point's or line's vertices, a polygon's ring sizes (`u32`, padded to 8 bytes) then its vertices, or the number of parts, which follow |
+| 1 | one blob per value: little-endian well-known binary, the kind plus 1000 for Z and 2000 for M |
+| 17 to 22, 33 to 38, 65 to 70, 97 to 102 | columns of coordinates, for a row group all of one kind without empty parts: the kind (1 POINT, 2 LINESTRING, 3 POLYGON, 4 MULTIPOINT, 5 MULTILINESTRING, 6 MULTIPOLYGON) plus 16 for XY, 32 XYZ, 64 XYM, 96 XYZM; stored as a STRUCT of DOUBLEs in no list (POINT), one (2, 4), two (3, 5) or three (6) |
+
+Statistics are an extent of eight doubles, the kinds of geometry and flags as varints from storage
+version 68 on, a string's before, the coordinates' own in the third layout; all are skipped. In a
+`.wal` a vector of them has field 99, the layout (0 when left out), before its NULL flag. A coordinate
+is printed with the fewest digits that read back as it, no `.0`, and an exponent of at least two
+digits from 1e16 on and below 1e-4 (`1e+16`, `1e-05`); a point whose coordinates are all NaN is
+`EMPTY`. Geometries nest at most 16 deep, as in DuckDB; bytes that are not a geometry make the file
+damaged.
 
 ## Write-ahead log
 
 DuckDB writes each committed change to `<database>.wal` and moves it into the file at the next
 checkpoint (`write_ahead_log.cpp`, `wal_replay.cpp`); a database closed without one (a crash,
 `PRAGMA disable_checkpoint_on_shutdown`, a change below `checkpoint_threshold`) keeps its last
-changes there. BIcraft reads log version 2, which DuckDB 1.1 to 1.5 write:
+changes there. BIcraft reads log version 2, which DuckDB 1.1 to 2.0 write:
 
 | Part | Layout |
 |---|---|
@@ -400,7 +437,7 @@ changes there. BIcraft reads log version 2, which DuckDB 1.1 to 1.5 write:
 | 1, 2 | CREATE_TABLE, DROP_TABLE | adds the table (field 101, as in the catalog) or drops it (101 schema, 102 name) |
 | 3, 4 | CREATE_SCHEMA, DROP_SCHEMA | 101 the schema's name |
 | 5, 6 | CREATE_VIEW, DROP_VIEW | as tables |
-| 8 to 14, 21 to 24 | sequences, macros, types, table macros, indexes | skipped: they change no table's rows |
+| 8 to 14, 21 to 24, 30, 31 | sequences, macros, types, table macros, indexes, triggers | skipped: they change no table's rows |
 | 25 | USE_TABLE | 101 schema, 102 name: the table later entries change |
 | 26 | INSERT_TUPLE | 101 a chunk of rows appended to the table |
 | 27 | DELETE_TUPLE | 101 a chunk of one BIGINT column, the row ids |
@@ -418,10 +455,12 @@ dictionary (91 a selection of `u32` indexes, 92 the dictionary's size, then a fl
 the mask (`ceil(n / 64) × 8` bytes, bit set when valid), 102 fixed-size values or the strings
 (each a varint length then its bytes), 103 a STRUCT's field vectors or an ARRAY's size, 104 a
 LIST's element count or an ARRAY's element vector, 105 a LIST's {100 offset, 101 length}
-entries, 106 its element vector}.
+entries, 106 its element vector}. From storage version 69 on, strings are instead 107 the bytes of
+text, 108 a `u32` length per string (0 for a NULL) and 109 the strings end to end, and a dropped or
+used table is named by a path without the catalog (field 103; a schema's, field 102).
 
-Row ids: the rows the file holds are ids 0 to its row count less 1, in row-group order; added
-rows take the next ids. Setting a cell to NULL writes two UPDATE_TUPLE entries: path `[c]` with
+Row ids: a row group's rows take the ids from its start on (0 to the row count less 1 over the
+file before storage version 69); added rows take the ids from the table's next one. Setting a cell to NULL writes two UPDATE_TUPLE entries: path `[c]` with
 the values, then `[c, 0]`, the column's NULL mask, whose vector's own NULL mask says which rows
 become NULL (its BOOLEAN bytes carry nothing; observed with the v1.5.6 shell).
 
@@ -498,8 +537,19 @@ BIcraft refuses by name: a generated column added or retyped, a default that is 
 a conversion with USING, and any type change but these, whose values BIcraft computes as DuckDB's
 casts do: integers to wider or other integers, FLOAT, DOUBLE, DECIMAL, BOOLEAN (zero is false) or VARCHAR;
 BOOLEAN to integers or VARCHAR (`true`, `false`); FLOAT to DOUBLE; DECIMAL to a DECIMAL of at
-least its scale. A value out of the new type's range is an error, as it is in DuckDB. In the
+least its scale, or to DOUBLE up to 15 digits. A value out of the new type's range is an error, as it is in DuckDB. In the
 walschema fixture BIcraft reads what DuckDB reads (3,006 rows, sum(i) 4,516,520).
+
+## Checked against DuckDB
+
+On 2026-12-23 every cell of files written by the released command-line shells was compared with
+what the same shell answers: 44 column types (each with varied values, NULLs, runs, one value, NULL
+alone and a half of NULLs), 130,000 rows a table, by v0.9.2, v0.10.3, v1.0.0, v1.1.3, v1.2.2, v1.3.2,
+v1.4.4, v1.5.6 and v2.0.1 with their defaults; and by v1.5.6 and v2.0.1 with 20,000 rows in each
+`STORAGE_VERSION`, in 16 KiB blocks and with each compression forced (uncompressed, rle,
+bitpacking, dictionary, fsst, alp, alprd, zstd, roaring, dict_fsst). FLOAT and DOUBLE compare bit
+for bit. Before that day every file of DuckDB 2.0 was refused; no other difference was found.
+GEOMETRY, VARIANT and generated columns were not part of it.
 
 ## As a data source
 
@@ -519,10 +569,10 @@ in
 - `Odbc.DataSource` and `Odbc.Query` run when the connection string (text, or a record of text
   fields) names `driver=DuckDB Driver` (compared without regard to case, braces allowed) and a
   `database=` file; `:memory:` and an empty name are refused. The file is read as `File.Contents`
-  reads one (the file roots, a relative path from the first root, the byte cap, the refresh
-  stamps, the privacy firewall and Data source settings as a `file` source). Any other driver or a
+  reads one (the file roots, a relative path from the first root, the refresh
+  stamps, the privacy firewall and Data source settings as a `file` source), but is held to the memory a load may take, not to the byte cap. Any other driver or a
   DSN stays an external source, never run. The `.wal` next to the file is read the same way (the
-  roots, the byte cap) as part of the database's source, not a second one: the privacy firewall
+  roots, the memory) as part of the database's source, not a second one: the privacy firewall
   and Data source settings see the database file only. It is replayed with the `.wal.checkpoint` of an interrupted checkpoint, read the same way;
   both are stamped even when missing, so one that appears later refreshes the query. A log BIcraft does not replay is a `DataSource.Error`
   naming it and saying to run `CHECKPOINT`; a damaged one a `DataFormat.Error`.
@@ -535,7 +585,10 @@ in
 - A view's `Data` runs the statement DuckDB recorded for it with BIcraft's SQL subset
   ([local-sql.md](local-sql.md): joins, filters, grouping, ordering, `UNION ALL`, DuckDB's types,
   casts and NULL order), its columns named as DuckDB recorded them; an unqualified name in it is
-  looked up in the view's schema, then `main`. A view outside the subset is listed and its `Data`
+  looked up in the view's schema, then `main`. DuckDB records the statement as typed, with the
+  name the file was attached as: a name with its database (`wh.main.t`, `wh.t`) is this file's when
+  the database is the file's own name or one its views were created under, and any other database
+  is refused rather than read from this file. A view outside the subset is listed and its `Data`
   is an error naming the construct.
 - `Odbc.Query` runs one statement of the same subset (names may be quoted; `main` by default);
   a statement outside it is refused as unsupported, naming the construct, and so is a result
@@ -554,9 +607,9 @@ The Navigator's shape and the M follow Learn's ODBC page; they were not compared
 
 ## Limits
 
-- Storage versions 64 to 68; write-ahead logs of version 2 (DuckDB 1.1 to 1.5) without the ALTER
+- Storage versions 64 to 69; write-ahead logs of version 2 (DuckDB 1.1 to 2.0) without the ALTER
   changes listed as refused in [ALTER entries](#alter-entries) or an update path into a LIST,
-  ARRAY, MAP or UNION (which DuckDB 1.5 does not write); no encrypted files or logs.
+  ARRAY, MAP or UNION (which DuckDB does not write); no encrypted files or logs.
 - Compression PFOR_DELTA (which no DuckDB release writes) and unknown ids are refused by name when a column read
   needs them; the table's other columns still read through the reader's API, but an M table needs all of its
   readable columns.

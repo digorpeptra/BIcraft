@@ -40,7 +40,8 @@ C, builds for wasm32), with every size from the file capped:
 - **Codecs:** uncompressed, Snappy (own decoder), GZIP (flate2, already in the tree), ZSTD
   (`ruzstd`, MIT, pure Rust), LZ4_RAW and Hadoop-framed LZ4 (own block decoder). LZO and Brotli
   are refused with a clear error. Every page's decompressed size is checked against its header
-  and a cap before allocating.
+  and a cap before allocating, and so is the number of values a page says it holds: a dictionary of values
+  without bytes (`FIXED_LEN_BYTE_ARRAY` of length 0) holds one at most.
 - **Schema:** flat columns (required or optional leaves of the root). A nested group or a
   repeated field is refused with an error naming the column.
 
@@ -77,7 +78,8 @@ converted one; a type on a physical type that cannot hold it is a malformed file
 
 BIcraft's date and time values hold milliseconds, so microsecond and nanosecond times and
 timestamps are truncated to the millisecond.
-A date or timestamp outside years 1–9999 becomes an error in its cell; a time of day outside
+A date or timestamp outside years 1–9999, however far (DuckDB writes `infinity` as the largest
+timestamp), becomes an error in its cell; a time of day outside
 0–24 h makes the file malformed.
 
 ## M behaviour
@@ -133,7 +135,7 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   the text and binary values kept, not the file's bytes: a 288 MB file of 10 M rows loads.
 - **First rows.** Under `Table.FirstN` (the editor's preview, the Navigator's listing; data-
   sources.md, *First rows only*) only the first row groups are read, and in the last one the
-  pages after the rows wanted are not decoded.
+  pages after the rows wanted are not decoded, nor the rest of the page that holds the last of them.
 - **Fast path** (`crates/data/src/m/fastparquet.rs`). A query that is `Parquet.Document` of a
   file not read yet (the Navigator's query, through `let` steps or nested), with or without one
   `Table.TransformColumnTypes` step, is loaded without an M row per record. Each column chunk is
@@ -153,7 +155,9 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   `Parquet.Document`'s and the load's; a plain integer, double, text, date or currency skips the
   M value. The values come back in the file's order whatever order the threads finish in. A
   refresh hands each row group to its sink and drops it; the full column profile
-  (`query.profile {full: true}`) counts each row group as it comes. Anything else (a step after
+  (`query.profile {full: true}`) counts each row group as it comes. A file with a column a type step
+  makes `type any` is evaluated whole instead: the type of such a column comes from all its values
+  (G285). Anything else (a step after
   the source, a value the evaluator would raise on, strict errors, a type step with facets)
   runs through the evaluator as before.
 - **Packed chunks** (G136, `bicraft_data::m::load_m_chunks`, what a refresh calls). The chunk a
@@ -170,9 +174,21 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   and appends each column to its coded column on a thread of its own. `load_m_chunked` and the
   profile take one cell per row, as before.
 
+## Nested columns
+
+`Parquet.Document` stays flat. A second reader, `bicraft_parquet::nested` (2026-12-23, G108), reads
+groups, lists and maps for the checkpoints of a Delta table's log ([data-sources.md](data-sources.md),
+*Delta Lake tables*), from the format's *Nested Encoding* page
+(<https://parquet.apache.org/docs/file-format/nestedencoding/>, definition and repetition levels):
+the caller names the leaves it wants, only those are decoded, and each row comes back as a tree of
+groups, lists and values. Same pages, encodings, codecs and caps as the flat reader; the values and
+nulls of all leaves count against `Caps::max_cells`; groups nest at most 32 deep; leaves of one
+group whose levels disagree make the file malformed. `write_nested` is its tests' writer.
+
 ## Refused
 
-- Nested groups, `LIST` and `MAP` annotations, repeated fields (the error names the column).
+- In `Parquet.Document`: nested groups, `LIST` and `MAP` annotations, repeated fields (the error
+  names the column).
 - LZO and Brotli pages, the deprecated `BIT_PACKED` level encoding, `FLOAT16` and `INTERVAL`
   values, logical types the specification added after this reader.
 - Encrypted files (`PARE` footer) and column chunks stored in another file (`file_path`).

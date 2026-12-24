@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::blocks::Blocks;
 use crate::btree::{PageSource, RowLayout, Rows};
 use crate::header::Header;
 use crate::record::{Row, Value};
@@ -128,11 +129,34 @@ impl Database {
                 })?;
                 return Rows::new_index(self.source(), t.root_page, layout);
             }
+            TableKind::Virtual if !t.columns.is_empty() => {
+                let root = self.content_root(t).ok_or_else(|| {
+                    Error::Unsupported(format!("`{}` is a full-text table without its rows", t.name))
+                })?;
+                return Rows::new(self.source(), root, t.content_layout());
+            }
             TableKind::Virtual => {
                 return Err(Error::Unsupported(format!("`{}` is a virtual table", t.name)));
             }
         }
         Rows::new(self.source(), t.root_page, t.layout())
+    }
+
+    /// The rows of a table by blocks, which several threads may read; `None` for a table
+    /// [`Database::rows`] reads another way or refuses (a full-text one, a damaged schema).
+    pub fn blocks(&self, table: &str) -> Result<Option<Blocks<'_>>> {
+        match self.table(table) {
+            Some(t) if t.kind == TableKind::Rowid && t.parse_error.is_none() => {
+                Blocks::new(self.source(), t.root_page, t.layout()).map(Some)
+            }
+            Some(t) if t.kind == TableKind::WithoutRowid && t.parse_error.is_none() => {
+                match t.without_rowid_layout() {
+                    Ok(layout) => Blocks::keyed(self.source(), t.root_page, layout).map(Some),
+                    Err(_) => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     /// All rows of `table`, collected.
@@ -149,6 +173,14 @@ impl Database {
                 Ok(names.iter().cloned().zip(row.values).collect())
             })
             .collect()
+    }
+
+    /// The root page of a full-text table's content table.
+    fn content_root(&self, t: &TableInfo) -> Option<u32> {
+        let content = self.table(&format!("{}_content", t.name))?;
+        // the id, then the declared columns (FTS5 adds columns of its own for some options)
+        let rows = content.kind == TableKind::Rowid && content.columns.len() == t.columns.len() + 1;
+        rows.then_some(content.root_page)
     }
 
     /// The raw database image.
@@ -195,6 +227,23 @@ impl Database {
             .map(|e| TableInfo::from_schema(e.name.clone(), e.root_page, e.sql.clone()))
             .collect();
         self.schema = schema;
+        // a full-text table reads as its content table
+        let full_text: Vec<_> = self
+            .tables
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.kind == TableKind::Virtual)
+            .filter_map(|(i, t)| {
+                let mut read = t.clone();
+                read.columns = t.full_text_columns();
+                self.content_root(&read).map(|_| (i, read.columns))
+            })
+            .collect();
+        for (i, columns) in full_text {
+            if let Some(t) = self.tables.get_mut(i) {
+                t.columns = columns;
+            }
+        }
         Ok(())
     }
 }

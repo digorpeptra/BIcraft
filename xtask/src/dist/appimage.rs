@@ -445,7 +445,7 @@ mod tests {
     #[test]
     fn apprun_picks_the_program() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("xtask-apprun-{}", std::process::id()));
+        let root = crate::tempdir::TempDir::new("xtask-apprun");
         let bin = root.join("usr/bin");
         std::fs::create_dir_all(&bin).unwrap();
         for name in ["bicraft", "bicraft-cli"] {
@@ -486,6 +486,5 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "bicraft --version");
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

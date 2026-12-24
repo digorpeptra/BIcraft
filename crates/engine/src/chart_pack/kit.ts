@@ -6,11 +6,15 @@
 // here touches the browser, so the tests run the layouts under Node.
 "use strict";
 
-import { TextOpts, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, r2, shownOr, textOpts, unitText } from "./spec";
-import { Look, lookFlat, swatch } from "./runtime/style";
-import { dateLabel } from "./runtime/format";
+import { GRID_STYLES, TextOpts, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, numText, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText } from "./spec";
+import { Look, clipTo, lookFlat, swatch, widthUnits } from "./runtime/style";
+import { Kept, mirror, turned } from "./runtime/direction";
+import { dateLabel, formatNumber } from "./runtime/format";
+import { Ink, inked } from "./runtime/contrast";
+import { langOf as langOfTag } from "./runtime/strings";
+import { LegendView, SWATCH, legendFirst, legendRowOf, mirrorLegend } from "./runtime/legend";
 
-export { dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, r2, shownOr, textOpts, unitText };
+export { GRID_STYLES, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText };
 
 /** Text element `part`'s settings from the input's `text` (the text cards), `size` and `color` by default. */
 export function textIn(input: any, part: string, size: number, color: string): TextOpts {
@@ -30,6 +34,25 @@ export type Hit = { [key: string]: any };
 export interface Out {
     prims: Prim[];
     hits: Hit[];
+    /** The primitives a visual read from right to left keeps as they are (a dial). */
+    kept?: Kept[];
+    /** High contrast only: the primitives drawn as outlines (a day without data, a gauge's bands). */
+    hollow?: number[];
+    /** High contrast only: the areas drawn filled (a gauge's value). */
+    solid?: number[];
+    /** The legend whose entries overflow its row. */
+    legend?: LegendView;
+}
+
+/** Whether the input's visual is read from right to left (the Style card's `direction` and the host's `locale`). */
+export function turnedInput(input: any): boolean {
+    return turned(optionsOf(input).styleDirection, input ? input.locale : undefined);
+}
+
+/** A finished layout in the reading direction of its input, `w` pixels wide. */
+export function turn(input: any, out: Out, w: number): Out {
+    const rtl = turnedInput(input);
+    return { prims: rtl ? mirror(out.prims, w, out.kept) : out.prims, hits: out.hits, hollow: out.hollow, solid: out.solid, legend: rtl && out.legend ? mirrorLegend(out.legend, w) : out.legend };
 }
 
 export const PAD = 8;
@@ -39,21 +62,9 @@ export function isObj(v: any): boolean {
     return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
-export function chars(s: string): number {
-    return Array.from(s).length;
-}
-
 /** A text's estimated width (no font is measured, so both drawers agree). */
 export function est(s: string, size: number): number {
-    return chars(s) * size * 0.55;
-}
-
-export function clip(s: string, n: number): string {
-    const a = Array.from(s);
-    if (a.length <= n) {
-        return s;
-    }
-    return a.slice(0, Math.max(n - 1, 0)).join("") + "…";
+    return widthUnits(s) * size * 0.55;
 }
 
 /** `s` shortened with an ellipsis so its estimated width fits `width` ("" when not 2 characters fit). */
@@ -62,7 +73,7 @@ export function fit(s: string, size: number, width: number): string {
         return s;
     }
     const n = Math.floor(width / (size * 0.55));
-    return n < 2 ? "" : clip(s, n);
+    return n < 2 ? "" : clipTo(s, n);
 }
 
 /** A cell as text: numbers as BIcraft writes them, booleans as true / false, else "". */
@@ -92,6 +103,19 @@ export function cellLabel(input: any, k: number, v: any): string {
     }
     // a number with the culture's marks (`1,5` in French)
     return typeof v === "number" ? localNum(cellText(v), langOf(input)) : cellText(v);
+}
+
+/** The format string of cell `k` of row `row` when its measure's is dynamic: the input's `own`, one list of a format string per row for each such cell of the rows, else null (chart_pack.rs `own_format`). */
+export function ownFormat(input: any, k: number, row: number): string | null {
+    const l = input && Array.isArray(input.own) ? input.own[k] : null;
+    const f = Array.isArray(l) && row >= 0 ? l[row] : null;
+    return typeof f === "string" ? f : null;
+}
+
+/** `v`, cell `k` of row `row`, written with its own format string (`ownFormat`), null without one. */
+export function ownText(input: any, k: number, row: number, v: number): string | null {
+    const f = ownFormat(input, k, row);
+    return f === null || f.trim() === "" ? null : formatNumber(v, Array.from(f).slice(0, 200).join(""), langOf(input));
 }
 
 export function cellNum(v: any): number | null {
@@ -128,7 +152,7 @@ export function lookOfInput(input: any): Look {
 }
 
 export function langOf(input: any): string {
-    return input && input.lang === "fr" ? "fr" : "en";
+    return langOfTag(input ? input.lang : "");
 }
 
 export function optNum(o: any, k: string, lo: number, hi: number, def: number): number {
@@ -150,6 +174,30 @@ export function optBool(o: any, k: string, def: boolean): boolean {
 export function optColor(o: any, k: string, def: string): string {
     const v = o[k];
     return typeof v === "string" && /^#[0-9A-Fa-f]{6}$/.test(v) ? v.toUpperCase() : def;
+}
+
+/** `s` with its ASCII letters in lower case. */
+function asciiLower(s: string): string {
+    return s.replace(/[A-Z]+/g, (x) => x.toLowerCase());
+}
+
+/** `named` as `texts` spell them: a name that is one of them itself, else the first of them equal to it up to the case of ASCII letters, else the name (Power BI takes the two for one value, and does not tell a visual the model's language). */
+export function respelled(named: string[], texts: string[]): string[] {
+    const all = new Set<string>(texts);
+    if (named.every((n) => all.has(n))) {
+        return named;
+    }
+    const low = new Map<string, string>();
+    for (const t of texts) {
+        const k = asciiLower(t);
+        if (!low.has(k)) {
+            low.set(k, t);
+        }
+    }
+    return named.map((n) => {
+        const t = all.has(n) ? n : low.get(asciiLower(n));
+        return t === undefined ? n : t;
+    });
 }
 
 /** A list of texts (at most `max`). */
@@ -232,26 +280,26 @@ export function civilFromDays(z: number): number[] {
 }
 
 /**
- * A legend row at `y` (swatch 10×10 and name in the legend's text `t`), from `x0`, items dropped
- * once the row is full. Returns the primitives' count.
+ * A legend row at `y` (swatch 10×10 and name in the legend's text `t`), from `x0`, from the entry
+ * the reader scrolled to (the input's `legendFirst`) with how many are out of view when they do
+ * not all fit; `ink` what tells the items apart in high contrast, the first being `from`.
  */
-export function legend(out: Prim[], k: Look, names: string[], colors: string[], x0: number, y: number, right: number, t: TextOpts): number {
-    let x = x0;
-    let n = 0;
+export function legend(out: Out, input: any, k: Look, names: string[], colors: string[], x0: number, y: number, right: number, t: TextOpts, ink: Ink["kind"], from?: number): void {
     const size = t.set.size;
-    const cy = y + 5 + legendExtra(k, t) / 2;
-    for (let i = 0; i < names.length; i++) {
-        const name = fit(names[i], size, 140);
-        const wd = 14 + est(name, size);
-        if (x + wd > right) {
-            break;
-        }
-        out.push(swatch(k, x, cy - 5, 10, colors[i]));
-        out.push(dressed(text(x + 14, cy, name, size, k.label, "start"), t));
-        x += wd + 14;
-        n += 2;
+    const extra = legendExtra(k, t);
+    const cy = y + 5 + extra / 2;
+    const at = { x0, right, top: y - 4, height: 20 + extra, bar: y + 12 + extra, gap: 14, size };
+    const row = legendRowOf(names, (s) => fit(s, size, 140), at, legendFirst(input ? input.legendFirst : 0), k.text);
+    for (const e of row.entries) {
+        out.prims.push(inked(swatch(k, e.x, cy - 5, 10, colors[e.i]), ink, e.i + (from || 0)));
+        out.prims.push(dressed(text(e.x + SWATCH, cy, e.name, size, k.label, "start"), t));
     }
-    return n;
+    if (row.mark) {
+        out.prims.push(dressed(text(row.mark.x, cy, row.mark.name, size, k.label, "start"), t));
+    }
+    if (row.view) {
+        out.legend = row.view;
+    }
 }
 
 /** One of `items` (`def` when the option is missing or not one of them). */
@@ -266,72 +314,21 @@ export function optText(o: any, k: string, max: number): string {
     return typeof v === "string" ? Array.from(v).slice(0, max).join("") : "";
 }
 
-/** A number short enough for an axis or a label: thousands as K, millions as M, billions as B (one decimal when not whole), else with `d` decimals (null: 0 or 2, as fmtAuto). */
-export function compact(v: number, d: number | null): string {
+/** A number short enough for an axis or a label, as `lang`'s culture writes it: in thousands from 10,000, in millions or billions with its suffix (`1.5M`, `1,5 Mio.`; one decimal when not whole), else with `d` decimals (null: 0 or 2, as fmtAuto). */
+export function compact(v: number, d: number | null, lang: string): string {
     const a = Math.abs(v);
-    const scaled = (x: number, unit: string) => fmtFixed(x, Math.abs(x - Math.floor(x)) < 1e-9 ? 0 : 1) + unit;
-    if (a >= 1e9) {
-        return scaled(v / 1e9, "B");
+    const u = a >= 1e9 ? 1e9 : a >= 1e6 ? 1e6 : a >= 1e4 ? 1e3 : 1;
+    if (u === 1) {
+        return numText(v, d, 1, lang);
     }
-    if (a >= 1e6) {
-        return scaled(v / 1e6, "M");
-    }
-    if (a >= 1e4) {
-        return scaled(v / 1e3, "K");
-    }
-    return d === null ? fmtAuto(v) : fmtFixed(v, d);
+    const x = v / u;
+    return numText(v, Math.abs(x - Math.floor(x)) < 1e-9 ? 0 : 1, u, lang);
 }
 
 /** A share in percent with `d` decimals: `42%`, `42,5 %` in French (a no-break space). */
-export function pctLabel(v: number, d: number, fr: boolean): string {
-    const s = fmtFixed(v, d);
-    return fr ? localNum(s, "fr") + "\u00a0%" : s + "%";
+export function pctLabel(v: number, d: number, lang: string): string {
+    return percentText(localNum(fmtFixed(v, d), lang), lang);
 }
-
-/** Most dashes one call draws. */
-export const MAX_DASHES = 4000;
-
-/**
- * A dashed polyline as line primitives (`on` pixels drawn, `off` skipped, the pattern carried
- * across corners), at most MAX_DASHES; pushed onto `out`.
- */
-export function dashes(out: Prim[], points: number[][], stroke: string, width: number, on: number, off: number): void {
-    let phase = 0;
-    let n = 0;
-    const period = on + off;
-    if (!(on > 0) || !(off >= 0)) {
-        return;
-    }
-    for (let i = 1; i < points.length && n < MAX_DASHES; i++) {
-        const a = points[i - 1];
-        const b = points[i];
-        const dx = b[0] - a[0];
-        const dy = b[1] - a[1];
-        const len = Math.sqrt(dx * dx + dy * dy);
-        if (!(len > 0) || !isFinite(len)) {
-            continue;
-        }
-        let s = 0;
-        while (s < len && n < MAX_DASHES) {
-            const inOn = phase < on;
-            const step = Math.min(inOn ? on - phase : period - phase, len - s);
-            if (inOn) {
-                const t0 = s / len;
-                const t1 = (s + step) / len;
-                out.push(line(a[0] + dx * t0, a[1] + dy * t0, a[0] + dx * t1, a[1] + dy * t1, stroke, width));
-                n++;
-            }
-            s += step;
-            phase += step;
-            if (phase >= period - 1e-9) {
-                phase = 0;
-            }
-        }
-    }
-}
-
-/** The gridline styles (`gridStyle`). */
-export const GRID_STYLES = ["solid", "dashed", "dotted"];
 
 /**
  * A gridline from (x1, y1) to (x2, y2) as the options draw it (`gridShow`, `gridColor`,
@@ -346,27 +343,56 @@ export function gridLine(out: Prim[], o: any, k: Look, x1: number, y1: number, x
     styledLine(out, [x1, y1], [x2, y2], c, w, optEnum(o, "gridStyle", GRID_STYLES, "solid"));
 }
 
-/** A line in style `s` (GRID_STYLES): one line, or dashes 4 by 3 widths, or dots 1 by 2. */
-export function styledLine(out: Prim[], a: number[], b: number[], c: string, w: number, s: string): void {
-    if (s === "dashed") {
-        dashes(out, [a, b], c, w, 4 * w, 3 * w);
-    } else if (s === "dotted") {
-        dashes(out, [a, b], c, w, w, 2 * w);
-    } else {
-        out.push(line(a[0], a[1], b[0], b[1], c, w));
-    }
-}
-
 /** The ink of an axis or zero line (`axisColor`, else the look's). */
 export function axisInk(o: any, k: Look): string {
     return optColor(o, "axisColor", k.axis);
 }
 
-/** The plot area's background (`plotColor` with `plotTransparency` in percent), when one is set. */
+/** The plot area's background (`plotColor` with `plotTransparency` in percent), when one is set (`role: plot`: left out in high contrast). */
 export function plotBack(out: Prim[], o: any, x: number, y: number, w: number, h: number): void {
     const c = optColor(o, "plotColor", "");
     if (c !== "") {
-        out.push(rect(x, y, w, h, c, r2(1 - optNum(o, "plotTransparency", 0, 100, 0) / 100)));
+        const p = rect(x, y, w, h, c, r2(1 - optNum(o, "plotTransparency", 0, 100, 0) / 100));
+        p.role = "plot";
+        out.push(p);
+    }
+}
+
+/** The input's names of its `fields` (columns of `names`), joined by commas: an axis title. */
+export function namesOf(input: any, fields: number[]): string {
+    const l: any[] = input && Array.isArray(input.names) ? input.names : [];
+    const out: string[] = [];
+    for (const i of fields) {
+        if (typeof l[i] === "string" && l[i] !== "") {
+            out.push(Array.from(l[i] as string).slice(0, 80).join(""));
+        }
+    }
+    return out.join(", ");
+}
+
+/** The value axis's title `s` in a row above the plot from `top`; the row's height (0 without a title). */
+export function titleAbove(out: Prim[], k: Look, s: string, t: TextOpts, top: number, w: number): number {
+    if (s === "") {
+        return 0;
+    }
+    const grow = Math.max(t.set.size - k.tick, 0);
+    const f = fit(s, t.set.size, w - 2 * PAD);
+    if (f !== "") {
+        out.push(dressed(text(PAD, top + 6 + grow / 2, f, t.set.size, k.text, "start"), t));
+    }
+    return 16 + grow;
+}
+
+/** The height of the category axis's title row (0 without a title). */
+export function titleRow(k: Look, s: string, t: TextOpts): number {
+    return s === "" ? 0 : 14 + Math.max(t.set.size - k.tick, 0);
+}
+
+/** The category axis's title `s` between `x0` and `x1`, its row ending at `foot`. */
+export function titleBelow(out: Prim[], k: Look, s: string, t: TextOpts, x0: number, x1: number, foot: number): void {
+    const f = s === "" ? "" : fit(s, t.set.size, x1 - x0);
+    if (f !== "") {
+        out.push(dressed(text(x1, foot - 5 - Math.max(t.set.size - k.tick, 0) / 2, f, t.set.size, k.text, "end"), t));
     }
 }
 

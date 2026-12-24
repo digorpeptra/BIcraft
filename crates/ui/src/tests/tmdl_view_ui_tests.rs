@@ -560,3 +560,159 @@ fn script_tabs_are_handed_to_the_session() {
     let p = last_sent(&h, "tmdl.set_scripts").unwrap();
     assert_eq!(p["tabs"][0]["name"], "Script 1");
 }
+
+/// [`session`] at compatibility level 1550.
+fn old_session() -> Session {
+    let mut s = session();
+    if let Some(m) = s.model.as_mut() {
+        m.compatibility_level = Some(1550);
+    }
+    s
+}
+
+/// G98: Apply asks before it raises the compatibility level, naming what needs it: Cancel leaves
+/// the model as it is, Upgrade and apply applies the script.
+#[test]
+fn apply_asks_before_raising_the_compatibility_level() {
+    let script = "createOrReplace\n\tfunction Half = (x) => x / 2\n";
+    let mut h = view("en-US", old_session);
+    set_text(&mut h, script);
+    let asked = |a: &App| a.confirm.is_some();
+    click(&mut h, "Apply");
+    assert!(wait_for(&mut h, 200, asked), "the question is asked");
+    h.get_by_label_contains("function `Half` (1702)");
+    click(&mut h, "Cancel");
+    assert_eq!(functions(&h).as_array().map_or(0, Vec::len), 0);
+    let note = h.state().cmd.tmdl.active_tab().unwrap().note.clone().unwrap();
+    assert!(!note.ok && note.at == Some((2, 2)), "{note:?}");
+    click(&mut h, "Apply");
+    assert!(wait_for(&mut h, 200, asked));
+    click(&mut h, "Upgrade and apply");
+    settle(&mut h);
+    assert_eq!(functions(&h)[0]["name"], "Half");
+    // the level is there now: no question
+    set_text(&mut h, &script.replace("Half", "Third"));
+    click(&mut h, "Apply");
+    settle(&mut h);
+    assert!(h.state().confirm.is_none());
+    assert_eq!(functions(&h).as_array().map_or(0, Vec::len), 2);
+}
+
+/// G98: the preview counts and names what a script adds, changes, removes and leaves the same.
+#[test]
+fn preview_names_what_a_script_removes() {
+    let mut h = view("en-US", session);
+    set_text(
+        &mut h,
+        "createOrReplace\n\ttable Sales\n\t\tcolumn Amount\n\t\t\tdataType: double\n\t\t\tsourceColumn: Amount\n\tfunction F = () => 1\n",
+    );
+    click(&mut h, "Preview");
+    assert!(wait_for(&mut h, 200, checked));
+    steps(&mut h, 4);
+    let c = h
+        .state()
+        .cmd
+        .tmdl
+        .active_tab()
+        .and_then(|t| t.current_check().cloned())
+        .unwrap();
+    let removed = c.changes.iter().filter(|c| c.action == "removed").count();
+    assert!(removed > 0, "{c:?}");
+    h.get_by_label_contains(&format!("Added 1, changed 1, removed {removed}"));
+    let total = c.changes.iter().find(|c| c.name == "Total").unwrap();
+    assert_eq!(
+        crate::tmdl_view::change_title(total, crate::i18n::Lang::En),
+        "Removed measure Sales[Total]"
+    );
+}
+
+/// G97: a function's Quick queries open the DAX query view on a new tab, run.
+#[test]
+fn a_functions_quick_queries_run_in_the_dax_query_view() {
+    let mut h = app_with("en-US", udf_session);
+    h.state_mut().show_tab(View::Model);
+    steps(&mut h, 3);
+    h.state_mut().model_view.explorer.tab = crate::model_explorer::Tab::Model;
+    steps(&mut h, 3);
+    click(&mut h, "Functions (1)");
+    explorer_menu(&mut h, "Twice", "Quick queries");
+    steps(&mut h, 4);
+    click_lowest(&mut h, "Define and evaluate");
+    let ran = |a: &App| {
+        a.cmd
+            .dax_query
+            .active_tab()
+            .is_some_and(|t| t.text.contains("FUNCTION Twice"))
+    };
+    assert!(wait_for(&mut h, 200, ran));
+    assert_eq!(h.state().tab, View::Query);
+    assert_eq!(
+        last_sent(&h, "daxq.quick_query"),
+        Some(json!({"kind": "define_function", "function": "Twice"}))
+    );
+    assert!(last_sent(&h, "dax.evaluate").is_some(), "run");
+}
+
+/// G97: Find references lists each call with its line.
+#[test]
+fn find_references_lists_the_calls_of_a_function() {
+    let mut h = app_with("en-US", udf_session);
+    h.state_mut().show_tab(View::Model);
+    steps(&mut h, 3);
+    h.state_mut().model_view.explorer.tab = crate::model_explorer::Tab::Model;
+    steps(&mut h, 3);
+    click(&mut h, "Functions (1)");
+    explorer_menu(&mut h, "Twice", "Find references");
+    steps(&mut h, 8);
+    assert_eq!(
+        last_sent(&h, "function.references"),
+        Some(json!({"name": "Twice"}))
+    );
+    assert!(
+        h.query_all_by_label_contains("Sales[Double] · Line 1, column 1")
+            .count()
+            > 0,
+        "the call in [Double]"
+    );
+}
+
+/// The model's tree in the view: a menu scripts an object into a tab or onto the clipboard,
+/// Expand all and Collapse all open and close its branches, and the tool bar hides it.
+#[test]
+fn the_trees_menu_scripts_copies_and_expands() {
+    let mut h = view("en-US", session);
+    let row = |h: &mut Harness<'_, App>, label: &str, item: &str| {
+        let r = h
+            .get_all_by_label(label)
+            .map(|n| n.rect())
+            .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .unwrap();
+        super::backstage_tests::right_click(h, r.center());
+        click_lowest(h, item);
+    };
+    assert!(h.query_by_label("Sales").is_none());
+    row(&mut h, "Shop", "Expand all");
+    h.get_by_label("Sales");
+    // the clipboard: the tab stays empty
+    let at = h.get_by_label("Sales").rect().center();
+    super::backstage_tests::right_click(&mut h, at);
+    h.get_by_label("Copy TMDL script").click();
+    let copied = (0..100).find_map(|_| {
+        h.step();
+        let commands = &h.output().platform_output.commands;
+        commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+    });
+    let copied = copied.expect("the script is copied");
+    assert!(copied.contains("table Sales"), "{copied}");
+    assert_eq!(texts(&h)[0].1, "");
+    row(&mut h, "Sales", "Script TMDL");
+    settle(&mut h);
+    assert_eq!(texts(&h)[0].1, copied, "the same script in the tab");
+    row(&mut h, "Shop", "Collapse all");
+    assert!(h.query_by_label("Sales").is_none());
+    click(&mut h, "Model tree");
+    assert!(h.query_by_label("Search the model").is_none(), "hidden");
+}

@@ -29,6 +29,9 @@
 //! roles cannot be applied (a role the model lacks, row-level and object-level security from
 //! different roles), the copy has no table and no relationship: the metadata fails closed, as the data do.
 //!
+//! Under a server's model roles the copy also loses the texts that can hold rows as stored
+//! ([`drop_row_texts`]): M, calculated tables' DAX, the values of data groups.
+//!
 //! The viewer's interaction state a reader receives ([`Session::conceal_state`]) and the
 //! snapshot's drill and interaction details ([`conceal_annotations`]) leave out what names a
 //! hidden object too: a bookmark applied by such a reader still applies whole (its filter on a
@@ -635,7 +638,9 @@ impl Session {
     pub(crate) fn served_view(&self) -> Option<(SemanticModel, Result<Hidden, String>)> {
         let hidden = self.served_hidden()?;
         let m = self.model.as_ref()?;
-        Some((visible(m, &hidden), hidden))
+        let mut shown = visible(m, &hidden);
+        drop_row_texts(&mut shown);
+        Some((shown, hidden))
     }
 
     /// What the roles hide for the current call under a server's model roles; `None` otherwise.
@@ -664,7 +669,33 @@ impl Session {
     pub(crate) fn secured_model(&self) -> Option<SemanticModel> {
         let m = self.model.as_ref()?;
         let security = self.security_now()?;
-        Some(visible(m, &hidden_for(m, &security)))
+        let mut shown = visible(m, &hidden_for(m, &security));
+        if crate::call_scope::served_now().is_some() {
+            drop_row_texts(&mut shown);
+        }
+        Some(shown)
+    }
+}
+
+/// Takes out of a copy for a server's model roles the texts that can hold rows as stored, which
+/// no row filter reaches: the M of the shared expressions and partitions (typed-in tables, a
+/// source's address or query), a calculated table's DAX, a data group's lists of values. The
+/// objects stay, their text empty.
+fn drop_row_texts(m: &mut SemanticModel) {
+    for e in &mut m.expressions {
+        e.expression = String::new();
+    }
+    for t in &mut m.tables {
+        for p in &mut t.partitions {
+            p.expression = p.expression.as_ref().map(|_| String::new());
+        }
+        for c in &mut t.columns {
+            if crate::groups::column_definition(c).is_some() {
+                c.expression = c.expression.as_ref().map(|_| String::new());
+                c.annotations.clear();
+                c.extra.remove("extendedProperties");
+            }
+        }
     }
 }
 

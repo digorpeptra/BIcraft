@@ -659,6 +659,419 @@ fn related_under_hostile_relationship_arguments() {
     );
 }
 
+/// The visual-shape queries of `tests/visual_calculations` (`TABLE … WITH VISUAL SHAPE` and its
+/// `COLUMN`s, Power BI Desktop 2.160): every row the engine returned, the totals and the densified
+/// ones included, every column and its type; the queries it refuses are refused.
+#[test]
+fn visual_shape_queries_match_the_engine() {
+    let doc: Value = serde_json::from_str(include_str!("../visual_calculations/expected.json")).unwrap();
+    let (mut answered, mut refused) = (0usize, 0usize);
+    let mut wrong = Vec::new();
+    for model in ["shop", "trend", "resets"] {
+        let mut s = Session::new();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/visual_calculations");
+        s.execute("file.open", &json!({"path": format!("{path}/{model}.bim")}))
+            .unwrap();
+        for q in doc["queries"].as_array().unwrap() {
+            if q["model"] != model {
+                continue;
+            }
+            let id = q["id"].as_str().unwrap();
+            let got = s.execute("dax.evaluate", &json!({"query": q["query"]}));
+            match (got, q["error"] == true) {
+                (Err(_), true) => refused += 1,
+                (Ok(_), true) => wrong.push(format!("{id}: rows, the engine refuses it")),
+                (Err(e), false) => wrong.push(format!("{id}: {e}")),
+                (Ok(v), false) => match compare(&v["results"], &q["results"], false) {
+                    Ok(types) if types.is_empty() => answered += 1,
+                    Ok(types) => wrong.push(format!("{id}: types {}", types.join(", "))),
+                    Err(e) => wrong.push(format!("{id}: {e}")),
+                },
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(answered > 5 && refused > 20, "{answered} {refused}");
+}
+
+const YEARS: &str = "DEFINE TABLE T = SELECTCOLUMNS(DATATABLE(\"Year\", INTEGER, \"Product\", STRING, \
+     \"YT\", BOOLEAN, \"PT\", BOOLEAN, \"Amount\", DOUBLE, {{BLANK(), BLANK(), TRUE, TRUE, 40.6}, \
+     {2000, BLANK(), FALSE, TRUE, 20.3}, {2001, BLANK(), FALSE, TRUE, 20.3}, {BLANK(), \"Apple\", TRUE, FALSE, 30.4}, \
+     {2000, \"Apple\", FALSE, FALSE, 10.1}, {2001, \"Apple\", FALSE, FALSE, 20.3}, \
+     {BLANK(), \"Banana\", TRUE, FALSE, 10.2}, {2000, \"Banana\", FALSE, FALSE, 10.2}}), \"Year\", [Year], \
+     \"Product\", [Product], \"YT\", [YT], \"PT\", [PT], \"Amount\", [Amount], \"Day\", IF([YT], BLANK(), DATE([Year], 1, 1)))";
+
+/// Learn's example of the clause: the rows of its table and the one cell densification adds.
+#[test]
+fn a_visual_shape_densifies_and_orders_as_documented() {
+    let mut s = literal_session();
+    let axes = |rows: &str| {
+        format!(
+            "{YEARS} WITH VISUAL SHAPE AXIS ROWS GROUP [Year] TOTAL [YT] ORDER BY [Year] {rows} \
+             AXIS COLUMNS GROUP [Product] TOTAL [PT] ORDER BY [Product]"
+        )
+    };
+    let mut first = |q: &str| eval(&mut s, q)["results"][0].clone();
+    let plain = first(&format!("{} EVALUATE T", axes("")));
+    assert_eq!(plain["row_count"], 8);
+    let r = first(&format!(
+        "{} DENSIFY \"Added\" EVALUATE T ORDER BY [Added] DESC",
+        axes("")
+    ));
+    assert_eq!(r["row_count"], 9);
+    let added: Vec<&Value> = r["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["T[Added]"] == true)
+        .collect();
+    assert_eq!(added.len(), 1);
+    assert_eq!(
+        (
+            &added[0]["T[Year]"],
+            &added[0]["T[Product]"],
+            &added[0]["T[Amount]"]
+        ),
+        (&json!(2001), &json!("Banana"), &Value::Null)
+    );
+    assert_eq!(
+        (&added[0]["T[YT]"], &added[0]["T[PT]"]),
+        (&json!(false), &json!(false))
+    );
+    // the axis's order is the calculations' order; a calculation may read one defined after it,
+    // and a date stays a date
+    let mut last = |order: &str| {
+        let r = first(&format!(
+            "{} COLUMN T[Twice] = [Run] * 2 COLUMN T[Run] = RUNNINGSUM([Amount]) \
+                 COLUMN T[Before] = PREVIOUS([Day]) EVALUATE FILTER(T, [Year] = 2001 && [Product] = \"Apple\")",
+            axes(order)
+        ));
+        r["rows"][0].clone()
+    };
+    let (up, down) = (last("ASC"), last("DESC"));
+    assert_eq!(
+        (&up["T[Run]"], &up["T[Twice]"]),
+        (&json!(10.1 + 20.3), &json!((10.1 + 20.3) * 2.0)),
+        "{up}"
+    );
+    assert_eq!(up["T[Before]"], "2000-01-01T00:00:00");
+    assert_eq!(
+        (&down["T[Run]"], &down["T[Before]"]),
+        (&json!(20.3), &Value::Null)
+    );
+}
+
+/// The query's later definitions read the shaped table by its name, as Desktop's queries do.
+#[test]
+fn a_shaped_table_is_read_by_its_name() {
+    let mut s = literal_session();
+    let q = format!(
+        "{YEARS} WITH VISUAL SHAPE AXIS ROWS GROUP [Year] TOTAL [YT] ORDER BY [Year] AXIS COLUMNS \
+         GROUP [Product] TOTAL [PT] ORDER BY [Product] DENSIFY \"Added\" COLUMN T[Run] = RUNNINGSUM([Amount]) \
+         VAR kept = FILTER('T', NOT T[Added] && NOT T[YT] && NOT 'T'[PT]) \
+         EVALUATE TOPN(2, kept, T[Run], DESC) ORDER BY 'T'[Run] DESC \
+         EVALUATE SELECTCOLUMNS(kept, \"twice\", T[Run] * 2, \"day\", T[Day]) ORDER BY [twice]"
+    );
+    let r = eval(&mut s, &q);
+    let runs: Vec<&Value> = r["results"][0]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| &x["T[Run]"])
+        .collect();
+    assert_eq!(runs, [&json!(10.1 + 20.3), &json!(10.2)]);
+    assert_eq!(r["results"][1]["rows"][0]["[twice]"], 20.2);
+    assert_eq!(
+        r["results"][1]["columns"][1],
+        json!({"name": "[day]", "type": "dateTime"})
+    );
+}
+
+/// What the documentation leaves open, or a table that does not fit its shape, is refused with
+/// its reason rather than guessed.
+#[test]
+fn a_visual_shape_that_is_not_settled_is_refused() {
+    let mut s = literal_session();
+    let columns = "AXIS COLUMNS GROUP [Product] TOTAL [PT] ORDER BY [Product]";
+    for (clause, reason) in [
+        // without the columns axis two rows share each year
+        (
+            "AXIS ROWS GROUP [Year] TOTAL [YT] ORDER BY [Year] COLUMN T[x] = RUNNINGSUM([Amount])",
+            "same members",
+        ),
+        // a measure is no column of the axis
+        (
+            &format!("AXIS ROWS GROUP [Year] TOTAL [YT] ORDER BY [Amount] {columns}"),
+            "does not group by it",
+        ),
+        // two years tie
+        (
+            "AXIS ROWS GROUP [Product], [Year] ORDER BY [Product] COLUMN T[x] = RUNNINGSUM([Amount])",
+            "ties two",
+        ),
+        // the total of a group inside a rolled-up one
+        (
+            "AXIS ROWS GROUP [Year] TOTAL [YT] GROUP [Product] TOTAL [PT] ORDER BY [Year], [Product] \
+             COLUMN T[x] = RUNNINGSUM([Amount])",
+            "outer group is rolled up",
+        ),
+        (
+            &format!("AXIS ROWS GROUP [Year] TOTAL [Amount] ORDER BY [Year] {columns}"),
+            "not true or false",
+        ),
+        // a date's text form is the evaluator's, not a number's
+        (
+            &format!(
+                "AXIS ROWS GROUP [Year] TOTAL [YT] ORDER BY [Year] {columns} COLUMN T[x] = \"on \" & [Day]"
+            ),
+            "date joined to a text",
+        ),
+    ] {
+        let e = err(&mut s, &format!("{YEARS} WITH VISUAL SHAPE {clause} EVALUATE T"));
+        assert!(e.contains(reason), "{clause}: {e}");
+    }
+}
+
+/// The clause alone adds nothing to the table but what `DENSIFY` asks for, a left outer join of the
+/// axes' combinations with the table's rows (Learn's page): rows that share their members, or that
+/// keep a group inside a rolled-up one, only matter to a calculation.
+#[test]
+fn a_visual_shape_without_calculations_keeps_the_rows() {
+    let mut s = literal_session();
+    let mut rows = |clause: &str| {
+        let q = format!("{YEARS} {clause} EVALUATE T ORDER BY T[Amount], T[Year], T[Product]");
+        let mut r = eval(&mut s, &q)["results"][0]["rows"].as_array().unwrap().clone();
+        for x in &mut r {
+            x.as_object_mut().unwrap().remove("T[Added]");
+        }
+        r
+    };
+    let plain = rows("");
+    let years = "WITH VISUAL SHAPE AXIS ROWS GROUP [Year] TOTAL [YT] ORDER BY [Year]";
+    assert_eq!(rows(years), plain);
+    assert_eq!(rows(&format!("{years} DENSIFY \"Added\"")), plain);
+    let nested = "WITH VISUAL SHAPE AXIS ROWS GROUP [Year] TOTAL [YT] GROUP [Product] TOTAL [PT] \
+                  ORDER BY [Year], [Product]";
+    assert_eq!(rows(nested), plain);
+}
+
+/// A query's own table is a table like the model's (Learn's page of virtual tables: a lineage of its
+/// own): its columns are `T[c]` in the result and wherever a function takes a column.
+#[test]
+fn a_query_table_is_read_by_its_columns() {
+    let mut s = literal_session();
+    let define = "DEFINE TABLE T = SELECTCOLUMNS(Product, \"Kind\", Product[Category], \"Price\", Product[Price], \
+                  \"Total\", Product[ProductKey]) COLUMN T[Twice] = T[Price] * 2 ";
+    let mut first = |q: &str| eval(&mut s, &format!("{define} {q}"))["results"][0].clone();
+    let all = first("EVALUATE T");
+    let names: Vec<&str> = all["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["T[Kind]", "T[Price]", "T[Total]", "T[Twice]"]);
+    let model = first(
+        "EVALUATE SUMMARIZECOLUMNS(Product[Category], \"p\", SUM(Product[Price])) ORDER BY Product[Category]",
+    );
+    for grouped in [
+        "SUMMARIZECOLUMNS(T[Kind], \"p\", SUM(T[Price]), \"t\", SUM(T[Twice]))",
+        "ADDCOLUMNS(VALUES(T[Kind]), \"p\", CALCULATE(SUM(T[Price])), \"t\", CALCULATE(SUM(T[Twice])))",
+        "ADDCOLUMNS(SUMMARIZE(T, T[Kind]), \"p\", CALCULATE(SUMX(T, T[Price])), \
+         \"t\", CALCULATE(SUMX(T, [Twice])))",
+    ] {
+        let own = first(&format!("EVALUATE {grouped} ORDER BY T[Kind]"));
+        let (own, model) = (own["rows"].as_array().unwrap(), model["rows"].as_array().unwrap());
+        assert_eq!(own.len(), model.len(), "{grouped}");
+        for (o, m) in own.iter().zip(model) {
+            assert_eq!(o["T[Kind]"], m["Product[Category]"], "{grouped}");
+            assert_eq!(o["[p]"], m["[p]"], "{grouped}");
+            assert_eq!(o["[t]"].as_f64(), m["[p]"].as_f64().map(|x| x * 2.0), "{grouped}");
+        }
+    }
+    // in a row of the table its column wins over the measure of that name
+    let r = first("EVALUATE ROW(\"own\", SUMX(T, [Total]), \"named\", SUM(T[Total]), \"measure\", [Total])");
+    let r = &r["rows"][0];
+    assert_eq!(r["[own]"], r["[named]"], "{r}");
+    assert_ne!(r["[own]"], r["[measure]"], "{r}");
+    // a name two columns share tells neither
+    let e = err(
+        &mut s,
+        "DEFINE TABLE T = CROSSJOIN(VALUES(Product[ProductKey]), VALUES(Sales[ProductKey])) \
+         EVALUATE VALUES(T[ProductKey])",
+    );
+    assert!(e.contains("several columns"), "{e}");
+}
+
+/// The columns of a table with a visual shape, calculations included, are arguments too.
+#[test]
+fn the_columns_of_a_shaped_table_are_aggregated() {
+    let mut s = literal_session();
+    let q = format!(
+        "{YEARS} WITH VISUAL SHAPE AXIS ROWS GROUP [Year] TOTAL [YT] ORDER BY [Year] AXIS COLUMNS \
+         GROUP [Product] TOTAL [PT] ORDER BY [Product] DENSIFY \"Added\" COLUMN T[Run] = RUNNINGSUM([Amount]) \
+         COLUMN T[Mark] = IF([Year] = 2000, \"a\", \"A\") \
+         EVALUATE ROW(\"marks\", COUNTROWS(VALUES(T[Mark])), \"most\", MAX(T[Run]), \"it\", MAXX(T, T[Run]), \"years\", COUNTROWS(VALUES(T[Year])), \
+         \"added\", CALCULATE(COUNTROWS(T), T[Added] = TRUE()))"
+    );
+    let r = eval(&mut s, &q)["results"][0]["rows"][0].clone();
+    assert!(r["[most]"].as_f64() > Some(0.0), "{r}");
+    assert_eq!(r["[most]"], r["[it]"]);
+    assert_eq!((&r["[years]"], &r["[added]"]), (&json!(3), &json!(1)));
+    // texts that are one value to a column are one here too
+    assert_eq!(r["[marks]"], 1, "{r}");
+}
+
+/// A query table named like a model table takes its place in the query; what a measure of the model
+/// would read then is not documented, so such a query is refused.
+#[test]
+fn a_query_table_hides_the_model_table_of_its_name() {
+    let mut s = literal_session();
+    let define = "DEFINE TABLE Sales = FILTER(Sales, Sales[Amount] >= 100)";
+    let r = eval(
+        &mut s,
+        &format!(
+            "{define} EVALUATE ROW(\"own\", SUM(Sales[Amount]), \"it\", SUMX(Sales, Sales[Amount])) \
+             EVALUATE Sales"
+        ),
+    );
+    let of_model =
+        "EVALUATE ROW(\"own\", CALCULATE(SUM(Sales[Amount]), Sales[Amount] >= 100), \"all\", [Total])";
+    let m = eval(&mut s, of_model)["results"][0]["rows"][0].clone();
+    let own = &r["results"][0]["rows"][0];
+    assert_eq!((&own["[own]"], &own["[it]"]), (&m["[own]"], &m["[own]"]));
+    assert_ne!(m["[own]"], m["[all]"]);
+    assert!(
+        r["results"][1]["columns"][0]["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("Sales[")
+    );
+    for (q, reason) in [
+        (
+            format!("{define} EVALUATE ROW(\"x\", [Total])"),
+            "measure [Total] of the model",
+        ),
+        (
+            format!(
+                "DEFINE VAR v = COUNTROWS(Sales) {} EVALUATE ROW(\"x\", v)",
+                &define[7..]
+            ),
+            "a definition before it",
+        ),
+    ] {
+        let e = err(&mut s, &q);
+        assert!(e.contains(reason), "{q}: {e}");
+    }
+    // the next query reads the model's
+    assert_eq!(eval(&mut s, of_model)["results"][0]["rows"][0], m);
+}
+
+/// Sums and products of thousands of operands are added up from left to right like short ones, in
+/// a measure, an iterator, a filter and a variable.
+#[test]
+fn long_sums_are_evaluated_in_order() {
+    let mut s = literal_session();
+    let piece = |i: usize| match i % 3 {
+        0 => ("+ 0.1", 0.1),
+        1 => ("- 7 / 3", -(7.0 / 3.0)),
+        _ => ("+ [x]", 1e9 / 7.0),
+    };
+    for n in [100, 250, 5_000, 100_000] {
+        let mut text = String::from("1");
+        let mut want = 1.0f64;
+        for i in 0..n {
+            text.push_str(piece(i).0);
+            want += piece(i).1;
+        }
+        let r = eval(
+            &mut s,
+            &format!("EVALUATE ADDCOLUMNS(ROW(\"x\", 1000000000 / 7), \"sum\", {text})"),
+        );
+        // the very bits: no regrouping
+        assert_eq!(
+            r["results"][0]["rows"][0]["[sum]"].as_f64(),
+            Some(want),
+            "{n} operands"
+        );
+    }
+    let ones = |n: usize| vec!["[Value]"; n].join(" + ");
+    for n in [100, 5_000] {
+        let sum = ones(n);
+        let q = format!(
+            "DEFINE VAR t = {{1, 2, 3}} VAR many = {} EVALUATE ROW(\"it\", SUMX(t, {sum}), \
+             \"f\", COUNTROWS(FILTER(t, {sum} > {n})), \"v\", many, \"p\", {})",
+            vec!["1"; n].join(" + "),
+            vec!["1"; n].join(" * ")
+        );
+        let r = eval(&mut s, &q)["results"][0]["rows"][0].clone();
+        let got = ["[it]", "[f]", "[v]", "[p]"].map(|c| r[c].as_f64());
+        assert_eq!(got, [6 * n, 2, n, 1].map(|x| Some(x as f64)), "{n}");
+    }
+}
+
+/// A long sum of whole numbers past 2^53 stays whole, as a short one does.
+#[test]
+fn long_sums_of_large_whole_numbers_keep_their_digits() {
+    let mut s = literal_session();
+    for n in [100i64, 250, 5_000] {
+        let ones = " + 1".repeat(n as usize);
+        let q = format!(
+            "DEFINE VAR t = {{9007199254740993}} EVALUATE ROW(\"sum\", 9007199254740993{ones}, \
+             \"it\", SUMX(t, [Value]{ones}))"
+        );
+        let r = eval(&mut s, &q)["results"][0]["rows"][0].clone();
+        let got = ["[sum]", "[it]"].map(|c| r[c].as_i64());
+        assert_eq!(got, [Some(9_007_199_254_740_993 + n); 2], "{n} operands: {r}");
+    }
+}
+
+/// A measure of thousands of operands is evaluated by group, over rows, renamed and formatted like
+/// any other.
+#[test]
+fn a_long_sum_is_a_measure_like_another() {
+    let mut s = literal_session();
+    let n = 5_000;
+    let mut run = |cmd: &str, p: Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+    for (name, item) in [
+        ("Big", "[Total]"),
+        ("Rows", "SUMX(Sales, Sales[Qty] * 2 + Sales[Qty])"),
+    ] {
+        let e = vec![item; n].join(" + ");
+        run(
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": e}),
+        );
+    }
+    // over rows: the sum is inside the iterator
+    let e = format!("SUMX(Sales, {})", vec!["Sales[Qty]"; n].join(" + "));
+    run(
+        "measure.add",
+        json!({"table": "Sales", "name": "Inside", "expression": e}),
+    );
+    let check = |run: &mut dyn FnMut(&str, Value) -> Value, total: &str| {
+        let q = format!(
+            "EVALUATE SUMMARIZECOLUMNS(Product[Category], \"a\", [Big] - [{total}] * {n}, \"b\", \
+             [Rows] - [Units] * {}, \"c\", [Inside] - [Units] * {n}, \"d\", [Units])",
+            3 * n
+        );
+        let r = run("dax.evaluate", json!({ "query": q }));
+        let rows = r["results"][0]["rows"].as_array().unwrap().clone();
+        assert!(rows.len() > 1 && rows.iter().all(|x| x["[d]"].as_f64() > Some(0.0)));
+        for x in rows {
+            for c in ["[a]", "[b]", "[c]"] {
+                assert_eq!(x[c].as_f64(), Some(0.0), "{c} {x}");
+            }
+        }
+    };
+    check(&mut run, "Total");
+    run("measure.rename", json!({"name": "Total", "new_name": "Turnover"}));
+    check(&mut run, "Turnover");
+    let text = format!("EVALUATE ROW(\"x\", {})", vec!["[Turnover]"; n].join("+"));
+    let out = run("dax.format", json!({ "query": text }))["query"].clone();
+    assert_eq!(out.as_str().unwrap().matches("[Turnover]").count(), n);
+}
+
 /// Compares our results with the engine's; returns the column type differences.
 fn compare(ours: &Value, theirs: &Value, ordered: bool) -> Result<Vec<String>, String> {
     let (ours, theirs) = (
@@ -1133,4 +1546,52 @@ fn a_models_language_groups_texts_as_desktop() {
             "{culture}"
         );
     }
+}
+
+/// A query that finds no data in a file never refreshed advises a refresh, whether the file has
+/// no data beside its model (a project) or tables written empty (a PBIX); one that finds data
+/// does not.
+#[test]
+fn a_file_without_loaded_data_advises_a_refresh() {
+    let dir = TempDir::new("dax-advice");
+    let path = |n: &str| dir.path().join(n).display().to_string();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Sales", "partition": {"source_type": "m",
+               "expression": "let Source = Sql.Database(\"server.example\", \"shop\") in Source{[Schema=\"dbo\",Item=\"Sales\"]}[Data]"}}),
+    );
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Sales", "name": "Amount", "data_type": "double"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let e = err(&mut s, "EVALUATE Sales");
+    assert!(!e.contains("bicraft-cli refresh"), "nothing to refresh yet: {e}");
+    run(&mut s, "file.save_as", json!({"path": path("Shop.pbip")}));
+    let mut p = Session::new();
+    run(&mut p, "file.open", json!({"path": path("Shop.pbip")}));
+    let e = err(&mut p, "EVALUATE Sales");
+    assert!(
+        e.contains("data not available") && e.contains("bicraft-cli refresh"),
+        "{e}"
+    );
+    let v = eval(&mut p, "EVALUATE {1}");
+    assert!(v.get("warnings").is_none(), "{v}");
+
+    run(
+        &mut p,
+        "file.convert",
+        json!({"from": path("Shop.pbip"), "to": path("Shop.pbix"), "empty_tables": true}),
+    );
+    let mut x = Session::new();
+    run(&mut x, "file.open", json!({"path": path("Shop.pbix")}));
+    let v = eval(&mut x, "EVALUATE Sales");
+    assert!(v["warnings"].to_string().contains("bicraft-cli refresh"), "{v}");
+    let v = eval(&mut x, "EVALUATE {1}");
+    assert!(v.get("warnings").is_none(), "{v}");
 }

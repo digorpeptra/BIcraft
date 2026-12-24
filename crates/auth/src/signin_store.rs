@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn files_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("bicraft-signin-{}", std::process::id()));
+        let dir = crate::tempdir::TempDir::new("signin");
         let s = files::FileStore::new(dir.join("sign-ins"));
         let name = record_name("web", "https://h/a");
         s.save(&name, &saved("rt-file")).unwrap();
@@ -447,6 +447,5 @@ mod tests {
         assert_eq!(s.load(&name).unwrap(), Some(saved("rt-file")));
         assert!(s.delete(&name).unwrap());
         assert!(s.load("../x").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

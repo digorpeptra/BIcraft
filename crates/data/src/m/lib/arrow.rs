@@ -8,13 +8,15 @@
 use std::rc::Rc;
 
 use super::misc::binary;
-use super::parquet::{UNIX_DAY, ranged};
+use super::parquet::{UNIX_DAY, in_cell, ranged};
 use super::table::make;
 use super::{Builtin, arg, b, conv_err, tbl};
 use crate::arrow::{ArrowError, ArrowType, Batch, Caps, Cell, Field, Unit};
+use crate::m::convert::utc_ticks;
 use crate::m::decimal::Dec;
-use crate::m::eval::{Interp, MS_PER_DAY};
+use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MS};
 use crate::m::value::{Column, Facet, Kind, MType, Num, Res, Value, err, fatal, unsupported};
+use crate::value::MS_PER_DAY;
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Arrow.Document", 1, 2, read),
@@ -93,8 +95,8 @@ fn m_type(t: &ArrowType) -> MType {
 /// The M value of a cell of a column of type `t`; a date or time out of M's range is an error
 /// in its cell.
 fn m_value(c: Cell, t: &ArrowType) -> Res<Value> {
-    let epoch_ms = UNIX_DAY * MS_PER_DAY;
-    let range = || err::<Value>("DataFormat.Error", "An Arrow date or time is out of range.");
+    let epoch = UNIX_DAY * TICKS_PER_DAY;
+    let range = || in_cell(err("DataFormat.Error", "An Arrow date or time is out of range."));
     Ok(match c {
         Cell::Null => Value::Null,
         Cell::Bool(b) => Value::Logical(b),
@@ -108,18 +110,21 @@ fn m_value(c: Cell, t: &ArrowType) -> Res<Value> {
         }
         Cell::Date(d) => match d.checked_add(UNIX_DAY) {
             Some(d) => ranged(Value::Date(d))?,
-            None => ranged(range()?)?,
+            None => range()?,
         },
-        Cell::Time(ms) if (0..MS_PER_DAY).contains(&ms) => Value::Time(ms),
-        Cell::Time(_) => ranged(range()?)?,
-        Cell::Timestamp(ms) => match ms.checked_add(epoch_ms) {
+        Cell::Time(ms) if (0..MS_PER_DAY).contains(&ms) => Value::Time(ms * TICKS_PER_MS),
+        Cell::Time(_) => range()?,
+        Cell::Timestamp(ms) => match ms.checked_mul(TICKS_PER_MS).and_then(|t| t.checked_add(epoch)) {
             Some(local) if matches!(t, ArrowType::Timestamp { zoned: true, .. }) => {
                 ranged(Value::DateTimeZone(local, 0))?
             }
             Some(local) => ranged(Value::DateTime(local))?,
-            None => ranged(range()?)?,
+            None => range()?,
         },
-        Cell::Duration(ms) => Value::Duration(ms),
+        Cell::Duration(ms) => match ms.checked_mul(TICKS_PER_MS) {
+            Some(t) => Value::Duration(t),
+            None => range()?,
+        },
         Cell::Text(s) => Value::text(s),
         Cell::Bytes(b) => Value::bytes(b),
     })
@@ -218,7 +223,7 @@ fn column_type(name: &str, ty: &MType, values: &[Value]) -> Res<ArrowType> {
 
 /// The cell of value `v` in a column of type `t`.
 fn cell(name: &str, t: &ArrowType, v: &Value) -> Res<Cell> {
-    let epoch_ms = UNIX_DAY * MS_PER_DAY;
+    let epoch = UNIX_DAY * TICKS_PER_DAY;
     let wrong = || {
         err::<Cell>(
             "Expression.Error",
@@ -238,12 +243,14 @@ fn cell(name: &str, t: &ArrowType, v: &Value) -> Res<Cell> {
         (ArrowType::Float { .. }, Value::Number(n)) => Cell::Float(n.f()),
         (ArrowType::Utf8 { .. }, Value::Text(s)) => Cell::Text(s.to_string()),
         (ArrowType::Date { .. }, Value::Date(d)) => Cell::Date(d - UNIX_DAY),
-        (ArrowType::Timestamp { zoned: false, .. }, Value::DateTime(ms)) => Cell::Timestamp(ms - epoch_ms),
-        (ArrowType::Timestamp { zoned: true, .. }, Value::DateTimeZone(ms, off)) => {
-            Cell::Timestamp(ms - epoch_ms - i64::from(*off) * 60_000)
+        (ArrowType::Timestamp { zoned: false, .. }, Value::DateTime(t)) => {
+            Cell::Timestamp((t - epoch).div_euclid(TICKS_PER_MS))
         }
-        (ArrowType::Time { .. }, Value::Time(ms)) => Cell::Time(*ms),
-        (ArrowType::Duration { .. }, Value::Duration(ms)) => Cell::Duration(*ms),
+        (ArrowType::Timestamp { zoned: true, .. }, Value::DateTimeZone(t, off)) => {
+            Cell::Timestamp((utc_ticks(*t, *off) - epoch).div_euclid(TICKS_PER_MS))
+        }
+        (ArrowType::Time { .. }, Value::Time(t)) => Cell::Time(t / TICKS_PER_MS),
+        (ArrowType::Duration { .. }, Value::Duration(t)) => Cell::Duration(t / TICKS_PER_MS),
         (ArrowType::Binary { .. }, Value::Binary(_)) => Cell::Bytes(binary(v)?.to_vec()),
         _ => return wrong(),
     })

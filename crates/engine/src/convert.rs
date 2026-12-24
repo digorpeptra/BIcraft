@@ -381,9 +381,7 @@ pub(crate) fn convert_on(s: &Session, p: &Value) -> Result<crate::export_data::V
         }
         Ok(crate::export_data::ViewExport { result, name, bytes })
     };
-    let r = run().map_err(hide);
-    let _ = std::fs::remove_dir_all(&dir);
-    r
+    run().map_err(hide)
 }
 
 /// The bytes of the file `to` a view's export wrote under the temporary folder, at most
@@ -401,20 +399,11 @@ pub(crate) fn read_capped(to: &Path, what: &str) -> Result<Vec<u8>, String> {
     std::fs::read(to).map_err(|e| format!("cannot read the {what} file: {e}"))
 }
 
-/// A new empty folder of its own under the temporary folder ([`convert_on`],
-/// `crate::redact::redact_on`).
-pub(crate) fn scratch_dir() -> Result<PathBuf, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir()
-        .join("bicraft-view-convert")
-        .join(format!("{}-{n}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create a temporary folder: {e}"))?;
-    Ok(dir)
+/// A new empty folder of its own under the temporary folder, removed with its guard
+/// ([`convert_on`], `crate::redact::redact_on`).
+pub(crate) fn scratch_dir() -> Result<bicraft_env::scratch::Scratch, String> {
+    bicraft_env::scratch::Scratch::new("view-convert")
+        .map_err(|e| format!("cannot create a temporary folder: {e}"))
 }
 
 /// The files under `dir` as a ZIP archive, by `/`-separated relative names in order; at most
@@ -761,6 +750,7 @@ fn report_out(s: &Session, mode: ReportMode, warnings: &mut Vec<String>) -> Resu
         }
     }
     add_missing_resources(&mut report, raw);
+    let report = crate::turn::for_file(&report, s.model.as_ref()).into_owned();
     Ok(ReportOut::Pbir {
         report: Box::new(report),
         converted,
@@ -1195,7 +1185,7 @@ fn write_package(path: &Path, package: &bicraft_opc::Package) -> Result<Written,
         .map_err(|e| format!("internal check failed: the written package does not read back: {e}"))?;
     let model = bicraft_pbix::read_model(&back)
         .map_err(|e| format!("internal check failed: the written model does not read back: {e}"))?;
-    let report = bicraft_pbix::read_report(&back).map_err(|e| e.to_string());
+    let report = crate::turn::read_package(&back).map_err(|e| e.to_string());
     if let Err(e) = &report {
         return Err(format!(
             "internal check failed: the written report does not read back: {e}"
@@ -1228,7 +1218,7 @@ fn write_package(path: &Path, package: &bicraft_opc::Package) -> Result<Written,
 }
 
 /// `out/Sales.pbip` (or `out/Sales`) → (`out`, `Sales`).
-fn project_target(path: &Path) -> Result<(PathBuf, String), String> {
+pub(crate) fn project_target(path: &Path) -> Result<(PathBuf, String), String> {
     let name = path
         .file_stem()
         .and_then(|n| n.to_str())
@@ -1338,7 +1328,7 @@ fn write_project(
             ));
         }
     };
-    let report = bicraft_pbip::read_report(&project).map_err(|e| e.to_string());
+    let report = crate::turn::read_project(&project).map_err(|e| e.to_string());
     Ok(Written {
         source: Source::Project {
             path: dir.join(format!("{name}.pbip")),

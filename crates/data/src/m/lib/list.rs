@@ -1,12 +1,13 @@
 //! `List.*`.
 
+use crate::m::described::Meta;
 use std::rc::Rc;
 
+use super::criteria::{Comparison, Equation};
 use super::{Builtin, arg, b, conv_err, count, decimal_precision, func, items, list, number, opt_number};
 use crate::m::ast::BinOp;
-use crate::m::eval::{Interp, compare_values, values_equal};
-use crate::m::lib::table::hash_key;
-use crate::m::value::{Func, Native, Num, Res, Value, expr_err};
+use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MINUTE, compare_values, in_range, values_equal};
+use crate::m::value::{Func, Kind, Native, Num, Res, Value, expr_err, fatal};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("List.Count", 1, 1, count_fn),
@@ -18,50 +19,50 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("List.Min", 1, 4, min),
     b("List.Max", 1, 4, max),
     b("List.Median", 1, 2, median),
-    b("List.First", 1, 2, first),
-    b("List.Last", 1, 2, last),
-    b("List.FirstN", 2, 2, first_n),
-    b("List.LastN", 1, 2, last_n),
-    b("List.Skip", 1, 2, skip),
-    b("List.RemoveFirstN", 1, 2, skip),
-    b("List.RemoveLastN", 1, 2, remove_last_n),
-    b("List.Range", 2, 3, range),
-    b("List.Reverse", 1, 1, reverse),
+    b("List.First", 1, 2, first).with(Meta::Items(&[1])),
+    b("List.Last", 1, 2, last).with(Meta::Items(&[1])),
+    b("List.FirstN", 2, 2, first_n).with(Meta::Items(&[])),
+    b("List.LastN", 1, 2, last_n).with(Meta::Items(&[])),
+    b("List.Skip", 1, 2, skip).with(Meta::Items(&[])),
+    b("List.RemoveFirstN", 1, 2, skip).with(Meta::Items(&[])),
+    b("List.RemoveLastN", 1, 2, remove_last_n).with(Meta::Items(&[])),
+    b("List.Range", 2, 3, range).with(Meta::Items(&[])),
+    b("List.Reverse", 1, 1, reverse).with(Meta::Items(&[])),
     b("List.Distinct", 1, 2, distinct),
     b("List.Sort", 1, 2, sort),
-    b("List.Transform", 2, 2, transform),
+    b("List.Transform", 2, 2, transform).with(Meta::Items(&[])),
     b("List.TransformMany", 3, 3, transform_many),
-    b("List.Select", 2, 2, select),
+    b("List.Select", 2, 2, select).with(Meta::Items(&[])),
     b("List.Contains", 2, 3, contains),
     b("List.ContainsAny", 2, 3, contains_any),
     b("List.ContainsAll", 2, 3, contains_all),
     b("List.PositionOf", 2, 4, position_of),
-    b("List.Combine", 1, 1, combine),
+    b("List.Combine", 1, 1, combine).with(Meta::Nested),
     b("List.Zip", 1, 1, zip),
     b("List.Numbers", 2, 3, numbers),
     b("List.Dates", 3, 3, dates),
     b("List.DateTimes", 3, 3, datetimes),
     b("List.Durations", 3, 3, durations),
     b("List.Times", 3, 3, times),
-    b("List.Repeat", 2, 2, repeat),
+    b("List.Repeat", 2, 2, repeat).with(Meta::Items(&[])),
     b("List.RemoveNulls", 1, 1, remove_nulls),
     b("List.RemoveItems", 2, 2, remove_items),
     b("List.Difference", 2, 3, difference),
     b("List.Intersect", 1, 2, intersect),
     b("List.Union", 1, 2, union),
-    b("List.Accumulate", 3, 3, accumulate),
-    b("List.Generate", 3, 4, generate),
+    b("List.Accumulate", 3, 3, accumulate).with(Meta::Items(&[1])),
+    b("List.Generate", 3, 4, generate).with(Meta::Items(&[])),
     b("List.AnyTrue", 1, 1, any_true),
     b("List.AllTrue", 1, 1, all_true),
     b("List.MatchesAny", 2, 2, matches_any),
     b("List.MatchesAll", 2, 2, matches_all),
-    b("List.Single", 1, 1, single),
-    b("List.SingleOrDefault", 1, 2, single_or_default),
-    b("List.Buffer", 1, 1, identity),
-    b("List.InsertRange", 3, 3, insert_range),
+    b("List.Single", 1, 1, single).with(Meta::Items(&[])),
+    b("List.SingleOrDefault", 1, 2, single_or_default).with(Meta::Items(&[1])),
+    b("List.Buffer", 1, 1, identity).with(Meta::Items(&[])),
+    b("List.InsertRange", 3, 3, insert_range).with(Meta::Items(&[])),
     b("List.ReplaceValue", 4, 4, replace_value),
     b("List.Split", 2, 2, split),
-    b("List.Alternate", 2, 4, alternate),
+    b("List.Alternate", 2, 4, alternate).with(Meta::Items(&[])),
     b("List.StandardDeviation", 1, 1, std_dev),
     b("List.Mode", 1, 2, mode),
 ];
@@ -106,7 +107,7 @@ pub(crate) fn numeric(interp: &mut Interp, v: &Value) -> Res<(Vec<f64>, bool)> {
 
 fn wrap(n: f64, durations: bool) -> Res<Value> {
     if durations {
-        Ok(Value::Duration(crate::m::eval::ms_from_f64(n)?))
+        Ok(Value::Duration(crate::m::eval::ticks_from_f64(n)?))
     } else {
         Ok(Value::num(n))
     }
@@ -172,7 +173,8 @@ fn product(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 
 /// `List.Average`. In double precision (the default) Desktop computes `x0 + Σ(x - x0) / n`
 /// (deviations from the first value), which is what its last digits show; with
-/// `Precision.Decimal`, the decimal sum divided by the count.
+/// `Precision.Decimal`, the decimal sum divided by the count. Dates and times give a value of
+/// their own type.
 fn average(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     if decimal_precision(arg(a, 1))?
         && let Some(xs) = exact_numbers(interp, arg(a, 0))?
@@ -185,6 +187,9 @@ fn average(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             other => Ok(other),
         };
     }
+    if let Some(mean) = moments_mean(interp, &items(arg(a, 0))?)? {
+        return Ok(mean);
+    }
     let (xs, d) = numeric(interp, arg(a, 0))?;
     let Some(x0) = xs.first().copied() else {
         return Ok(Value::Null);
@@ -193,8 +198,74 @@ fn average(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     wrap(x0 + dev / xs.len() as f64, d)
 }
 
+/// The mean of dates, times, datetimes or datetimezones (nulls skipped), as a value of their type:
+/// a date's fraction of a day is dropped, a datetimezone has the first one's offset. `None` when
+/// the first value is of another type; a value of another type than the first is an error.
+fn moments_mean(interp: &mut Interp, xs: &[Value]) -> Res<Option<Value>> {
+    let mut it = xs.iter().filter(|x| !x.is_null());
+    let Some(first) = it.next() else {
+        return Ok(None);
+    };
+    // days for a date, else ticks (at UTC for a datetimezone)
+    let units = |v: &Value| match v {
+        Value::Date(d) | Value::DateTime(d) | Value::Time(d) => Some(i128::from(*d)),
+        Value::DateTimeZone(d, o) => Some(i128::from(*d) - i128::from(*o) * i128::from(TICKS_PER_MINUTE)),
+        _ => None,
+    };
+    let Some(mut sum) = units(first) else {
+        return Ok(None);
+    };
+    interp.tick(xs.len() as u64)?;
+    let mut n: i128 = 1;
+    for x in it {
+        match units(x).filter(|_| x.kind() == first.kind()) {
+            Some(u) => sum += u,
+            None => return conv_err(x, super::kind_title(first.kind())),
+        }
+        n += 1;
+    }
+    let mean = i64::try_from(sum.div_euclid(n)).unwrap_or(i64::MAX);
+    let v = match first {
+        Value::Date(_) => Value::Date(mean),
+        Value::Time(_) => Value::Time(mean),
+        Value::DateTimeZone(_, o) => Value::DateTimeZone(
+            mean.saturating_add(i64::from(*o).saturating_mul(TICKS_PER_MINUTE)),
+            *o,
+        ),
+        _ => Value::DateTime(mean),
+    };
+    in_range(v).map(Some)
+}
+
+/// `List.Median`: the middle of the non-null values, ordered by the comparison criterion; with two
+/// middle ones, their average when every value is a datetime, a duration, a number or a time, else
+/// the first of the two.
 fn median(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let (mut xs, d) = numeric(interp, arg(a, 0))?;
+    let l = items(arg(a, 0))?;
+    if arg(a, 1).is_null() && l.iter().all(|x| x.is_null() || matches!(x, Value::Number(_))) {
+        return median_of_numbers(interp, arg(a, 0));
+    }
+    let l: Vec<Value> = l.into_iter().filter(|x| !x.is_null()).collect();
+    let averaged = |k: Kind| matches!(k, Kind::DateTime | Kind::Duration | Kind::Number | Kind::Time);
+    let average_two = l
+        .first()
+        .is_some_and(|f| averaged(f.kind()) && l.iter().all(|x| x.kind() == f.kind()));
+    let sorted = sort_values(interp, l, arg(a, 1))?;
+    let n = sorted.len();
+    let low = sorted
+        .get(n.saturating_sub(1) / 2)
+        .cloned()
+        .unwrap_or(Value::Null);
+    match sorted.get(n / 2) {
+        Some(high) if n % 2 == 0 && average_two => {
+            average(interp, &[Value::list(vec![low, high.clone()]), Value::Null])
+        }
+        _ => Ok(low),
+    }
+}
+
+fn median_of_numbers(interp: &mut Interp, l: &Value) -> Res<Value> {
+    let (mut xs, d) = numeric(interp, l)?;
     if xs.is_empty() {
         return Ok(Value::Null);
     }
@@ -218,24 +289,33 @@ fn std_dev(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::num(var.sqrt()))
 }
 
+/// `List.Min` / `List.Max(list, default, comparisonCriteria, includeNulls)`: the first of the
+/// smallest or largest values. A null, ordered before every value, counts only when `includeNulls`
+/// is true.
 fn extreme(interp: &mut Interp, a: &[Value], max: bool) -> Res<Value> {
     let xs = items(arg(a, 0))?;
     interp.tick(xs.len() as u64)?;
-    let mut best: Option<&Value> = None;
-    for x in xs.iter().filter(|x| !x.is_null()) {
-        best = match best {
-            None => Some(x),
-            Some(b) => {
-                let o = compare_values(x, b, false);
-                if (max && o.is_gt()) || (!max && o.is_lt()) {
-                    Some(x)
-                } else {
-                    Some(b)
-                }
+    let nulls = match arg(a, 3) {
+        Value::Null => false,
+        Value::Logical(b) => *b,
+        other => return conv_err(other, "Logical"),
+    };
+    let by = Comparison::parse(arg(a, 2))?;
+    let mut best: Option<(&Value, Value)> = None;
+    for x in xs.iter().filter(|x| nulls || !x.is_null()) {
+        let k = by.key(interp, x)?;
+        let better = match &best {
+            None => true,
+            Some((_, b)) => {
+                let o = by.compare(interp, &k, b)?;
+                if max { o.is_gt() } else { o.is_lt() }
             }
         };
+        if better {
+            best = Some((x, k));
+        }
     }
-    Ok(best.cloned().unwrap_or_else(|| arg(a, 1).clone()))
+    Ok(best.map_or_else(|| arg(a, 1).clone(), |(x, _)| x.clone()))
 }
 
 fn min(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -249,7 +329,7 @@ fn max(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 /// `List.Mode`: among the most frequent values, the one whose first appearance comes last
 /// (Learn's example: `List.Mode({"A", 1, 2, 3, 3, 4, 5, 5})` is 5).
 fn mode(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let counts = super::list_more::value_counts(interp, items(arg(a, 0))?, ignore_case(arg(a, 1)))?;
+    let counts = super::list_more::value_counts(interp, items(arg(a, 0))?, &Equation::parse(arg(a, 1))?)?;
     let max = counts.iter().map(|(_, c)| *c).max().unwrap_or(0);
     match counts.into_iter().rev().find(|(_, c)| *c == max) {
         Some((v, _)) => Ok(v),
@@ -300,8 +380,12 @@ fn first_n(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::list(l.iter().take(n).cloned().collect()))
 }
 
+/// `List.LastN`: its page lists the count or condition as optional, and an error without it.
 fn last_n(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let l = list(arg(a, 0))?.clone();
+    if arg(a, 1).is_null() {
+        return expr_err("List.LastN needs a count or a condition.");
+    }
     let n = count_or_while(interp, &l, arg(a, 1), true)?.min(l.len());
     Ok(Value::list(l.iter().skip(l.len() - n).cloned().collect()))
 }
@@ -344,26 +428,9 @@ pub(crate) fn eq_ci(a: &Value, b: &Value, ci: bool) -> bool {
 }
 
 fn distinct(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let xs = items(arg(a, 0))?;
-    let ci = ignore_case(arg(a, 1));
-    let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<Value> = Vec::new();
-    for x in &xs {
-        interp.tick(1)?;
-        match hash_key(&[x], ci) {
-            Some(h) => {
-                if seen.insert(h) {
-                    out.push(x.clone());
-                }
-            }
-            None => {
-                if !out.iter().any(|y| eq_ci(x, y, ci)) {
-                    out.push(x.clone());
-                }
-            }
-        }
-    }
-    Ok(Value::list(out))
+    let by = Equation::parse(arg(a, 1))?;
+    let counts = super::list_more::value_counts(interp, items(arg(a, 0))?, &by)?;
+    Ok(Value::list(counts.into_iter().map(|(v, _)| v).collect()))
 }
 
 fn sort(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -378,11 +445,14 @@ pub(crate) fn sort_values(interp: &mut Interp, mut xs: Vec<Value>, crit: &Value)
     let (desc, key) = match crit {
         Value::Null => (false, None),
         Value::Number(n) => (n.f() == 1.0, None),
-        f @ Value::Function(_) if Interp::arity(f) == 1 => (false, Some(f.clone())),
+        f if super::criteria::selects_key(f) => (false, Some(f.clone())),
         Value::List(l) => {
             let f = l.first().cloned();
             let desc = matches!(l.get(1), Some(Value::Number(n)) if n.f() == 1.0);
-            if let Some(f) = f.as_ref().filter(|f| Interp::arity(f) == 2) {
+            if let Some(f) = f
+                .as_ref()
+                .filter(|f| Interp::arity(f) == 2 && !super::criteria::selects_key(f))
+            {
                 return sort_with_comparer(interp, xs, f, desc);
             }
             (desc, f)
@@ -467,7 +537,7 @@ fn transform(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     for x in l.iter() {
         interp.tick(1)?;
         let x = x.clone().check()?;
-        out.push(Value::store(interp.call(&f, vec![x]))?);
+        out.push(Value::store(interp.call_whole(&f, vec![x]))?);
     }
     Ok(Value::list(out))
 }
@@ -504,48 +574,41 @@ fn select(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn contains(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let l = items(arg(a, 0))?;
-    interp.tick(l.len() as u64)?;
-    let ci = ignore_case(arg(a, 2));
-    Ok(Value::Logical(l.iter().any(|x| eq_ci(x, arg(a, 1), ci))))
+    contains_each(
+        interp,
+        arg(a, 0),
+        std::slice::from_ref(arg(a, 1)),
+        arg(a, 2),
+        true,
+    )
+}
+
+/// Whether every one of `wanted` (`all`), or one of them, is in the list, by the equation criteria.
+fn contains_each(interp: &mut Interp, l: &Value, wanted: &[Value], by: &Value, all: bool) -> Res<Value> {
+    let l = items(l)?;
+    interp.tick((l.len() as u64).saturating_mul(wanted.len() as u64))?;
+    let by = Equation::parse(by)?;
+    let keys = by.keys(interp, &l)?;
+    for w in wanted {
+        let k = by.key(interp, w)?;
+        if by.find(interp, &keys, &k)?.is_some() != all {
+            return Ok(Value::Logical(!all));
+        }
+    }
+    Ok(Value::Logical(all))
 }
 
 fn contains_any(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let l = items(arg(a, 0))?;
-    let v = items(arg(a, 1))?;
-    interp.tick((l.len() as u64).saturating_mul(v.len() as u64))?;
-    let ci = ignore_case(arg(a, 2));
-    Ok(Value::Logical(
-        v.iter().any(|y| l.iter().any(|x| eq_ci(x, y, ci))),
-    ))
+    contains_each(interp, arg(a, 0), &items(arg(a, 1))?, arg(a, 2), false)
 }
 
 fn contains_all(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let l = items(arg(a, 0))?;
-    let v = items(arg(a, 1))?;
-    interp.tick((l.len() as u64).saturating_mul(v.len() as u64))?;
-    let ci = ignore_case(arg(a, 2));
-    Ok(Value::Logical(
-        v.iter().all(|y| l.iter().any(|x| eq_ci(x, y, ci))),
-    ))
+    contains_each(interp, arg(a, 0), &items(arg(a, 1))?, arg(a, 2), true)
 }
 
 fn position_of(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let l = items(arg(a, 0))?;
-    interp.tick(l.len() as u64)?;
-    let ci = ignore_case(arg(a, 3));
-    let occ = opt_number(arg(a, 2))?.unwrap_or(0.0);
-    let hits: Vec<f64> = l
-        .iter()
-        .enumerate()
-        .filter(|(_, x)| eq_ci(x, arg(a, 1), ci))
-        .map(|(i, _)| i as f64)
-        .collect();
-    Ok(match occ as i64 {
-        2 => Value::list(hits.into_iter().map(Value::num).collect()),
-        1 => Value::num(hits.last().copied().unwrap_or(-1.0)),
-        _ => Value::num(hits.first().copied().unwrap_or(-1.0)),
-    })
+    let hits = super::list_more::matching(interp, arg(a, 0), std::slice::from_ref(arg(a, 1)), arg(a, 3))?;
+    super::list_more::occurrence(arg(a, 2), hits)
 }
 
 fn combine(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -560,13 +623,23 @@ fn combine(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::list(out))
 }
 
+/// Most values in the items `List.Zip` makes, as many as the cells of a table read from a file.
+const MAX_ZIPPED: u64 = 100_000_000;
+
 fn zip(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let ls: Vec<Rc<Vec<Value>>> = items(arg(a, 0))?
         .iter()
         .map(|l| list(l).cloned())
         .collect::<Res<_>>()?;
     let n = ls.iter().map(|l| l.len()).max().unwrap_or(0);
-    interp.tick(n as u64)?;
+    // a value of each list in every item, the shorter lists' null
+    let cells = (n as u64).saturating_mul(ls.len() as u64);
+    if cells > MAX_ZIPPED {
+        return fatal(crate::Error::LimitExceeded(format!(
+            "List.Zip: more than {MAX_ZIPPED} values"
+        )));
+    }
+    interp.tick(cells)?;
     Ok(Value::list(
         (0..n)
             .map(|i| {
@@ -597,7 +670,7 @@ fn numbers(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     generate_n(interp, n, |i| Ok(Value::num(start + step * i as f64)))
 }
 
-fn step_ms(v: &Value) -> Res<i64> {
+fn step_ticks(v: &Value) -> Res<i64> {
     match v {
         Value::Duration(d) => Ok(*d),
         other => conv_err(other, "Duration"),
@@ -610,13 +683,13 @@ fn dates(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     };
     let start = *start;
     let n = count(arg(a, 1))?;
-    let step = step_ms(arg(a, 2))?;
+    let step = step_ticks(arg(a, 2))?;
     generate_n(interp, n, |i| {
-        let ms = step
+        let ticks = step
             .checked_mul(i as i64)
-            .and_then(|x| x.checked_add(start.checked_mul(86_400_000)?));
-        match ms {
-            Some(ms) => Ok(Value::Date(ms.div_euclid(86_400_000))),
+            .and_then(|x| x.checked_add(start.checked_mul(TICKS_PER_DAY)?));
+        match ticks {
+            Some(ticks) => in_range(Value::Date(ticks.div_euclid(TICKS_PER_DAY))),
             None => expr_err("The date is out of range."),
         }
     })
@@ -628,22 +701,22 @@ fn datetimes(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     };
     let start = *start;
     let n = count(arg(a, 1))?;
-    let step = step_ms(arg(a, 2))?;
+    let step = step_ticks(arg(a, 2))?;
     generate_n(interp, n, |i| {
         match step.checked_mul(i as i64).and_then(|x| x.checked_add(start)) {
-            Some(ms) => Ok(Value::DateTime(ms)),
+            Some(ticks) => in_range(Value::DateTime(ticks)),
             None => expr_err("The datetime is out of range."),
         }
     })
 }
 
 fn durations(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let start = step_ms(arg(a, 0))?;
+    let start = step_ticks(arg(a, 0))?;
     let n = count(arg(a, 1))?;
-    let step = step_ms(arg(a, 2))?;
+    let step = step_ticks(arg(a, 2))?;
     generate_n(interp, n, |i| {
         match step.checked_mul(i as i64).and_then(|x| x.checked_add(start)) {
-            Some(ms) => Ok(Value::Duration(ms)),
+            Some(ticks) => Ok(Value::Duration(ticks)),
             None => expr_err("The duration is out of range."),
         }
     })
@@ -655,10 +728,10 @@ fn times(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     };
     let start = *start;
     let n = count(arg(a, 1))?;
-    let step = step_ms(arg(a, 2))?;
+    let step = step_ticks(arg(a, 2))?;
     generate_n(interp, n, |i| {
         match step.checked_mul(i as i64).and_then(|x| x.checked_add(start)) {
-            Some(ms) if (0..86_400_000).contains(&ms) => Ok(Value::Time(ms)),
+            Some(ticks) if (0..TICKS_PER_DAY).contains(&ticks) => Ok(Value::Time(ticks)),
             _ => expr_err("The time is out of range."),
         }
     })
@@ -696,12 +769,14 @@ fn remove_items(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn difference(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let l = items(arg(a, 0))?;
-    let mut r = items(arg(a, 1))?;
+    let r = items(arg(a, 1))?;
     interp.tick((l.len() as u64).saturating_mul(r.len() as u64))?;
-    let ci = ignore_case(arg(a, 2));
+    let by = Equation::parse(arg(a, 2))?;
+    let mut r = by.keys(interp, &r)?;
     let mut out = Vec::new();
     for x in l {
-        match r.iter().position(|y| eq_ci(&x, y, ci)) {
+        let k = by.key(interp, &x)?;
+        match by.find(interp, &r, &k)? {
             Some(p) => {
                 r.remove(p);
             }
@@ -713,18 +788,16 @@ fn difference(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn intersect(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let ls: Vec<Vec<Value>> = items(arg(a, 0))?.iter().map(items).collect::<Res<_>>()?;
-    let ci = ignore_case(arg(a, 1));
+    let by = Equation::parse(arg(a, 1))?;
     let Some((first, rest)) = ls.split_first() else {
         return Ok(Value::list(Vec::new()));
     };
-    let mut rest: Vec<Vec<Value>> = rest.to_vec();
+    let mut rest: Vec<Vec<Value>> = rest.iter().map(|l| by.keys(interp, l)).collect::<Res<_>>()?;
     let mut out = Vec::new();
     for x in first {
         interp.tick(rest.len() as u64 + 1)?;
-        let pos: Vec<Option<usize>> = rest
-            .iter()
-            .map(|l| l.iter().position(|y| eq_ci(x, y, ci)))
-            .collect();
+        let k = by.key(interp, x)?;
+        let pos: Vec<Option<usize>> = rest.iter().map(|l| by.find(interp, l, &k)).collect::<Res<_>>()?;
         if pos.iter().all(Option::is_some) {
             for (l, p) in rest.iter_mut().zip(pos) {
                 if let Some(p) = p {
@@ -739,23 +812,32 @@ fn intersect(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn union(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let ls: Vec<Vec<Value>> = items(arg(a, 0))?.iter().map(items).collect::<Res<_>>()?;
-    let ci = ignore_case(arg(a, 1));
+    let by = Equation::parse(arg(a, 1))?;
     let mut out: Vec<Value> = Vec::new();
+    let mut keys: Vec<Value> = Vec::new();
     for l in ls {
-        let mut avail: Vec<bool> = vec![true; out.len()];
+        // the values of the lists before this one that none of its own has matched
+        let mut free: Vec<usize> = (0..out.len()).collect();
         for x in l {
-            interp.tick(1)?;
-            match out
-                .iter()
-                .zip(avail.iter())
-                .position(|(y, ok)| *ok && eq_ci(&x, y, ci))
-            {
-                Some(p) => {
-                    if let Some(s) = avail.get_mut(p) {
-                        *s = false;
-                    }
+            interp.tick(free.len() as u64 + 1)?;
+            let k = by.key(interp, &x)?;
+            let mut hit = None;
+            for (at, &i) in free.iter().enumerate() {
+                if let Some(y) = keys.get(i)
+                    && by.same(interp, y, &k)?
+                {
+                    hit = Some(at);
+                    break;
                 }
-                None => out.push(x),
+            }
+            match hit {
+                Some(at) => {
+                    free.remove(at);
+                }
+                None => {
+                    out.push(x);
+                    keys.push(k);
+                }
             }
         }
     }
@@ -768,7 +850,7 @@ fn accumulate(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let f = func(arg(a, 2))?.clone();
     for x in l {
         interp.tick(1)?;
-        acc = interp.call(&f, vec![acc, x])?;
+        acc = interp.call_whole(&f, vec![acc, x])?;
     }
     Ok(acc)
 }
@@ -778,7 +860,7 @@ fn generate(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let cond = func(arg(a, 1))?.clone();
     let next = func(arg(a, 2))?.clone();
     let sel = arg(a, 3).clone();
-    let mut state = interp.call(&init, vec![])?;
+    let mut state = interp.call_whole(&init, vec![])?;
     let mut out = Vec::new();
     loop {
         interp.tick(1)?;
@@ -789,10 +871,10 @@ fn generate(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         }
         out.push(match &sel {
             Value::Null => state.clone(),
-            f => interp.call(f, vec![state.clone()])?,
+            f => interp.call_whole(f, vec![state.clone()])?,
         });
         interp.check_rows(out.len())?;
-        state = interp.call(&next, vec![state])?;
+        state = interp.call_whole(&next, vec![state])?;
     }
     Ok(Value::list(out))
 }

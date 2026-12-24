@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use super::interactions;
 use super::interactions_collect::corpus_dir;
 use super::read_json;
-use super::tempdir::TempDir;
+use crate::tempdir::TempDir;
 
 /// Queries that agree (a drop is a regression): every one since the DAX coverage work of
 /// 2026-10-23 (`IGNORE()` and the line chart's `SAMPLEAXISWITHLOCALMINMAX`, 225 before it).

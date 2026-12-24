@@ -14,7 +14,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme, StreamOwned,
+    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    StreamOwned,
 };
 
 use crate::connect::{ConnectError, ConnectErrorKind};
@@ -128,9 +129,24 @@ impl Product {
 }
 
 /// Accepts any certificate, still checking the handshake signatures with the provider's
-/// algorithms.
+/// algorithms, except under a certificate that cannot be read ([`unread`]).
 #[derive(Debug)]
 struct TrustAny(WebPkiSupportedAlgorithms);
+
+/// The outcome of a signature check whose certificate the verifier cannot read is accepted: the
+/// certificate SQL Server makes for itself is an X.509 version 1 one, which `webpki` refuses to
+/// parse. No certificate is authenticated here, so a signature under one proves nothing about who
+/// the server is. A signature that was checked and is wrong stays an error.
+fn unread(
+    r: Result<HandshakeSignatureValid, rustls::Error>,
+) -> Result<HandshakeSignatureValid, rustls::Error> {
+    match r {
+        Err(rustls::Error::InvalidCertificate(
+            CertificateError::Other(_) | CertificateError::BadEncoding,
+        )) => Ok(HandshakeSignatureValid::assertion()),
+        other => other,
+    }
+}
 
 impl ServerCertVerifier for TrustAny {
     fn verify_server_cert(
@@ -150,7 +166,9 @@ impl ServerCertVerifier for TrustAny {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
+        unread(rustls::crypto::verify_tls12_signature(
+            message, cert, dss, &self.0,
+        ))
     }
 
     fn verify_tls13_signature(
@@ -159,7 +177,9 @@ impl ServerCertVerifier for TrustAny {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
+        unread(rustls::crypto::verify_tls13_signature(
+            message, cert, dss, &self.0,
+        ))
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

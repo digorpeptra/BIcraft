@@ -62,6 +62,22 @@ bicraft-amazons3 = { path = "../crates/amazons3" }
 bicraft-athena = { path = "../crates/athena" }
 bicraft-deltasharing = { path = "../crates/deltasharing" }
 bicraft-http = { path = "../crates/http" }
+bicraft-render = { path = "../crates/render" }
+bicraft-bpa = { path = "../crates/bpa" }
+bicraft-scripts = { path = "../crates/scripts" }
+bicraft-locale = { path = "../crates/locale" }
+bicraft-tsbuild = { path = "../crates/tsbuild" }
+bicraft-auth = { path = "../crates/auth" }
+bicraft-rdl = { path = "../crates/rdl" }
+bicraft-fhir = { path = "../crates/fhir" }
+bicraft-opensearch = { path = "../crates/opensearch" }
+bicraft-hive = { path = "../crates/hive" }
+bicraft-lsp = { path = "../crates/lsp" }
+bicraft-oracle = { path = "../crates/oracle" }
+bicraft-ui = { path = "../crates/ui" }
+bicraft-web = { path = "../apps/bicraft-web" }
+bicraft-controller = { path = "../crates/controller" }
+miniz_oxide = "0.9"
 
 [profile.release]
 debug = 1
@@ -482,6 +498,188 @@ bench = false
 [[bin]]
 name = "xmla_answers"
 path = "fuzz_targets/xmla_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "report_image"
+path = "fuzz_targets/report_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "font_faces"
+path = "fuzz_targets/font_faces.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arrow_read"
+path = "fuzz_targets/arrow_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "data_snapshot"
+path = "fuzz_targets/data_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "local_files"
+path = "fuzz_targets/local_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf_read"
+path = "fuzz_targets/pdf_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "odbc_connection_string"
+path = "fuzz_targets/odbc_connection_string.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oledb_connection_string"
+path = "fuzz_targets/oledb_connection_string.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bpa_rules"
+path = "fuzz_targets/bpa_rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "script_exchange"
+path = "fuzz_targets/script_exchange.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "format_strings"
+path = "fuzz_targets/format_strings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "visual_sources"
+path = "fuzz_targets/visual_sources.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auth_tokens"
+path = "fuzz_targets/auth_tokens.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mashup_read"
+path = "fuzz_targets/mashup_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "package_ranges"
+path = "fuzz_targets/package_ranges.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "model_files"
+path = "fuzz_targets/model_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_texts"
+path = "fuzz_targets/session_texts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fhir_answers"
+path = "fuzz_targets/fhir_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "opensearch_answers"
+path = "fuzz_targets/opensearch_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oracle_answers"
+path = "fuzz_targets/oracle_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hive_replies"
+path = "fuzz_targets/hive_replies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdl_outline"
+path = "fuzz_targets/rdl_outline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lsp_session"
+path = "fuzz_targets/lsp_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "viewer_answers"
+path = "fuzz_targets/viewer_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kube_objects"
+path = "fuzz_targets/kube_objects.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redact_files"
+path = "fuzz_targets/redact_files.rs"
 test = false
 doc = false
 bench = false

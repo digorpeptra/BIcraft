@@ -1,38 +1,75 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the strings its visuals show,
-// in English and French, chosen from the host's locale (`host.locale`, a BCP 47 tag such as
-// "fr-FR"). Each French string is translated from the meaning of the English one.
+// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the words its visuals show and
+// the marks and names of the culture they follow, chosen from the host's locale (`host.locale`, a
+// BCP 47 tag such as "fr-FR"). A phrase is asked for by its English text; its translations are in
+// the catalogue `./catalog`, which BIcraft writes from the one its own renderer reads
+// (crates/render/src/visual_words/): one table by language, English for what a table lacks.
 "use strict";
 
-export type Lang = "en" | "fr";
+import { CULTURES, WORDS } from "./catalog";
 
-const EN: { [key: string]: string } = {
-    blank: "(Blank)",
-    true: "True",
-    false: "False",
-    landingAdd: "Add fields to {0} to draw this visual.",
-    and: " and ",
-    points: "{0}: {1} data points",
-};
-
-const FR: { [key: string]: string } = {
-    blank: "(Vide)",
-    true: "Vrai",
-    false: "Faux",
-    landingAdd: "Ajoutez des champs dans {0} pour dessiner ce visuel.",
-    and: " et ",
-    points: "{0} : {1} points de données",
-};
-
-/** The catalogue's language for a locale tag: French for `fr` and `fr-*`, else English. */
-export function langOf(locale: string | undefined | null): Lang {
-    const tag = typeof locale === "string" ? locale.trim().toLowerCase() : "";
-    return tag === "fr" || tag.startsWith("fr-") || tag.startsWith("fr_") ? "fr" : "en";
+/** Month and weekday names (Sunday first). */
+export interface Names {
+    months: string[];
+    monthsAbbr: string[];
+    days: string[];
+    daysAbbr: string[];
 }
 
-/** The string `key` in the locale's language, `{0}`, `{1}`… replaced by `args`. */
-export function t(locale: string | undefined | null, key: string, ...args: (string | number)[]): string {
-    const table = langOf(locale) === "fr" ? FR : EN;
-    const text = Object.prototype.hasOwnProperty.call(table, key) ? table[key] : (Object.prototype.hasOwnProperty.call(EN, key) ? EN[key] : key);
+/** How a language writes numbers and dates (BIcraft's own culture data, crates/locale). */
+export interface Culture {
+    /** Digit group and decimal separators, and what follows a percentage's number. */
+    group: string;
+    decimal: string;
+    percent: string;
+    /** 2: a whole part of four digits is not grouped in a label (es). */
+    minGrouping: number;
+    /** What follows a number in thousands, millions, billions and trillions. */
+    units: string[];
+    /** The names in the culture's own patterns, and those a format string's `mmm` and `dddd` write. */
+    names: Names;
+    tokens: Names;
+    /** The months' and weekdays' short names in headings and ticks. */
+    shortMonths: string[];
+    shortDays: string[];
+    /** A month and its year (`{m}`, `{y}`), a month and its day (`{m}`, `{d}`). */
+    monthYear: string;
+    monthDay: string;
+    am: string;
+    pm: string;
+    dateSep: string;
+    timeSep: string;
+    shortDate: string;
+    longDate: string;
+    longTime: string;
+    mediumDate: string;
+    mediumTime: string;
+    /** First day of the week (0 = Sunday) and week-1 rule of `w` and `ww`. */
+    firstDay: number;
+    firstWeek: number;
+}
+
+/**
+ * The catalogue's language of a locale tag (`fr-CA` is `fr`, `zh-CN` is `zh`), `en` for one it
+ * does not have, Chinese in traditional characters included. The twin of `lang_of` in
+ * crates/render/src/visual_words.rs.
+ */
+export function langOf(locale: string | undefined | null): string {
+    const parts = (typeof locale === "string" ? locale : "").trim().toLowerCase().split(/[-_]/);
+    if (parts[0] === "zh" && parts.some((p) => p === "hant" || p === "tw" || p === "hk" || p === "mo")) {
+        return "en";
+    }
+    return Object.prototype.hasOwnProperty.call(CULTURES, parts[0]) ? parts[0] : "en";
+}
+
+/** The culture of a locale tag's language. */
+export function cultureOf(locale: string | undefined | null): Culture {
+    return CULTURES[langOf(locale)];
+}
+
+/** The phrase `key` (its English text, and after a `|` its context) in the locale's language, `{0}`, `{1}`… replaced by `args`. */
+export function word(locale: string | undefined | null, key: string, ...args: (string | number)[]): string {
+    const table = WORDS[langOf(locale)];
+    const text = table && Object.prototype.hasOwnProperty.call(table, key) ? table[key] : key.split("|")[0];
     return text.replace(/\{(\d)\}/g, (m: string, d: string) => {
         const i = Number(d);
         return i < args.length ? String(args[i]) : m;
@@ -44,10 +81,6 @@ export function joinNames(locale: string | undefined | null, names: string[]): s
     if (names.length <= 1) {
         return names.join("");
     }
-    return names.slice(0, -1).join(", ") + t(locale, "and") + names[names.length - 1];
-}
-
-/** A visual's own text in the locale's language. */
-export function pick(locale: string | undefined | null, text: { en: string; fr: string }): string {
-    return langOf(locale) === "fr" ? text.fr : text.en;
+    const first = names.slice(0, -1).reduce((a, b) => word(locale, "{0}, {1}", a, b));
+    return word(locale, "{0} and {1}", first, names[names.length - 1]);
 }

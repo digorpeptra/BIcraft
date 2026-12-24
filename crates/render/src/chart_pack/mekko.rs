@@ -7,23 +7,24 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, axis_ink, cell_label, cell_num, cell_text, est, fit, grid_line, highlighted, hl_num, is_fr,
-    legend, legend_extra, line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, outlined,
-    pct_label, plot_back, rows_of, text, text_in,
+    Out, PAD, axis_ink, cell_label, cell_num, cell_text, est, fit, grid_line, highlighted, hl_num, lang_of,
+    legend, legend_extra, line, look_of, names_of, opt_bool, opt_color, opt_enum, opt_num, options_of,
+    outlined, pct_label, plot_back, rows_of, text, text_in, title_above, title_below, title_row,
 };
+use crate::inks::Ink;
 use crate::look::text_w;
-use crate::spec::{Prim, dressed};
+use crate::spec::{Prim, TextOpts, dressed};
 
 pub const MAX_ROWS: usize = 3000;
 pub const MAX_CATEGORIES: usize = 50;
 pub const MAX_SERIES: usize = 20;
-/// Series with a colour option (`color1` … `color6`).
-pub const SERIES_COLORS: usize = 6;
+/// Series with a colour option (`color1` … `color20`): every series drawn.
+pub const SERIES_COLORS: usize = MAX_SERIES;
 
 /// Lays out `{rows: [[category, series, value]], options}` in a `w`×`h` visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
-    let fr = is_fr(input);
+    let lang = lang_of(input);
     let k = look_of(input);
     let tl = text_in(
         input,
@@ -37,6 +38,17 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let show_labels = tl.shown(opt_bool(o, "showLabels", true));
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
     let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Top") == "Top";
+    // the axis titles, drawn when their card's Title switch is on: the fields' names
+    let txt = text_in(input, "xTitle", k.tick, k.text);
+    let tyt = text_in(input, "yTitle", k.tick, k.text);
+    let titled = |t: &TextOpts, f: usize| {
+        if t.shown(false) {
+            names_of(input, &[f])
+        } else {
+            String::new()
+        }
+    };
+    let (x_title, y_title) = (titled(&txt, 0), titled(&tyt, 2));
     let (show_x, show_y) = (tx.shown(true), ty.shown(true));
     // the labels' decimals (a share in percent)
     let dec = tl.decimals.unwrap_or(0);
@@ -100,7 +112,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         return out;
     }
     // a series takes the look's palette colour (the theme's or BIcraft's), or its colour option
-    // when one is set (the first six)
+    // when one is set
     // over them, the default colour when set
     let colors: Vec<String> = (0..series.len())
         .map(|i| {
@@ -123,29 +135,49 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         0.0
     };
     if with_legend && legend_top {
-        legend(&mut out.prims, &k, &series, &colors, PAD, PAD + 4.0, w - PAD, &tg);
+        legend(
+            &mut out,
+            input,
+            &k,
+            &series,
+            &colors,
+            PAD,
+            PAD + 4.0,
+            w - PAD,
+            &tg,
+            &Ink::Hatch,
+        );
     }
     let x0 = PAD
         + if show_y {
-            36f64.max(est(&pct_label(100.0, 0, fr), ty.set.size) + 6.0)
+            36f64.max(est(&pct_label(100.0, 0, lang), ty.set.size) + 6.0)
         } else {
             6.0
         };
     let x1 = w - PAD;
+    let title_top = if with_legend && legend_top {
+        PAD + legend_row
+    } else {
+        PAD
+    };
+    let above = title_above(&mut out.prims, &k, &y_title, &tyt, title_top, w);
     let y0 = if with_legend && legend_top {
         PAD + legend_row + 4.0
     } else {
         PAD + 6.0
-    } + if width_axis { 14.0 } else { 0.0 };
+    } + above
+        + if width_axis { 14.0 } else { 0.0 };
     let x_row = if show_x {
         18.0 + (tx.set.size - k.tick).max(0.0)
     } else {
         4.0
     };
-    let y1 = h - PAD - x_row - if legend_top { 0.0 } else { legend_row };
+    let foot = h - PAD - if legend_top { 0.0 } else { legend_row };
+    let y1 = foot - x_row - title_row(&k, &x_title, &txt);
     if with_legend && !legend_top {
         legend(
-            &mut out.prims,
+            &mut out,
+            input,
             &k,
             &series,
             &colors,
@@ -153,6 +185,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             h - PAD - legend_row + 4.0,
             w - PAD,
             &tg,
+            &Ink::Hatch,
         );
     }
     let pw = x1 - x0;
@@ -167,7 +200,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         grid_line(&mut out.prims, o, &k, x0, y, x1, y);
         if show_y {
             out.prims.push(dressed(
-                text(x0 - 4.0, y, pct_label(t, 0, fr), ty.set.size, k.text, "end"),
+                text(x0 - 4.0, y, pct_label(t, 0, lang), ty.set.size, k.text, "end"),
                 &ty,
             ));
         }
@@ -187,7 +220,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             out.prims.push(text(
                 x,
                 y0 - 9.0,
-                pct_label(t, 0, fr),
+                pct_label(t, 0, lang),
                 k.tick - 1.0,
                 k.text,
                 anchor,
@@ -257,7 +290,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     Prim::Rect { deco, .. } if !deco.grad.is_empty() => deco.grad.clone(),
                     _ => color.clone(),
                 };
-                out.prims.push(if lit { crate::look::dim(tile) } else { tile });
+                out.prims.push(if lit {
+                    crate::look::dim(tile).inked(Ink::Empty)
+                } else {
+                    tile.inked(Ink::Hatch(si))
+                });
                 // its highlighted part from its foot, over the dimmed segment
                 if let Some(hv) = crate::look::part(v, hsum.filter(|_| lit)) {
                     let hp = ((sh - g) * hv) / v;
@@ -265,11 +302,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                         first as i64,
                         json!({"category": ci, "series": si, "share": share}),
                     );
-                    out.prims
-                        .push(k.tile(x, base - g - hp, inner, hp, &color, 3.0, true));
+                    out.prims.push(
+                        k.tile(x, base - g - hp, inner, hp, &color, 3.0, true)
+                            .inked(Ink::Hatch(si)),
+                    );
                 }
                 if show_labels {
-                    let label = pct_label(share * 100.0, dec, fr);
+                    let label = pct_label(share * 100.0, dec, lang);
                     if est(&label, size) + 4.0 <= inner && sh >= size + 4.0 {
                         let ink = k.on(&top, &color);
                         out.prims.push(dressed(
@@ -312,5 +351,6 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     out.prims.push(line(x0, y1, x1, y1, &axis, 1.0));
+    title_below(&mut out.prims, &k, &x_title, &txt, x0, x1, foot);
     out
 }

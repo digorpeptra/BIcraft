@@ -521,7 +521,7 @@ fn lay_in(v: &Value, view: gantt::View) -> gantt::Layout {
     let s = page(v.clone());
     let ctx = data::Ctx::new(&s, &fonts, None);
     let ds = data::dataset(v, "gantt", &ctx);
-    gantt::layout_in(v, &ds, 900.0, 300.0, view)
+    gantt::layout_in(v, &ds, 900.0, 300.0, view, Default::default())
 }
 
 /// A Gantt of `n` tasks without categories, a week each, one after the other.

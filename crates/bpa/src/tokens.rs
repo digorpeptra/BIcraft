@@ -2,6 +2,8 @@
 //! (`Type = DIV and Next.Type <> INTEGER_LITERAL`). Built on `bicraft_dax`'s lexer; the type
 //! names are listed in `docs/formats/bpa.md`.
 
+use std::collections::HashSet;
+
 use bicraft_dax::TokenKind;
 
 use crate::objects::ModelView;
@@ -117,13 +119,13 @@ pub(crate) fn tokenize(
         return Err(format!("the expression has more than {MAX_TOKENS} DAX tokens"));
     }
     // Variables declared anywhere in the expression (`VAR name = …`).
-    let mut vars: Vec<String> = Vec::new();
+    let mut vars: HashSet<String> = HashSet::new();
     for w in toks.windows(2) {
         if let [a, b] = w
             && let (TokenKind::Ident(k), TokenKind::Ident(n)) = (&a.kind, &b.kind)
             && k.eq_ignore_ascii_case("VAR")
         {
-            vars.push(n.to_lowercase());
+            vars.insert(n.to_lowercase());
         }
     }
     let is_table = |name: &str| view.table_index(name).is_some();

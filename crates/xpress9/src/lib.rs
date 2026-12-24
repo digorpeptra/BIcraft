@@ -52,7 +52,7 @@ pub use datamodel::{
 };
 pub use dec_lz77::{BLOCK_HEADER_SIZE, BlockHeader, Decoder};
 pub use dec_par::MAX_DECODE_THREADS;
-pub use dec_ranges::RangedDataModel;
+pub use dec_ranges::{PartReader, PartSource, RangedDataModel};
 pub use enc_lz77::{Encoder, EncoderParams, FLAG_USE_SSE2};
 pub use misc::{XPRESS9_MAGIC, xpress9_crc32};
 pub use stream::{

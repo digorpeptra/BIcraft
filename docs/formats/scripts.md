@@ -61,7 +61,7 @@ value float), dates that became date-times at midnight. Date-times keep the mill
 ## Exchange
 
 Each run writes to a folder of its own under the system's temporary folder (owner-only on Unix),
-removed when the run ends: `script.py` or `script.R` (the script as written), BIcraft's
+removed when the run ends (or, after a crash, by a script run a day later): `script.py` or `script.R` (the script as written), BIcraft's
 `wrapper.py` or `wrapper.R` (`crates/scripts/src/`), `inputs.csv` (a record per input: variable,
 file) and `in<i>.csv`. The wrapper reads the inputs, runs the script in a scope of its own, and
 writes `out/frames.csv` (name, file) and `out/<i>.csv`. Tables are CSV, UTF-8, every field

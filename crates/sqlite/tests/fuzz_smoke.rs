@@ -47,6 +47,13 @@ fn exercise(data: &[u8]) {
                 }
             }
         }
+        if let Ok(Some(blocks)) = db.blocks(name) {
+            for b in 0..blocks.len() {
+                if blocks.read(b, |_| true).is_err() {
+                    break;
+                }
+            }
+        }
     }
 }
 

@@ -1,7 +1,9 @@
 //! Modeling › Manage relationships (Power BI Desktop's dialog, as Microsoft Learn's "Create and
 //! manage relationships in Power BI Desktop" describes it): the list of the model's relationships
 //! with their active check box, from and to columns, cardinality and cross filter direction;
-//! New, Autodetect, Edit and Delete. The Create / Edit relationship window picks a table for each
+//! New, Autodetect, Edit and Delete. Its headers sort it, two lists keep one cardinality or one
+//! direction, and a row's menu holds Edit, Make active or inactive and Delete (view state, but
+//! for the menu's commands). The Create / Edit relationship window picks a table for each
 //! end, shows a preview of its first rows (`table.rows`, the Data view's read) and takes the column
 //! from a click on the preview's header; cardinality, cross filter direction, "Make this
 //! relationship active", "Assume referential integrity" and "Apply security filter in both
@@ -22,7 +24,7 @@ use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// Rows each preview shows.
 const PREVIEW_ROWS: usize = 5;
@@ -94,6 +96,80 @@ pub struct Manage {
     /// The snapshot revision the list was read at.
     pub rev: Option<u64>,
     pub error: Option<String>,
+    /// Only the relationships of this cardinality.
+    pub card: Option<Card>,
+    /// Only those that filter both ways (`true`) or one way.
+    pub both: Option<bool>,
+    /// The column the list is sorted by, and whether from the last to the first; `None`: the
+    /// model's order.
+    pub sort: Option<(Head, bool)>,
+}
+
+impl Manage {
+    /// Whether the filters keep `r`.
+    fn keeps(&self, r: &Row) -> bool {
+        self.card.is_none_or(|c| c == r.card()) && self.both.is_none_or(|b| b == r.both)
+    }
+
+    /// The rows shown, by their index in `rows`: those the filters keep, sorted.
+    fn shown(&self, rows: &[Row]) -> Vec<usize> {
+        let mut v: Vec<(usize, &Row)> = rows.iter().enumerate().filter(|(_, r)| self.keeps(r)).collect();
+        if let Some((head, desc)) = self.sort {
+            v.sort_by_cached_key(|(_, r)| head.key(r));
+            if desc {
+                v.reverse();
+            }
+        }
+        v.into_iter().map(|(i, _)| i).collect()
+    }
+
+    /// A click on a header: its column from the first to the last, then from the last, then the
+    /// model's order.
+    fn sort_by(&mut self, head: Head) {
+        self.sort = match self.sort {
+            Some((h, false)) if h == head => Some((head, true)),
+            Some((h, true)) if h == head => None,
+            _ => Some((head, false)),
+        };
+    }
+}
+
+/// The list's columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Head {
+    Active,
+    From,
+    To,
+    Card,
+    Direction,
+}
+
+impl Head {
+    const ALL: [Head; 5] = [Head::Active, Head::From, Head::To, Head::Card, Head::Direction];
+
+    fn label(self, l: Lang) -> &'static str {
+        match self {
+            Head::Active => l.t("Active", "Active"),
+            Head::From => l.t("From: Table (Column)", "De : Table (Colonne)"),
+            Head::To => l.t("To: Table (Column)", "Vers : Table (Colonne)"),
+            Head::Card => l.t("Cardinality", "Cardinalité"),
+            Head::Direction => l.t("Cross filter", "Filtrage croisé"),
+        }
+    }
+
+    /// What the rows are sorted by: the active ones first, names ignoring case, the
+    /// cardinalities in the order the list of them has.
+    fn key(self, r: &Row) -> (usize, String, String) {
+        let name = |t: &str, c: &str| (0, t.to_lowercase(), c.to_lowercase());
+        let rank = |n: usize| (n, String::new(), String::new());
+        match self {
+            Head::Active => rank(usize::from(!r.active)),
+            Head::From => name(&r.from_table, &r.from_column),
+            Head::To => name(&r.to_table, &r.to_column),
+            Head::Card => rank(Card::ALL.iter().position(|c| *c == r.card()).unwrap_or(0)),
+            Head::Direction => rank(usize::from(r.both)),
+        }
+    }
 }
 
 /// The cardinality picker's four choices.
@@ -607,7 +683,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         list(app);
     }
     let mut calls: Vec<(Call, Step)> = Vec::new();
-    if let Some(mut m) = app.cmd.rels.clone() {
+    if let Some(mut m) = app.cmd.rels.take() {
         let mut open = true;
         let mut close = false;
         let mut new = false;
@@ -636,7 +712,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 );
             });
         let editing = app.cmd.rel_edit.is_some();
-        if !editing && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !editing && crate::keyboard::escape(ctx) {
             close = true;
         }
         app.cmd.rels = (open && !close).then_some(m);
@@ -650,7 +726,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             crate::ribbon::invoke(app, crate::autodetect::COMMAND, json!({}));
         }
     }
-    if let Some(mut e) = app.cmd.rel_edit.clone() {
+    if let Some(mut e) = app.cmd.rel_edit.take() {
         let mut open = true;
         let mut close = false;
         let mut ok = None;
@@ -673,7 +749,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
                 ok = editor_footer(ui, &e, l, &mut close);
             });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if crate::keyboard::escape(ctx) {
             close = true;
         }
         // the previews of the tables picked
@@ -732,6 +808,25 @@ fn manage_body(
         return;
     };
     let one = |c: &str| if c == "one" { "1" } else { "*" };
+    if !rows.is_empty() {
+        filters(ui, m, l);
+    }
+    let shown = m.shown(&rows);
+    if !rows.is_empty() {
+        let count = crate::tr!(
+            l,
+            "{shown} of {total} relationships",
+            "{shown} relations sur {total}",
+            shown = shown.len(),
+            total = rows.len()
+        );
+        let r = ui.label(RichText::new(&count).color(t.text_dim));
+        crate::keyboard::live_region(ui.ctx(), r.id, &count);
+        // a relationship the filters hide is not the one Edit and Delete act on
+        if m.sel.is_some_and(|i| !shown.contains(&i)) {
+            m.sel = None;
+        }
+    }
     egui::ScrollArea::vertical()
         .id_salt("bicraft-relationships-list")
         .max_height(300.0)
@@ -751,17 +846,11 @@ fn manage_body(
                 .striped(true)
                 .spacing(egui::vec2(14.0, 6.0))
                 .show(ui, |ui| {
-                    for h in [
-                        l.t("Active", "Active"),
-                        l.t("From: Table (Column)", "De : Table (Colonne)"),
-                        l.t("To: Table (Column)", "Vers : Table (Colonne)"),
-                        l.t("Cardinality", "Cardinalité"),
-                        l.t("Cross filter", "Filtrage croisé"),
-                    ] {
-                        ui.label(RichText::new(h).font(theme::bold(12.0)));
+                    for h in Head::ALL {
+                        header(ui, m, h, l);
                     }
                     ui.end_row();
-                    for (i, r) in rows.iter().enumerate() {
+                    for (i, r) in shown.iter().filter_map(|i| Some((*i, rows.get(*i)?))) {
                         let from = format!("{} ({})", r.from_table, r.from_column);
                         let to = format!("{} ({})", r.to_table, r.to_column);
                         let mut a = r.active;
@@ -772,18 +861,8 @@ fn manage_body(
                             egui::WidgetInfo::selected(egui::Role::CheckBox, true, a, &label)
                         });
                         if resp.changed() {
-                            let mut p = r.reference();
-                            if let Value::Object(o) = &mut p {
-                                o.insert("active".into(), json!(a));
-                            }
                             m.error = None;
-                            calls.push((
-                                Call {
-                                    id: "relationship.set",
-                                    params: p,
-                                },
-                                Step::Change,
-                            ));
+                            calls.push(set_active(r, a));
                         }
                         let s = ui.selectable_label(m.sel == Some(i), &from);
                         if s.clicked() {
@@ -792,13 +871,15 @@ fn manage_body(
                         if s.double_clicked() {
                             *edit_row = Some(r.clone());
                         }
+                        if s.secondary_clicked() {
+                            m.sel = Some(i);
+                        }
+                        crate::keyboard::context_menu(&s, |ui| {
+                            row_menu(ui, m, r, l, calls, edit_row);
+                        });
                         ui.label(&to);
                         ui.label(format!("{}:{}", one(&r.from_card), one(&r.to_card)));
-                        ui.label(if r.both {
-                            l.t("Both", "Les deux")
-                        } else {
-                            l.t("Single", "Unique")
-                        });
+                        ui.label(direction(r.both, l));
                         ui.end_row();
                     }
                 });
@@ -806,6 +887,113 @@ fn manage_body(
     if let Some(e) = &m.error {
         ui.label(RichText::new(format!("⚠ {e}")).color(t.warn));
     }
+}
+
+/// The two lists that keep one cardinality, one direction.
+fn filters(ui: &mut Ui, m: &mut Manage, l: Lang) {
+    ui.horizontal(|ui| {
+        let all = l.t("All", "Toutes");
+        let label = l.t("Cardinality", "Cardinalité");
+        ui.label(label);
+        let choices: Vec<String> = std::iter::once(all)
+            .chain(Card::ALL.map(|c| c.label(l)))
+            .map(str::to_string)
+            .collect();
+        let current = m.card.map_or(all, |c| c.label(l));
+        let name = l.t("Cardinality shown", "Cardinalité affichée");
+        if let Some(i) = combo(ui, "bicraft-rels-card", name, current, &choices, None, 200.0) {
+            m.card = i.checked_sub(1).and_then(|i| Card::ALL.get(i)).copied();
+        }
+        ui.add_space(12.0);
+        ui.label(l.t("Cross filter", "Filtrage croisé"));
+        let choices = [all, direction(false, l), direction(true, l)].map(str::to_string);
+        let current = m.both.map_or(all, |b| direction(b, l));
+        let name = l.t("Cross filter shown", "Filtrage croisé affiché");
+        if let Some(i) = combo(ui, "bicraft-rels-both", name, current, &choices, None, 120.0) {
+            m.both = i.checked_sub(1).map(|i| i == 1);
+        }
+    });
+}
+
+fn direction(both: bool, l: Lang) -> &'static str {
+    if both {
+        l.t("Both", "Les deux")
+    } else {
+        l.t("Single", "Unique")
+    }
+}
+
+/// A column's header: a click sorts the list by it.
+fn header(ui: &mut Ui, m: &mut Manage, head: Head, l: Lang) {
+    let text = head.label(l);
+    let sorted = m.sort.filter(|(h, _)| *h == head).map(|(_, desc)| desc);
+    let name = match sorted {
+        None => text.to_string(),
+        Some(false) => format!("{text}, {}", l.t("sorted ascending", "tri croissant")),
+        Some(true) => format!("{text}, {}", l.t("sorted descending", "tri décroissant")),
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let r = ui.add(egui::Button::new(RichText::new(text).font(theme::bold(12.0))).frame(false));
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sorted.is_some(), &name));
+        // the mark's room is kept, so that a sort moves no column
+        let (mark, _) = ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+        if let Some(desc) = sorted {
+            let ink = Tokens::get(ui.ctx()).text;
+            crate::answer::triangle(ui, mark.center(), !desc, ink);
+        }
+        if r.clicked() {
+            m.sort_by(head);
+        }
+    });
+}
+
+/// A row's menu: Edit, Make active or inactive, Delete.
+fn row_menu(
+    ui: &mut Ui,
+    m: &mut Manage,
+    r: &Row,
+    l: Lang,
+    calls: &mut Vec<(Call, Step)>,
+    edit_row: &mut Option<Row>,
+) {
+    ui.set_min_width(180.0);
+    if ui.button(l.t("Edit…", "Modifier…")).clicked() {
+        *edit_row = Some(r.clone());
+    }
+    let active = if r.active {
+        l.t("Make inactive", "Rendre inactive")
+    } else {
+        l.t("Make active", "Rendre active")
+    };
+    if ui.button(active).clicked() {
+        m.error = None;
+        calls.push(set_active(r, !r.active));
+    }
+    if ui.button(l.t("Delete", "Supprimer")).clicked() {
+        remove(m, r, calls);
+    }
+}
+
+fn set_active(r: &Row, active: bool) -> (Call, Step) {
+    let mut params = r.reference();
+    if let Value::Object(o) = &mut params {
+        o.insert("active".into(), json!(active));
+    }
+    let id = "relationship.set";
+    (Call { id, params }, Step::Change)
+}
+
+fn remove(m: &mut Manage, r: &Row, calls: &mut Vec<(Call, Step)>) {
+    m.sel = None;
+    m.error = None;
+    calls.push((
+        Call {
+            id: "relationship.remove",
+            params: r.reference(),
+        },
+        Step::Change,
+    ));
 }
 
 /// New, Autodetect, Edit and Delete at the left, Close at the right.
@@ -834,25 +1022,17 @@ fn manage_footer(
         }
         let r = ui
             .add_enabled(selected.is_some(), egui::Button::new(l.t("Edit…", "Modifier…")))
-            .on_disabled_hover_text(why);
+            .why_disabled(why);
         if r.clicked() {
             *edit_row = selected.clone();
         }
         let r = ui
             .add_enabled(selected.is_some(), egui::Button::new(l.t("Delete", "Supprimer")))
-            .on_disabled_hover_text(why);
+            .why_disabled(why);
         if r.clicked()
             && let Some(row) = &selected
         {
-            m.sel = None;
-            m.error = None;
-            calls.push((
-                Call {
-                    id: "relationship.remove",
-                    params: row.reference(),
-                },
-                Step::Change,
-            ));
+            remove(m, row, calls);
         }
     });
     *close |= footer.cancel.clicked();
@@ -865,13 +1045,15 @@ fn combo(
     label: &str,
     current: &str,
     choices: &[String],
-    enabled: bool,
+    why: Option<&str>,
+    width: f32,
 ) -> Option<usize> {
+    let enabled = why.is_none();
     let mut picked = None;
     ui.add_enabled_ui(enabled, |ui| {
         let r = egui::ComboBox::from_id_salt(id)
-            .selected_text(current)
-            .width(260.0)
+            .selected_text(widgets::choice(ui, current, width))
+            .width(width)
             .show_ui(ui, |ui| {
                 for (i, c) in choices.iter().enumerate() {
                     if ui.selectable_label(c == current, c).clicked() {
@@ -881,6 +1063,7 @@ fn combo(
             });
         r.response
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label));
+        r.response.why(enabled, why.unwrap_or_default());
     });
     picked
 }
@@ -919,7 +1102,8 @@ fn editor_body(ui: &mut Ui, e: &mut Editor, all: &[(String, Vec<String>, bool)],
                 label,
                 &shown,
                 &names,
-                true,
+                None,
+                260.0,
             ) && let Some(n) = names.get(i)
                 && *n != s.table
             {
@@ -958,7 +1142,8 @@ fn editor_body(ui: &mut Ui, e: &mut Editor, all: &[(String, Vec<String>, bool)],
                 l.t("Cardinality", "Cardinalité"),
                 e.card.label(l),
                 &labels,
-                true,
+                None,
+                260.0,
             ) && let Some(c) = Card::ALL.get(i)
             {
                 e.card = *c;
@@ -985,7 +1170,13 @@ fn editor_body(ui: &mut Ui, e: &mut Editor, all: &[(String, Vec<String>, bool)],
                 l.t("Cross-filter direction", "Direction du filtrage croisé"),
                 &shown,
                 &labels,
-                e.card != Card::OneToOne,
+                (e.card == Card::OneToOne).then(|| {
+                    l.t(
+                        "One to one always filters in both directions.",
+                        "Un à un filtre toujours dans les deux sens.",
+                    )
+                }),
+                260.0,
             ) {
                 e.both = i == 1;
             }
@@ -1010,7 +1201,7 @@ fn editor_body(ui: &mut Ui, e: &mut Editor, all: &[(String, Vec<String>, bool)],
             ),
         );
         if !rely_ok {
-            r.on_disabled_hover_text(l.t(
+            r.why_disabled(l.t(
                 "For DirectQuery or Dual tables, not many-to-many",
                 "Pour des tables DirectQuery ou Double, hors plusieurs à plusieurs",
             ));
@@ -1029,7 +1220,7 @@ fn editor_body(ui: &mut Ui, e: &mut Editor, all: &[(String, Vec<String>, bool)],
             ),
         );
         if !both {
-            r.on_disabled_hover_text(l.t(
+            r.why_disabled(l.t(
                 "Needs cross filtering in both directions",
                 "Nécessite un filtrage croisé dans les deux sens",
             ));

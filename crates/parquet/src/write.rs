@@ -37,7 +37,7 @@ pub enum Codec {
 }
 
 impl Codec {
-    fn id(self) -> i32 {
+    pub(crate) fn id(self) -> i32 {
         match self {
             Codec::Uncompressed => crate::codec::UNCOMPRESSED,
             Codec::Snappy => crate::codec::SNAPPY,
@@ -48,7 +48,7 @@ impl Codec {
         }
     }
 
-    fn compress(self, data: &[u8]) -> Vec<u8> {
+    pub(crate) fn compress(self, data: &[u8]) -> Vec<u8> {
         match self {
             Codec::Uncompressed => data.to_vec(),
             Codec::Snappy => {

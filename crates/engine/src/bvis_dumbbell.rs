@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftDumbbell6F1A8C3E9D2B7F4A0C5E",
     name: "bicraftDumbbell",
     display_name: "BIcraft Dumbbell",
-    version: "1.6.0.0",
+    version: "1.11.0.0",
     description: "Two values per category as dumbbells or a slope chart (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -103,11 +103,22 @@ pub(super) const DEF: Def = Def {
             kind: PropKind::Bool,
             display: "Gridlines",
         },
+        super::GRID_WIDTH,
+        super::GRID_STYLE,
+        super::AXIS_COLOR,
+        super::PLOT_COLOR,
+        super::PLOT_TRANSPARENCY,
+        Prop {
+            object: "legend",
+            property: "position",
+            kind: PropKind::Enum(&["Top", "Bottom"]),
+            display: "Position",
+        },
     ],
     mappings,
     layout_ts: include_str!("bvis/dumbbell.ts"),
     visual_ts: include_str!("bvis/dumbbell_visual.ts"),
-    text: &["labels", "x", "y", "legend"],
+    text: &["labels", "x", "xTitle", "y", "yTitle", "legend"],
 };
 
 /// One row per category value (up to 200), the two measures bound.

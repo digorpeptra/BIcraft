@@ -5,9 +5,12 @@
 //! same rows in the same order or the same error; the paths taken are counted, so that a silent
 //! fall back shows.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
-use super::storage::cells::{cells_hits, set_cells_off};
+use super::storage::cells::over::over_hits;
+use super::storage::cells::{CellItem, cells_hits, set_cells_off};
 use super::storage_fuzz::{Rng, Spec, model, spec};
 use super::storage_tests::{evaluate, same};
 use crate::Session;
@@ -124,7 +127,27 @@ const MEASURES: &[(&str, &str, bool)] = &[
     (
         "Moyenne",
         "AVERAGEX(VALUES(Magasin[MagasinKey]), [Evolution])",
-        false,
+        true,
+    ),
+    (
+        "Rang vu",
+        "RANKX(ALLSELECTED(Produit[Categorie]), DIVIDE([CA], [Qte]))",
+        true,
+    ),
+    (
+        "Rang dans",
+        "RANKX(FILTER(ALL(Produit[Categorie], Produit[ProduitKey]), Produit[Categorie] = SELECTEDVALUE(Produit[Categorie])), [CA])",
+        true,
+    ),
+    (
+        "Meilleur mois",
+        "MAXX(FILTER(VALUES(Calendrier[Mois]), [Qte] > 1), [CA] + Calendrier[Mois])",
+        true,
+    ),
+    (
+        "Magasins en hausse",
+        "COUNTROWS(FILTER(VALUES(Magasin[MagasinKey]), [CA] > [CA N-1]))",
+        true,
     ),
     // errors in some cells
     ("Débordement", "[CA] * 100000000 * 100000000", false),
@@ -302,6 +325,144 @@ fn the_measures_of_a_report_are_computed_at_once() {
     }
 }
 
+/// The rows of a table of values, or of a small table, with composite measures: at once, as one by
+/// one; with a filter around them, and `ALLSELECTED` in the measure.
+#[test]
+fn composite_measures_of_a_tables_rows_are_computed_at_once() {
+    let mut r = Rng(77);
+    let sp = Spec {
+        both: false,
+        orphans: true,
+        rows: 2000,
+        ..spec(&mut r)
+    };
+    let mut s = star(&sp, 9);
+    for q in [
+        "ADDCOLUMNS(VALUES(Produit[ProduitKey]), \"v\", [Evolution])",
+        "ADDCOLUMNS(VALUES(Calendrier[Mois]), \"v\", Calendrier[Mois] * [CA] / [Qte])",
+        "ADDCOLUMNS(ALL(Produit[Categorie], Produit[ProduitKey]), \"v\", IF([Qte] > 3, [Part vue], -1))",
+        "TOPN(5, VALUES(Produit[ProduitKey]), DIVIDE([CA], [Qte]), ASC, Produit[ProduitKey])",
+        "ROW(\"v\", MAXX(Magasin, [CA] - [CA N-1]))",
+    ] {
+        for q in [
+            format!("EVALUATE {q}"),
+            format!("EVALUATE CALCULATETABLE({q}, Produit[Categorie] <> \"C01\", Calendrier[Mois] < 9)"),
+        ] {
+            let before = over_hits()[0];
+            assert!(agree(&mut s, &q), "{q}");
+            assert!(over_hits()[0] > before, "{q}");
+        }
+    }
+}
+
+/// The products of a category, by category: a product's row has its category, which is left out of
+/// the grouping unless a measure tells whether it is filtered.
+#[test]
+fn a_grouping_column_the_rows_imply_changes_nothing() {
+    let mut r = Rng(79);
+    let sp = Spec {
+        both: false,
+        rows: 2000,
+        ..spec(&mut r)
+    };
+    let mut s = star(&sp, 12);
+    for (body, at_once) in [
+        ("[Evolution]", true),
+        // (whether the category is filtered is asked in each row's own context)
+        (
+            "CALCULATE(IF(ISFILTERED(Produit[Categorie]), [CA], [Qte]))",
+            false,
+        ),
+        // the row's category is what is left once its key's filter is removed
+        ("CALCULATE([CA] + [Qte], ALL(Produit[ProduitKey]))", true),
+    ] {
+        for groups in ["Produit[Categorie]", "Produit[Categorie], Calendrier[Annee]"] {
+            for src in ["VALUES(Produit[ProduitKey])", "ALL(Produit[ProduitKey])"] {
+                let q = format!("EVALUATE SUMMARIZECOLUMNS({groups}, \"v\", SUMX({src}, {body}))");
+                let before = over_hits()[1];
+                assert!(agree(&mut s, &q), "{q}");
+                assert!(over_hits()[1] > before || !at_once, "{q}");
+            }
+        }
+    }
+}
+
+/// A column the grouping's own column decides, or not: a product's category, a category's product.
+#[test]
+fn another_column_of_the_groupings_table_is_read_off_its_rows() {
+    let mut r = Rng(78);
+    let sp = Spec {
+        both: false,
+        orphans: true,
+        rows: 2000,
+        ..spec(&mut r)
+    };
+    let mut s = star(&sp, 10);
+    for (key, other) in [
+        ("Produit[ProduitKey]", "Produit[Categorie]"),
+        ("Produit[Categorie]", "Produit[ProduitKey]"),
+        ("Calendrier[Date]", "Calendrier[Mois]"),
+        ("Calendrier[Annee], Calendrier[Mois]", "Calendrier[Date]"),
+    ] {
+        for filter in ["", "TREATAS({\"C01\", \"C03\"}, Produit[Categorie]), "] {
+            for item in [
+                format!("SELECTEDVALUE({other}, [Qte]) & [Qte]"),
+                format!("IF(HASONEVALUE({other}), [CA], -1)"),
+            ] {
+                let q = format!("EVALUATE SUMMARIZECOLUMNS({key}, {filter}\"n\", [Lignes], \"v\", {item})");
+                let before = cells_hits().0;
+                assert!(agree(&mut s, &q), "{q}");
+                assert!(cells_hits().0 > before, "{q}");
+            }
+        }
+    }
+}
+
+/// Whether a few cells are computed at once is asked of each measure once: of measures that use one
+/// another thirty times, eight deep, every path to the last one was followed.
+#[test]
+fn measures_used_many_times_are_looked_into_once() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Deep"}));
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "T", "partition": {"source_type": "m", "expression": "#table({}, {})"}}),
+    );
+    for k in 0..9 {
+        let e = match k {
+            0 => "1".to_string(),
+            k => format!("COALESCE({})", vec![format!("[M{}]", k - 1); 30].join(", ")),
+        };
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "T", "name": format!("M{k}"), "expression": e}),
+        );
+    }
+    let limits = super::super::PreviewLimits {
+        rows_per_visual: 10,
+        top_rows: false,
+        offset: 0,
+        reduce: false,
+        table_rows: 1_000,
+        fallback_rows: 1_000,
+        budget: std::time::Duration::from_secs(3600),
+        now: 0.0,
+        utc_offset: 0.0,
+    };
+    let mut st = s.preview.acquire(&s);
+    let mut ctx = super::super::Ctx {
+        s: &s,
+        st: &mut st,
+        model: s.model.as_ref().unwrap(),
+        limits: &limits,
+    };
+    let mut eng = super::Engine::new(&mut ctx);
+    let last = eng.measure_def(None, "M8").unwrap();
+    assert!(!eng.iterates_values(CellItem::Measure(&last), &mut HashSet::new(), 0));
+}
+
 /// The usual form of a ranking, by the ranked column alone.
 #[test]
 fn a_ranking_by_its_only_column_is_computed_at_once() {
@@ -402,9 +563,9 @@ fn a_visual_past_the_cap_shows_what_its_cells_give() {
 /// and `DENSE` the different ones.
 #[test]
 fn a_tie_shares_its_place() {
-    let among = (vec![1.0, 2.0, 2.0, 5.0], vec![1.0, 2.0, 5.0]);
+    let among = super::storage::Ranked::new([2.0, 5.0, 1.0, 2.0].map(|x| (x, 0)).to_vec());
     let places = |asc, dense| {
-        [1.0, 2.0, 5.0].map(|x| match super::rank_among(&among, x, asc, dense) {
+        [1.0, 2.0, 5.0].map(|x| match super::rank_among(&among, (x, 0), asc, dense) {
             super::V::Num(n) => n,
             _ => 0.0,
         })

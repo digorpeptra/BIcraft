@@ -21,18 +21,23 @@ literals, `null` in comparisons, `$orderby` null order), *JSON Format* (`@odata.
 Format* and *JSON Verbose Format* (`d`, `results`, `__next`, `EntitySets`, `__metadata`), RFC
 4287 (Atom) and RFC 5023 (AtomPub service documents, `xml:base`). The tests run against an in-process HTTP server of our own
 (`crates/webdata/src/fake.rs`); no Desktop capture and no public service were used, and the M
-shapes were not compared with a file Desktop saved.
+shapes were not compared with a file Desktop saved. Added on 2026-12-23 (G69): Learn's *Handle
+status codes by using Web.Contents*, *Wait-Retry* and *Web.Headers*, RFC 3986 (§5.2, relative
+references), RFC 9110 (`Content-Encoding`, redirects).
 
 ## HTTP
 
 | Point | What BIcraft does |
 |---|---|
 | Client | `ureq` 3 (blocking), rustls with the Mozilla roots (webpki-roots), no proxy, `User-Agent: bicraft/<version>`; plain `http://` is allowed, as in Desktop |
-| Deadlines | connect 30 s; each request 100 s (Power Query's documented default), or the query's `Timeout` <!-- perf-guard: ok (BIcraft's own time-outs, not a measurement) --> |
+| Deadlines | connect 30 s; each request 100 s (`Web.Contents`) or 600 s (`OData.Feed`), Power Query's documented defaults, or the query's `Timeout` <!-- perf-guard: ok (BIcraft's own time-outs, not a measurement) --> |
 | Caps | a response body of at most 256 MiB (and the evaluation's `max_bytes`), headers 64 KiB; more is `Error::LimitExceeded` |
-| Redirects | up to 10, followed by the client |
+| Compression | `Accept-Encoding: gzip, deflate` (unless the query's `Headers` set it); a body is read through its `Content-Encoding` (`deflate` with or without its zlib wrapper), the size cap counting the bytes it becomes; another encoding, or a damaged one, is an error |
+| Interrupted answers | a body shorter than its `Content-Length`, or without its last chunk, is an error, never the content |
+| Redirects | up to 10, followed by the client, for 300, 301, 302, 303, 307 and 308 with a `Location` (relative ones resolved as RFC 3986 says); 307 and 308 keep a `POST`, the others become a `GET` (Learn lists all but 308); one without a `Location` is an error |
+| Requests sent again | 408, 429, 503, 504 and 509, three times at most (`Web.Contents` and the OData connector), after the seconds `Retry-After` names, at least 0.5 s and at most 120 s, else 1, 2 and 4 s; its date form is not read, as Learn says. Learn documents this for `Web.Contents`; the same for OData is BIcraft's choice |
 | Cache | each connector keeps its successful responses by request (URL, headers, body), up to 64 MiB: a query that reads one URL twice sends one request; `IsRetry = true` skips it |
-| URLs | absolute `http`/`https` only, a host and no user name, no space or control character, at most 64 KiB |
+| URLs | absolute `http`/`https` only, a host and no user name, no control character, at most 64 KiB; spaces and characters outside ASCII are percent-encoded. A user name and password written in a URL are refused, and are not repeated in the error or in the firewall's |
 
 ## Web.Contents
 
@@ -46,16 +51,22 @@ shapes were not compared with a file Desktop saved.
 | `Headers` | a record of texts sent as headers; `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`, `Trailer` are refused |
 | `Timeout` | a duration: the request's deadline |
 | `Content` | a binary: the request is a `POST` with that body |
-| `ManualStatusHandling` | a list of status codes whose body is returned instead of an error |
+| `ManualStatusHandling` | a list of status codes whose body is returned instead of an error, a redirect or a new request; 401 and 403 stay credentials errors (Learn: only a custom connector may handle them) |
 | `IsRetry` | `true`: the cache is not read |
-| `ExcludedFromCacheKey` | accepted, without effect (every request is its own cache key) |
+| `ExcludedFromCacheKey` | a list of header names the cache does not tell requests apart by |
 | `ApiKeyName` | refused: it needs a stored Web API key |
 
 Any other option is refused (`Error::UnsupportedSource`). A status outside 200–299 (and outside
 `ManualStatusHandling`) is a catchable `DataSource.Error` with the message
-`Web.Contents failed to get contents from '<url>' (<status>): <reason>`. A failed connection is
-`Error::Connector` (fatal). The binary's metadata (`Value.Metadata`: `Content.Type`,
-`Response.Status`, …) is not given.
+`Web.Contents failed to get contents from '<url>' (<status>): <reason>`; 401 and 403 are a
+credentials error, which `try` does not catch. A failed connection is `Error::Connector` (fatal).
+
+**Metadata** (2026-12-23). `Value.Metadata(Web.Contents(…))` is a record: `Response.Status` (a
+number, as Learn's *Wait-Retry* reads it), `Content.Type` (the header's text) and `Headers`, the
+headers Learn's *Web.Headers* page shows (`Cache-Control`, `Content-Encoding`, `Content-Length`,
+`Content-Type`, `Date`, `Expires`, `Vary`). Learn says that only a subset is available outside a
+custom connector without listing it, so another header (`Link`) is not given. The metadata stays
+with that binary value only: no other value keeps any.
 
 **Get data › Web** (`source.navigate {kind: web, url}`) reads the URL once, then lists it as a
 JSON file when its first non-blank byte is `{` or `[` (`Json.Document(Web.Contents(url))`), as a
@@ -74,12 +85,12 @@ options:
 
 | Option | Effect |
 |---|---|
-| `Implementation`, `ODataVersion`, `EnableBatch`, `Concurrent` | accepted, without effect |
+| `Implementation`, `ODataVersion`, `EnableBatch`, `Concurrent`, `ExcludedFromCacheKey`, `MaxUriLength` | accepted, without effect |
 | `FunctionOverloads` | accepted; each overload of a function import is its own entry whatever its value (Learn: the v4 default); `false`, one union function per name (Learn: the v3 default), is not implemented |
 | `Headers` | more headers (as `Web.Contents`) |
 | `Query` | custom query options (texts), sent with every request; a name starting with `$` is refused, except `$expand` (2026-12-17, G69), sent with the entity set's requests only ([Navigation, complex and collection columns](#navigation-complex-and-collection-columns)) |
 | `Timeout` | each request's deadline |
-| `MoreColumns` | `false` accepted; `true` refused |
+| `MoreColumns` | `true`: a `More Columns` column in the entity sets whose type is open or has derived types ([Open and derived types](#open-and-derived-types)) |
 
 Any other option (`IncludeAnnotations`, `OmitValues`, `ApiKeyName`, …) is refused. Requests send
 `Accept: application/json;odata.metadata=minimal;IEEE754Compatible=true` and
@@ -96,7 +107,7 @@ anything else looks at them (`crates/webdata/src/legacy.rs`):
 | Answer | Read as |
 |---|---|
 | AtomPub service document (`<service>`) | each `workspace`'s `collection`: name its `atom:title` (else its `href`), URL its `href` resolved against `xml:base` (else the service root); the `$metadata` beside `xml:base` |
-| Atom feed (`<feed>`) or entry | each `entry`'s `m:properties` (in its `content`, or in the entry for a media entry): `m:null="true"` null, `Edm.Boolean` values logical, the others their text, read by the column's type below; complex values left out; the entity set from the feed's `self` link (else the URL's last segment); `<link rel="next">` resolved against `xml:base` |
+| Atom feed (`<feed>`) or entry | each `entry`'s `m:properties` (in its `content`, or in the entry for a media entry): `m:null="true"` null, `Edm.Boolean` values logical, a complex value its properties, a `Collection(…)` its items, the others their text, read by the column's type below (complex values and collections were left out, and so read as null, before 2026-12-23); its `edit` link as its own URL; its navigation links, with the entry or feed expanded in them (`m:inline`), at most 32 deep; the entity set from the feed's `self` link (else the URL's last segment); `<link rel="next">` resolved against `xml:base` |
 | verbose JSON `{"d": …}` | `d.EntitySets` (a list of names): a service document; `d.results` (with `d.__next`) or a `d` list (v1): an entity set's page, named after the URL's last segment, `$metadata` beside it; `__metadata` and deferred navigation properties are not columns |
 
 Such a service is *legacy*: a date literal in a folded filter is written
@@ -117,7 +128,23 @@ Opening a feed reads the document at its URL once:
   An entry whose `url` is on another origin is left out. Listing reads `$metadata` (once per
   evaluation, as before for a table).
 - A fragment (`$metadata#Products`, `#Products(ID,Name)`): the feed is that **entity set**, a
-  table whose rows are that document and its next pages; nothing folds into it.
+  table whose rows are that document and its next pages; nothing folds into it. A model load
+  leaves its navigation, complex and collection columns out, as an entity set's.
+- A fragment that ends with `/$entity`, or an entity-set or singleton name over a document
+  without a `value`: the feed is **one entity**, a record (2026-12-23). One that names a property
+  (`#Products(1)/Name`) or a primitive type (`#Edm.Int32`): the feed is that value, read as `$metadata`
+  types it (a complex property is a record of its own properties, a whole number sent as a text a number); entities that
+  live in another one (`#Orders(1)/Lines`), whose set does not describe them, are a list of
+  records typed as JSON gives them, refused when they take more than one page. A `text/plain` answer (`…/$count`, `…/$value`): a whole number, else a text.
+
+**Where the service is.** A feed URL that redirects is the URL it redirects to for every later
+request (2026-12-23). When that is another origin, the `Authorization` and `Cookie` headers the query
+gives stay behind. The URLs of a payload (the metadata, the entity sets, next pages,
+navigation links, ids) must be on the feed's host and port; under a feed opened at the service's root, a
+relative one starts from it, its final `/` written or not. The scheme may differ when neither
+URL names a port, since a service behind a proxy that ends TLS writes `http://` links to itself:
+the feed's own scheme is then used. A next page elsewhere is an error; before 2026-12-23 it ended
+a navigation property's rows silently.
 
 The `$metadata` URL is the context's part before `#` (relative to the request's folder when
 relative), else `<service>/$metadata`; it must be on the feed's origin. It is read once per feed.
@@ -133,10 +160,21 @@ in
     Products_table
 ```
 
+A singleton is an item too (2026-12-23): its entity as a table of one row, the fields a table can
+hold (not its nested records, tables and lists), whose names one request for the entity gives:
+
+```m
+let
+    Source = OData.Feed("https://host/service/", null, [Implementation="2.0"]),
+    Me_record = Source{[Name="Me",Signature="record"]}[Data],
+    Me_table = Table.FromRecords({Record.SelectFields(Me_record, {"ID", "Name"})})
+in
+    Me_table
+```
+
 (a feed that is an entity set: one item, `Source` alone). The `Kind` column and the step names
 are BIcraft's; whether Desktop's navigation table has a `Kind` column was not checked. The
-Navigator lists the entity sets only: a singleton and a function import are reached in M
-(`Source{[Name="Me",Signature="record"]}[Data]`).
+Navigator does not list the functions: they are reached in M (`Source{[Name="TopCustomers"]}[Data](3)`).
 
 ### Columns and values
 
@@ -200,7 +238,8 @@ type test (`v is record`) reads nothing; the type test is true even when the rea
 payload gives (`Nav@odata.navigationLink`, v3 `Nav@odata.navigationLinkUrl`, verbose
 `Nav.__deferred.uri`), else to the entity's URL and `/Nav`: the entity's URL is its
 `@odata.id` (v3 `odata.id`, verbose `__metadata.uri`), else its set's URL and key predicate
-(`Customers(1)`, `Rows(K='O''Hara',N=7)`; v2/v3 `7L` and `guid'…'`). Links resolve against the
+(`Customers(1)`, `Rows(K='O''Hara',N=7)`; v2/v3 `7L` and `guid'…'`; a `/` in a key or a function's argument
+is sent as `%2F`). Links resolve against the
 page read; one on another origin is refused. It uses the feed's credentials, headers and custom
 query options (not `$expand`) and the HTTP client's caps. A read entity's record has an
 `@odata.id` field, its own URL, so its navigation cells can be read in turn.
@@ -213,8 +252,8 @@ as written, so it may nest options (OData v4 *Part 2: URL Conventions*, §5.1.3:
 `Orders($expand=Customer($select=Name);$select=ID,Amount)`): each level the payload holds is
 read inline, an entity's unselected properties `null`, and a level it does not hold is read from
 its link when used (tested against the test server, 2026-12-18). A level read inline counts as
-the link it stands for: past 32 levels, the same limit error as links followed one by one. Atom
-inline expansions are not read. A folded `$select` names the selected structural properties and
+the link it stands for: past 32 levels, the same limit error as links followed one by one. Atom's
+expansions are read the same way (2026-12-23). A folded `$select` names the selected structural properties and
 the key; navigation columns are not sent in it.
 
 **Bounds.** Errors, not hangs: navigation links followed more than 32 deep from the feed
@@ -282,8 +321,11 @@ type; an error value is that error), then sends one request:
 Literals follow the URL syntax: `null`, `true`/`false`, a quoted text (`'O''Hara'`), a GUID
 (v2/v3 `guid'…'`), whole numbers for the integer types (v2/v3 `5L` for `Edm.Int64`), a
 number for `Edm.Single`, `Edm.Double`, `Edm.Decimal` (`NaN`, `INF`, `-INF` for the first two;
-v2/v3 suffixed `f`, `d`, `M`), a date (v2/v3 `datetime'…T00:00:00'`). A value of another type
-(a `datetime`, `datetimezone`, `time`, binary or duration argument, a complex parameter) is
+v2/v3 suffixed `f`, `d`, `M`), a date (v2/v3 `datetime'…T00:00:00'`); since 2026-12-23 a
+`datetimezone` (`2026-01-05T10:20:30+02:00`, v2/v3 `datetimeoffset'…'`), a `datetime` (v2/v3 only,
+`datetime'…'`), a `time` (`08:05:00`), a duration (`duration'P1DT1H30M'`, v2/v3 `time'…'`) and a
+binary value (`binary'-_8BAg'` in base64url, v2/v3 `X'FBFF'`). A value of another type
+(a `datetime` for an `Edm.DateTimeOffset`, a complex or collection parameter) is
 refused by name, nothing sent (`OData.Feed: the parameter … is not sent by BIcraft for this
 value`). The answer reads by the return type:
 
@@ -301,13 +343,30 @@ The function uses the feed's credentials, headers, caps and custom query options
 checked by the privacy firewall as a request of the feed, carrying what the calling step holds.
 A feed's functions are called at most 10,000 times per evaluation (a limit error after that).
 
-**Actions.** An action import (v4 `ActionImport`; a v2/v3 `FunctionImport` without
+**Bound functions** (2026-12-23, v4: a `Function` with `IsBound="true"`, called on the resource
+its first parameter names; *Part 1: Protocol*, §11.5.4.1, *Part 2: URL Conventions*, §4.5, its
+qualified name after the resource's URL). Each is an entry for every entity set and singleton it
+can be called on, after the function imports, named `<set or singleton>/<Namespace.Function>`:
+
+| Bound to | On | Arguments | URL |
+|---|---|---|---|
+| an entity type (or a base of it) | an entity set | the entity's key, then the function's own | `Customers(1)/Sales.Orders()` |
+| an entity type (or a base of it) | a singleton | the function's own | `Me/Sales.Orders()` |
+| a collection of entities | an entity set | the function's own | `Orders/Sales.Cheapest(Count=1)` |
+
+A key named as one of the function's parameters has `Key` after its name. The entities it returns
+are keyed under the one entity set of their type, when there is one. A function whose entity type
+has no key, or a key of a type BIcraft does not send, is not listed. These entries and their names
+are BIcraft's choice: Learn's *OData.Feed* page does not describe bound functions.
+
+**Actions.** A bound action is not listed and is refused by its name (`Orders/Sales.Close`), as an
+action import is. An action import (v4 `ActionImport`; a v2/v3 `FunctionImport` without
 `m:HttpMethod="GET"` or `IsSideEffecting="false"`) is not listed: an action changes the
 service's data, and a query does not run it. `Source{[Name="Reset"]}` (the name alone) is
 refused by name (``OData.Feed: `Reset` is an action import: …``, a catchable
 `DataSource.Error`); a lookup with other fields finds no row, as for any missing name.
 
-**Bounds.** At most 1,000 function imports (overloads included) and 64 parameters each are read
+**Bounds.** At most 1,000 function imports and bound entries (overloads included) and 64 parameters each are read
 from `$metadata`; the answers have the caps of the entity sets (rows, collection items, complex
 nesting, pages).
 
@@ -344,20 +403,44 @@ instants, as M compares two `datetimezone` values. What folds:
 | `#date` | `Edm.Date` | `2024-03-01` | `datetime'2024-03-01T00:00:00'` |
 | `#datetimezone` | `Edm.DateTimeOffset` | `2025-01-03T08:30:00.500+02:00` (its own offset, `Z` for 0; milliseconds only when not whole seconds; `+` sent as `%2B`) | `datetimeoffset'…'` |
 | `#datetime` | `Edm.DateTime` (v2/v3 only) | not folded (v4 has no such type) | `datetime'2025-01-03T08:30:00'` |
+| `#time` (2026-12-23) | `Edm.TimeOfDay` (v4 only) | `08:30:00` | |
+| `#duration` (2026-12-23) | `Edm.Duration`, `Edm.Time` (v2/v3) | `duration'PT1H30M'` | `time'PT1H30M'` |
 
-Any other pair is not folded: a `#datetime` or a `#date` against an `Edm.DateTimeOffset`
+A column BIcraft makes (`More Columns`, a choice's label) is not compared with null by the service, which
+has no such property. Any other pair is not folded: a `#datetime` or a `#date` against an `Edm.DateTimeOffset`
 property (M never finds a `datetime` or a `date` equal to a `datetimezone`; whether Desktop
 converts one to the other before folding was not checked), a `#datetimezone` against
 an `Edm.Date`, a property of a type `$metadata` does not give (no column) or that BIcraft does not
-read. `Edm.TimeOfDay` and `Edm.Duration` comparisons are not folded yet. Only the OData connector
+read. Only the OData connector
 takes these literals (`Source::folds_datetime`); the evaluator builds none for the other
 connectors, which keep such a filter local as before. No real service was tried: the
 `dateTimeOffset` folding is tested against the fake warehouse of `crates/webdata/src/fake.rs`,
-the date folding against its shop.
+the date and duration folding against its shop.
 
-Server-driven paging: `@odata.nextLink` (v3 `odata.nextLink`; absolute, or relative to the page
-read) is followed until the limit, the evaluation's row cap or 10 000 pages; a link to another
-origin is refused.
+Server-driven paging: `@odata.nextLink` (v3 `odata.nextLink`, 4.01 `@nextLink`; absolute, or
+relative to the page read) is followed until the limit, the evaluation's row cap or 10 000 pages;
+a link to another origin is refused, and one to a page already read is a limit error.
+
+**`$count`** (2026-12-23). `Table.RowCount` of an entity set whose steps all fold asks for
+`<set>/$count` with the folded `$filter` (OData v4 *Part 2: URL Conventions*, §4.8; v2 and v3
+have it too) and takes a `Table.FirstN` into account; a service that answers anything but a
+number is read as before, and so is Dataverse, which stops counting at 5,000 rows, 500 for an elastic
+table, and answers that number
+(<https://learn.microsoft.com/en-us/power-apps/developer/data-platform/webapi/query/count-rows>); its
+environments are known by their domains
+(<https://learn.microsoft.com/en-us/power-platform/admin/new-datacenter-regions>).
+
+### Open and derived types
+
+With `MoreColumns = true` (2026-12-23), an entity set whose type is open (`OpenType="true"`, its
+own or a base type's) or from which another type derives has a last column, `More Columns`: for
+each entity, a record of the fields its columns do not declare. A field is read by its type in
+the entity's own type (`@odata.type`), else by the type the payload gives it
+(`Born@odata.type`), else as its JSON value. The record is the same whichever declared columns the query
+keeps beside it. A query that keeps this column sends no `$select`; a
+model load leaves it out, as the structured columns. Learn gives the option and the column's
+content; that it is a record, and that navigation properties of derived types are left out of
+it, are BIcraft's choice, not compared with Desktop.
 
 ### Errors
 
@@ -365,6 +448,7 @@ origin is refused.
 |---|---|
 | 401, 403, 407 | `Error::Connector` (credentials): set the feed's credentials in Data source settings (`source.credentials`) |
 | another status outside 200–299 | catchable `DataSource.Error` `OData.Feed: <url> answered <status> <reason>: <message>` (the OData error body's `error.message`, v3 `odata.error.message.value`) |
+| an error written into an answer begun with a success status (OData v4 *Part 1: Protocol*, *In-Stream Error*): an `error` beside the entities or in place of one, or a body cut short by it; Atom's `m:error` | catchable `DataSource.Error` `OData.Feed: <url> stopped with an error: <message>` (2026-12-23; the entities before it were taken for the whole page) |
 | not JSON, no `value` list, a value of the wrong type, `$metadata` not CSDL | `Error::Connector` |
 | an entity set the service document does not name | catchable `DataSource.Error` |
 
@@ -377,10 +461,9 @@ selecting one selects its property) and give its columns in name order.
 ## Not implemented
 
 Windows authentication and OAuth sign-in (Basic, Web API key and a supplied bearer token are
-read since 2026-11-20, [sharepoint.md](sharepoint.md)), the privacy firewall,
-`Web.BrowserContents`, `Web.Headers`, the binary's metadata, `FunctionOverloads = false` (one
-union function), bound functions and actions, function parameters of date-and-time, binary,
-duration or structured types, the Navigator's singletons and functions, Atom `$links`, inline
-expansions and navigation links, `$count`, delta links, a type of its own for collection
+read since 2026-11-20, [sharepoint.md](sharepoint.md)),
+`Web.BrowserContents`, `Web.Headers`, `IncludeAnnotations`, `OmitValues`, `FunctionOverloads = false` (one
+union function), function parameters of structured types, the bound functions of v3
+(`IsBindable`), the Navigator's functions, Atom `$links`, delta links, a type of its own for collection
 columns (they are `any`), OData batch requests (SharePoint: [sharepoint.md](sharepoint.md)).
 See docs/gaps.md, G69.

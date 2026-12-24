@@ -172,16 +172,16 @@ fn local_time_conversions_use_the_clocks_offset() {
         "(try DateTimeZone.ToLocal(#datetime(2010, 1, 1, 0, 0, 0)))[HasError]",
         "true",
     );
-    // the reference's file time is 2012-07-24 21:50:52.984 UTC (to the millisecond)
+    // the reference's file time is 2012-07-24 21:50:52.9842245 UTC
     eq_with(
         &c,
         "DateTime.FromFileTime(129876402529842245)",
-        "#datetime(2012, 7, 24, 22, 50, 52.984)",
+        "#datetime(2012, 7, 24, 22, 50, 52.9842245)",
     );
     eq_with(
         &c,
         "DateTimeZone.FromFileTime(129876402529842245)",
-        "#datetimezone(2012, 7, 24, 22, 50, 52.984, 1, 0)",
+        "#datetimezone(2012, 7, 24, 22, 50, 52.9842245, 1, 0)",
     );
     eq_with(&c, "DateTime.FromFileTime(null)", "null");
     eq_with(&c, "(try DateTime.FromFileTime(-1))[HasError]", "true");
@@ -280,12 +280,9 @@ fn comparers_compare_when_called_and_sort_lists() {
     eq("Comparer.OrdinalIgnoreCase(\"a\", \"B\")", "-1");
     eq("Comparer.Ordinal(\"a\", \"a\")", "0");
     eq("Comparer.Ordinal(1, 2)", "-1");
-    // a culture's order is not implemented: it stops rather than giving the ordinal answer
-    stops(
-        &SourceOptions::default(),
-        "Comparer.FromCulture(\"en-US\")(\"a\", \"B\")",
-        |e| matches!(e, Error::UnsupportedSource(_)),
-    );
+    // a culture's order puts `a` before `B`, where the ordinal one has the capitals first
+    eq("Comparer.FromCulture(\"en-US\")(\"a\", \"B\")", "-1");
+    eq("Comparer.Ordinal(\"a\", \"B\")", "1");
     let cmp = "(x, y) => if x < y then -1 else if x > y then 1 else 0";
     eq(&format!("List.Sort({{3, 1, 2}}, {cmp})"), "{1, 2, 3}");
     eq(
@@ -417,7 +414,7 @@ fn arguments_are_checked_against_the_parameter_types() {
         "\"We cannot convert the value \"\"x\"\" to type DateTime.\"",
     );
     // an optional parameter left out passes
-    eq("List.LastN({1, 2})", "{2}");
+    eq("List.RemoveLastN({1, 2})", "{1}");
     // a stored error is raised by the function that reads it, not reported as a wrong type
     eq(
         "(try Text.Upper({error \"inner\"}{0}))[Error][Message]",

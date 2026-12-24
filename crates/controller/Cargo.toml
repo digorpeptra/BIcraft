@@ -20,5 +20,9 @@ serde_json.workspace = true
 # rustls (aws-lc-rs), no async runtime, no OpenSSL, static on musl. Already in the build: no new crate.
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
+[dev-dependencies]
+# the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
+
 [lints]
 workspace = true

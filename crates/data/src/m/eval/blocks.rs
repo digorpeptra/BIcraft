@@ -5,8 +5,9 @@
 //!
 //! A function of a row (`each [Amount] * [Qty]`) or of a cell (`each Text.Trim(_)`, `Text.Upper`)
 //! made of field reads, literals, scalar names already evaluated, operators, `if`, `let`,
-//! `try … otherwise`, `is`, `as`, `List.Contains` of a known list and the pure library functions of
-//! [`PURE`] becomes a [`Node`] tree, which the workers run over the table's columns ([`Cells`]).
+//! `try`, `is`, `as`, `List.Contains` of a known list, the pure library functions of [`PURE`], those of
+//! a list written there, the fields of a record written there and the functions of the query made of
+//! these becomes a [`Node`] tree, which the workers run over the table's columns ([`Cells`]).
 //! Anything else is not compiled, and every row takes the evaluator.
 //!
 //! The evaluator stays the reference: a row whose compiled form meets anything but a plain result
@@ -23,6 +24,7 @@ use std::rc::Rc;
 
 use bicraft_scan::pool;
 
+use super::carried::{Carried, Got, Own, Plain};
 use super::{BinOp, Env, Expr, Func, Interp, Slot, UnOp, Value, cmp_text, kind_conforms, lib};
 use crate::SourceOptions;
 use crate::m::ast::{Bindings, Handler, ListItem, TypeExpr};
@@ -38,6 +40,11 @@ pub(crate) const BLOCK: usize = 1 << 14;
 pub(crate) const BLOCK: usize = 7;
 /// Rows run before a name not evaluated yet is looked at again.
 const FIRST: usize = 4 * BLOCK;
+/// Rows of a block of a function carried to the workers ([`Carried`]), each of which takes the
+/// evaluator's time.
+pub(crate) const CARRIED_BLOCK: usize = if cfg!(test) { BLOCK } else { 1 << 10 };
+/// Fewest rows a function is carried for.
+pub(crate) const CARRIED_MIN: usize = if cfg!(test) { 1 } else { 1 << 10 };
 
 /// The library functions run by the workers: a scalar of scalars, that reads nothing but its
 /// arguments, the culture and the limits.
@@ -128,6 +135,39 @@ const PURE: &[&str] = &[
     "Time.Second",
 ];
 
+/// The library functions of a list run by the workers as [`PURE`] are, on a list written in the row
+/// function: those that give a scalar, and those that give a list.
+const OF_LIST: &[&str] = &[
+    "List.Average",
+    "List.Contains",
+    "List.Count",
+    "List.First",
+    "List.IsEmpty",
+    "List.Last",
+    "List.Max",
+    "List.Median",
+    "List.Min",
+    "List.NonNullCount",
+    "List.Product",
+    "List.StandardDeviation",
+    "List.Sum",
+    "Text.Combine",
+];
+const TO_LIST: &[&str] = &[
+    "List.Distinct",
+    "List.FirstN",
+    "List.LastN",
+    "List.RemoveNulls",
+    "List.Reverse",
+    "List.Skip",
+    "Text.Split",
+    "Text.SplitAny",
+    "Text.ToList",
+];
+
+/// Most expressions of a row function compiled, those of the functions it calls included.
+const MOST_NODES: usize = 2_000;
+
 /// Why a worker has no value of an expression.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Stop {
@@ -136,6 +176,8 @@ pub(crate) enum Stop {
     /// The evaluator raises an error here: a `try` around it catches it, or the row is left to the
     /// evaluator, whose error it is.
     Raised,
+    /// The value has no cell: it is [`Worker::other`].
+    Other,
 }
 
 use Stop::{Raised, Slow};
@@ -158,12 +200,45 @@ enum Node {
     Let(Box<Node>),
     /// The value of a binding of a `let` ([`Each::locals`]), evaluated where a row first reads it.
     Local(usize),
-    /// `try … otherwise …`
+    /// `try … otherwise …`, or `catch` a function that reads nothing of the error.
     Try(Box<[Node; 2]>),
+    /// A record, or a `try` without a handler: these bindings evaluated, whatever they raise. No
+    /// value by itself.
+    Record(Vec<usize>),
+    /// A field of the record the node is, already evaluated in this binding; `true`: optional.
+    Part(Box<Node>, usize, Which, bool),
+    /// `x{i}`; `true`: optional.
+    Item(Box<[Node; 2]>, bool),
+    /// A list: an argument, or what an item is taken of.
+    List(Vec<Node>),
+    /// A function of the query: its arguments, bindings each of a type if any, then its body.
+    Apply(Vec<(usize, Option<Type>)>, Box<Node>),
     /// `List.Contains` of the list.
     Among(Box<Among>, Box<Node>),
     /// `is` (`false`) or `as` (`true`) of a type.
     Typed(Box<Node>, Type, bool),
+}
+
+/// Which part of a record.
+#[derive(Clone, Copy)]
+enum Which {
+    /// The binding's value.
+    Value,
+    /// Of a `try`: whether the binding raised an error, its value if not, the error if so.
+    HasError,
+    Tried,
+    Error,
+    /// The record has no such field.
+    Missing,
+}
+
+/// What a binding of a record is.
+#[derive(Clone)]
+enum Shape {
+    /// `try` of this binding.
+    Tried(usize),
+    /// The fields, a binding each.
+    Record(Vec<(Rc<str>, usize)>),
 }
 
 /// What `is` and `as` look at of a type, and the steps of naming it.
@@ -252,6 +327,10 @@ struct Compiler<'a> {
     /// The names of the `let`s around the expression being compiled, the innermost last.
     scope: Vec<Binding<'a>>,
     locals: Vec<Node>,
+    /// The bindings that are records.
+    shapes: Vec<(usize, Shape)>,
+    /// How many expressions were compiled.
+    nodes: usize,
 }
 
 /// A name of a `let`.
@@ -271,16 +350,192 @@ enum Bound {
     Busy,
     /// Its place in [`Each::locals`], and how much deeper the evaluator goes for it.
     Done(usize, usize),
+    /// The error a `catch` is given: what reads it is the evaluator's.
+    Error,
 }
 
 impl<'a> Compiler<'a> {
     /// `e` compiled; `None` when some part of it has no compiled form.
     fn node(&mut self, e: &'a Expr) -> Option<Node> {
+        self.deeper(|me| me.inner(e))
+    }
+
+    /// `make` one expression deeper.
+    fn deeper<T>(&mut self, make: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        self.nodes += 1;
         self.depth += 1;
-        self.reaches(self.depth)?;
-        let n = self.inner(e);
+        self.reaches(self.depth).filter(|()| self.nodes <= MOST_NODES)?;
+        let n = make(self);
         self.depth -= 1;
         n
+    }
+
+    /// `e` as an argument of a library function, or as what an item is taken of: a list too.
+    fn arg(&mut self, e: &'a Expr) -> Option<Node> {
+        match e {
+            Expr::List(items) => self.deeper(|me| {
+                let one = |i: &'a ListItem| match i {
+                    ListItem::One(e) => me.node(e),
+                    ListItem::Range(..) => None,
+                };
+                Some(Node::List(items.iter().map(one).collect::<Option<_>>()?))
+            }),
+            Expr::Call(f, args) => match &**f {
+                Expr::Ident(name) if self.library(name).is_some_and(|b| listed(TO_LIST, b.name)) => {
+                    self.deeper(|me| me.call(name, args))
+                }
+                _ => self.node(e),
+            },
+            _ => self.node(e),
+        }
+    }
+
+    /// The library function `name` called with `args`.
+    fn call(&mut self, name: &str, args: &'a [Expr]) -> Option<Node> {
+        let b = self.library(name)?;
+        let args = if listed(PURE, b.name) {
+            args.iter().map(|a| self.node(a)).collect::<Option<Vec<_>>>()?
+        } else if listed(OF_LIST, b.name) || listed(TO_LIST, b.name) {
+            args.iter().map(|a| self.arg(a)).collect::<Option<Vec<_>>>()?
+        } else {
+            return None;
+        };
+        Some(if args.len() < b.min || args.len() > b.max {
+            Node::Slow
+        } else {
+            Node::Call(b, args, true)
+        })
+    }
+
+    /// The function `name` of the query called with `args`: its body in the place of the call.
+    fn apply(&mut self, name: &str, args: &'a [Expr]) -> Option<Node> {
+        if self.is_ours(name) {
+            return None;
+        }
+        let f = match self.plain(name)? {
+            Known::Value(Value::Function(f)) => f,
+            Known::Pending => {
+                self.pending = true;
+                return Some(Node::Slow);
+            }
+            _ => return None,
+        };
+        let Func::Closure { params, body, env } = &*f else {
+            return None;
+        };
+        if args.len() != params.len() {
+            return None;
+        }
+        let mut given = Vec::with_capacity(args.len());
+        for (a, p) in args.iter().zip(params.iter()) {
+            let ty = match &p.ty {
+                Some(t) if t.fields.is_some() || t.ext.is_some() => return None,
+                Some(t) => Some(Type {
+                    kind: t.kind,
+                    nullable: t.nullable || p.optional,
+                    steps: 0,
+                }),
+                None => None,
+            };
+            let a = self.node(a)?;
+            self.locals.push(a);
+            given.push((self.locals.len().saturating_sub(1), ty));
+        }
+        // its names are those of its own scope
+        let mut inside = Compiler {
+            interp: &mut *self.interp,
+            env,
+            param: "",
+            input: Input::Cell,
+            pending: self.pending,
+            depth: self.depth.saturating_add(1),
+            deepest: self.deepest,
+            scope: params
+                .iter()
+                .zip(&given)
+                .map(|(p, (place, _))| Binding {
+                    name: &p.name,
+                    expr: body,
+                    end: params.len(),
+                    state: Bound::Done(*place, 0),
+                })
+                .collect(),
+            locals: std::mem::take(&mut self.locals),
+            shapes: std::mem::take(&mut self.shapes),
+            nodes: self.nodes,
+        };
+        let made = inside.node(body);
+        (self.pending, self.deepest, self.nodes) = (inside.pending, inside.deepest, inside.nodes);
+        (self.locals, self.shapes) = (inside.locals, inside.shapes);
+        Some(Node::Apply(given, Box::new(made?)))
+    }
+
+    /// `e` when it is a record written there or a `try` without a handler, and what its bindings are.
+    fn record(&mut self, e: &'a Expr) -> Option<(Node, Shape)> {
+        self.deeper(|me| match e {
+            Expr::Try(x, Handler::None) => {
+                let x = me.node(x)?;
+                me.locals.push(x);
+                let place = me.locals.len().saturating_sub(1);
+                Some((Node::Record(vec![place]), Shape::Tried(place)))
+            }
+            Expr::Record(fields) => {
+                let outer = me.scope.len();
+                me.bind(fields);
+                let mut made = Vec::with_capacity(fields.len());
+                for (i, (name, _)) in fields.iter().enumerate() {
+                    if made.iter().any(|(n, _)| n == name) {
+                        return None;
+                    }
+                    let Node::Local(place) = me.local(outer.saturating_add(i))? else {
+                        return None;
+                    };
+                    made.push((Rc::clone(name), place));
+                }
+                me.scope.truncate(outer);
+                let places = made.iter().map(|(_, p)| *p).collect();
+                Some((Node::Record(places), Shape::Record(made)))
+            }
+            _ => None,
+        })
+    }
+
+    /// The field `name` of a record of the function's own.
+    fn part(&mut self, of: &'a Expr, name: &str, opt: bool) -> Option<Node> {
+        let (node, shape) = match of {
+            // of the error of a `try`: there is none, or the evaluator reads it
+            Expr::Field(inner, error, inner_opt) if **error == *"Error" => {
+                let error = self.deeper(|me| me.part(inner, error, *inner_opt))?;
+                return matches!(error, Node::Part(_, _, Which::Error, false))
+                    .then(|| Node::Let(Box::new(error)));
+            }
+            Expr::Ident(n) => {
+                let i = self.scope.iter().rposition(|b| *b.name == **n)?;
+                if matches!(self.scope.get(i)?.state, Bound::Error) {
+                    return Some(Node::Slow);
+                }
+                let place = self.place(i)?;
+                let (_, shape) = self.shapes.iter().find(|(p, _)| *p == place)?;
+                (Node::Local(place), shape.clone())
+            }
+            of => self.record(of)?,
+        };
+        let (place, part) = match shape {
+            Shape::Tried(place) => (
+                place,
+                match name {
+                    "HasError" => Which::HasError,
+                    "Value" => Which::Tried,
+                    "Error" => Which::Error,
+                    _ => Which::Missing,
+                },
+            ),
+            Shape::Record(fields) => match fields.iter().find(|(n, _)| **n == *name) {
+                Some((_, place)) => (*place, Which::Value),
+                None => (0, Which::Missing),
+            },
+        };
+        Some(Node::Part(Box::new(node), place, part, opt))
     }
 
     /// Notes that the evaluator goes `depth` expressions deep; `None` past its limit, which it says.
@@ -313,25 +568,28 @@ impl<'a> Compiler<'a> {
                     None if *opt => Node::Missing,
                     None => Node::Slow,
                 },
-                _ => return None,
+                _ => self.part(of, name, *opt)?,
             },
+            Expr::Item(x, i, opt) => Node::Item(Box::new([self.arg(x)?, self.node(i)?]), *opt),
             Expr::If(c, t, f) => Node::If(Box::new([self.node(c)?, self.node(t)?, self.node(f)?])),
             Expr::Unary(op, x) => Node::Unary(*op, Box::new(self.node(x)?)),
             Expr::Binary(op, a, b) => Node::Binary(*op, Box::new([self.node(a)?, self.node(b)?])),
             Expr::Call(f, args) => {
                 let Expr::Ident(name) = &**f else { return None };
+                let Some(b) = self.library(name) else {
+                    return self.apply(name, args);
+                };
                 if let [list, x] = args.as_slice()
-                    && self.library(name).is_some_and(|b| b.name == "List.Contains")
+                    && b.name == "List.Contains"
+                    && let Some(n) = self.among(list, x)
                 {
-                    return self.among(list, x);
+                    return Some(n);
                 }
-                let b = self.library(name).and_then(|b| pure(self.interp, b.name))?;
-                let args = args.iter().map(|a| self.node(a)).collect::<Option<Vec<_>>>()?;
-                if args.len() < b.min || args.len() > b.max {
-                    Node::Slow
-                } else {
-                    Node::Call(b, args, true)
+                // a list is only an argument ([`Self::arg`])
+                if listed(TO_LIST, b.name) {
+                    return None;
                 }
+                self.call(name, args)?
             }
             Expr::Let(bindings, body) => {
                 let outer = self.scope.len();
@@ -341,6 +599,24 @@ impl<'a> Compiler<'a> {
                 Node::Let(Box::new(body?))
             }
             Expr::Try(x, Handler::Otherwise(o)) => Node::Try(Box::new([self.node(x)?, self.node(o)?])),
+            Expr::Try(x, Handler::Catch(params, body)) => {
+                let x = self.node(x)?;
+                let outer = self.scope.len();
+                match params.as_slice() {
+                    [] => {}
+                    [p] if p.ty.is_none() => self.scope.push(Binding {
+                        name: &p.name,
+                        expr: body,
+                        end: outer,
+                        state: Bound::Error,
+                    }),
+                    _ => return None,
+                }
+                let body = self.node(body);
+                self.scope.truncate(outer);
+                // calling the function counts as a `let` does
+                Node::Try(Box::new([x, Node::Let(Box::new(body?))]))
+            }
             Expr::Is(x, t) | Expr::As(x, t) => {
                 let t = self.ty(t)?;
                 Node::Typed(Box::new(self.node(x)?), t, matches!(e, Expr::As(..)))
@@ -361,34 +637,54 @@ impl<'a> Compiler<'a> {
 
     /// The name at place `i` of the scope.
     fn local(&mut self, i: usize) -> Option<Node> {
+        if matches!(self.scope.get(i)?.state, Bound::Error) {
+            return Some(Node::Slow);
+        }
+        let place = self.place(i)?;
+        // a record is read by its fields alone
+        self.shapes
+            .iter()
+            .all(|(p, _)| *p != place)
+            .then_some(Node::Local(place))
+    }
+
+    /// Where the name at place `i` of the scope is among [`Each::locals`].
+    fn place(&mut self, i: usize) -> Option<usize> {
         let b = self.scope.get_mut(i)?;
         match b.state {
             Bound::Done(place, deeper) => {
                 self.reaches(self.depth.saturating_add(deeper))?;
-                return Some(Node::Local(place));
+                return Some(place);
             }
-            Bound::Busy => return None,
+            Bound::Busy | Bound::Error => return None,
             Bound::Unread => b.state = Bound::Busy,
         }
         let (expr, end) = (b.expr, b.end);
         // the names of the `let`s inside its own are not its expression's
         let inside = self.scope.split_off(end);
         let around = std::mem::replace(&mut self.deepest, self.depth);
-        let made = self.node(expr);
+        let (made, shape) = match expr {
+            Expr::Record(_) | Expr::Try(_, Handler::None) => match self.record(expr) {
+                Some((node, shape)) => (Some(node), Some(shape)),
+                None => (None, None),
+            },
+            _ => (self.node(expr), None),
+        };
         let deeper = self.deepest.saturating_sub(self.depth);
         self.deepest = self.deepest.max(around);
         self.scope.extend(inside);
         self.locals.push(made?);
         let place = self.locals.len().saturating_sub(1);
         self.scope.get_mut(i)?.state = Bound::Done(place, deeper);
-        Some(Node::Local(place))
+        self.shapes.extend(shape.map(|s| (place, s)));
+        Some(place)
     }
 
     /// `List.Contains(list, x)`: `list` is made of literals, or a name whose value is a list already
     /// evaluated.
     fn among(&mut self, list: &'a Expr, x: &'a Expr) -> Option<Node> {
         let list = match list {
-            Expr::Ident(name) if !self.is_ours(name) => match self.known(name)? {
+            Expr::Ident(name) if !self.is_ours(name) => match self.plain(name)? {
                 Known::Value(Value::List(l)) => Among::of(l.iter(), 1)?,
                 Known::Pending => {
                     self.pending = true;
@@ -450,30 +746,10 @@ impl<'a> Compiler<'a> {
         *name == *self.param || self.scope.iter().any(|b| *b.name == *name)
     }
 
-    /// What `name`, which the function does not bind, is bound to; `None`: nothing.
-    fn known(&self, name: &str) -> Option<Known> {
-        let bound = match Interp::bound(self.env, name, false) {
-            Ok(b) => Some(b),
-            Err(true) => return Some(Known::Other),
-            Err(false) => self.interp.globals.clone().and_then(|g| {
-                let i = g.names.iter().position(|n| **n == *name)?;
-                Some((g, i))
-            }),
-        };
-        let (frame, i) = bound?;
-        let slot = frame.slots.get(i).and_then(|s| s.try_borrow().ok());
-        Some(match slot.as_deref() {
-            // a value the privacy firewall follows is read by the evaluator, which passes it on
-            Some(Slot::Done(v, 0)) => Known::Value(v.clone()),
-            Some(Slot::Pending(_)) => Known::Pending,
-            _ => Known::Other,
-        })
-    }
-
     /// A name the function does not bind: a scalar step, query or parameter already evaluated, or
     /// a constant of the library.
     fn name(&mut self, name: &str) -> Option<Node> {
-        let v = match self.known(name) {
+        let v = match self.plain(name) {
             Some(Known::Value(v)) => v,
             Some(Known::Pending) => {
                 self.pending = true;
@@ -485,6 +761,14 @@ impl<'a> Compiler<'a> {
         Some(Node::Const(Cell::of(&v)?.into_owned()))
     }
 
+    /// [`known`], a value without its metadata: what is made here reads none.
+    fn plain(&self, name: &str) -> Option<Known> {
+        Some(match known(self.interp, self.env, name)? {
+            Known::Value(v) => Known::Value(v.bare()),
+            other => other,
+        })
+    }
+
     /// The library function `name` is, when nothing in scope has that name.
     fn library(&self, name: &str) -> Option<&'static lib::Builtin> {
         library(self.interp, self.env, name).filter(|_| !self.is_ours(name))
@@ -492,7 +776,7 @@ impl<'a> Compiler<'a> {
 }
 
 /// What a name bound outside the function is.
-enum Known {
+pub(super) enum Known {
     Value(Value),
     /// Not evaluated yet.
     Pending,
@@ -500,8 +784,28 @@ enum Known {
     Other,
 }
 
+/// What `name` is bound to from `env`, a value with its metadata; `None`: nothing.
+pub(super) fn known(interp: &Interp, env: &Env, name: &str) -> Option<Known> {
+    let bound = match Interp::bound(env, name, false) {
+        Ok(b) => Some(b),
+        Err(true) => return Some(Known::Other),
+        Err(false) => interp.globals.clone().and_then(|g| {
+            let i = g.names.iter().position(|n| **n == *name)?;
+            Some((g, i))
+        }),
+    };
+    let (frame, i) = bound?;
+    let slot = frame.slots.get(i).and_then(|s| s.try_borrow().ok());
+    Some(match slot.as_deref() {
+        // a value the privacy firewall follows is read by the evaluator, which passes it on
+        Some(Slot::Done(v, 0)) => Known::Value(v.clone()),
+        Some(Slot::Pending(_)) => Known::Pending,
+        _ => Known::Other,
+    })
+}
+
 /// Whether nothing in `env` nor among the queries has the name `name`.
-fn unbound(interp: &Interp, env: &Env, name: &str) -> bool {
+pub(super) fn unbound(interp: &Interp, env: &Env, name: &str) -> bool {
     matches!(Interp::bound(env, name, false), Err(false))
         && interp
             .globals
@@ -514,8 +818,9 @@ pub(crate) fn library(interp: &Interp, env: &Env, name: &str) -> Option<&'static
     unbound(interp, env, name).then(|| interp.builtin(name)).flatten()
 }
 
-fn pure(interp: &Interp, name: &str) -> Option<&'static lib::Builtin> {
-    PURE.binary_search(&name).ok().and_then(|_| interp.builtin(name))
+/// Whether `names`, in order, have `name`.
+fn listed(names: &[&str], name: &str) -> bool {
+    names.binary_search(&name).is_ok()
 }
 
 /// `f` compiled; `None` when it has no compiled form.
@@ -523,7 +828,9 @@ fn compile(interp: &mut Interp, f: &Value, input: Input<'_>) -> Option<Each> {
     let Value::Function(func) = f else { return None };
     match (&**func, input) {
         (Func::Builtin(b), Input::Cell) => {
-            let b = pure(interp, b.name).filter(|b| b.min <= 1 && b.max >= 1)?;
+            let b = interp
+                .builtin(b.name)
+                .filter(|b| listed(PURE, b.name) && b.min <= 1 && b.max >= 1)?;
             Some(Each {
                 node: Node::Call(b, vec![Node::Read(0, 0)], false),
                 locals: Vec::new(),
@@ -545,6 +852,8 @@ fn compile(interp: &mut Interp, f: &Value, input: Input<'_>) -> Option<Each> {
                 deepest: 0,
                 scope: Vec::new(),
                 locals: Vec::new(),
+                shapes: Vec::new(),
+                nodes: 0,
             };
             let node = c.node(body)?;
             Some(Each {
@@ -571,6 +880,12 @@ pub(crate) struct Worker<'a> {
     culture: &'a CultureInfo,
     limits: crate::Limits,
     interp: Option<Interp>,
+    /// The carried function this worker made its own.
+    own: Option<Own>,
+    /// The names of the table's columns, once a row was made a record.
+    names: Option<Rc<Vec<Rc<str>>>>,
+    /// The value of a row that has no cell ([`Stop::Other`]).
+    other: Option<Plain>,
     /// The evaluator's steps counted for the current block.
     pub steps: u64,
     /// Text a conversion rewrites.
@@ -600,16 +915,101 @@ impl Worker<'_> {
     /// `f` on the worker's interpreter, its steps counted; a value only the evaluator holds is left
     /// to it.
     pub fn general(&mut self, f: impl FnOnce(&mut Interp) -> Res<Value>) -> Result<Cell<'static>, Stop> {
+        let v = self.any(f)?;
+        Cell::of(&v).map(Cell::into_owned).ok_or(Slow)
+    }
+
+    /// [`Self::general`] of any value.
+    fn any(&mut self, f: impl FnOnce(&mut Interp) -> Res<Value>) -> Result<Value, Stop> {
         let i = self.interp();
         let before = i.steps;
         let v = f(i);
         let steps = i.steps.saturating_sub(before);
         self.steps = self.steps.saturating_add(steps);
         match v {
-            Ok(v) => Cell::of(&v).map(Cell::into_owned).ok_or(Slow),
+            Ok(v) => Ok(v),
             Err(Flow::Err(_)) => Err(Raised),
             Err(Flow::Fatal(_)) => Err(Slow),
         }
+    }
+
+    /// `f` called with `args` by an evaluator of the worker's, its steps counted.
+    pub fn carried(&mut self, f: &Carried, args: Vec<Value>) -> Result<Cell<'static>, Stop> {
+        let (got, steps) = self.own.get_or_insert_with(|| f.own()).call(args)?;
+        self.steps = self.steps.saturating_add(steps);
+        match got {
+            Got::Cell(c) => Ok(c),
+            Got::Other(v) => {
+                self.other = Some(v);
+                Err(Stop::Other)
+            }
+        }
+    }
+
+    /// A row of the columns `names` as the record a function is given.
+    fn record(&mut self, names: &[&str], values: Vec<Value>) -> Value {
+        let shared = || Rc::new(names.iter().map(|n| Rc::from(*n)).collect());
+        Value::Record(Rc::new(Record {
+            names: Rc::clone(self.names.get_or_insert_with(shared)),
+            view_error: false,
+            values,
+        }))
+    }
+
+    /// The value of an argument, which may be a list.
+    fn arg<'c>(&mut self, n: &'c Node, row: &mut Row<'c, '_>) -> Result<Value, Stop> {
+        match n {
+            Node::List(items) => {
+                self.steps = self.steps.saturating_add(1);
+                let mut out = Vec::with_capacity(items.len());
+                for i in items {
+                    match self.eval(i, row) {
+                        Ok(c) => out.push(c.value()),
+                        // an item that is an error is one in the list
+                        Err(_) => return Err(Slow),
+                    }
+                }
+                Ok(Value::list(out))
+            }
+            Node::Call(b, args, named) => {
+                self.steps = self.steps.saturating_add(u64::from(*named) * 2);
+                self.called(b, args, *named, row)
+            }
+            n => self.eval(n, row).map(|c| c.value()),
+        }
+    }
+
+    /// The library function `b` of `args`, its call counted when it is `named`.
+    fn called<'c>(
+        &mut self,
+        b: &'static lib::Builtin,
+        args: &'c [Node],
+        named: bool,
+        row: &mut Row<'c, '_>,
+    ) -> Result<Value, Stop> {
+        let mut vals = Vec::with_capacity(b.max);
+        for a in args {
+            vals.push(self.arg(a, row)?);
+        }
+        vals.resize(b.max, Value::Null);
+        self.steps = self.steps.saturating_add(u64::from(named));
+        self.any(|i| {
+            lib::check_args(b, &vals)?;
+            (b.f)(i, &vals)
+        })
+    }
+
+    /// The binding `i`, evaluated the first time.
+    fn binding<'c>(&mut self, i: usize, row: &mut Row<'c, '_>) -> Result<Cell<'c>, Stop> {
+        if let Some(Some(done)) = row.done.get(i) {
+            return done.clone();
+        }
+        let made = self.eval(row.locals.get(i).ok_or(Slow)?, row);
+        row.done.resize_with(row.locals.len(), || None);
+        if let Some(d) = row.done.get_mut(i) {
+            *d = Some(made.clone());
+        }
+        made
     }
 
     fn eval<'c>(&mut self, n: &'c Node, row: &mut Row<'c, '_>) -> Result<Cell<'c>, Stop> {
@@ -680,29 +1080,11 @@ impl Worker<'_> {
                 self.binary(*op, a, b)
             }
             Node::Call(b, args, named) => {
-                let mut vals = Vec::with_capacity(b.max);
-                for a in args {
-                    vals.push(self.eval(a, row)?.value());
-                }
-                vals.resize(b.max, Value::Null);
-                self.steps += u64::from(*named);
-                self.general(|i| {
-                    lib::check_args(b, &vals)?;
-                    (b.f)(i, &vals)
-                })
+                let v = self.called(b, args, *named, row)?;
+                Cell::of(&v).map(Cell::into_owned).ok_or(Slow)
             }
             Node::Let(body) => self.eval(body, row),
-            Node::Local(i) => {
-                if let Some(Some(done)) = row.done.get(*i) {
-                    return done.clone();
-                }
-                let made = self.eval(row.locals.get(*i).ok_or(Slow)?, row);
-                row.done.resize_with(row.locals.len(), || None);
-                if let Some(d) = row.done.get_mut(*i) {
-                    *d = Some(made.clone());
-                }
-                made
-            }
+            Node::Local(i) => self.binding(*i, row),
             Node::Try(parts) => {
                 let [x, otherwise] = &**parts;
                 match self.eval(x, row) {
@@ -725,6 +1107,61 @@ impl Worker<'_> {
                     (is, false) => Ok(Cell::Logical(is)),
                 }
             }
+            n => self.composite(n, row),
+        }
+    }
+
+    /// [`Self::eval`] of the nodes of lists, records and functions, its step already counted: apart, so
+    /// that the others take less of the stack.
+    #[inline(never)]
+    fn composite<'c>(&mut self, n: &'c Node, row: &mut Row<'c, '_>) -> Result<Cell<'c>, Stop> {
+        match n {
+            Node::Item(parts, opt) => {
+                let [x, i] = &**parts;
+                let x = self.arg(x, row)?;
+                let i = self.eval(i, row)?.value();
+                self.general(|interp| interp.item(&x, &i, *opt))
+            }
+            Node::Record(places) => {
+                for i in places {
+                    if let Err(Slow) = self.binding(*i, row) {
+                        return Err(Slow);
+                    }
+                }
+                Ok(Cell::Null)
+            }
+            Node::Part(record, place, part, opt) => {
+                self.eval(record, row)?;
+                let missing = || if *opt { Ok(Cell::Null) } else { Err(Raised) };
+                let value = match part {
+                    Which::Missing => return missing(),
+                    _ => self.binding(*place, row),
+                };
+                match (part, value) {
+                    (Which::HasError, v) => Ok(Cell::Logical(v.is_err())),
+                    (Which::Tried, Err(_)) | (Which::Error, Ok(_)) => missing(),
+                    (Which::Error, Err(_)) => Err(Slow),
+                    (_, v) => v,
+                }
+            }
+            Node::Apply(args, body) => {
+                // the function's name
+                self.steps = self.steps.saturating_add(1);
+                for (i, _) in args {
+                    self.binding(*i, row)?;
+                }
+                // calling it
+                self.steps = self.steps.saturating_add(1);
+                for (i, ty) in args {
+                    let kind = self.binding(*i, row)?.kind();
+                    if ty.is_some_and(|t| !kind_conforms(kind, t.kind, t.nullable)) {
+                        return Err(Raised);
+                    }
+                }
+                self.eval(body, row)
+            }
+            // a list has no cell, and the others are not here
+            _ => Err(Slow),
         }
     }
 
@@ -761,6 +1198,15 @@ impl Worker<'_> {
                     _ => ordered(cmp_text(x, y, false)),
                 }));
             }
+            // a text past the limit is the evaluator's to refuse
+            (Cell::Text(x), Cell::Text(y))
+                if op == BinOp::Concat && x.len().saturating_add(y.len()) <= self.limits.max_cell_bytes =>
+            {
+                let mut out = String::with_capacity(x.len().saturating_add(y.len()));
+                out.push_str(x);
+                out.push_str(y);
+                return Ok(Cell::Text(out.into()));
+            }
             (Cell::Date(x), Cell::Date(y)) if compares => return Ok(Cell::Logical(ordered(x.cmp(y)))),
             _ => {}
         }
@@ -795,8 +1241,9 @@ fn borrowed<'c>(c: &'c Cell<'static>) -> Cell<'c> {
 /// A worker's block of one column.
 struct Part {
     cells: Builder,
-    /// The rows left to the evaluator, and the steps counted before each.
-    slow: Vec<(usize, u64)>,
+    /// The rows no cell holds, and the steps counted before each is put in its place: left to the
+    /// evaluator, or the value a worker made.
+    odd: Vec<(usize, u64, Option<Plain>)>,
     steps: u64,
 }
 
@@ -831,6 +1278,15 @@ impl Interp {
         self.cols_from(t, 0)
     }
 
+    /// Whether the evaluation is past its deadline or cancelled, as a worker asks it.
+    pub(crate) fn stopped(&self) -> impl Fn() -> bool + Sync + use<> {
+        let (deadline, cancel) = (self.deadline, self.cancel.clone());
+        move || {
+            deadline.is_some_and(|d| std::time::Instant::now() > d)
+                || cancel.as_ref().is_some_and(super::reuse::Cancel::is_raised)
+        }
+    }
+
     /// The steps counted so far.
     pub(crate) fn steps(&self) -> u64 {
         self.steps
@@ -838,7 +1294,7 @@ impl Interp {
 
     /// Whether [`Self::each_column`] runs the function `f` of a cell on the workers.
     pub(crate) fn runs_by_blocks(&mut self, f: &Value) -> bool {
-        compile(self, f, Input::Cell).is_some()
+        compile(self, f, Input::Cell).is_some() || Carried::of(self, f).is_some()
     }
 
     /// A step that makes several columns one after the other, where the evaluator goes row by row,
@@ -854,38 +1310,44 @@ impl Interp {
         Ok(())
     }
 
-    /// `kernel` over `rows`, on the pool; `None` when a worker failed.
-    fn run_blocks(&mut self, rows: Range<usize>, kernel: Kernel<'_>) -> Res<Option<Vec<Part>>> {
+    /// `kernel` over `rows`, `size` of them at a time, on the pool; `None` when a worker failed.
+    fn run_blocks(&mut self, rows: Range<usize>, size: usize, kernel: Kernel<'_>) -> Res<Option<Vec<Part>>> {
         let (culture, limits) = (&self.culture, self.limits);
-        let (deadline, cancel) = (self.deadline, self.cancel.as_ref());
-        let parts = pool::map(rows.len().div_ceil(BLOCK), |block| {
-            let from = rows.start.saturating_add(block.saturating_mul(BLOCK));
-            let to = from.saturating_add(BLOCK).min(rows.end);
+        let stopped = self.stopped();
+        let parts = pool::map(rows.len().div_ceil(size.max(1)), |block| {
+            let from = rows.start.saturating_add(block.saturating_mul(size));
+            let to = from.saturating_add(size).min(rows.end);
             let mut w = Worker {
                 culture,
                 limits,
                 interp: None,
+                own: None,
+                names: None,
+                other: None,
                 steps: 0,
                 buf: String::new(),
             };
             let mut p = Part {
                 cells: Builder::with_capacity(to.saturating_sub(from)),
-                slow: Vec::new(),
+                odd: Vec::new(),
                 steps: 0,
             };
-            if deadline.is_some_and(|d| std::time::Instant::now() > d)
-                || cancel.is_some_and(super::reuse::Cancel::is_raised)
-            {
+            if stopped() {
                 // the caller stops there too
                 return p;
             }
             for row in from..to {
                 let before = w.steps;
-                if !kernel(&mut w, row).is_ok_and(|c| p.cells.push(&c)) {
+                let other = match kernel(&mut w, row) {
+                    Ok(c) if p.cells.push(&c) => continue,
+                    Err(Stop::Other) => w.other.take(),
+                    _ => None,
+                };
+                if other.is_none() {
                     w.steps = before;
-                    p.slow.push((row, before));
-                    p.cells.push_odd(0);
                 }
+                p.odd.push((row, w.steps, other));
+                p.cells.push_odd(0);
             }
             p.steps = w.steps;
             p
@@ -898,13 +1360,17 @@ impl Interp {
     /// Appends `parts` to `out`: the rows left to the evaluator in row order, the steps of the
     /// others counted between them as the evaluator counts them.
     fn join_blocks(&mut self, parts: Vec<Part>, out: &mut Joined, slow: ByRow<'_>) -> Res<()> {
+        let mut names = None;
         for p in parts {
             let mut counted = 0;
-            let mut left = Vec::with_capacity(p.slow.len());
-            for &(row, steps) in &p.slow {
+            let mut left = Vec::with_capacity(p.odd.len());
+            for (row, steps, made) in p.odd {
                 self.tick(steps.saturating_sub(counted))?;
                 counted = steps;
-                left.push(slow(self, row)?);
+                left.push(match made {
+                    Some(v) => v.value_after(&mut names),
+                    None => slow(self, row)?,
+                });
             }
             self.tick(p.steps.saturating_sub(counted))?;
             out.append(p.cells, &mut left.into_iter());
@@ -920,7 +1386,7 @@ impl Interp {
         slow: ByRow<'_>,
     ) -> Res<Cells> {
         let mut out = Joined::with_capacity(rows);
-        match self.run_blocks(0..rows, kernel)? {
+        match self.run_blocks(0..rows, BLOCK, kernel)? {
             Some(parts) => self.join_blocks(parts, &mut out, slow)?,
             None => {
                 for row in 0..rows {
@@ -929,6 +1395,119 @@ impl Interp {
             }
         }
         Ok(out.finish())
+    }
+
+    /// How the workers run `f` over `rows` rows of `cols`; `None`: the evaluator runs it.
+    fn way(&mut self, f: &Value, input: Input<'_>, cols: &[&Col], rows: usize) -> Option<Way> {
+        if let Some(each) = compile(self, f, input) {
+            return Some(Way::Compiled(each));
+        }
+        if rows < CARRIED_MIN {
+            return None;
+        }
+        let used = match input {
+            Input::Cell => None,
+            Input::Row(t) => fields_read(f, t),
+        }
+        .unwrap_or_else(|| vec![true; cols.len()]);
+        // the tables of a join stay with the evaluator
+        if cols.iter().zip(&used).any(|(c, u)| *u && c.is_nested()) {
+            return None;
+        }
+        Carried::of(self, f).map(|c| Way::Carried(Box::new(c), used))
+    }
+
+    /// The rows `rows` by a compiled function.
+    fn run_compiled(
+        &mut self,
+        rows: Range<usize>,
+        each: &Each,
+        input: Input<'_>,
+        views: &[Option<View<'_>>],
+        keep: bool,
+    ) -> Res<Option<Vec<Part>>> {
+        let cell = matches!(input, Input::Cell);
+        // what the evaluator counts beside the expression: the row, and calling the function
+        let kernel = |w: &mut Worker<'_>, row: usize| {
+            w.steps += 2;
+            if cell && is_odd(views.first(), row) {
+                return Err(Slow);
+            }
+            let mut row = Row {
+                cols: views,
+                at: row,
+                locals: &each.locals,
+                done: Vec::new(),
+            };
+            kept(w.eval(&each.node, &mut row)?, keep)
+        };
+        self.run_blocks(rows, BLOCK, &kernel)
+    }
+
+    /// The rows `rows` by a function carried to the workers, which reads the columns `views` has.
+    fn run_carried(
+        &mut self,
+        rows: Range<usize>,
+        f: &Carried,
+        input: Input<'_>,
+        views: &[Option<View<'_>>],
+        keep: bool,
+    ) -> Res<Option<Vec<Part>>> {
+        let names: Option<Vec<&str>> = match input {
+            Input::Cell => None,
+            Input::Row(t) => Some(t.columns.iter().map(|c| &*c.name).collect()),
+        };
+        let kernel = |w: &mut Worker<'_>, row: usize| {
+            w.steps += 1;
+            if views.iter().any(|v| v.is_some() && is_odd(Some(v), row)) {
+                return Err(Slow);
+            }
+            let mut values = views
+                .iter()
+                .map(|v| v.and_then(|v| v.cell(row)).map_or(Value::Null, |c| c.value()));
+            let arg = match &names {
+                None => values.next().unwrap_or(Value::Null),
+                Some(names) => {
+                    let values = values.collect();
+                    w.record(names, values)
+                }
+            };
+            match w.carried(f, vec![arg]) {
+                // a condition of no such value: the evaluator's error
+                Err(Stop::Other) if keep => Err(Slow),
+                c => kept(c?, keep),
+            }
+        };
+        self.run_blocks(rows, CARRIED_BLOCK, &kernel)
+    }
+
+    /// `f` called with the list of the cells of `views` in each of `rows` rows, on the workers and by
+    /// `slow` for the others; `None` when the evaluator calls it.
+    pub(crate) fn called_on_lists(
+        &mut self,
+        f: &Value,
+        views: &[View<'_>],
+        rows: usize,
+        slow: ByRow<'_>,
+    ) -> Res<Option<Cells>> {
+        if rows < CARRIED_MIN {
+            return Ok(None);
+        }
+        let Some(carried) = Carried::of(self, f).filter(|c| !c.pending) else {
+            return Ok(None);
+        };
+        let kernel = |w: &mut Worker<'_>, row: usize| {
+            w.steps += 1;
+            let cells = views.iter().map(|v| v.cell(row).map(|c| c.value()));
+            let list = cells.collect::<Option<Vec<_>>>().ok_or(Slow)?;
+            w.carried(&carried, vec![Value::list(list)])
+        };
+        let Some(parts) = self.run_blocks(0..rows, CARRIED_BLOCK, &kernel)? else {
+            return Ok(None);
+        };
+        let mut out = Joined::with_capacity(rows);
+        self.join_blocks(parts, &mut out, slow)?;
+        Ok(Some(out.finish()))
     }
 
     /// The values of `f` over the `rows` rows of `input`, whose columns are `cols` (`Input::Cell`:
@@ -947,62 +1526,54 @@ impl Interp {
         let mut out = Joined::with_capacity(rows);
         let mut at = 0;
         while at < rows {
-            let Some(each) = compile(self, f, input) else {
+            let Some(way) = self.way(f, input, cols, rows.saturating_sub(at)) else {
                 break;
             };
+            let pending = match &way {
+                Way::Compiled(e) => e.pending,
+                Way::Carried(c, _) => c.pending,
+            };
             // the evaluator's first row evaluates the names it reads: the others find them done
-            if each.pending && at == 0 {
+            if pending && at == 0 {
                 let v = slow(self, 0)?;
                 out.push(&v);
                 at = 1;
                 continue;
             }
-            let end = if each.pending {
+            let end = if pending {
                 rows.min(at.saturating_add(FIRST))
             } else {
                 rows
             };
-            // a cell that is an error stays as it is, whether the function reads it or not
-            let cell = matches!(input, Input::Cell);
-            let mut used = vec![cell; cols.len()];
-            std::iter::once(&each.node)
-                .chain(&each.locals)
-                .for_each(|n| reads(n, &mut used));
+            let used = match &way {
+                Way::Compiled(each) => {
+                    // a cell that is an error stays as it is, whether the function reads it or not
+                    let mut used = vec![matches!(input, Input::Cell); cols.len()];
+                    std::iter::once(&each.node)
+                        .chain(&each.locals)
+                        .for_each(|n| reads(n, &mut used));
+                    used
+                }
+                Way::Carried(_, used) => used.clone(),
+            };
             let flat: Vec<Option<Cow<'_, Cells>>> = cols
                 .iter()
                 .zip(&used)
                 .map(|(c, u)| if *u { c.cells() } else { None })
                 .collect();
             let views: Vec<Option<View<'_>>> = flat.iter().map(|c| c.as_ref().map(|c| c.view())).collect();
-            // what the evaluator counts beside the expression: the row, and calling the function
-            let kernel = |w: &mut Worker<'_>, row: usize| {
-                w.steps += 2;
-                if cell
-                    && views
-                        .first()
-                        .copied()
-                        .flatten()
-                        .is_none_or(|c| c.tag(row) == tag::ODD)
-                {
-                    return Err(Slow);
-                }
-                let mut row = Row {
-                    cols: &views,
-                    at: row,
-                    locals: &each.locals,
-                    done: Vec::new(),
-                };
-                match w.eval(&each.node, &mut row)? {
-                    c @ (Cell::Logical(_) | Cell::Null) => Ok(c),
-                    _ if keep => Err(Slow),
-                    c => Ok(c),
-                }
+            let made = match &way {
+                Way::Compiled(each) => self.run_compiled(at..end, each, input, &views, keep)?,
+                Way::Carried(f, _) => self.run_carried(at..end, f, input, &views, keep)?,
             };
-            let Some(parts) = self.run_blocks(at..end, &kernel)? else {
+            let Some(parts) = made else {
                 break;
             };
             // mostly the evaluator's work: it does the rest alone
-            let left: usize = parts.iter().map(|p| p.slow.len()).sum();
+            let left: usize = parts
+                .iter()
+                .map(|p| p.odd.iter().filter(|(.., made)| made.is_none()).count())
+                .sum();
             let mostly_slow = left.saturating_mul(2) > end.saturating_sub(at);
             self.join_blocks(parts, &mut out, slow)?;
             at = end;
@@ -1017,6 +1588,27 @@ impl Interp {
     }
 }
 
+/// How the workers run a function.
+enum Way {
+    Compiled(Each),
+    /// By an evaluator of theirs, and the columns it may read.
+    Carried(Box<Carried>, Vec<bool>),
+}
+
+/// Whether `row` of a column has no cell.
+fn is_odd(v: Option<&Option<View<'_>>>, row: usize) -> bool {
+    v.copied().flatten().is_none_or(|v| v.tag(row) == tag::ODD)
+}
+
+/// `c`, which a filter's condition (`keep`) may be: true, false or null.
+fn kept(c: Cell<'_>, keep: bool) -> Result<Cell<'_>, Stop> {
+    match c {
+        Cell::Logical(_) | Cell::Null => Ok(c),
+        _ if keep => Err(Slow),
+        c => Ok(c),
+    }
+}
+
 /// Marks the columns `n` reads.
 fn reads(n: &Node, used: &mut [bool]) {
     match n {
@@ -1026,11 +1618,12 @@ fn reads(n: &Node, used: &mut [bool]) {
             }
         }
         // a binding is marked with the others
-        Node::Const(_) | Node::Slow | Node::Missing | Node::Local(_) => {}
+        Node::Const(_) | Node::Slow | Node::Missing | Node::Local(_) | Node::Record(_) => {}
         Node::If(p) => p.iter().for_each(|n| reads(n, used)),
         Node::Unary(_, x) | Node::Let(x) | Node::Among(_, x) | Node::Typed(x, ..) => reads(x, used),
-        Node::Binary(_, p) | Node::Try(p) => p.iter().for_each(|n| reads(n, used)),
-        Node::Call(_, args, _) => args.iter().for_each(|n| reads(n, used)),
+        Node::Part(x, ..) | Node::Apply(_, x) => reads(x, used),
+        Node::Binary(_, p) | Node::Try(p) | Node::Item(p, _) => p.iter().for_each(|n| reads(n, used)),
+        Node::Call(_, args, _) | Node::List(args) => args.iter().for_each(|n| reads(n, used)),
     }
 }
 

@@ -601,3 +601,67 @@ fn tables_leave_a_layout_tab_in_one_undo_step() {
     let on_disk: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(on_disk["diagrams"][1]["nodes"].as_array().map(Vec::len), Some(1));
 }
+
+/// `diagram.set`: the cards' options go to the layout named, the others keep theirs, the file has
+/// the member each option stands for; one undo step; hostile params change nothing.
+#[test]
+fn the_card_options_of_a_layout_are_saved() {
+    let dir = temp("card-options");
+    let (mut s, path) = project(dir.path());
+    run(&mut s, "file.open", json!({"path": path}));
+    run(&mut s, "diagram.add", json!({"name": "Other"}));
+    let steps = undo_len(&mut s);
+    let out = run(
+        &mut s,
+        "diagram.set",
+        json!({"diagram": "All tables", "show_database": true, "related_when_collapsed": false}),
+    );
+    assert_eq!(
+        out,
+        json!({"diagram": "All tables", "show_database": true, "related_when_collapsed": false,
+               "related_on_top": false})
+    );
+    assert_eq!(undo_len(&mut s), steps + 1);
+    let shown = |s: &Session, i: usize| {
+        let snap = s.snapshot();
+        let l = &snap["model"]["diagram"]["layouts"][i];
+        (
+            l["show_database"] == true,
+            l["related_when_collapsed"] == true,
+            l["related_on_top"] == true,
+        )
+    };
+    assert_eq!(shown(&s, 0), (true, false, false));
+    assert_eq!(
+        shown(&s, 1),
+        (false, true, false),
+        "the other layout keeps its own"
+    );
+    let before = s.diagram_layout.clone();
+    for p in [
+        json!({}),
+        json!({"diagram": "All tables"}),
+        json!({"diagram": "Nope", "show_database": true}),
+        json!({"show_database": "yes"}),
+        json!({"show_database": true, "extra": 1}),
+        Value::Null,
+    ] {
+        assert!(s.execute("diagram.set", &p).is_err(), "{p}");
+    }
+    assert_eq!(s.diagram_layout, before);
+    run(&mut s, "file.save", json!({}));
+    let text = std::fs::read_to_string(layout_path(&path)).unwrap();
+    let on_disk: Value = serde_json::from_str(&text).unwrap();
+    let all = &on_disk["diagrams"][0];
+    assert_eq!(all["showExtraHeaderInfo"], true);
+    assert_eq!(all["hideKeyFieldsWhenCollapsed"], true);
+    run(
+        &mut s,
+        "diagram.set",
+        json!({"diagram": "All tables", "related_when_collapsed": true}),
+    );
+    assert_eq!(shown(&s, 0), (true, true, false), "on again, the rest kept");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(shown(&s, 0), (false, true, false));
+}

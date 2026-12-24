@@ -1024,7 +1024,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
             "info",
             "start",
             &format!(
-                "bicraft serve: viewer logins kept across restarts in {} (hashed, owner-only)",
+                "bicraft serve: viewer logins, embed token lists and readers' kept views stay across restarts in {} (owner-only)",
                 d.display()
             ),
         );
@@ -1697,8 +1697,7 @@ mod tests {
 
     #[test]
     fn embedding_settings_from_flags_and_environment() {
-        let dir = std::env::temp_dir().join(format!("bicraft-embed-check-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new("embed-check");
         let (good, short) = (dir.join("good.secret"), dir.join("short.secret"));
         std::fs::write(&good, format!("{}\n", "ab".repeat(32))).unwrap();
         std::fs::write(&short, "too short").unwrap();
@@ -1806,7 +1805,6 @@ mod tests {
         ] {
             assert!(embed_request(&args(&bad)).is_err(), "{bad:?}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1878,14 +1876,12 @@ mod tests {
             2
         );
         // the logins never go inside the workspace root
-        let root = std::env::temp_dir().join(format!("bicraft-logins-check-{}", std::process::id()));
+        let root = crate::tempdir::TempDir::new("logins-check");
         std::fs::create_dir_all(root.join("ws")).unwrap();
         assert!(logins_dir_check(&root.join("ws/.logins"), &root).is_err());
         assert!(logins_dir_check(&root.join(".logins"), &root).is_err());
-        let outside = std::env::temp_dir().join(format!("bicraft-logins-out-{}", std::process::id()));
+        let outside = crate::tempdir::TempDir::new("logins-out");
         assert!(logins_dir_check(&outside, &root).is_ok());
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

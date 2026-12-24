@@ -13,6 +13,7 @@ pub(crate) mod libs;
 pub mod notices;
 mod sha256;
 mod smoke;
+mod visuals;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -207,7 +208,8 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
 
     // the browser app (docs/webui.md): built once, embedded in every release binary
     if opts.build && opts.webui.is_none() {
-        opts.webui = Some(super::webui::bundle(Some(target_dir.join("webui-dist")), false)?);
+        let opt = super::webui::named_wasm_opt().is_some();
+        opts.webui = Some(super::webui::bundle(Some(target_dir.join("webui-dist")), opt)?);
     }
     let targets = match opts.only {
         Some(t) => vec![t],
@@ -453,7 +455,8 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
         entries.push(file(&format!("{doc}{dest}"), read(src)?, false));
     }
     entries.push(file(&t.mcp_doc(), read("docs/mcp.md")?, false));
-    entries.extend(visual_entries(&cli_path, out, t)?);
+    let (visuals, packages) = visual_entries(&cli_path, out, t)?;
+    entries.extend(visuals);
 
     let top = format!("bicraft-{version}-{}", t.label());
     let bytes = match t {
@@ -466,6 +469,15 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
     std::fs::write(&tmp, &bytes).map_err(|e| format!("dist: {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("dist: {}: {e}", path.display()))?;
     eprintln!("dist: wrote {} ({} bytes)", path.display(), bytes.len());
+    // each visual as a download of its own (docs/visuals.md); the same bytes on every system, so
+    // one archive's run writes them
+    if t == Target::Linux {
+        let licences = ["LICENSE-MIT", "LICENSE-APACHE"]
+            .into_iter()
+            .map(|n| Ok((n.to_owned(), read(n)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        visuals::write(out, &visuals::downloads(packages, licences)?)?;
+    }
     // the same files as an AppImage, next to the archive (docs/desktop.md)
     let appimage = match t {
         Target::Linux => Some(appimage::write(
@@ -542,9 +554,13 @@ fn icon_png(svg: &[u8], size: u32) -> Result<Vec<u8>, String> {
     pm.encode_png().map_err(|e| format!("dist: icon {size} px: {e}"))
 }
 
+/// Files as name and bytes.
+type NamedFiles = Vec<(String, Vec<u8>)>;
+
 /// BIcraft's own visuals as `.pbiviz` files under the visuals folder (ROADMAP M12.5): written by the
-/// release binary itself (`visual export --all`), with a README naming their sources.
-fn visual_entries(bin: &Path, out: &Path, t: Target) -> Result<Vec<Entry>, String> {
+/// release binary itself (`visual export --all`), with a README naming their sources. Also each
+/// visual's name and package, for [`visuals::downloads`].
+fn visual_entries(bin: &Path, out: &Path, t: Target) -> Result<(Vec<Entry>, NamedFiles), String> {
     let dir = out.join(format!(".visuals-{}", t.label()));
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("dist: {}: {e}", dir.display()))?;
@@ -576,6 +592,7 @@ fn visual_entries(bin: &Path, out: &Path, t: Target) -> Result<Vec<Entry>, Strin
     };
     let mut rows = Vec::new();
     let mut entries = Vec::new();
+    let mut packages = Vec::new();
     for f in listed {
         let path = PathBuf::from(text(f, "path")?);
         let name = path
@@ -587,6 +604,7 @@ fn visual_entries(bin: &Path, out: &Path, t: Target) -> Result<Vec<Entry>, Strin
             return Err(format!("dist: {} is not a .pbiviz package", path.display()));
         }
         rows.push((name.clone(), text(f, "display_name")?, text(f, "version")?));
+        packages.push((text(f, "name")?, data.clone()));
         entries.push(Entry {
             path: format!("{}{name}", t.visuals_dir()),
             data,
@@ -600,7 +618,7 @@ fn visual_entries(bin: &Path, out: &Path, t: Target) -> Result<Vec<Entry>, Strin
         data: visuals_readme(&rows).into_bytes(),
         exec: false,
     });
-    Ok(entries)
+    Ok((entries, packages))
 }
 
 /// `visuals/README.md`: each file with its visual and version, and where its sources are.
@@ -620,7 +638,8 @@ fn visuals_readme(rows: &[(String, String, String)]) -> String {
          Their TypeScript sources are in the BIcraft repository, under bicraft's license (MIT OR \
          Apache-2.0, at your option): `crates/engine/src/spec_visual/` (the Spec visual), \
          `crates/engine/src/bvis/` (histogram, bullet chart, box plot, dumbbell), \
-         `crates/engine/src/chart_pack/` (organization chart, Venn, Marimekko, calendar heatmap, Sankey, Scatter+, Line / Area+, Waterfall+, Gauge / KPI+) and \
+         `crates/engine/src/chart_pack/` (organization chart, Venn, Marimekko, calendar heatmap, Sankey, Scatter+, Line / Area+, Waterfall+, Gauge / KPI+), \
+         `crates/engine/src/table_pack/` (card, list slicer, matrix) and \
          the runtime they share, `crates/engine/src/visual_runtime/`. bicraft compiles them itself \
          (`bicraft-cli visual export NAME` writes one again).\n"
     )
@@ -791,14 +810,18 @@ fn third_party_crates(t: Target, version: &str) -> Result<String, String> {
     Ok(notices::render(&crates, version, t.triple()))
 }
 
-/// Writes `SHA256SUMS` for every archive of `version` in `out`; returns `(hash, name, size)`.
+/// Writes `SHA256SUMS` for every archive of `version` and the visuals' downloads in `out`; returns `(hash, name, size)`.
 fn write_sums(out: &Path, version: &str) -> Result<Vec<(String, String, usize)>, String> {
     let prefix = format!("bicraft-{version}-");
     let mut names: Vec<String> = std::fs::read_dir(out)
         .map_err(|e| format!("dist: {}: {e}", out.display()))?
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with(&prefix) && [".zip", ".tar.gz", ".AppImage"].iter().any(|x| n.ends_with(x)))
+        .filter(|n| {
+            let archive =
+                n.starts_with(&prefix) && [".zip", ".tar.gz", ".AppImage"].iter().any(|x| n.ends_with(x));
+            archive || visuals::is_download(n)
+        })
         .collect();
     names.sort();
     let mut rows = Vec::new();
@@ -1005,7 +1028,13 @@ mod tests {
             "1.0.0.0".into(),
         )]);
         assert!(r.contains("| `bicraftVennX.1.0.0.0.pbiviz` | BIcraft Venn | 1.0.0.0 |\n"));
-        for dir in ["spec_visual", "bvis", "chart_pack", "visual_runtime"] {
+        for dir in [
+            "spec_visual",
+            "bvis",
+            "chart_pack",
+            "table_pack",
+            "visual_runtime",
+        ] {
             let path = format!("crates/engine/src/{dir}/");
             assert!(r.contains(&path), "{dir}");
             assert!(crate::root().join(&path).is_dir(), "{path}");
@@ -1099,21 +1128,23 @@ Icon={APP_ID}
 
     #[test]
     fn sums_cover_this_version_only() {
-        let dir = std::env::temp_dir().join(format!("xtask-dist-sums-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new("xtask-dist-sums");
         std::fs::write(dir.join("bicraft-1.0.0-linux-x64.tar.gz"), b"abc").unwrap();
         std::fs::write(dir.join("bicraft-1.0.0-windows-x64.zip"), b"").unwrap();
         std::fs::write(dir.join("bicraft-1.0.0-x86_64.AppImage"), b"a").unwrap();
         std::fs::write(dir.join("bicraft-1.0.0-x86_64.AppImage.part"), b"x").unwrap();
         std::fs::write(dir.join("bicraft-0.9.0-linux-x64.tar.gz"), b"old").unwrap();
+        std::fs::write(dir.join("BIcraft-Venn.pbiviz"), b"abc").unwrap();
+        std::fs::write(dir.join("BIcraft-visuals.zip"), b"a").unwrap();
         std::fs::write(dir.join("notes.txt"), b"x").unwrap();
         let rows = write_sums(&dir, "1.0.0").unwrap();
         let text = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 5);
         assert_eq!(
             text,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  bicraft-1.0.0-linux-x64.tar.gz\n\
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  BIcraft-Venn.pbiviz\n\
+             ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  BIcraft-visuals.zip\n\
+             ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  bicraft-1.0.0-linux-x64.tar.gz\n\
              e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  bicraft-1.0.0-windows-x64.zip\n\
              ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  bicraft-1.0.0-x86_64.AppImage\n"
         );

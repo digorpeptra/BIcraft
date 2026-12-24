@@ -10,6 +10,9 @@
 //! one script wrapped in a function (IIFE). A bare package import that survives the strip (an npm
 //! package) is refused: there is no `node_modules` to bundle from.
 //!
+//! [`bundle_with`] can also put plain scripts before the bundle (`externalJS`), make the script
+//! smaller (`minify.rs`) and say where each piece of it comes from (`srcmap.rs`).
+//!
 //! The input is hostile (a project folder anyone may hand over): sizes are capped, every error
 //! is a `String` naming the file and line, and a panic inside swc becomes an error.
 #![deny(
@@ -25,16 +28,24 @@ use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use swc_bundler::{Bundler, Config, Hook, Load, ModuleData, ModuleRecord, ModuleType, Resolve};
+use swc_common::comments::{Comments, SingleThreadedComments};
 use swc_common::sync::Lrc;
-use swc_common::{FileName, GLOBALS, Globals, Mark, SourceMap, Span, Spanned};
-use swc_ecma_ast::{EsVersion, KeyValueProp, Module, ModuleDecl, ModuleItem, Program};
+use swc_common::{BytePos, FileName, GLOBALS, Globals, LineCol, Mark, SourceMap, Span, Spanned};
+use swc_ecma_ast::{
+    AssignTarget, CallExpr, Callee, Decl, EsVersion, Expr, KeyValueProp, Lit, Module, ModuleDecl, ModuleItem,
+    Program, Script, SimpleAssignTarget, Stmt,
+};
 use swc_ecma_codegen::Emitter;
 use swc_ecma_codegen::text_writer::JsWriter;
+use swc_ecma_parser::error::SyntaxError;
 use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax};
 use swc_ecma_transforms_base::fixer::fixer;
 use swc_ecma_transforms_base::helpers::Helpers;
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_transforms_typescript::strip;
+use swc_ecma_visit::{Visit, VisitWith};
+
+use srcmap::{Piece, Point, Sources};
 
 /// Most source files a build reads.
 pub const MAX_FILES: usize = 512;
@@ -46,13 +57,37 @@ pub const MAX_TOTAL_BYTES: usize = 16 << 20;
 /// The extensions a module may have, in the order an extensionless import tries them.
 pub const EXTENSIONS: &[&str] = &[".ts", ".js"];
 
+mod css;
+mod minify;
+mod nesting;
+mod srcmap;
+
+pub use css::minify_css;
+
+/// What [`bundle_with`] does besides joining the modules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options {
+    /// The global variable the bundle's exports go to (`var <global> = …`): a JavaScript name.
+    pub global: Option<String>,
+    /// Plain scripts written before the bundle, in this order, as a page's `<script>` elements
+    /// would run them: (project path, text). Their global names are the page's.
+    pub externals: Vec<(String, String)>,
+    /// Shorten local names and drop comments and spaces.
+    pub minify: bool,
+    /// Make [`Output::source_map`].
+    pub source_map: bool,
+}
+
 /// What [`bundle`] made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
-    /// The script: every module reached from the entry, in one function.
+    /// The script: the plain scripts asked for, then every module reached from the entry, in one
+    /// function.
     pub js: String,
     /// The modules it holds (project paths), sorted.
     pub modules: Vec<String>,
+    /// Its source map (JSON, version 3), when asked for: the project files with their text.
+    pub source_map: Option<String>,
 }
 
 /// Whether `path` names a source file the bundler compiles (`.ts` or `.js`, not a `.d.ts`).
@@ -63,23 +98,34 @@ pub fn is_source(path: &str) -> bool {
 
 /// Compiles `entry` and every module it imports from `files` into one script.
 ///
-/// `files` maps project paths (`/`-separated, relative, no `.` or `..` parts) to their text;
+/// `files` maps project paths (`/`-separated, relative, no `.` or `..` parts) to their text (a
+/// `.tsx` or `.jsx` file is there for its name only: an import of it is refused as JSX);
 /// `entry` is one of them. A relative import (`./util`, `../shared/colors.ts`) resolves against
 /// the importing file to an entry of `files` (tried as written, then with `.ts`, `.js`, then as a
 /// folder's `index.ts` / `index.js`).
 pub fn bundle(files: &BTreeMap<String, String>, entry: &str) -> Result<Output, String> {
-    check_sizes(files)?;
+    bundle_with(files, entry, &Options::default())
+}
+
+/// [`bundle`], with `options`.
+pub fn bundle_with(
+    files: &BTreeMap<String, String>,
+    entry: &str,
+    options: &Options,
+) -> Result<Output, String> {
+    check_sizes(files, &options.externals)?;
     if !files.contains_key(entry) {
         return Err(format!("the entry `{entry}` is not among the sources"));
     }
     let files = files.clone();
     let entry = entry.to_string();
+    let options = options.clone();
     // swc recurses over the syntax tree and asserts its own invariants: it runs on a thread of
     // its own with a large stack, and a panic there becomes an error.
     let worker = std::thread::Builder::new()
         .name("bicraft-tsbuild".into())
         .stack_size(STACK_BYTES)
-        .spawn(move || catch_unwind(AssertUnwindSafe(|| bundle_inner(&files, &entry))));
+        .spawn(move || catch_unwind(AssertUnwindSafe(|| bundle_inner(&files, &entry, &options))));
     let failed = || "the TypeScript compiler (swc) failed on these sources".to_string();
     match worker {
         Ok(handle) => match handle.join() {
@@ -92,35 +138,16 @@ pub fn bundle(files: &BTreeMap<String, String>, entry: &str) -> Result<Output, S
 
 /// The compiler thread's stack.
 const STACK_BYTES: usize = 64 << 20;
-/// Deepest bracket nesting a source may have (the parser recurses once per level).
+/// Deepest bracket nesting a source may have (`nesting.rs` bounds what nests without brackets).
 pub const MAX_NESTING: usize = 500;
 
-/// The deepest nesting of `(`, `[`, `{` in `text` (strings and comments counted too: an upper
-/// bound, cheap and safe).
-fn nesting(text: &str) -> usize {
-    let (mut depth, mut max) = (0usize, 0usize);
-    for b in text.bytes() {
-        match b {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                max = max.max(depth);
-            }
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    max
-}
-
-fn check_sizes(files: &BTreeMap<String, String>) -> Result<(), String> {
-    if files.len() > MAX_FILES {
-        return Err(format!(
-            "{} source files: at most {MAX_FILES} are compiled",
-            files.len()
-        ));
+fn check_sizes(files: &BTreeMap<String, String>, externals: &[(String, String)]) -> Result<(), String> {
+    let count = files.len().saturating_add(externals.len());
+    if count > MAX_FILES {
+        return Err(format!("{count} source files: at most {MAX_FILES} are compiled"));
     }
     let mut total = 0usize;
-    for (path, text) in files {
+    for (path, text) in files.iter().chain(externals.iter().map(|(p, t)| (p, t))) {
         if !valid_path(path) {
             return Err(format!("`{path}` is not a plain relative path"));
         }
@@ -131,11 +158,7 @@ fn check_sizes(files: &BTreeMap<String, String>) -> Result<(), String> {
             ));
         }
         total = total.saturating_add(text.len());
-        if nesting(text) > MAX_NESTING {
-            return Err(format!(
-                "{path}: brackets nested deeper than {MAX_NESTING} levels"
-            ));
-        }
+        nesting::check(text).map_err(|e| format!("{path}: {e}"))?;
     }
     if total > MAX_TOTAL_BYTES {
         return Err(format!(
@@ -153,17 +176,24 @@ fn valid_path(path: &str) -> bool {
         && path.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
-/// One module compiled to JavaScript, with the project files it imports.
+/// One module compiled to JavaScript, with the project files it imports, each with the place of
+/// its import (`file:line:column: `).
 struct Compiled {
     js: String,
-    deps: Vec<String>,
+    deps: Vec<(String, String)>,
 }
 
-fn bundle_inner(files: &BTreeMap<String, String>, entry: &str) -> Result<Output, String> {
+/// The name swc's source map gives the JavaScript written for module `name`.
+fn compiled_name(name: &str) -> String {
+    format!("{name} (compiled)")
+}
+
+fn bundle_inner(files: &BTreeMap<String, String>, entry: &str, options: &Options) -> Result<Output, String> {
     let globals = Globals::new();
     let cm: Lrc<SourceMap> = Lrc::default();
+    let mut sources = options.source_map.then(Sources::default);
     GLOBALS.set(&globals, || {
-        let compiled = compile_all(&cm, files, entry)?;
+        let compiled = compile_all(&cm, files, entry, &mut sources)?;
         check_cycles(&compiled, entry)?;
         let js: BTreeMap<String, String> = compiled.iter().map(|(k, c)| (k.clone(), c.js.clone())).collect();
         let loader = Loader {
@@ -193,11 +223,118 @@ fn bundle_inner(files: &BTreeMap<String, String>, entry: &str) -> Result<Output,
             Some(b) => b.module,
             None => return Err("the bundler wrote nothing".into()),
         };
+        let mut bundle = emit(&cm, &Program::Module(module), false, sources.as_ref())?;
+        if let Some(global) = &options.global {
+            let head = format!("var {global} = ");
+            let width = u32::try_from(head.encode_utf16().count()).unwrap_or(u32::MAX);
+            for p in bundle.points.iter_mut().take_while(|p| p.line == 0) {
+                p.col = p.col.saturating_add(width);
+            }
+            bundle.text.insert_str(0, &head);
+        }
+        if options.minify {
+            if let Some(s) = &mut sources {
+                s.written(BUNDLE, std::mem::take(&mut bundle.points));
+            }
+            let comments = SingleThreadedComments::default();
+            let script = parse_script(&cm, BUNDLE, &bundle.text, &comments)?;
+            bundle = minify::minify(&cm, script, comments, sources.as_ref())?;
+        }
+        let mut pieces = Vec::with_capacity(options.externals.len().saturating_add(1));
+        for (name, text) in &options.externals {
+            pieces.push(external(&cm, name, text, options.minify, &mut sources)?);
+        }
+        pieces.push(bundle);
+        let all = join(pieces);
         Ok(Output {
-            js: emit(&cm, &module)?,
+            js: all.text,
             modules: compiled.into_keys().collect(),
+            source_map: sources.map(|s| s.json(&all.points)),
         })
     })
+}
+
+/// Whether a comment states a licence, which a smaller file must keep: the marks minifiers go by
+/// (`/*!`, `@license`, `@preserve`) or a copyright line.
+fn states_licence(comment: &str) -> bool {
+    comment.starts_with('!')
+        || comment.contains("@license")
+        || comment.contains("@preserve")
+        || comment.to_ascii_lowercase().contains("copyright")
+}
+
+/// The name of the joined modules in swc's source map (no project file has it).
+const BUNDLE: &str = "the bundle";
+
+/// One plain script of [`Options::externals`], checked and, for `minify`, made smaller.
+fn external(
+    cm: &Lrc<SourceMap>,
+    name: &str,
+    text: &str,
+    minify: bool,
+    sources: &mut Option<Sources>,
+) -> Result<Piece, String> {
+    let src = sources.as_mut().map(|s| s.add(name, text));
+    let comments = SingleThreadedComments::default();
+    let script = parse_script(cm, name, text, &comments)?;
+    for statement in &script.body {
+        if let Some((span, what)) = common_js(statement) {
+            return Err(at(
+                cm,
+                span,
+                &format!(
+                    "`{what}` makes this a CommonJS module, for Node: `externalJS` takes scripts a web page \
+                     can load as they are"
+                ),
+            ));
+        }
+    }
+    let text = without_map(text);
+    if minify {
+        let small = minify::minify(cm, script, comments, sources.as_ref())?;
+        // a library is often written small already
+        if small.text.len() < text.len() {
+            return Ok(small);
+        }
+    }
+    Ok(Piece {
+        points: src.map(|n| srcmap::line_by_line(text, n)).unwrap_or_default(),
+        text: text.to_string(),
+    })
+}
+
+/// `text` without a last line that names its own source map, which would be read as the map of
+/// the whole script.
+fn without_map(text: &str) -> &str {
+    let end = text.trim_end();
+    let start = end.rfind(['\n', '\r']).map_or(0, |i| i.saturating_add(1));
+    match end.split_at_checked(start) {
+        Some((before, last)) if last.trim_start().starts_with("//# sourceMappingURL=") => before,
+        _ => text,
+    }
+}
+
+/// The pieces one after the other. Between two of them, and before the first of several, stands
+/// a `;`: a script need not end its last statement, and a first line of `"use strict"` would
+/// hold for all of them.
+fn join(pieces: Vec<Piece>) -> Piece {
+    if pieces.len() < 2 {
+        return pieces.into_iter().next().unwrap_or_default();
+    }
+    let mut out = Piece::default();
+    for piece in pieces {
+        if !out.text.is_empty() {
+            out.text.push('\n');
+        }
+        out.text.push_str(";\n");
+        let lines = srcmap::line_ends(&out.text);
+        out.points.extend(piece.points.into_iter().map(|p| Point {
+            line: p.line.saturating_add(lines),
+            ..p
+        }));
+        out.text.push_str(&piece.text);
+    }
+    out
 }
 
 fn ts_syntax() -> Syntax {
@@ -205,6 +342,34 @@ fn ts_syntax() -> Syntax {
         decorators: true,
         ..Default::default()
     })
+}
+
+/// Parses `text` as a plain script named `name`, its comments put in `comments`; the first error
+/// names its file and line.
+fn parse_script(
+    cm: &Lrc<SourceMap>,
+    name: &str,
+    text: &str,
+    comments: &SingleThreadedComments,
+) -> Result<Script, String> {
+    let fm = cm.new_source_file(Lrc::new(FileName::Custom(name.to_string())), text.to_string());
+    let comments: &dyn Comments = comments;
+    let syntax = Syntax::Es(EsSyntax::default());
+    let mut parser = Parser::new(syntax, StringInput::from(&*fm), Some(comments));
+    let error = |e: swc_ecma_parser::error::Error| match e.kind() {
+        SyntaxError::ImportExportInScript | SyntaxError::ImportMetaInScript => at(
+            cm,
+            e.span(),
+            "`import` and `export` make this a module: `externalJS` takes plain scripts; import a module \
+             from a file under src/ instead",
+        ),
+        kind => at(cm, e.span(), &kind.msg()),
+    };
+    let script = parser.parse_script().map_err(error)?;
+    match parser.take_errors().into_iter().next() {
+        Some(e) => Err(error(e)),
+        None => Ok(script),
+    }
 }
 
 /// Parses `text` as a module named `name`; the first error names its file and line.
@@ -226,6 +391,7 @@ fn compile_all(
     cm: &Lrc<SourceMap>,
     files: &BTreeMap<String, String>,
     entry: &str,
+    sources: &mut Option<Sources>,
 ) -> Result<BTreeMap<String, Compiled>, String> {
     let mut out: BTreeMap<String, Compiled> = BTreeMap::new();
     let mut todo = vec![entry.to_string()];
@@ -242,6 +408,9 @@ fn compile_all(
         } else {
             Syntax::Es(EsSyntax::default())
         };
+        if let Some(s) = sources {
+            s.add(&name, text);
+        }
         let mut module = parse(cm, &name, text, syntax)?;
         if ts {
             // types, interfaces and type-only imports go
@@ -256,49 +425,172 @@ fn compile_all(
                 Program::Script(_) => return Err(format!("{name}: not a module")),
             };
         }
-        let mut deps = Vec::new();
-        for spec in import_sources(&module) {
-            let to = resolve_spec(files, &name, &spec)?;
-            if !deps.contains(&to) {
-                deps.push(to.clone());
+        let mut deps: Vec<(String, String)> = Vec::new();
+        for (span, spec) in import_sources(&module) {
+            let to = resolve_spec(files, &name, &spec).map_err(|e| at(cm, span, &e))?;
+            if !deps.iter().any(|(d, _)| *d == to) {
+                deps.push((to.clone(), at(cm, span, "")));
             }
             todo.push(to);
         }
+        refuse_loaders(cm, &module)?;
         // written out and read again by the bundler as plain JavaScript: fresh marks
-        let js = if ts { emit(cm, &module)? } else { text.clone() };
+        let copy = compiled_name(&name);
+        let js = if ts {
+            let piece = emit(cm, &Program::Module(module), false, sources.as_ref())?;
+            if let Some(s) = sources {
+                s.written(&copy, piece.points);
+            }
+            piece.text
+        } else {
+            if let Some(s) = sources {
+                s.copied(&copy, &name);
+            }
+            text.clone()
+        };
         out.insert(name, Compiled { js, deps });
     }
     Ok(out)
 }
 
-/// The sources of a module's `import … from`, `export … from` and `export * from`.
-fn import_sources(module: &Module) -> Vec<String> {
+/// The sources of a module's `import … from`, `export … from` and `export * from`, each with its
+/// place.
+fn import_sources(module: &Module) -> Vec<(Span, String)> {
     module
         .body
         .iter()
-        .filter_map(|item| match item {
-            ModuleItem::ModuleDecl(ModuleDecl::Import(i)) => Some(i.src.value.to_string_lossy().to_string()),
-            ModuleItem::ModuleDecl(ModuleDecl::ExportAll(e)) => {
-                Some(e.src.value.to_string_lossy().to_string())
-            }
-            ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(e)) => {
-                e.src.as_ref().map(|s| s.value.to_string_lossy().to_string())
-            }
-            _ => None,
+        .filter_map(|item| {
+            let (span, src) = match item {
+                ModuleItem::ModuleDecl(ModuleDecl::Import(i)) => (i.span, &i.src),
+                ModuleItem::ModuleDecl(ModuleDecl::ExportAll(e)) => (e.span, &e.src),
+                ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(e)) => (e.span, e.src.as_ref()?),
+                _ => return None,
+            };
+            Some((span, src.value.to_string_lossy().to_string()))
         })
         .collect()
 }
 
-/// Resolves import `spec` of `from` to a project file, or says why it cannot be bundled.
+/// Refuses what would look for another file at run time, where a package holds one script: a
+/// `const x = require("…")` of the module itself, and `import("…")` of a file or a package.
+fn refuse_loaders(cm: &SourceMap, module: &Module) -> Result<(), String> {
+    for item in &module.body {
+        if let ModuleItem::Stmt(statement) = item
+            && let Some((span, what)) = required(statement)
+        {
+            return Err(at(
+                cm,
+                span,
+                &format!(
+                    "`{what}` loads a module at run time, which a visual cannot do: write an `import` of a \
+                     file of the project (npm packages are not bundled)"
+                ),
+            ));
+        }
+    }
+    struct Dynamic(Option<(Span, String)>);
+    impl Visit for Dynamic {
+        fn visit_call_expr(&mut self, call: &CallExpr) {
+            if self.0.is_none()
+                && matches!(call.callee, Callee::Import(_))
+                && let Some(Expr::Lit(Lit::Str(s))) = call.args.first().map(|a| &*a.expr)
+            {
+                let spec = s.value.to_string_lossy().to_string();
+                if !spec.contains("://") && !spec.starts_with("data:") && !spec.starts_with("blob:") {
+                    self.0 = Some((call.span, spec));
+                    return;
+                }
+            }
+            call.visit_children_with(self);
+        }
+    }
+    let mut found = Dynamic(None);
+    module.visit_with(&mut found);
+    match found.0 {
+        Some((span, spec)) => Err(at(
+            cm,
+            span,
+            &format!(
+                "`import(\"{spec}\")` loads a file at run time, which a visual cannot do: write \
+                 `import … from \"{spec}\"` at the top of the file"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The `require("…")` that a variable of `statement` is given, with its place.
+fn required(statement: &Stmt) -> Option<(Span, String)> {
+    let Stmt::Decl(Decl::Var(vars)) = statement else {
+        return None;
+    };
+    vars.decls.iter().find_map(|v| match v.init.as_deref() {
+        Some(Expr::Call(CallExpr {
+            callee: Callee::Expr(callee),
+            args,
+            ..
+        })) if callee.is_ident_ref_to("require") => match args.first().map(|a| &*a.expr) {
+            // the call that TypeScript's `import x = require("…")` becomes has no place of its own
+            Some(Expr::Lit(Lit::Str(s))) => {
+                Some((s.span, format!("require(\"{}\")", s.value.to_string_lossy())))
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// What makes `statement` of a script need Node's modules: `x = require("…")`, `module.exports =`
+/// or `exports.x =`, outside any function, with its place.
+fn common_js(statement: &Stmt) -> Option<(Span, String)> {
+    if let Some(found) = required(statement) {
+        return Some(found);
+    }
+    let Stmt::Expr(e) = statement else { return None };
+    let Expr::Assign(assign) = &*e.expr else {
+        return None;
+    };
+    let AssignTarget::Simple(SimpleAssignTarget::Member(to)) = &assign.left else {
+        return None;
+    };
+    let name = to.prop.as_ident().map(|p| p.sym.to_string())?;
+    if to.obj.is_ident_ref_to("exports") || (to.obj.is_ident_ref_to("module") && name == "exports") {
+        let object = to.obj.as_ident().map(|o| o.sym.to_string())?;
+        return Some((assign.span, format!("{object}.{name}")));
+    }
+    None
+}
+
+/// Resolves import `spec` of `from` to a project file, or says why it cannot be bundled (the
+/// caller names the place).
 fn resolve_spec(files: &BTreeMap<String, String>, from: &str, spec: &str) -> Result<String, String> {
     if !(spec.starts_with("./") || spec.starts_with("../")) {
         return Err(format!(
-            "{from}: imports `{spec}`, a package: only the project's own files are bundled \
+            "imports `{spec}`, a package: only the project's own files are bundled \
              (no node_modules); `powerbi-visuals-api` may be imported for its types only"
         ));
     }
-    resolve_in(files, from, spec)
-        .ok_or_else(|| format!("{from}: imports `{spec}`, which is not a .ts or .js file of the project"))
+    resolve_in(files, from, spec).ok_or_else(|| {
+        let lower = spec.to_ascii_lowercase();
+        let jsx = ["", ".tsx", ".jsx", "/index.tsx", "/index.jsx"]
+            .iter()
+            .any(|end| {
+                base_of(from, spec).is_some_and(|base| {
+                    let path = format!("{base}{end}");
+                    files.contains_key(&path) && !is_source(&path)
+                })
+            });
+        let why = if jsx || lower.ends_with(".tsx") || lower.ends_with(".jsx") {
+            "JSX, which is not compiled: write the elements with document.createElement in a .ts file"
+        } else if lower.ends_with(".less") || lower.ends_with(".scss") || lower.ends_with(".sass") {
+            "a style sheet that would need compiling: name a .css file in pbiviz.json `style` instead"
+        } else if lower.ends_with(".css") {
+            "a style sheet: name it in pbiviz.json `style` instead"
+        } else {
+            "which is not a .ts or .js file of the project"
+        };
+        format!("imports `{spec}`, {why}")
+    })
 }
 
 /// Refuses an import cycle (the bundler does not order one), naming it.
@@ -313,7 +605,7 @@ fn check_cycles(compiled: &BTreeMap<String, Compiled>, entry: &str) -> Result<()
                 done.push(name);
                 path.pop();
             }
-            Some(dep) => {
+            Some((dep, place)) => {
                 if let Some(top) = path.last_mut() {
                     top.1 += 1;
                 }
@@ -321,7 +613,7 @@ fn check_cycles(compiled: &BTreeMap<String, Compiled>, entry: &str) -> Result<()
                     let mut chain: Vec<&str> = path.iter().skip(start).map(|(n, _)| *n).collect();
                     chain.push(dep);
                     return Err(format!(
-                        "import cycle {}: modules that import each other are not bundled",
+                        "{place}import cycle {}: modules that import each other are not bundled",
                         chain.join(" → ")
                     ));
                 }
@@ -334,8 +626,8 @@ fn check_cycles(compiled: &BTreeMap<String, Compiled>, entry: &str) -> Result<()
     Ok(())
 }
 
-/// Resolves `spec` imported by `from` to a key of `files`.
-fn resolve_in<T>(files: &BTreeMap<String, T>, from: &str, spec: &str) -> Option<String> {
+/// The project path `spec` names in file `from`, which may lack its extension.
+fn base_of(from: &str, spec: &str) -> Option<String> {
     let mut parts: Vec<&str> = from.split('/').collect();
     parts.pop();
     for seg in spec.split('/') {
@@ -348,9 +640,12 @@ fn resolve_in<T>(files: &BTreeMap<String, T>, from: &str, spec: &str) -> Option<
         }
     }
     let base = parts.join("/");
-    if base.is_empty() {
-        return None;
-    }
+    (!base.is_empty()).then_some(base)
+}
+
+/// Resolves `spec` imported by `from` to a key of `files`.
+fn resolve_in<T>(files: &BTreeMap<String, T>, from: &str, spec: &str) -> Option<String> {
+    let base = base_of(from, spec)?;
     let mut candidates = vec![base.clone()];
     candidates.extend(EXTENSIONS.iter().map(|e| format!("{base}{e}")));
     candidates.extend(EXTENSIONS.iter().map(|e| format!("{base}/index{e}")));
@@ -359,24 +654,42 @@ fn resolve_in<T>(files: &BTreeMap<String, T>, from: &str, spec: &str) -> Option<
         .find(|c| files.contains_key(c) && is_source(c))
 }
 
-fn emit(cm: &Lrc<SourceMap>, module: &Module) -> Result<String, String> {
+/// Writes `program` as text, small for `minify`; with the points of `sources`, when given.
+fn emit(
+    cm: &Lrc<SourceMap>,
+    program: &Program,
+    minify: bool,
+    sources: Option<&Sources>,
+) -> Result<Piece, String> {
     let mut buf = Vec::new();
+    let mut marks: Vec<(BytePos, LineCol)> = Vec::new();
     {
         let mut emitter = Emitter {
-            cfg: swc_ecma_codegen::Config::default().with_target(EsVersion::Es2020),
+            cfg: swc_ecma_codegen::Config::default()
+                .with_target(EsVersion::Es2020)
+                .with_minify(minify),
             cm: cm.clone(),
             comments: None,
-            wr: JsWriter::new(cm.clone(), "\n", &mut buf, None),
+            wr: JsWriter::new(cm.clone(), "\n", &mut buf, sources.map(|_| &mut marks)),
         };
-        emitter
-            .emit_module(module)
-            .map_err(|e| format!("can't write the JavaScript: {e}"))?;
+        match program {
+            Program::Module(m) => emitter.emit_module(m),
+            Program::Script(s) => emitter.emit_script(s),
+        }
+        .map_err(|e| format!("can't write the JavaScript: {e}"))?;
     }
-    String::from_utf8(buf).map_err(|_| "the JavaScript written is not UTF-8".into())
+    let text = String::from_utf8(buf).map_err(|_| "the JavaScript written is not UTF-8")?;
+    Ok(Piece {
+        text,
+        points: sources.map(|s| s.trace(cm, &marks)).unwrap_or_default(),
+    })
 }
 
-/// `file:line:column: message` for a span of `cm`.
+/// `file:line:column: message` for a span of `cm`; the message alone for a span swc made up.
 fn at(cm: &SourceMap, span: Span, msg: &str) -> String {
+    if span.is_dummy() {
+        return msg.to_string();
+    }
     let loc = cm.lookup_char_pos(span.lo);
     format!(
         "{}:{}:{}: {msg}",
@@ -402,7 +715,7 @@ impl Load for Loader<'_> {
             .js
             .get(name)
             .ok_or_else(|| anyhow::Error::msg(format!("{name}: no such source file")))?;
-        let js_name = format!("{name} (compiled)");
+        let js_name = compiled_name(name);
         let module =
             parse(&self.cm, &js_name, text, Syntax::Es(EsSyntax::default())).map_err(anyhow::Error::msg)?;
         let fm = self
@@ -431,7 +744,8 @@ impl Resolve for Resolver<'_> {
             FileName::Custom(n) => n,
             other => return Err(anyhow::Error::msg(format!("{other}: not a project file"))),
         };
-        let to = resolve_spec(self.files, from, spec).map_err(anyhow::Error::msg)?;
+        let to =
+            resolve_spec(self.files, from, spec).map_err(|e| anyhow::Error::msg(format!("{from}: {e}")))?;
         Ok(swc_ecma_loader::resolve::Resolution {
             filename: FileName::Custom(to),
             slug: None,

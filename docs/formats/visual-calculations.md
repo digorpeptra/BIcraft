@@ -136,6 +136,28 @@ multiple, `EXPAND` along `ROWPAGES` comes back down to the multiples' cells, `IS
 small-multiple field is false there, and `LOOKUPWITHTOTALS` puts a small-multiple field it is not
 given at its total, as it does the other axes' fields.
 
+### Whole numbers past 2^53 (2026-12-23, G324)
+
+A whole number of 9·10^15 or more is held by its 64 bits (`V::Whole`), as the evaluator holds it
+([storage-engine.md](../storage-engine.md#whole-numbers-preview_wholers-2026-12-23-g286): the choice and the rules of
+the operators). Identifiers of 17 to 19 digits that share their nearest double are two members of an axis, two keys
+of an order and two values of a lookup, and sums of whole numbers are exact.
+
+- Such numbers come from the visual's data, whose JSON keeps their digits. `+`, `-`, `*`, `ABS`, `INT`, `ROUND` and
+  the change of sign of one are the evaluator's own functions; `MOD` follows the same rule.
+- A sum is kept twice, as doubles and in 128 bits (`Sum`), along a partition from the first cell where a double
+  may not hold it (`Running`); the exact one is used when its numbers are whole. A window's sum is the
+  difference of two exact ones.
+- A small number does not say whether it is whole or decimal: where it matters, the types tell. Those of the
+  fields come from the model (`general::whole_fields`), those of a query's table with a visual shape from its
+  columns' types (`shaped_table`, `crates/engine/src/dax_query.rs`), those of an expression from its functions
+  (`is_whole`), variables and earlier calculations included, in a long sum as in a short one.
+
+Ordinary numbers keep their path and their speed. `viscalc_micro` (eight calculations over 50,000 members, whole
+and decimal; Linux, a release build without link-time optimisation; the build before and this one run by
+turns, eight times each, the best time of each) takes 0.96 to 1.09 times the time before, 1.02 on average, and by
+the medians 0.83 to 1.25, 1.00 on average: the machine's own noise.
+
 ## Sort and row limit (2026-12-13)
 
 Sources: Learn's pages of `RUNNINGSUM` and `PREVIOUS` (the `orderBy` parameter), of `OFFSET` and
@@ -239,6 +261,34 @@ recorded queries in `tests/visual_calculations` are BIcraft's simpler form of th
 (every group with its total). A chart with a legend and a value besides the calculation (the
 calculation adds a second value) shows Desktop's error that the legend allows one value; hiding
 the base value shows the calculation. BIcraft does the same since 2026-12-13 (below).
+
+## Queries with a visual shape (2026-12-23)
+
+Sources: Learn's *Virtual Table* (learn.microsoft.com/dax/virtual-table-statement-dax: the syntax,
+the meaning of `GROUP`, `TOTAL` and `DENSIFY`, an example with its result) and *Virtual Column*
+(learn.microsoft.com/dax/virtual-column-statement-dax: a column defined over such a table is a visual
+calculation); the engine's answers recorded in `tests/visual_calculations`.
+
+`dax.validate_query` and `dax.evaluate` take `TABLE name = table WITH VISUAL SHAPE`, then one or more
+`AXIS`, then `DENSIFY "name"` or not (`crates/dax/src/parser.rs`, `visual_shape`; the names are
+checked by `check_shape` in `query.rs`):
+
+| Part | Read as |
+|---|---|
+| `AXIS ROWS`, `COLUMNS`, `ROWPAGES` | the axes of the visual matrix, in any case and order, each once |
+| `GROUP [a], [b] TOTAL [t]` | one level of the axis, of two fields; `[t]` is true on the rows where it is rolled up. Without `TOTAL` (the page requires it, Desktop leaves it out for a chart) the level has no total |
+| `ORDER BY [a] DESC, [b]` | the order the calculations walk the axis in. The columns are the axis's; a tie between two members is refused, since the page gives it no order |
+| `DENSIFY "d"` | adds a row for every combination of the axes' members, totals included, the table lacks; `[d]` is true on those rows, whose other columns are blank |
+| `COLUMN name[c] = …` | a visual calculation: the fields are the table's columns and the other calculations, in any order. User-defined functions are expanded first; the model and the query's variables are not seen |
+
+The result has the calculations first, then the table's columns, then `DENSIFY`'s, each named
+`name[column]`, as the engine returns them. A row that keeps a group inside a rolled-up one is on no
+axis: `DENSIFY` leaves it out, as the engine did (`tr-matrix2`); without `DENSIFY` it is refused when the
+table has a calculation. Without a calculation the clause only adds `DENSIFY`'s rows, so such a row, or two rows for the same
+members, stay as they are. The columns are arguments of any function that takes one (`MAX(name[column])`). A calculation that fails, or that BIcraft does not evaluate, fails the query. Dates
+are computed as numbers and returned as dates; joining one to a text (`&`), or a calculation of dates
+whose type cannot be told, is refused. A shape is densified to at most a million rows. What the page
+leaves open is listed in [G318](../gaps-open.md#g318-queries-with-a-visual-shape-2026-12-23).
 
 ## What Desktop shows (2026-12-13)
 

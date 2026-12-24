@@ -5,13 +5,14 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, ownFormatsOf, roleColumn, rowsOf, tipLine } from "./base";
 import { layoutCalendar } from "./calendar";
 import { Hit, Out } from "./kit";
 import { TextShown } from "./runtime/textsettings";
-import { objectValue } from "./runtime/data";
+import { objectValue, rowFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { card, color, group, number, toggle } from "./runtime/formatting";
+import { word } from "./runtime/strings";
 import { Look, color as colorOf, minimal, mix } from "./runtime/style";
 
 export class Visual extends PackVisual implements IVisual {
@@ -31,8 +32,8 @@ export class Visual extends PackVisual implements IVisual {
 
     protected required() {
         return [
-            { role: "date", en: "Date", fr: "Date" },
-            { role: "value", en: "Value", fr: "Valeur" },
+            { role: "date", label: "Date" },
+            { role: "value", label: "Value" },
         ];
     }
 
@@ -41,6 +42,7 @@ export class Visual extends PackVisual implements IVisual {
         return {
             rows: rowsOf(this.cols),
             formats: formatsOf(this.cols),
+            own: ownFormatsOf(this.cols),
             options: {
                 // no colour set: the layout takes the look's
                 low: objectValue(dv, "colors", "low", ""),
@@ -48,6 +50,7 @@ export class Visual extends PackVisual implements IVisual {
                 empty: objectValue(dv, "colors", "empty", ""),
                 monthEdge: objectValue(dv, "colors", "monthEdge", ""),
                 showLegend: objectValue(dv, "legend", "show", true),
+                legendPosition: objectValue(dv, "legend", "position", "Bottom"),
                 monthsOnly: objectValue(dv, "range", "months", false),
                 sundayFirst: objectValue(dv, "range", "sundayFirst", false),
                 weeksOnly: objectValue(dv, "range", "weeks", false),
@@ -62,7 +65,9 @@ export class Visual extends PackVisual implements IVisual {
 
     protected point(hit: Hit): Point | null {
         const [date, value] = this.cols;
-        const v = value ? [{ displayName: value.name, value: formatValue(hit.value, value.format, this.locale) }] : [];
+        // a day that one row gives keeps the format of its value
+        const own = value && value.values[hit.row] === hit.value ? rowFormat(value.source, hit.row) : null;
+        const v = value ? [{ displayName: value.name, value: formatValue(hit.value, own || value.format, this.locale) }] : [];
         return { id: idOf(this.host, [date], hit.row), tip: tipLine(date, hit.row, this.locale).concat(v) };
     }
 
@@ -70,6 +75,7 @@ export class Visual extends PackVisual implements IVisual {
         const input = this.input(this.dataView);
         const o = (input && input.options) || {};
         return {
+            labels: this.shownText(text, "labels", k.tick, k.label, false),
             x: this.shownText(text, "x", k.tick, k.text, true),
             legend: this.shownText(text, "legend", k.tick, k.text, o.showLegend !== false),
         };
@@ -77,27 +83,27 @@ export class Visual extends PackVisual implements IVisual {
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
-        const fr = this.locale.toLowerCase().startsWith("fr");
+        const L = (text: string) => word(this.locale, text);
         const k = this.look();
         const m = minimal(k);
         const high = objectValue(dv, "colors", "high", m ? "#1F6F8B" : colorOf(k, 0));
-        const colors = card("colors", fr ? "Couleurs" : "Colors", [
-            group("colors_group", fr ? "Couleurs" : "Colors", [
-                color("colors", "low", fr ? "Valeur la plus basse" : "Lowest value", objectValue(dv, "colors", "low", m ? "#D6E6EE" : mix(high, "#FFFFFF", 0.86))),
-                color("colors", "high", fr ? "Valeur la plus haute" : "Highest value", high),
-                color("colors", "empty", fr ? "Jour sans donnée" : "Day without data", objectValue(dv, "colors", "empty", m ? "#EFEFEF" : k.empty)),
-                color("colors", "monthEdge", fr ? "Ligne entre les mois" : "Line between months", objectValue(dv, "colors", "monthEdge", k.axis)),
+        const colors = card("colors", L("Colors"), [
+            group("colors_group", L("Colors"), [
+                color("colors", "low", L("Lowest value"), objectValue(dv, "colors", "low", m ? "#D6E6EE" : mix(high, "#FFFFFF", 0.86))),
+                color("colors", "high", L("Highest value"), high),
+                color("colors", "empty", L("Day without data"), objectValue(dv, "colors", "empty", m ? "#EFEFEF" : k.empty)),
+                color("colors", "monthEdge", L("Line between months"), objectValue(dv, "colors", "monthEdge", k.axis)),
             ]),
         ]);
-        const legend = card("legend", fr ? "Légende" : "Legend", [
-            group("legend_group", fr ? "Légende" : "Legend", [toggle("legend", "show", fr ? "Afficher" : "Show", objectValue(dv, "legend", "show", true))]),
+        const legend = card("legend", L("Legend"), [
+            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), this.legendPositionRow("Bottom")]),
         ]);
-        const range = card("range", fr ? "Dates" : "Dates", [
-            group("range_group", fr ? "Dates" : "Dates", [
-                toggle("range", "months", fr ? "Seulement les mois avec des données" : "Only the months with data", objectValue(dv, "range", "months", false)),
-                toggle("range", "sundayFirst", fr ? "Semaines commençant le dimanche" : "Weeks start on Sunday", objectValue(dv, "range", "sundayFirst", false)),
-                toggle("range", "weeks", fr ? "Seulement les semaines avec des données" : "Only the weeks with data", objectValue(dv, "range", "weeks", false)),
-                number("range", "fiscalStart", fr ? "Premier mois de l'année (1 à 12)" : "First month of the year (1 to 12)", objectValue(dv, "range", "fiscalStart", 1), 1, 12),
+        const range = card("range", L("Dates"), [
+            group("range_group", L("Dates"), [
+                toggle("range", "months", L("Only the months with data"), objectValue(dv, "range", "months", false)),
+                toggle("range", "sundayFirst", L("Weeks start on Sunday"), objectValue(dv, "range", "sundayFirst", false)),
+                toggle("range", "weeks", L("Only the weeks with data"), objectValue(dv, "range", "weeks", false)),
+                number("range", "fiscalStart", L("First month of the year (1 to 12)"), objectValue(dv, "range", "fiscalStart", 1), 1, 12),
             ]),
         ]);
         return this.pane([colors, legend, range]) as any;

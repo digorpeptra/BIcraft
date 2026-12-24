@@ -32,6 +32,7 @@
 
 pub mod arrow;
 mod chunk;
+pub mod codepage;
 pub mod connect;
 pub mod csv;
 mod csvscan;
@@ -272,8 +273,8 @@ pub struct TableData {
     /// Not part of equality: it describes the source, not the data.
     date_kinds: Vec<Option<DateKind>>,
     /// The columns of the query that an M load left out, unread: a connector's structured
-    /// values (OData navigation, complex, collection and duration properties, G69). Not part of
-    /// equality either.
+    /// values (OData navigation, complex and collection properties, G69) and binary columns
+    /// (G68). Not part of equality either.
     left_out: Vec<String>,
 }
 
@@ -361,7 +362,8 @@ impl TableData {
     }
 
     /// The columns of the query an M load left out without reading them: a connector's
-    /// structured values (OData navigation, complex, collection and duration properties).
+    /// structured values (OData navigation, complex and collection properties) and binary
+    /// columns, which a Power BI model does not hold.
     pub fn left_out(&self) -> &[String] {
         &self.left_out
     }
@@ -437,6 +439,13 @@ fn source_of(col: &Column, columns: &[Column], names: &[&str]) -> Option<(usize,
     Some((idx, shared))
 }
 
+/// Whether the model declares `col` binary and reads it from a column the load left out: a binary
+/// column of a model holds blanks only, so it is filled with them.
+fn blank_binary(col: &Column, left_out: &[String]) -> bool {
+    let names: Vec<&str> = left_out.iter().map(String::as_str).collect();
+    col.data_type == DataType::Binary && source_of(col, &[], &names).is_some()
+}
+
 /// Maps loaded data onto a table's declared columns.
 ///
 /// Every model column without a DAX `expression` (data columns and
@@ -456,6 +465,14 @@ pub fn conform(data: TableData, columns: &[Column]) -> Result<TableData, Error> 
     for col in columns.iter().filter(|c| c.expression.is_none()) {
         let names: Vec<&str> = source.iter().map(|c| c.name.as_str()).collect();
         let Some((idx, shared)) = source_of(col, columns, &names) else {
+            if blank_binary(col, &data.left_out) {
+                out.push(ColumnData {
+                    name: col.name.clone(),
+                    data_type: col.data_type,
+                    values: vec![CellValue::Null; data.rows],
+                });
+                continue;
+            }
             return Err(Error::MissingColumn {
                 column: col.name.clone(),
                 source_column: source_name(col).to_string(),

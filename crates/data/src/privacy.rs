@@ -147,6 +147,9 @@ pub fn normalize(kind: &str, source: &str) -> String {
                 Some(i) => (rest.get(..i).unwrap_or(rest), rest.get(i..).unwrap_or("")),
                 None => (rest, ""),
             };
+            // a user name and a password written in a URL name no other source, and the
+            // firewall's errors show this text
+            let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
             format!(
                 "{}://{}{}",
                 scheme.to_ascii_lowercase(),
@@ -296,6 +299,10 @@ mod tests {
         assert_eq!(
             p.level_of("web", "https://Other.example.com:8080/a/b?x").0,
             "https://other.example.com:8080"
+        );
+        assert_eq!(
+            p.level_of("web", "https://alice:hunter2@Other.example.com/a").0,
+            "https://other.example.com"
         );
         assert_eq!(p.level_of("file", "D:\\x\\y.csv").0, "D:");
         assert_eq!(p.level_of("file", "\\\\Srv\\Share\\a.csv").0, "//srv/share");

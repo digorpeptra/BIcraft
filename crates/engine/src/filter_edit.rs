@@ -531,6 +531,75 @@ pub(crate) fn reader_change(
     Ok(changes)
 }
 
+/// Whether a reader may change the card on a field: the author neither locked nor hid it; without
+/// a card (`None`), the field is one the visual binds (`bound`).
+fn reader_card(card: Option<&Value>, bound: bool) -> bool {
+    let on = |c: &Value, k: &str| c.get(k).and_then(Value::as_bool).unwrap_or(false);
+    card.map_or(bound, |c| {
+        !on(c, "isHiddenInViewMode") && !on(c, "isLockedInViewMode")
+    })
+}
+
+/// The cards of `cfg` that differ from the report's own (`stored`) and that a reader may change,
+/// with their fields (interact_kept.rs).
+pub(crate) fn reader_changes(
+    stored: &Option<Value>,
+    cfg: &Option<Value>,
+    known: &[FieldRef],
+) -> Vec<(FieldRef, Value)> {
+    let own = containers(stored, "").unwrap_or_default();
+    containers(cfg, "")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|c| {
+            let field = card_field(&c)?;
+            let before = own
+                .iter()
+                .find(|o| card_field(o).is_some_and(|f| same_field(&f, &field)));
+            let bound = known.iter().any(|k| same_field(k, &field));
+            (before != Some(&c) && reader_card(before, bound) && reader_card(Some(&c), bound))
+                .then_some((field, c))
+        })
+        .collect()
+}
+
+/// Puts a card [`reader_changes`] gave earlier back into `cfg`, under the rules of
+/// [`reader_change`] on the report as it is now: `stored` has the card and lets readers change it
+/// (or the visual binds its field), with the same card type unless `types`, and `same_type` says
+/// the field's column still holds the same data. False when it no longer applies.
+pub(crate) fn put_reader_card(
+    cfg: &mut Option<Value>,
+    stored: &Option<Value>,
+    known: &[FieldRef],
+    card: &Value,
+    types: bool,
+    same_type: impl Fn(&FieldRef) -> bool,
+) -> bool {
+    let Some(field) = card_field(card) else {
+        return false;
+    };
+    let on_field = |c: &Value| card_field(c).is_some_and(|f| same_field(&f, &field));
+    let (Ok(own), Ok(mut list)) = (containers(stored, ""), containers(cfg, "")) else {
+        return false;
+    };
+    let before = own.iter().find(|c| on_field(c));
+    let bound = known.iter().any(|k| same_field(k, &field));
+    if !reader_card(before, bound)
+        || !reader_card(Some(card), bound)
+        || before == Some(card)
+        || (!types && card_type(before, &field) != card_type(Some(card), &field))
+        || !same_type(&field)
+    {
+        return false;
+    }
+    match list.iter_mut().find(|c| on_field(c)) {
+        Some(c) => *c = card.clone(),
+        None => list.push(card.clone()),
+    }
+    put(cfg, list);
+    true
+}
+
 /// `page.filter` / `report.filter`.
 fn level_filter(s: &mut Session, p: &Value, scope: Scope) -> Result<Value, String> {
     // Desktop offers Top N on visual filters only (docs/formats/pbir.md, "Top N cards")

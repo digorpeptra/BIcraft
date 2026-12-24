@@ -59,9 +59,10 @@ Import rules:
 - a non-empty culture cell sets that translation; an empty cell changes nothing (removing a
   translation stays `translation.set {value: null}`); nothing is translated by the program;
 - a culture column the model lacks is added when it holds a translation; its name must be
-  well formed and its language one of BIcraft's locale tables (`bicraft_locale`, the tables of
-  [locales.md](locales.md)): a culture the tables list takes their spelling (`de-de` → `de-DE`),
-  another region of a known language is kept as written; an unknown language refuses the file;
+  well formed: a culture BIcraft's locale tables list (`bicraft_locale`, [locales.md](locales.md))
+  takes their spelling (`de-de` → `de-DE`), another region of a known language is kept as written; a
+  language the tables lack is added when it names its region (`cy-GB`, `uz-Latn-UZ`), with a
+  warning to check its spelling, and refuses the file otherwise;
   a header that is not a culture name (`Notes`) is ignored and listed;
 - a `Default` that differs from the model's text is reported as `stale` (the source text changed
   since the export) and still applied;

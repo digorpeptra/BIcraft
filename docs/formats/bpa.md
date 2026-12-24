@@ -105,6 +105,9 @@ The grammar is in `crates/bpa/src/linq.rs`.
   - `ReferencedBy` lists the objects whose DAX references the object, from `bicraft_dax::deps`. It also offers `.AllMeasures` / `.AllColumns` / `.AllTables` (transitive), and `.Measures` / `.Columns` / `.Tables`.
   - `DependsOn` enumerates entries with `Key` (the referenced table, column or measure) and `Value` (one item per reference, with `FullyQualified`: the reference names its table). They come from the DAX parser.
   - An unqualified `[X]` is a measure when one is named X, otherwise a column of the home table.
+  - `ReferencedBy` knows the model's DAX only. The caller gives the measures the open report uses
+    (`Options::report_measures`), and the rule `UNNECESSARY_MEASURES` finds none of them, whichever
+    rule file it comes from.
 - **`Tokenize()`:** on measures, columns, tables, calculation items, KPIs and row filters (an
   error on other objects; an empty list without DAX). The tokens come from `bicraft_dax`'s
   lexer, comments dropped. Each token has `Type`, `Text` (as written, quotes and brackets
@@ -140,6 +143,10 @@ The grammar is in `crates/bpa/src/linq.rs`.
   - 40 nested parentheses, arguments or branches.
 - **Evaluation:**
   - 5 million steps per object and 100 million per rule.
+  - A predicate over one of the model's collections (`Model.AllMeasures.Any(...)`) that starts with an equality or a
+    `RegEx.IsMatch` between the element and the object the rule runs on reads the elements once for the rule, not once per
+    object (`crates/bpa/src/pairs.rs`): the default rules finish on 10,000 columns and 10,000 measures, where three of them
+    stopped at the 100 million steps.
   - Beyond that, the objects left are "not evaluated".
   - At most 4,096 compiled regular expressions are cached.
 - **Errors:** any of these is an error on that object, never a `false`:

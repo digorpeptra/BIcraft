@@ -82,6 +82,81 @@ impl Order {
     }
 }
 
+/// How the cards of the layout shown show (`diagram.set`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardOptions {
+    /// The source database under the table's name.
+    pub database: bool,
+    /// A collapsed card keeps the columns that relationships use.
+    pub related: bool,
+    /// Those columns come first.
+    pub on_top: bool,
+}
+
+/// The options of layout `shown` of `model`; Desktop's own when the file has no layout.
+pub fn card_options(model: &Value, shown: Option<&str>) -> CardOptions {
+    let layout = model
+        .pointer("/diagram/layouts")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().find(|d| d.get("name").and_then(Value::as_str) == shown));
+    let on = |k: &str, unset: bool| {
+        layout
+            .and_then(|d| d.get(k))
+            .and_then(Value::as_bool)
+            .unwrap_or(unset)
+    };
+    CardOptions {
+        database: on("show_database", false),
+        related: on("related_when_collapsed", true),
+        on_top: on("related_on_top", false),
+    }
+}
+
+/// The columns that relationships use, by table.
+type Related<'a> = HashMap<&'a str, HashSet<&'a str>>;
+
+fn related(model: &Value) -> Related<'_> {
+    let mut out: Related<'_> = HashMap::new();
+    for (_, r) in objects(model, "relationships").take(MAX_RELS) {
+        out.entry(s(r, "from_table"))
+            .or_default()
+            .insert(s(r, "from_column"));
+        out.entry(s(r, "to_table")).or_default().insert(s(r, "to_column"));
+    }
+    out
+}
+
+/// The columns of table `t` that its card shows, in order, by their index: at most `lim`, with
+/// more when the options keep more related columns than that.
+fn columns_shown(
+    t: &Value,
+    lim: usize,
+    expanded: bool,
+    options: CardOptions,
+    related: Option<&HashSet<&str>>,
+) -> Vec<usize> {
+    let is_related = |c: &Value| related.is_some_and(|r| r.contains(s(c, "name")));
+    let mut cols: Vec<(usize, bool)> = objects(t, "columns").map(|(i, c)| (i, is_related(c))).collect();
+    if options.on_top {
+        cols.sort_by_key(|(_, r)| !r);
+    }
+    if options.related && !expanded {
+        let kept = cols.iter().filter(|(_, r)| *r).count();
+        let mut others = lim.saturating_sub(kept);
+        cols.retain(|(_, r)| {
+            let keep = *r || others > 0;
+            if !*r {
+                others = others.saturating_sub(1);
+            }
+            keep
+        });
+        cols.truncate(ROWS_EXPANDED);
+    } else {
+        cols.truncate(lim);
+    }
+    cols.into_iter().map(|(i, _)| i).collect()
+}
+
 /// A column or measure row of a card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
@@ -372,13 +447,15 @@ fn auto_layout(model: &Value, order: &mut Order, expanded: &HashSet<String>) -> 
     }
 
     // the cards
+    let options = card_options(model, model.pointer("/diagram/name").and_then(Value::as_str));
+    let related = related(model);
     let mut cards = Vec::new();
     let mut height: f32 = 0.0;
     for (ci, col) in columns.iter().enumerate() {
         let x = PAD_X + ci as f32 * (CARD_W + COLUMN_GAP);
         let mut y = PAD_TOP;
         for (ti, t) in col {
-            let card = card(*ti, t, x, y, expanded);
+            let card = card(*ti, t, x, y, expanded, options, &related);
             y = card.rect.max.y + CARD_GAP;
             height = height.max(card.rect.max.y);
             cards.push(card);
@@ -513,9 +590,17 @@ fn anchor(card: &Card, table: &Value, column: &str) -> f32 {
 }
 
 /// One card at (`x`, `y`).
-fn card(table: usize, t: &Value, x: f32, y: f32, expanded: &HashSet<String>) -> Card {
+fn card(
+    table: usize,
+    t: &Value,
+    x: f32,
+    y: f32,
+    expanded: &HashSet<String>,
+    options: CardOptions,
+    related: &Related<'_>,
+) -> Card {
     let name = s(t, "name").to_string();
-    let cols: Vec<usize> = objects(t, "columns").map(|(i, _)| i).collect();
+    let n_columns = objects(t, "columns").count();
     let meas: Vec<usize> = objects(t, "measures").map(|(i, _)| i).collect();
     let is_expanded = expanded.contains(&name);
     let lim = if is_expanded {
@@ -526,11 +611,11 @@ fn card(table: usize, t: &Value, x: f32, y: f32, expanded: &HashSet<String>) -> 
     let inner = |top: f32, h: f32| Rect::from_min_size(pos2(x + BORDER, top), vec2(CARD_W - 2.0 * BORDER, h));
     let head = inner(y + BORDER, HEAD_H);
     let mut cur = head.max.y;
+    let cols = columns_shown(t, lim, is_expanded, options, related.get(name.as_str()));
     let rows = |list: &[usize], cur: &mut f32| -> Vec<Row> {
         *cur += SEC_PAD;
         let out = list
             .iter()
-            .take(lim)
             .map(|&index| {
                 let r = Row {
                     index,
@@ -556,9 +641,9 @@ fn card(table: usize, t: &Value, x: f32, y: f32, expanded: &HashSet<String>) -> 
             measures_top = Some(cur);
             cur += BORDER;
         }
-        rows(&meas, &mut cur)
+        rows(meas.get(..lim.min(meas.len())).unwrap_or_default(), &mut cur)
     };
-    let more = (cols.len() > ROWS_COLLAPSED || meas.len() > ROWS_COLLAPSED).then(|| {
+    let more = (n_columns > ROWS_COLLAPSED || meas.len() > ROWS_COLLAPSED).then(|| {
         let r = inner(cur, MORE_H);
         cur += MORE_H;
         r
@@ -577,7 +662,7 @@ fn card(table: usize, t: &Value, x: f32, y: f32, expanded: &HashSet<String>) -> 
         measures,
         more,
         note,
-        n_columns: cols.len(),
+        n_columns,
         n_measures: meas.len(),
         expanded: is_expanded,
         measures_top,
@@ -753,7 +838,8 @@ mod tests {
         let cols: Vec<String> = (0..20).map(|i| format!("C{i}")).collect();
         let refs: Vec<&str> = cols.iter().map(String::as_str).collect();
         let m = json!({"tables": [table("F", &refs, 0), table("D", &["K"], 0)],
-                       "relationships": [rel("F.C15", "D.K", json!({}))]});
+                       "relationships": [rel("F.C15", "D.K", json!({}))],
+                       "diagram": {"name": "L", "layouts": [{"name": "L", "related_when_collapsed": false}]}});
         let d = layout(&m, &mut Order::default(), &HashSet::new());
         let f = &d.cards[0];
         assert_eq!(f.columns.len(), ROWS_COLLAPSED);
@@ -765,6 +851,32 @@ mod tests {
         let f = &d.cards[0];
         assert_eq!(f.columns.len(), 20);
         assert_eq!(d.links[0].curve[0].y, f.columns[15].rect.center().y);
+    }
+
+    /// The card options: a collapsed card keeps the columns of its relationships, or has them
+    /// first; without either, its first columns.
+    #[test]
+    fn the_card_options_choose_the_columns_of_a_collapsed_card() {
+        let cols: Vec<String> = (0..20).map(|i| format!("C{i}")).collect();
+        let refs: Vec<&str> = cols.iter().map(String::as_str).collect();
+        let shown = |related: bool, on_top: bool, open: bool| -> Vec<usize> {
+            let m = json!({"tables": [table("F", &refs, 0), table("D", &["K"], 0)],
+                           "relationships": [rel("F.C15", "D.K", json!({}))],
+                           "diagram": {"name": "L", "layouts": [
+                               {"name": "Other", "related_on_top": !on_top},
+                               {"name": "L", "related_when_collapsed": related, "related_on_top": on_top}]}});
+            let open: HashSet<String> = open.then(|| "F".to_string()).into_iter().collect();
+            let d = layout(&m, &mut Order::default(), &open);
+            d.cards[0].columns.iter().map(|r| r.index).collect()
+        };
+        let first: Vec<usize> = (0..ROWS_COLLAPSED).collect();
+        assert_eq!(shown(false, false, false), first);
+        let kept = shown(true, false, false);
+        assert_eq!(kept.len(), ROWS_COLLAPSED, "the card is no taller");
+        assert_eq!(kept.last(), Some(&15), "in the table's order");
+        assert_eq!(shown(false, true, false).first(), Some(&15));
+        let open = shown(true, true, true);
+        assert_eq!((open.len(), open[0], open[1]), (20, 15, 0));
     }
 
     #[test]

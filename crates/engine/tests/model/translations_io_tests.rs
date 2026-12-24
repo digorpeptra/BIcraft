@@ -230,15 +230,47 @@ fn a_new_culture_column_adds_the_culture() {
 fn culture_columns_are_checked_against_the_locale_tables() {
     let mut s = session();
     let before = list(&mut s);
-    for (header, cells) in [("xx-XX", "A"), ("fr-FR,fr-fr", "A,B")] {
+    for (header, cells) in [("xx", "A"), ("xx-date", "A"), ("fr-FR,fr-fr", "A,B")] {
         let csv = format!("Kind,Object,Property,Default,{header}\r\ntable,Sales,caption,Sales,{cells}\r\n");
         let data = base64(csv.as_bytes());
         let e = s
             .execute("translations.import", &json!({"data": data}))
             .expect_err(header);
-        assert!(e.contains("xx-XX") || e.contains("two columns"), "{e}");
+        assert!(e.contains("needs a region") || e.contains("two columns"), "{e}");
     }
     assert_eq!(list(&mut s), before);
+}
+
+#[test]
+fn a_culture_whose_language_the_tables_lack_is_added_with_a_warning() {
+    let mut s = session();
+    let csv = "Kind,Object,Property,Default,CY-gb,de-DE\r\ntable,Sales,caption,Sales,Gwerthiant,Verkauf\r\n";
+    let p = json!({"data": base64(csv.as_bytes())});
+    let mut preview = p.clone();
+    preview["preview"] = json!(true);
+    let before = list(&mut s);
+    let seen = run(&mut s, "translations.import", preview);
+    assert_eq!(list(&mut s), before, "a preview changes nothing");
+    let r = run(&mut s, "translations.import", p);
+    for r in [&seen, &r] {
+        assert_eq!(r["cultures_added"], json!(["cy-GB", "de-DE"]), "{r}");
+        let w = r["warnings"].as_array().unwrap();
+        assert_eq!(w.len(), 1, "only the language that is not known: {r}");
+        assert!(w[0].as_str().unwrap().contains("cy-GB"), "{r}");
+    }
+    let dir = TempDir::new("engine-translations-io-language");
+    run(
+        &mut s,
+        "file.save_as",
+        json!({"path": dir.path().join("Shop.pbip")}),
+    );
+    let mut back = Session::new();
+    run(
+        &mut back,
+        "file.open",
+        json!({"path": dir.path().join("Shop.pbip")}),
+    );
+    assert!(list(&mut back).to_string().contains("Gwerthiant"));
 }
 
 #[test]

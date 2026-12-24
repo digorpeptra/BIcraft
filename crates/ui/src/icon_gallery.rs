@@ -4,7 +4,8 @@
 //! hex colour; the size and stroke width are typed. Insert runs `icon.add` on the page shown, the
 //! new icon is selected, and the status bar (the polite live region) says how many icons match
 //! and what was inserted; an error stays in the window. The palette's Find icons
-//! (`icon.search`) opens the same window with its query.
+//! (`icon.search`) opens the same window with its query. Change icon, in an inserted icon's menu,
+//! opens it on that icon; Apply then runs `icon.set`.
 //!
 //! Role: create png (ui)
 
@@ -15,10 +16,13 @@ use crate::App;
 use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
+use crate::ribbon::VisualSel;
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const COMMAND: &str = "icon.add";
+/// Change icon: the gallery on the selected icon.
+pub const SET: &str = "icon.set";
 /// The palette's entry that opens the gallery with its query.
 pub const SEARCH: &str = "icon.search";
 /// Most icons the gallery draws at once (the search narrows the rest).
@@ -41,6 +45,8 @@ pub enum Paint {
 /// The open gallery.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gallery {
+    /// The inserted icon being changed; `None`: a new one is inserted.
+    pub editing: Option<VisualSel>,
     pub query: String,
     /// The icon picked (its Lucide name).
     pub picked: Option<String>,
@@ -59,6 +65,7 @@ pub struct Gallery {
 impl Default for Gallery {
     fn default() -> Self {
         Gallery {
+            editing: None,
             query: String::new(),
             picked: None,
             paint: Paint::Theme(1),
@@ -80,12 +87,60 @@ pub fn open(app: &mut App, query: &str) {
     });
 }
 
+/// The icon the image visual `sel` shows (the snapshot's `image.icon`), `None` for another image.
+pub fn icon_on<'a>(app: &'a App, sel: &VisualSel) -> Option<&'a Value> {
+    crate::rich::snap_visual(app, &sel.page, &sel.visual)?.pointer("/image/icon")
+}
+
+/// Opens the gallery on the selected icon, or says to select one.
+fn open_selected(app: &mut App) {
+    let found = app
+        .cmd
+        .visual
+        .clone()
+        .and_then(|sel| Some((icon_on(app, &sel)?.clone(), sel)));
+    let Some((icon, sel)) = found else {
+        app.status = app
+            .lang
+            .t("Select an icon first.", "Sélectionnez d'abord une icône.")
+            .into();
+        return;
+    };
+    let text = |k: &str| {
+        icon.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    open(app, &text("name"));
+    if let Some(g) = app.cmd.icons.as_mut() {
+        g.editing = Some(sel);
+        g.picked = Some(text("name"));
+        g.hex = text("color");
+        g.paint = icon
+            .get("theme_color")
+            .and_then(Value::as_i64)
+            .map_or(Paint::Hex, Paint::Theme);
+        if let Some(w) = icon.get("stroke_width").and_then(Value::as_f64) {
+            g.stroke = w;
+        }
+    }
+}
+
 /// The ribbon button (or the palette) runs `icon.add` without an icon, or `icon.search`: the
 /// gallery opens instead.
 pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
     match id {
         COMMAND if params.get("icon").is_none() => {
             open(app, "");
+            true
+        }
+        SET if params.get("icon").is_none()
+            && params.get("color").is_none()
+            && params.get("theme_color").is_none()
+            && params.get("stroke_width").is_none() =>
+        {
+            open_selected(app);
             true
         }
         SEARCH => {
@@ -151,15 +206,16 @@ pub fn call(app: &App, g: &Gallery) -> Result<Call, String> {
         l.t("Pick an icon first.", "Choisissez d'abord une icône.")
             .to_string()
     })?;
-    let page = app
-        .page_names()
-        .get(app.active_page())
-        .map(|p| p.0.clone())
-        .ok_or_else(|| {
-            l.t("Open a report page first.", "Ouvrez d'abord une page de rapport.")
-                .to_string()
-        })?;
-    let mut p = json!({"page": page, "icon": icon, "size": g.size, "stroke_width": g.stroke});
+    let (id, mut p) = match &g.editing {
+        Some(sel) => (
+            SET,
+            json!({"page": sel.page, "visual": sel.visual, "icon": icon, "stroke_width": g.stroke}),
+        ),
+        None => (
+            COMMAND,
+            json!({"page": page_shown(app)?, "icon": icon, "size": g.size, "stroke_width": g.stroke}),
+        ),
+    };
     match g.paint {
         Paint::Theme(id) => p["theme_color"] = json!(id),
         Paint::Hex => {
@@ -174,10 +230,19 @@ pub fn call(app: &App, g: &Gallery) -> Result<Call, String> {
             p["color"] = json!(g.hex.trim());
         }
     }
-    Ok(Call {
-        id: COMMAND,
-        params: p,
-    })
+    Ok(Call { id, params: p })
+}
+
+/// The page an icon is inserted on.
+fn page_shown(app: &App) -> Result<String, String> {
+    let l = app.lang;
+    app.page_names()
+        .get(app.active_page())
+        .map(|p| p.0.clone())
+        .ok_or_else(|| {
+            l.t("Open a report page first.", "Ouvrez d'abord une page de rapport.")
+                .to_string()
+        })
 }
 
 /// `icon.add`'s answer: the icon is selected, the status bar says it and the gallery closes; an
@@ -185,6 +250,15 @@ pub fn call(app: &App, g: &Gallery) -> Result<Call, String> {
 pub fn answer(app: &mut App, r: Result<Value, String>) {
     let l = app.lang;
     match r {
+        Ok(v) if app.cmd.icons.as_ref().is_some_and(|g| g.editing.is_some()) => {
+            app.status = crate::tr!(
+                l,
+                "Icon changed: {icon}",
+                "Icône modifiée : {icon}",
+                icon = v.get("icon").and_then(Value::as_str).unwrap_or_default()
+            );
+            app.cmd.icons = None;
+        }
         Ok(v) => {
             app.status = crate::tr!(
                 l,
@@ -197,12 +271,21 @@ pub fn answer(app: &mut App, r: Result<Value, String>) {
         }
         Err(e) => {
             let e = crate::app::clip(&e, 600);
-            app.status = crate::tr!(
-                l,
-                "Icon not inserted: {error}",
-                "Icône non insérée : {error}",
-                error = e
-            );
+            app.status = if app.cmd.icons.as_ref().is_some_and(|g| g.editing.is_some()) {
+                crate::tr!(
+                    l,
+                    "Icon not changed: {error}",
+                    "Icône non modifiée : {error}",
+                    error = e
+                )
+            } else {
+                crate::tr!(
+                    l,
+                    "Icon not inserted: {error}",
+                    "Icône non insérée : {error}",
+                    error = e
+                )
+            };
             match app.cmd.icons.as_mut() {
                 Some(g) => g.problem = Some(e),
                 None => app.error = Some(e),
@@ -213,7 +296,7 @@ pub fn answer(app: &mut App, r: Result<Value, String>) {
 
 /// Draws the open gallery.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut g) = app.cmd.icons.clone() else {
+    let Some(mut g) = app.cmd.icons.take() else {
         return;
     };
     let l = app.lang;
@@ -230,12 +313,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             widgets::dialog_body(ui, "bicraft-icon-gallery-body", |ui| body(app, ui, &mut g, l));
             footer(app, ui, &mut g, l, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
-    if app.cmd.icons.is_some() {
-        app.cmd.icons = (open && !close).then_some(g);
-    }
+    app.cmd.icons = (open && !close).then_some(g);
 }
 
 /// An icon's thumbnail texture in colour `hex`, `px` pixels square (cached per frame data).
@@ -324,7 +405,11 @@ fn footer(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang, close: &mut bool
         ui.label(RichText::new(format!("⚠ {p}")).color(Tokens::of(app.prefs.theme).err_text));
     }
     let primary = widgets::Primary {
-        label: l.t("Insert", "Insérer"),
+        label: if g.editing.is_some() {
+            l.t("Apply", "Appliquer")
+        } else {
+            l.t("Insert", "Insérer")
+        },
         enabled: g.picked.is_some(),
         why: l.t("Pick an icon first.", "Choisissez d'abord une icône."),
     };
@@ -341,7 +426,7 @@ fn body(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang) {
     let label = ui.label(l.t("Search icons", "Rechercher des icônes"));
     let r = ui
         .add(
-            egui::TextEdit::singleline(&mut g.query)
+            crate::text_box::TextEdit::singleline(&mut g.query)
                 .char_limit(200)
                 .hint_text(l.t(
                     "English or French words: arrow, flèche, chart…",
@@ -458,17 +543,24 @@ fn body(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang) {
         }
         ui.add_enabled(
             custom,
-            egui::TextEdit::singleline(&mut g.hex)
+            crate::text_box::TextEdit::singleline(&mut g.hex)
                 .char_limit(9)
                 .desired_width(90.0),
         )
-        .labelled_by(cr.id);
+        .labelled_by(cr.id)
+        .why(
+            custom,
+            l.t("Tick Hex colour first.", "Cochez d'abord Couleur hexadécimale."),
+        );
     });
     // size and stroke
     ui.horizontal(|ui| {
-        let lr = ui.label(l.t("Size (px)", "Taille (px)"));
-        ui.add(egui::DragValue::new(&mut g.size).range(8.0..=1000.0).speed(1.0))
-            .labelled_by(lr.id);
+        // an inserted icon has its size on the page
+        if g.editing.is_none() {
+            let lr = ui.label(l.t("Size (px)", "Taille (px)"));
+            ui.add(egui::DragValue::new(&mut g.size).range(8.0..=1000.0).speed(1.0))
+                .labelled_by(lr.id);
+        }
         let lr = ui.label(l.t("Line width", "Épaisseur du trait"));
         ui.add(
             egui::DragValue::new(&mut g.stroke)
@@ -480,21 +572,19 @@ fn body(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang) {
     });
     ui.label(
         RichText::new(l.t(
-            "Icons from Lucide (lucide.dev), ISC licence. The colour is kept in the icon: a later theme change does not recolour it.",
-            "Icônes de Lucide (lucide.dev), licence ISC. La couleur est enregistrée dans l'icône : un changement de thème ultérieur ne la modifie pas.",
+            "Icons from Lucide (lucide.dev), ISC licence. A theme colour follows the report's theme.",
+            "Icônes de Lucide (lucide.dev), licence ISC. Une couleur du thème suit le thème du rapport.",
         ))
         .color(t.text_dim),
     );
 }
 
-/// Runs `icon.add` with the gallery's values.
+/// Runs `icon.add`, or `icon.set` on the icon being changed, with the gallery's values.
 fn insert(app: &mut App, g: &mut Gallery) {
     match call(app, g) {
         Ok(c) => {
             g.problem = None;
             app.run(c, Then::Icon);
-            // an answer given at once (a synchronous shell) is kept
-            g.problem = app.cmd.icons.as_ref().and_then(|x| x.problem.clone());
         }
         Err(e) => g.problem = Some(e),
     }

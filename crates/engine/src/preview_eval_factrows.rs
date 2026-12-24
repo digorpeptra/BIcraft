@@ -17,26 +17,48 @@
 //!   the columns removed by `ALL`) reads the masks the reference makes, made when first asked for
 //!   ([`Engine::fact_mask`]).
 //!
-//! The condition is evaluated by the evaluator itself, once per distinct value of its column (or
-//! combination of values), joined conditions apart. The general path runs for everything else: a
-//! measure or a context transition in the condition, a table other tables are related to (it can
-//! have a blank row), a table reached by two ways, columns with too many combinations for the
-//! rows asked for so far, and any evaluation error, which that path reports or not as before.
+//! Joined conditions are taken apart. A condition on one column is evaluated once per value of it.
+//! One on several columns is evaluated by blocks of rows (`preview_eval_blocks.rs`), or once per
+//! combination of values when these are few and it is compared with a value of the filter
+//! context, another in each cell ([`CondRows`]): the cells then share one scan grouped by the
+//! columns too. A measure in the condition is first written as an expression over the row
+//! (`preview_eval_rowmeasure.rs`). A table variable holds the filters its rows are made of
+//! ([`Engine::table_bind`]) and makes the rows when something reads them.
+//!
+//! The general path runs for everything else: a table with a blank row under `ALL`, a table
+//! reached by two ways, columns with too many combinations for the rows asked for so far when the
+//! condition is not evaluated by blocks, and any evaluation error, which that path reports or not
+//! as before.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use bicraft_dax::ast::Expr;
 
-use super::storage::{RelKey, rel_key, rel_key_of};
+use super::super::store::ColData;
+use super::once::Rows;
+use super::storage::blocks::{Program, rows_of_combos};
+use super::storage::{MAX_SET_CARD, RelKey, rel_key, rel_key_of};
+use super::topn::Lazy;
 use super::{
     Agg, Bind, ColId, Engine, Env, FCtx, FKind, Fail, Filter, Link, NONE, RelOverride, Scope, Tab, TabId, V,
-    hops_to, internal,
+    hops_to, internal, truth,
 };
 
 /// Fewest rows of a table filtered this way.
 const MIN_ROWS: usize = 64;
+
+/// Fewest rows of a table at the one side of a relationship filtered this way: the rows kept of a
+/// smaller one are a set of codes of its key ([`Engine::row_codes`]).
+#[cfg(not(test))]
+const MIN_ONE_SIDE: usize = MAX_SET_CARD;
+#[cfg(test)]
+const MIN_ONE_SIDE: usize = MAX_SET_CARD / 16;
+
+/// Conditions of several columns whose rows are held for the cells to come.
+const HELD_CONDS: usize = 8;
 
 /// Combinations of values a condition is evaluated for whatever the rows asked for (few in tests, so
 /// that they pass them).
@@ -44,6 +66,10 @@ const MIN_ROWS: usize = 64;
 const FEW_COMBOS: usize = 1 << 12;
 #[cfg(test)]
 const FEW_COMBOS: usize = 64;
+
+/// Most combinations of values a condition with a value of the filter context is evaluated for in
+/// each cell, the cells' scan grouped by the columns.
+const MAX_GROUPED_COMBOS: usize = 1 << 12;
 
 /// The way from a table to each table of its expanded table, as [`Engine::expanded_in`] lists it.
 type Path = Vec<(TabId, Option<(usize, TabId)>)>;
@@ -72,6 +98,30 @@ struct Shape {
     links: Vec<Arc<Link>>,
 }
 
+/// The rows where a condition on several columns holds.
+#[derive(Debug)]
+pub(super) struct CondRows {
+    /// Its content hash: of what it is made of.
+    pub(super) fp: u64,
+    /// When the combinations of the columns' codes are few: the columns' data and those it keeps.
+    few: Option<Few>,
+    rows: usize,
+    /// The rows kept (one more slot, never kept: the virtual blank row), made when first read.
+    mask: OnceLock<Arc<Vec<bool>>>,
+}
+
+type Few = (Vec<Arc<ColData>>, Vec<Vec<u32>>);
+
+impl CondRows {
+    /// The combinations of the columns' codes it keeps; none: they are not known, or none is.
+    pub(super) fn combos(&self) -> &[Vec<u32>] {
+        self.few.as_ref().map_or(&[], |(_, kept)| kept.as_slice())
+    }
+}
+
+/// A row of each combination of the values of some columns: the row, and the codes.
+type Combos = Arc<Vec<(u32, Vec<u32>)>>;
+
 /// A condition met in this evaluation.
 #[derive(Debug)]
 enum Known {
@@ -90,6 +140,10 @@ pub(super) struct Facts {
     /// Conditions whose value depends on the row alone, by their text (with their variables'
     /// values).
     conds: HashMap<(TabId, String, RelKey), Known>,
+    /// The last conditions of several columns evaluated by blocks, by their content hash.
+    held: VecDeque<Arc<CondRows>>,
+    /// The combinations of values of the columns of a table.
+    combos: HashMap<(TabId, Vec<ColId>), Combos>,
 }
 
 impl Engine<'_, '_> {
@@ -106,6 +160,10 @@ impl Engine<'_, '_> {
         let Some(shape) = self.fact_shape(s.fc, t)? else {
             return Ok(None);
         };
+        // (`ALL` lists the blank row, which no filter here keeps)
+        if all && self.has_blank_row(t)? {
+            return Ok(None);
+        }
         let mut filters = if all {
             Vec::new()
         } else {
@@ -118,7 +176,7 @@ impl Engine<'_, '_> {
         for c in conds {
             let work = self.work;
             // (an error is left to the general path, which may not meet it)
-            let Ok(Some(f)) = self.fact_condition(t, all, c, s) else {
+            let Ok(Some(f)) = self.row_condition(&shape, all, c, s, &filters) else {
                 self.work = work;
                 return Ok(None);
             };
@@ -199,9 +257,13 @@ impl Engine<'_, '_> {
 
     fn make_shape(&mut self, fc: &FCtx, t: TabId) -> Result<Option<Shape>, Fail> {
         let n = self.rows(t)?;
-        // a table at the one side of a relationship can have a blank row
         let one_side = |r: &super::Rel| (r.to_t == t && r.to_one) || (r.from_t == t && r.from_one);
-        if n < MIN_ROWS || self.rels.iter().any(one_side) || self.tabs.iter().any(|x| x.hidden_blank) {
+        let least = if self.rels.iter().any(one_side) {
+            MIN_ONE_SIDE
+        } else {
+            MIN_ROWS
+        };
+        if n < least || self.tabs.iter().any(|x| x.hidden_blank) {
             return Ok(None);
         }
         let path = self.expanded_in(fc, t);
@@ -238,15 +300,157 @@ impl Engine<'_, '_> {
         }))
     }
 
+    /// [`Engine::fact_condition`], the measures of the condition written over the row first.
+    fn row_condition(
+        &mut self,
+        shape: &Shape,
+        all: bool,
+        e: &Expr,
+        s: &Scope,
+        seen: &[Filter],
+    ) -> Result<Option<Filter>, Fail> {
+        let t = shape.path.first().map_or(0, |(t, _)| *t);
+        if let Some((env, body)) = self.free_vars(e, s, &Rows::of_table(t)) {
+            return self.row_condition(shape, all, body, &Scope { env: &env, ..*s }, seen);
+        }
+        let mut found = false;
+        let once = self.over_row(e, t, s.env, 1, &mut found)?;
+        if !found {
+            return self.fact_condition(t, all, e, s, seen);
+        }
+        let Some(once) = once else {
+            return Ok(None);
+        };
+        // the context transition must leave no filter that reaches `t` besides the row's
+        if !s.rc.is_empty() || !self.groups.is_empty() {
+            return Ok(None);
+        }
+        let reach = self.reach(s.fc, t)?;
+        let replaced = |f: &Filter| {
+            !reach.get(f.table).copied().unwrap_or(true) || shape.path.iter().any(|(d, _)| *d == f.table)
+        };
+        if !s.fc.filters.iter().all(replaced) {
+            return Ok(None);
+        }
+        let Some(equal) = self.equal_rows(t)? else {
+            return Ok(None);
+        };
+        let Some(first) = self.fact_condition(t, all, &once, s, seen)? else {
+            return Ok(None);
+        };
+        if equal.rows.is_empty() {
+            return Ok(Some(first));
+        }
+        let mut by_times = Vec::with_capacity(equal.times.len());
+        for times in &equal.times {
+            let Some(e) = self.over_row(e, t, s.env, *times, &mut found)? else {
+                return Ok(None);
+            };
+            match self.fact_condition(t, all, &e, s, seen)? {
+                Some(f) => by_times.push((*times, f)),
+                None => return Ok(None),
+            }
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (t, self.filter_fp(&first)?).hash(&mut h);
+        for (times, f) in &by_times {
+            (times, self.filter_fp(f)?).hash(&mut h);
+        }
+        let fp = h.finish();
+        let cols = Arc::new(self.value_cols(t));
+        if let Some(k) = self.held_cond(fp) {
+            return Ok(Some(cond_filter(t, cols, k)));
+        }
+        let mut m = self.rows_passing(t, std::slice::from_ref(&first), s.fc)?;
+        for (times, f) in &by_times {
+            let own = self.rows_passing(t, std::slice::from_ref(f), s.fc)?;
+            for (r, _) in equal.rows.iter().filter(|(_, n)| n == times) {
+                if let (Some(k), Some(o)) = (m.get_mut(*r as usize), own.get(*r as usize)) {
+                    *k = *o;
+                }
+            }
+        }
+        let k = self.hold_cond(fp, m)?;
+        Ok(Some(cond_filter(t, cols, k)))
+    }
+
+    /// The rows of `t` that `filters` keep in the relationship state of `fc`, never its blank row.
+    fn rows_passing(&mut self, t: TabId, filters: &[Filter], fc: &FCtx) -> Result<Vec<bool>, Fail> {
+        let fc = FCtx {
+            filters: filters.to_vec(),
+            rels: fc.rels.clone(),
+            ..FCtx::default()
+        };
+        let n = self.rows(t)?;
+        let mut m = match self.pred(&fc, t)? {
+            Some(p) => self.materialize(&p)?,
+            None => vec![true; n.saturating_add(1)],
+        };
+        if let Some(b) = m.get_mut(n) {
+            *b = false;
+        }
+        Ok(m)
+    }
+
+    /// The condition whose content hash is `fp`, when its rows are still held.
+    fn held_cond(&self, fp: u64) -> Option<Arc<CondRows>> {
+        self.facts.held.iter().find(|k| k.fp == fp).map(Arc::clone)
+    }
+
+    /// Holds the rows `m` of the condition whose content hash is `fp`.
+    fn hold_cond(&mut self, fp: u64, m: Vec<bool>) -> Result<Arc<CondRows>, Fail> {
+        let rows = m.len().saturating_sub(1);
+        let m = Arc::new(m);
+        self.hold_mask(&m, &move || format!("the rows of a condition over {rows} rows"))?;
+        let k = Arc::new(CondRows {
+            fp,
+            few: None,
+            rows,
+            mask: OnceLock::from(m),
+        });
+        if self.facts.held.len() >= HELD_CONDS {
+            self.facts.held.pop_front();
+        }
+        self.facts.held.push_back(Arc::clone(&k));
+        Ok(k)
+    }
+
+    /// The rows a condition on several columns keeps.
+    pub(super) fn cond_mask(&mut self, k: &CondRows) -> Result<Arc<Vec<bool>>, Fail> {
+        if let Some(m) = k.mask.get() {
+            return Ok(Arc::clone(m));
+        }
+        let Some((datas, kept)) = &k.few else {
+            return internal();
+        };
+        let rows = k.rows;
+        self.tick(rows)?;
+        let Some(m) = rows_of_combos(rows, datas, kept) else {
+            return internal();
+        };
+        let m = Arc::new(m);
+        self.hold_mask(&m, &move || format!("the rows of a condition over {rows} rows"))?;
+        Ok(Arc::clone(k.mask.get_or_init(|| m)))
+    }
+
     /// The rows of `t` the condition `e` keeps (`all`: of every row, else of those `s` shows), as a
-    /// filter on the columns it reads; `None`: the general path.
-    fn fact_condition(&mut self, t: TabId, all: bool, e: &Expr, s: &Scope) -> Result<Option<Filter>, Fail> {
+    /// filter on the columns it reads; `None`: the general path. `seen`: the filters the rows it is
+    /// asked for pass, which a condition with a value of the filter context is evaluated among.
+    fn fact_condition(
+        &mut self,
+        t: TabId,
+        all: bool,
+        e: &Expr,
+        s: &Scope,
+        seen: &[Filter],
+    ) -> Result<Option<Filter>, Fail> {
+        let rows = Rows::of_table(t);
         let mut deps = Vec::new();
         let by_row = self.row_deps(s.fc, e, t, s.env, &mut deps, 0)?;
         if !by_row {
             // a value read in the filter context (`MAX('Date'[Date])`): another in each cell
             deps.clear();
-            if !self.with_parts(e, s, |eng| eng.row_deps(s.fc, e, t, s.env, &mut deps, 0))? {
+            if !self.with_parts(e, s, &rows, |eng| eng.row_deps(s.fc, e, t, s.env, &mut deps, 0))? {
                 return Ok(None);
             }
         }
@@ -255,22 +459,28 @@ impl Engine<'_, '_> {
         for c in &deps {
             combos = combos.saturating_mul(self.col(*c)?.values.len());
         }
-        let cheap = combos.min(n) <= FEW_COMBOS
-            || deps.len() == 1 && self.with_parts(e, s, |eng| eng.compares_values(e, t, s))?;
-        if !by_row {
-            return match (deps.as_slice(), cheap) {
-                ([c], true) => self.codes_kept(t, *c, e, s),
-                _ => Ok(None),
-            };
+        if !by_row && deps.len() > 1 && combos <= MAX_GROUPED_COMBOS {
+            return self.combos_kept(t, &deps, e, s);
         }
         let key = (t, cond_text(e, s.env), rel_key(s.fc));
-        let asked = match self.facts.conds.get(&key) {
+        let asked = match self.facts.conds.get(&key).filter(|_| by_row) {
             Some(Known::Is(f)) => return Ok(Some(f.clone())),
             Some(Known::No) => return Ok(None),
             Some(Known::Asked(rows)) => *rows,
             None => 0,
         };
-        if !cheap {
+        let ordered = deps.len() == 1 && self.with_parts(e, s, &rows, |eng| eng.compares_values(e, t, s))?;
+        let cheap = ordered || deps.len() < 2 && combos.min(n) <= FEW_COMBOS;
+        // (a condition of few values that is the same in every cell is evaluated once)
+        let program = if ordered || cheap && by_row {
+            None
+        } else {
+            self.block_program(e, t, s)?
+        };
+        if !cheap && program.is_none() && combos.min(n) > FEW_COMBOS {
+            if !by_row {
+                return Ok(None);
+            }
             // evaluated for every combination once the rows asked for would have cost as much
             let shown = if all { n } else { self.rows_shown(t, s.fc)? };
             // (a list of rows costs a pass over the table besides)
@@ -281,10 +491,17 @@ impl Engine<'_, '_> {
             }
         }
         let made = match deps.as_slice() {
-            [] => None,
-            [c] => self.codes_kept(t, *c, e, s).ok().flatten(),
-            _ => self.rows_kept_by(t, &deps, e, s).ok().flatten(),
+            [] => Ok(None),
+            [c] => self.codes_kept(t, *c, e, s, program.as_ref()),
+            _ => {
+                let seen = if by_row { &[][..] } else { seen };
+                self.rows_kept_by(t, &deps, e, s, program.as_ref(), seen)
+            }
         };
+        if !by_row {
+            return made;
+        }
+        let made = made.ok().flatten();
         let known = made.clone().map_or(Known::No, Known::Is);
         self.facts.conds.insert(key, known);
         Ok(made)
@@ -301,32 +518,82 @@ impl Engine<'_, '_> {
         })
     }
 
-    /// The values of `c`, the one column of `t` the condition `e` reads, for which it holds.
-    fn codes_kept(&mut self, t: TabId, c: ColId, e: &Expr, s: &Scope) -> Result<Option<Filter>, Fail> {
+    /// The values of `c`, the one column of `t` the condition `e` reads, for which it holds
+    /// (`program`: `e` by blocks).
+    fn codes_kept(
+        &mut self,
+        t: TabId,
+        c: ColId,
+        e: &Expr,
+        s: &Scope,
+        program: Option<&Program>,
+    ) -> Result<Option<Filter>, Fail> {
         let d = self.col(c)?;
         let Some(first) = d.rows_of_codes() else {
             return Ok(None);
         };
         // a row of each value
         let rows: Vec<u32> = first.iter().copied().filter(|r| *r != NONE).collect();
-        let Tab::Rows { rows, .. } = self.filter_tab(&Tab::rows_of(t, rows), e, s)? else {
-            return Ok(None);
+        let kept = match program {
+            Some(p) => {
+                self.tick(rows.len())?;
+                let Some(vals) = p.values(&rows) else {
+                    return Ok(None);
+                };
+                let mut kept = Vec::new();
+                for (r, v) in rows.iter().zip(&vals) {
+                    if truth(v)? {
+                        kept.push(*r);
+                    }
+                }
+                kept
+            }
+            None => match self.filter_tab(&Tab::rows_of(t, rows), e, s)? {
+                Tab::Rows { rows, .. } => rows.to_vec(),
+                Tab::Tuples { .. } => return Ok(None),
+            },
         };
-        let codes: Vec<u32> = rows.iter().filter_map(|r| d.codes.get(*r as usize)).collect();
+        let codes: Vec<u32> = kept.iter().filter_map(|r| d.codes.get(*r as usize)).collect();
         self.codes_filter(c, &codes).map(Some)
     }
 
-    /// The rows of `t` for which the condition `e`, which reads its columns `cols`, holds.
+    /// The rows of `t` for which the condition `e`, which reads its columns `cols`, holds
+    /// (`program`: `e` by blocks), among those the filters `seen` keep.
+    #[allow(clippy::too_many_arguments)]
     fn rows_kept_by(
         &mut self,
         t: TabId,
         cols: &[ColId],
         e: &Expr,
         s: &Scope,
+        program: Option<&Program>,
+        seen: &[Filter],
     ) -> Result<Option<Filter>, Fail> {
+        let cols = Arc::new(cols.to_vec());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (t, cond_text(e, s.env), rel_key(s.fc)).hash(&mut h);
+        if let Some(p) = program {
+            p.hash_constants(&mut h);
+            for f in seen {
+                self.filter_fp(f)?.hash(&mut h);
+            }
+            let fp = h.finish();
+            if let Some(k) = self.held_cond(fp) {
+                return Ok(Some(cond_filter(t, cols, k)));
+            }
+            let of = match seen {
+                [] => None,
+                _ => Some(self.rows_passing(t, seen, s.fc)?),
+            };
+            if let Some(m) = self.rows_by_blocks(t, p, of.as_deref())? {
+                let k = self.hold_cond(fp, m)?;
+                return Ok(Some(cond_filter(t, cols, k)));
+            }
+            return Ok(None);
+        }
         let n = self.rows(t)?;
         let every = Tab::rows_of(t, (0..n).filter_map(|r| u32::try_from(r).ok()).collect());
-        let kept = self.with_parts(e, s, |eng| eng.filter_by_codes(&every, e, s))?;
+        let kept = self.with_parts(e, s, &Rows::of_table(t), |eng| eng.filter_by_codes(&every, e, s))?;
         let Some(Tab::Rows { rows, .. }) = kept else {
             return Ok(None);
         };
@@ -340,9 +607,88 @@ impl Engine<'_, '_> {
         self.hold_mask(&m, &move || format!("the rows of a condition over {n} rows"))?;
         Ok(Some(Filter {
             table: t,
-            cols: Arc::new(cols.to_vec()),
+            cols,
             kind: FKind::Rows(m),
         }))
+    }
+
+    /// The combinations of the values of `cols`, few, for which the condition `e` over the rows of
+    /// `t` holds.
+    fn combos_kept(&mut self, t: TabId, cols: &[ColId], e: &Expr, s: &Scope) -> Result<Option<Filter>, Fail> {
+        let datas = cols.iter().map(|c| self.col(*c)).collect::<Result<Vec<_>, _>>()?;
+        let n = self.rows(t)?;
+        let key = (t, cols.to_vec());
+        let combos = match self.facts.combos.get(&key) {
+            Some(c) => Arc::clone(c),
+            None => {
+                self.tick(n)?;
+                let Some(first) = first_rows_of_combos(n, &datas) else {
+                    return internal();
+                };
+                let c = Arc::new(first);
+                self.facts.combos.insert(key, Arc::clone(&c));
+                c
+            }
+        };
+        let rows = Tab::rows_of(t, combos.iter().map(|(r, _)| *r).collect());
+        let Tab::Rows { rows, .. } = self.filter_tab(&rows, e, s)? else {
+            return Ok(None);
+        };
+        // (both ascending)
+        let mut kept = Vec::with_capacity(rows.len());
+        let mut left = rows.iter().peekable();
+        for (r, codes) in combos.iter() {
+            if left.next_if(|k| *k == r).is_some() {
+                kept.push(codes.clone());
+            }
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (t, cols, &kept).hash(&mut h);
+        let k = Arc::new(CondRows {
+            fp: h.finish(),
+            few: Some((datas, kept)),
+            rows: n,
+            mask: OnceLock::new(),
+        });
+        Ok(Some(cond_filter(t, Arc::new(cols.to_vec()), k)))
+    }
+
+    /// The binding of a table variable whose expression is `e`: a filter over a fact table's rows
+    /// by what selects them, its rows made when something reads them ([`Engine::force_lazy`]).
+    pub(super) fn table_bind(&mut self, e: &Expr, s: &Scope) -> Result<Bind, Fail> {
+        if matches!(e, Expr::Call { .. })
+            && let Some(filters) = self.fact_filters(e, s)?
+        {
+            return Ok(Bind::L(Rc::new(Lazy {
+                expr: e.clone(),
+                env: Env::new(),
+                cell: Default::default(),
+                fact: Some(FactVar {
+                    filters,
+                    rels: rel_key(s.fc),
+                }),
+            })));
+        }
+        Ok(Bind::T(self.table(e, s)?))
+    }
+
+    /// The rows of a table variable held as the filters that select them.
+    pub(super) fn fact_var_rows(&mut self, f: &FactVar) -> Result<Tab, Fail> {
+        let made = f.filters.iter().find_map(|f| match &f.kind {
+            FKind::Fact(k, 0) => Some((f.table, Arc::clone(k))),
+            _ => None,
+        });
+        let Some((t, k)) = made else {
+            return internal();
+        };
+        let m = self.fact_mask(&k, 0)?;
+        self.tick(m.len())?;
+        let kept = m.iter().enumerate().filter(|(_, k)| **k);
+        let rows: Vec<u32> = kept.filter_map(|(r, _)| u32::try_from(r).ok()).collect();
+        let n = rows.len();
+        let tab = Tab::rows_of(t, rows);
+        self.hold_tab(&tab, &move || format!("the table of a variable ({n} rows)"))?;
+        Ok(tab)
     }
 
     /// `fc` for the rows of `t`, its filters over `t`'s rows replaced by those they are made of and
@@ -455,6 +801,54 @@ impl FactRows {
     }
 }
 
+/// A table variable held as the filters its rows are made of, and the relationship state they were
+/// made in: the filter it is elsewhere covers the tables its rows reach there.
+#[derive(Debug)]
+pub(super) struct FactVar {
+    filters: Vec<Filter>,
+    rels: RelKey,
+}
+
+impl Lazy {
+    /// The filters of the variable, a fact table's rows, as a filter argument in `fc`; `None`: from
+    /// its rows.
+    pub(super) fn fact_filters(&self, fc: &FCtx) -> Option<Vec<Filter>> {
+        let f = self.fact.as_ref()?;
+        (f.rels == rel_key(fc)).then(|| f.filters.clone())
+    }
+}
+
+/// The filter on the columns `cols` of `t` that the condition `k` is.
+fn cond_filter(t: TabId, cols: Arc<Vec<ColId>>, k: Arc<CondRows>) -> Filter {
+    Filter {
+        table: t,
+        cols,
+        kind: FKind::Cond(k),
+    }
+}
+
+/// The first row of each combination of the values of `datas`, few, over `n` rows, in the order of
+/// the rows.
+fn first_rows_of_combos(n: usize, datas: &[Arc<ColData>]) -> Option<Vec<(u32, Vec<u32>)>> {
+    let parts = datas.iter().map(|d| bicraft_scan::KeyPart {
+        codes: d.codes.col(),
+        lut: None,
+        card: d.values.len(),
+    });
+    let key = bicraft_scan::Key::new(parts.collect())?;
+    let sel = bicraft_scan::Selection::all(n);
+    let first = bicraft_scan::scan_groups(&sel, &key, None, 4, bicraft_scan::FirstRow::new)?;
+    let mut out: Vec<(u32, Vec<u32>)> = first
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| **r != NONE)
+        .map(|(g, r)| (*r, key.codes(g)))
+        .collect();
+    out.sort_unstable();
+    Some(out)
+}
+
 /// `e` as the conditions `&&` joins, the last first.
 fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     let mut left = e;
@@ -468,7 +862,7 @@ fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
 }
 
 /// The text of `e`, and the values of the variables it names.
-fn cond_text(e: &Expr, env: &Env) -> String {
+pub(super) fn cond_text(e: &Expr, env: &Env) -> String {
     let mut out = format!("{e:?}");
     let mut names = Vec::new();
     names_of(e, &mut names, 0);
@@ -501,7 +895,16 @@ fn names_of<'e>(e: &'e Expr, out: &mut Vec<&'e str>, depth: usize) {
             names_of(rhs, out, d);
         }
         Expr::Call { args, .. } => args.iter().flatten().for_each(|a| names_of(a, out, d)),
-        _ => {}
+        Expr::Var { bindings, body, .. } => {
+            bindings.iter().for_each(|b| names_of(&b.value, out, d));
+            names_of(body, out, d);
+        }
+        Expr::TableCtor { rows: items, .. }
+        | Expr::Tuple { items, .. }
+        | Expr::Chain { operands: items, .. } => {
+            items.iter().for_each(|a| names_of(a, out, d));
+        }
+        Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } | Expr::Column { .. } => {}
     }
 }
 
@@ -514,6 +917,7 @@ fn same_filter(a: &Filter, b: &Filter) -> bool {
             (FKind::Codes(x), FKind::Codes(y)) | (FKind::Rows(x), FKind::Rows(y)) => Arc::ptr_eq(x, y),
             (FKind::Fact(x, i), FKind::Fact(y, j)) => i == j && Arc::ptr_eq(x, y),
             (FKind::Link(x), FKind::Link(y)) => Arc::ptr_eq(x, y),
+            (FKind::Cond(x), FKind::Cond(y)) => x.fp == y.fp,
             _ => false,
         }
 }

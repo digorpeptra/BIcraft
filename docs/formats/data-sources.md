@@ -176,8 +176,10 @@ Not supported, each an `UnsupportedSource`:
   `DateTimeZone.FixedUtcNow` when the caller gives the time (`SourceOptions::clock_utc_ms`), and
   `DateTime.LocalNow`, `DateTimeZone.LocalNow` and their `Fixed` forms when it also gives the
   offset (`clock_local_offset_minutes`)
-- random functions (`Number.Random`, `Text.NewGuid`)
-- conversions to `datetimezone` that need the machine's time zone
+- random functions (`Number.Random`, `Number.RandomBetween`, `Text.NewGuid`, `List.Random` without a
+  seed) when the caller gives no time
+- conversions to `datetimezone` of a value without an offset, except `DateTimeZone.From` and
+  `FromText` when the caller gives the offset
 - every connector (`Sql.Database`, `Web.Contents`, `SharePoint.*`, …), except
   `DatabricksMultiCloud.Catalogs` / `Databricks.Catalogs` when the Databricks connector is allowed
   and `Sql.Database` / `Sql.Databases` when the SQL Server one is ([tds.md](tds.md)), `PostgreSQL.Database`
@@ -238,7 +240,8 @@ How unknown names are reported:
   - Joins and `Table.Group` use M equality: case-sensitive, and `null` keys match.
   - A `Comparer.OrdinalIgnoreCase` criterion is honoured by `Table.Distinct`, `Table.Group` and the
     `List.*` set functions.
-- **Dates.** Dates and times are kept in milliseconds; years run 1–9999. Out-of-range arithmetic is
+- **Dates.** Dates, times and durations are kept in ticks of 100 ns, as the M specification counts
+  them (milliseconds before 2026-12-23); a load into a model keeps the milliseconds. Years run 1–9999. Out-of-range arithmetic is
   an M error.
 
 ### Numbers
@@ -312,6 +315,33 @@ value): `{1, 2, 4}` → `2.333333333333333`, `{-1, 2, 10}` → `3.66666666666666
 - Doubles in `G`/`E` with fewer than 15 digits round their first 15 significant digits half
   away from zero, like the other formats: `Number.ToText(0.125, "G2")` → `0.13`.
 
+### Binary columns
+
+A Power BI model holds no binary column: Microsoft Learn (*Data types in Power BI*, "Binary type",
+read 2026-12-23) says that such columns are not supported in the model and advises removing them
+as a query's last step. Since 2026-12-23 (G68) a load leaves them out, whatever the source, and
+names them in its `warnings`; before, one binary value refused the whole table. This holds for
+the columns whose M type is `binary`; a binary value in a column of no type (`any`) is still
+refused, with its row.
+
+- **Databases.** SQL Server, PostgreSQL, MySQL, Oracle, Db2, SAP HANA, BigQuery, Trino, Hive and Spark, Athena, OpenSearch and OData are asked for the table's columns
+  first and then for the others only (`Source::may_hold_binary`). A column that is read all the
+  same (a native query's, a grouping's, or Snowflake's and Databricks', which are not sent one
+  more billed statement to learn the columns) is dropped.
+- **Types BIcraft does not read.** A table with an Oracle `BLOB` or `BFILE`, an SAP HANA `BLOB` or
+  spatial column, a Db2 `BLOB`, an Athena `varbinary` or an OpenSearch `binary` field loads
+  without it. A large text (`CLOB`, `NCLOB`) is refused by name still, so that no text goes
+  missing unseen; once it is removed (`Table.RemoveColumns`), the table loads.
+- **File listings.** `Folder.Files`, `Folder.Contents`, `SharePoint.Files`, `SharePoint.Contents`,
+  HDFS, Amazon S3 and Azure listings load without `Content` and `Attributes` (a record on every
+  row).
+- **A project that declares a binary column** (written elsewhere; a PBIX cannot be saved with one): its values are blank, and
+  `model.refresh` says so in its `warnings`. `model.refresh_schema` adds none.
+- The editor's preview shows the values as `[Binary]`.
+
+What Power BI Desktop does with such a column when it loads was not observed here. A Parquet file
+or a database file with a binary column is read by the general path, not by the fast one.
+
 ### Conversions and text (as Desktop does them)
 
 **`Table.TransformColumnTypes`, `*.From`, `*.FromText`.** These use the culture argument (text,
@@ -365,8 +395,8 @@ or a record with `Culture`), else `SourceOptions::culture`.
 | Text | `Text.From`, `Upper`, `Lower`, `Proper`, `Trim`, `TrimStart`, `TrimEnd`, `Clean`, `Length`, `Start`, `End`, `Middle`, `Range`, `At`, `Contains`, `StartsWith`, `EndsWith`, `PositionOf`, `PositionOfAny`, `Replace`, `ReplaceRange`, `Insert`, `Remove`, `RemoveRange`, `Select`, `Split`, `SplitAny`, `Combine`, `PadStart`, `PadEnd`, `Repeat`, `Reverse`, `ToList`, `BeforeDelimiter`, `AfterDelimiter`, `BetweenDelimiters`, `Format`, `FromBinary`, `ToBinary`; `Character.FromNumber`, `ToNumber`; `Lines.FromText`, `FromBinary`, `ToText` |
 | Numbers | `Number.From`, `FromText`, `ToText` (`G`, `R`, `F`, `N`, `P`, `D`, `E`, `X` and `0`/`#`/`,`/`.`/`%` patterns), `Round` (with `RoundingMode`), `RoundUp`, `RoundDown`, `RoundTowardZero`, `RoundAwayFromZero`, `Abs`, `Sign`, `Sqrt`, `Power`, `Exp`, `Ln`, `Log`, `Log10`, `Mod`, `IntegerDivide`, `IsEven`, `IsOdd`, `IsNaN`; `Int64.From` and the `Int32`, `Int16`, `Int8`, `Byte`, `Double`, `Single`, `Decimal`, `Currency` and `Percentage` variants; `Logical.From`, `FromText`, `ToText`; `Value.Equals`, `Compare`; `Precision.Double`/`Decimal` in `Value.Add`/`Subtract`/`Multiply`/`Divide`, `List.Sum`, `List.Average` |
 | Dates | `Date.From`, `FromText`, `ToText`, `Year`, `Month`, `Day`, `DayOfWeek`, `DayOfWeekName`, `DayOfYear`, `DaysInMonth`, `WeekOfYear`, `WeekOfMonth`, `QuarterOfYear`, `MonthName`, `IsLeapYear`, `AddDays`, `AddWeeks`, `AddMonths`, `AddQuarters`, `AddYears`, `StartOf…` and `EndOf…` (`Day`, `Week`, `Month`, `Quarter`, `Year`), `ToRecord`; `DateTime.From`, `FromText`, `ToText`, `Date`, `Time`, `AddZone`, `ToRecord`; `DateTimeZone.From`, `FromText`, `ToText`, `RemoveZone`, `ZoneHours`, `ZoneMinutes`, `ToUtc`, `SwitchZone`; `Time.From`, `FromText`, `ToText`, `Hour`, `Minute`, `Second`, `StartOfHour`, `EndOfHour`; `Duration.From`, `FromText`, `ToText`, `Days`, `Hours`, `Minutes`, `Seconds`, `TotalDays`, `TotalHours`, `TotalMinutes`, `TotalSeconds` |
-| Records, values | `Record.Field`, `FieldOrDefault`, `FieldNames`, `FieldValues`, `ToList`, `FieldCount`, `HasFields`, `AddField`, `RemoveFields`, `RenameFields`, `SelectFields`, `TransformFields`, `Combine`, `ToTable`, `FromList`, `FromTable`; `Value.Is`, `As`, `ReplaceType` (renames and retypes table columns), `Metadata` (empty), `RemoveMetadata`, `FromText`, `Add`, `Subtract`, `Multiply`, `Divide`; `Error.Record`; `Function.Invoke`; `Diagnostics.Trace` |
-| Splitters, combiners, replacers | `Splitter.SplitTextByDelimiter`, `SplitTextByAnyDelimiter` (`QuoteStyle.Csv` quoting), `SplitTextByPositions`, `SplitTextByLengths`, `SplitByNothing`; `Combiner.CombineTextByDelimiter`; `Replacer.ReplaceText`, `ReplaceValue`; `Comparer.Ordinal`, `OrdinalIgnoreCase`, `FromCulture` (as equality criteria) |
+| Records, values | `Record.Field`, `FieldOrDefault`, `FieldNames`, `FieldValues`, `ToList`, `FieldCount`, `HasFields`, `AddField`, `RemoveFields`, `RenameFields`, `SelectFields`, `TransformFields`, `Combine`, `ToTable`, `FromList`, `FromTable`; `Value.Is`, `As`, `ReplaceType` (renames and retypes table columns), `Metadata`, `RemoveMetadata` (*Metadata on values*), `FromText`, `Add`, `Subtract`, `Multiply`, `Divide`; `Error.Record`; `Function.Invoke`; `Diagnostics.Trace` |
+| Splitters, combiners, replacers | `Splitter.SplitTextByDelimiter`, `SplitTextByAnyDelimiter` (`QuoteStyle.Csv` quoting), `SplitTextByPositions`, `SplitTextByLengths`, `SplitByNothing`; `Combiner.CombineTextByDelimiter`; `Replacer.ReplaceText`, `ReplaceValue`; `Comparer.Ordinal`, `OrdinalIgnoreCase`, `FromCulture` |
 | Binary | `Binary.FromText` (base64, hex), `ToText`, `FromList`, `ToList`, `Length`, `Buffer`, `Decompress` (`Compression.Deflate`, which is raw DEFLATE, and `Compression.GZip`); `#binary` |
 | Sources | `File.Contents`, `Folder.Files`, `Folder.Contents` (sandboxed), `Csv.Document`, `Json.Document`, `Excel.Workbook` |
 
@@ -388,11 +418,11 @@ Desktop: the M oracle data covers none of them.
 
 | Area | Functions and behaviour |
 |---|---|
-| Lists | `List.Modes` (every most frequent value, in order of first appearance; `{}` for an empty list), `Covariance` (population; lists of different lengths are an error), `Percentile` (`PercentileMode.ExcelInc`, the default, `ExcelExc`, `SqlDisc`, `SqlCont`; one percentile or a list; `null` for an empty list), `MaxN` / `MinN` (a count or a condition, nulls left out unless asked, a count past the end gives the whole list), `PositionOfAny` (`Occurrence.First`, `Last`, `All`), `Positions`, `IsDistinct` (with a comparer), `RemoveMatchingItems`, `RemoveRange` (an offset past the end is an error), `ReplaceMatchingItems`, `ReplaceRange`, `DateTimeZones`. `List.Mode` now returns, among the most frequent values, the one whose run ends last (`List.Mode({"A", 1, 2, 3, 3, 4, 5, 5})` is 5, as on Learn) and an empty list is an error |
+| Lists | `List.Modes` (every most frequent value, in order of first appearance; an empty list is an error since 2026-12-23, as its page says), `Covariance` (population; lists of different lengths are an error), `Percentile` (`PercentileMode.ExcelInc`, the default, `ExcelExc`, `SqlDisc`, `SqlCont`; one percentile or a list; `null` for an empty list), `MaxN` / `MinN` (a count or a condition, nulls left out unless asked, a count past the end gives the whole list), `PositionOfAny` (`Occurrence.First`, `Last`, `All`), `Positions`, `IsDistinct` (with a comparer), `RemoveMatchingItems`, `RemoveRange` (an offset past the end is an error), `ReplaceMatchingItems`, `ReplaceRange`, `DateTimeZones`. `List.Mode` now returns, among the most frequent values, the one whose run ends last (`List.Mode({"A", 1, 2, 3, 3, 4, 5, 5})` is 5, as on Learn) and an empty list is an error |
 | Tables | `Table.AddJoinColumn`, `AddRankColumn` (`RankKind.Competition`, the default, `Dense`, `Ordinal`; rows in rank order), `AggregateTableColumn`, `AlternateRows`, `ApproximateRowCount`, `ColumnsOfType`, `CombineColumnsToRecord`, `ContainsAll`, `ContainsAny` (partial records match, as `Table.Contains`), `FindText` (text anywhere in a cell, nested values included, within the evaluation depth), `IsDistinct`, `MaxN`, `MinN` (stable: rows that tie keep their order), `Partition`, `PositionOfAny`, `RemoveMatchingRows`, `ReplaceMatchingRows` (whole rows unless equation criteria name the columns), `RemoveRows`, `ReplaceRows`, `Schema` (its 19 columns), `SingleRow` (an error unless exactly one row), `Split`, `SplitAt`, `ToList` (default combiner: texts joined with commas), `TransformColumnNames` |
 | Numbers | `Number.BitwiseAnd`, `BitwiseOr`, `BitwiseXor`, `BitwiseNot`, `BitwiseShiftLeft`, `BitwiseShiftRight` (64-bit integers; a fraction or a number out of range is an error; shift counts modulo 64; null gives null); constants `Number.PI`, `E`, `Epsilon`, `PositiveInfinity`, `NegativeInfinity`, `NaN` |
 | Binary, JSON | `Binary.From` (null, binary, or a text decoded as `Binary.FromText`), `Combine`, `Range` (offsets clamp to the end), `Split` (page size at least 1), `ApproximateLength`; `Json.FromValue` (records and tables as objects, lists as arrays, dates `yyyy-MM-dd`, times `HH:mm:ss[.fff]`, durations as ISO 8601, binary as base64, `/` and non-ASCII escaped; functions and types are an error), UTF-8 unless an encoding is given |
-| Values, types, records | `Value.Type`, `Value.ReplaceMetadata` (bicraft keeps no metadata: the value comes back as it is), `Value.NullableEquals`; `Type.Is`, `IsNullable`, `NonNullable` (`any` gives `anynonnull`), `TableColumn`; `Record.ReorderFields` (the listed fields take the listed fields' places, others stay; `MissingField` honoured); `Time.ToRecord`, `DateTimeZone.ToRecord` |
+| Values, types, records | `Value.Type`, `Value.ReplaceMetadata` (*Metadata on values*), `Value.NullableEquals`; `Type.Is`, `IsNullable`, `NonNullable` (`any` gives `anynonnull`), `TableColumn`; `Record.ReorderFields` (the listed fields take the listed fields' places, others stay; `MissingField` honoured); `Time.ToRecord`, `DateTimeZone.ToRecord` |
 | Splitters | `Splitter.SplitTextByEachDelimiter` (each delimiter once, in order; `startAtEnd`), `SplitTextByRanges`, `SplitTextByRepeatedLengths`, `SplitTextByWhitespace` (`QuoteStyle.Csv` by default), `SplitTextByCharacterTransition` (a list of characters or a function on each side) |
 
 Enumerations added: `PercentileMode`, `RankKind`. A list range of single characters
@@ -417,19 +447,19 @@ compared with Desktop.
 | Area | Functions and behaviour |
 |---|---|
 | Clock tests | `Date.IsInCurrent…`, `IsInNext…`, `IsInPrevious…` (`Day`, `Week`, `Month`, `Quarter`, `Year`), `IsInNextN…` and `IsInPreviousN…` (`Days`, `Weeks`, `Months`, `Quarters`, `Years`), `IsInYearToDate`; `DateTime.IsInCurrent…`, `IsInNext…`, `IsInPrevious…` (`Hour`, `Minute`, `Second`) and their `N…s` forms. The value (a date, datetime or datetimezone; a datetimezone is moved to local time first) and the local clock are each placed in a numbered period of the unit, and the numbers are compared: the same, one after, one before; the next or previous N never include the current period; year to date is the current year, on or before today. Weeks start on the culture's first day. A count must be whole; null gives null. Without the caller's clock (*Clock* below) they are unsupported |
-| Local time | `DateTimeZone.ToLocal` (the same instant at the local offset), `DateTime.FromFileTime`, `DateTimeZone.FromFileTime` (100-nanosecond ticks since 1601-01-01 UTC, kept to the millisecond, at the local offset); unsupported without the caller's clock |
+| Local time | `DateTimeZone.ToLocal` (the same instant at the local offset), `DateTime.FromFileTime`, `DateTimeZone.FromFileTime` (100-nanosecond ticks since 1601-01-01 UTC, at the local offset); unsupported without the caller's clock |
 | Numbers | `Number.Atan2(y, x)`, `Sinh`, `Cosh`, `Tanh`, `Combinations`, `Permutations` (whole non-negative counts; a subset larger than the set gives 0; computed term by term in doubles and stopped once infinite, so a huge count costs little) |
 | Combiners | `Combiner.CombineTextByEachDelimiter` (the delimiters in turn; fewer delimiters than gaps is an error), `CombineTextByLengths`, `CombineTextByPositions` (each text cut where the next position starts, the last one whole), `CombineTextByRanges` (offset and length, a null length keeps the whole text): each text is written over the optional template, which grows with spaces where needed; null items are empty. `CombineTextByDelimiter` and `CombineTextByEachDelimiter` now read their quote style: with `QuoteStyle.Csv`, a text holding a delimiter or a quote is quoted, its quotes doubled |
-| Comparers | `Comparer.Ordinal` and `OrdinalIgnoreCase` called with two values give -1, 0 or 1 (texts by UTF-16 code units, upper-cased for the second); a culture comparer called directly stays unsupported (BIcraft has no culture order). `List.Sort` takes a two-argument comparer, alone or with an `Order` (a stable merge sort of ours, one call per comparison, which ends even when the comparer is not a consistent order); `Table.Sort` too (2026-11-30, G21), the comparer called with two rows as records |
+| Comparers | `Comparer.Ordinal` and `OrdinalIgnoreCase` called with two values give -1, 0 or 1 (texts by UTF-16 code units, upper-cased for the second); a culture comparer answers by its culture's order since 2026-12-23 (*Second pass over the reference pages*). `List.Sort` takes a two-argument comparer, alone or with an `Order` (a stable merge sort of ours, one call per comparison, which ends even when the comparer is not a consistent order); `Table.Sort` too (2026-11-30, G21), the comparer called with two rows as records |
 | Joins (2026-11-30, G21) | Every `JoinKind` of the public reference: `Inner`, `LeftOuter`, `RightOuter`, `FullOuter`, `LeftAnti`, `RightAnti`, `LeftSemi`, `RightSemi`. `Table.Join`: the matched pairs in the left table's order (a left row without a match in place for left and full outer, right columns null), then for right and full outer the right rows no left row matched, in the right table's order, left columns null; the anti and semi kinds keep one side's rows and only its columns. `Table.NestedJoin`: the left rows the kind keeps, each with its matching right rows nested, then for right outer, full outer and right anti one row per key of the right rows left over (right semi: of the right rows matched), left columns null. Inner, left outer and left anti were compared with Desktop (round 1); the other kinds' row order and the anti/semi columns of `Table.Join` are not |
 | Lists, durations | `List.FindText` (the text items that contain the text, case-sensitive; other items are skipped), `Duration.ToRecord` (`Days`, `Hours`, `Minutes`, `Seconds` with its fraction; a negative duration has negative parts) |
 | URIs, GUIDs | `Uri.EscapeDataString` (every UTF-8 byte but letters, digits and `- . _ ~` as `%XX`), `Uri.BuildQueryString` (fields as `name=value` joined by `&`, both escaped; a list value repeats the name; values must be texts); `Guid.From` (32 hex digits, alone or 8-4-4-4-12, optionally in braces or parentheses, to lower-case 8-4-4-4-12) |
-| Arguments | `Error.Record`'s `parameters` (a list) and `errorCode` (a text): the error's record in `try` then also has `Message.Format` (the message), `Message.Parameters` and `ErrorCode`, which an `error` raised from such a record keeps; an error without them keeps the three fields `Reason`, `Message`, `Detail`. `Splitter.SplitTextByDelimiter`'s `csvStyle`: `CsvStyle.QuoteAfterDelimiter` (the default, a quote opens a quoted part only at the start of a field) or `CsvStyle.QuoteAlways` (anywhere) |
+| Arguments | `Error.Record`'s `parameters` (a list) and `errorCode` (a text): the error's record in `try` then also has `Message.Format` (the message), `Message.Parameters` and `ErrorCode`, which an `error` raised from such a record keeps, null when not given (the page's first example, since 2026-12-23); any other error has the three fields `Reason`, `Message`, `Detail`. `Splitter.SplitTextByDelimiter`'s `csvStyle`: `CsvStyle.QuoteAfterDelimiter` (the default, a quote opens a quoted part only at the start of a field) or `CsvStyle.QuoteAlways` (anywhere) |
 | Parameter types | Every library call checks its arguments against the catalogue's parameter types (`bicraft-mlang`, the types Desktop reports) before running: another kind, or null where the type is not nullable and the parameter not optional, is the error `We cannot convert the value … to type …`. A function written in M checks its typed parameters (`(x as number) =>`) the same way; an optional parameter left out passes. A stored error value passes, for the function to raise when it reads it. Return types (`as number` after the parameters) are still not checked |
 | Types (2026-11-30) | Types keep what the type expression says: a list type its item type, a record type its optional fields and whether it is open (`...`), a function type its parameters and return type, a table type its keys and partition key. `Type.ListItem` (`any` for `type list`), `Type.RecordFields` (each field as `[Type, Optional]`), `Type.ForRecord(fields, open)` (each field given as `[Type, Optional]`), `Type.IsOpenRecord` (the primitive `record` type is open), `Type.OpenRecord`, `Type.ClosedRecord` (the fields kept); `Type.FunctionParameters` (name to type), `Type.FunctionRequiredParameters`, `Type.FunctionReturn` (the primitive `function` type has no parameter and returns `any`), `Type.ForFunction([ReturnType, Parameters], min)` (the first `min` parameters required, the rest optional; `min` above the count is an error); `Type.TableRow` (a closed record type of the columns), `Type.TableSchema` (what `Table.Schema` gives for an empty table of the type), `Type.TableKeys` (`[Columns, Primary]` records), `Type.AddTableKey`, `Type.ReplaceTableKeys` (a column the type does not have, or a second primary key, is an error), `Type.TablePartitionKey` (null when none), `Type.ReplaceTablePartitionKey`. `Type.Union` is our reading: `none` types add nothing; types of one kind give that kind, nullable when one is, with the facet all share and, for records and tables with the same field names, each field the union of its types; types of several kinds give `any`, or `anynonnull` when none is nullable; an empty list gives `none`. `Value.Type` of a library function gives its catalogue signature, of a function written in M its parameters (untyped ones `any`, return `any`), of a record a closed record type whose fields are `any`. Tables carry keys since the third lot (below) |
 | Functions, expressions | `Function.From(type, f)`: a function of the type (its argument count checked against it, `Value.Type` gives the type) that calls `f` with its arguments as one list. `Expression.Identifier` (a regular identifier as is, else `#"…"` with quotes doubled, keywords quoted); `Expression.Constant` (null, logicals, numbers in their shortest form or `#nan`, `#infinity`, `-#infinity`, texts quoted with `#(cr)`, `#(lf)`, `#(tab)` and `#(XXXX)` for other control characters, `#date`, `#datetime`, `#datetimezone`, `#time`, `#duration` with their parts, fractional seconds as decimals; other values are an error). `Value.Optimize` gives its value back (a folding hint) |
 | URIs (2026-11-30) | `Uri.Parts`: `Scheme` and `Host` lower-cased, `Port` (written, else 80 for http and ws, 443 for https and wss, 21 for ftp, -1 otherwise), `Path` as written (`/` when empty), `Query` a record of the `%XX`- and `+`-decoded fields (a name given more than once holds a list of its values), `Fragment`, `UserName`, `Password` (empty texts when absent); a URI without scheme and host is an error. `Uri.Combine`: the relative reference resolved against the base by the steps of RFC 3986 section 5.2 (dot segments removed); a base without scheme is an error |
-| Binary formats (2026-11-30) | A binary format reads a value from the start of a binary value; bytes left over are ignored, too few bytes is a `DataFormat.Error`. Numbers are big-endian unless `BinaryFormat.ByteOrder(format, ByteOrder.LittleEndian)` (0; `BigEndian` is 1) says otherwise: `Byte`, `SignedInteger16/32/64`, `UnsignedInteger16/32/64` (64-bit values beyond 15 digits as decimals), `Single`, `Double`, `Null` (reads nothing), `7BitEncodedUnsignedInteger` (seven bits a byte, lowest first, a set high bit continuing; more than ten bytes is an error) and `7BitEncodedSignedInteger` (the same 64 bits read as signed). Combinators: `Binary(length)` (the rest when omitted), `Text(length, encoding)` (UTF-8 by default), `List(format, countOrCondition)` (to the end of the data; a count; a format that reads the count; or a condition: items are read while it holds, the first item it is false for kept and ending the list, as the reference's example shows), `Record` (fields in turn), `Length(format, length)` (the format reads within that many bytes, which are always used up), `Choice(format, choose)` (reads a value, then reads with the format `choose` gives for it; `combineFormats` true is unsupported), `Transform(format, f)`. A length may be a number or a format that reads it. A function that is not a binary format is an error. Bounds of ours: formats nest at most 200 deep (built or read, so a choice that keeps choosing stops), a list stops when an item reads no byte, and a count read from the data is held to the row limit. `BinaryFormat.Decimal` and `BinaryFormat.Group` came with the third lot (below) |
+| Binary formats (2026-11-30) | A binary format reads a value from the start of a binary value; bytes left over are ignored, too few bytes is a `DataFormat.Error`. Numbers are big-endian unless `BinaryFormat.ByteOrder(format, ByteOrder.LittleEndian)` (0; `BigEndian` is 1) says otherwise: `Byte`, `SignedInteger16/32/64`, `UnsignedInteger16/32/64` (64-bit values beyond 15 digits as decimals), `Single`, `Double`, `Null` (reads nothing), `7BitEncodedUnsignedInteger` (seven bits a byte, lowest first, a set high bit continuing; more than ten bytes is an error) and `7BitEncodedSignedInteger` (the same 64 bits read as signed). Combinators: `Binary(length)` (the rest when omitted), `Text(length, encoding)` (UTF-8 by default), `List(format, countOrCondition)` (to the end of the data; a count; a format that reads the count; or a condition: items are read while it holds, the first item it is false for kept and ending the list, as the reference's example shows), `Record` (fields in turn), `Length(format, length)` (the format reads within that many bytes, which are always used up), `Choice(format, choose)` (reads a value, then reads with the format `choose` gives for it; a last function combines the two values, since 2026-12-23), `Transform(format, f)`. A length may be a number or a format that reads it. A function that is not a binary format is an error. Bounds of ours: formats nest at most 200 deep (built or read, so a choice that keeps choosing stops), a list stops when an item reads no byte, and a count read from the data is held to the row limit. `BinaryFormat.Decimal` and `BinaryFormat.Group` came with the third lot (below) |
 | Compression, lines (2026-11-30) | `Binary.Compress` with `Compression.Deflate` or `GZip` (our deflate encoder at its default level, so the bytes need not be the ones another engine writes; `Binary.Decompress` reads them back; a gzip header with no name or time); other kinds are unsupported, as for `Binary.Decompress`. `Lines.ToBinary(lines, separator, encoding, includeByteOrderMark)`: each line followed by the separator (CR LF by default), encoded as `Text.ToBinary` does (UTF-8 by default), the encoding's byte order mark first when asked. Dotted names whose part starts with a digit (`BinaryFormat.7BitEncodedSignedInteger`) now read as one name |
 | XML (third lot, 2026-11-30) | `Xml.Tables(contents, options, encoding)` and `Xml.Document(contents, encoding)` read a text or a binary value (UTF-8 unless a byte order mark or the encoding says otherwise) with the `roxmltree` crate. A document that declares a DTD is refused, so no entity is expanded but the five predefined ones and character references, and nothing outside the document is read; an unknown entity or malformed XML is a `DataFormat.Error`. Bounds of ours: at most 16 nodes per allowed row (a cap error beyond), elements nested at most 256 deep in the values built. The public reference pages give no example of either result, so the shapes are BIcraft's reading. `Xml.Tables` gives the root element as a one-row table; an element's table has, in order of first appearance among the sibling elements of one name, a column per child element name, then `Attribute:name` per attribute (local names; namespace declarations left out), then `Element:Text` when one of them has text of its own (or when all are plain text elements); a cell is null when the element has no such child, the text of a single child with neither attributes nor children (null when empty), else a nested table of those children. The options record is accepted and changes nothing. `Xml.Document` gives rows `Name`, `Namespace` (the URI, empty when none), `Value`, `Attributes` (a table `Name`, `Namespace`, `Value`): the root element as one row; an element's `Value` is the table of its child elements, or its text when it has none; text between child elements is a row with only a `Value`, whitespace there left out. The Power Query editor's Parse › XML (`column_op` `parse_xml`) applies `Xml.Tables` to each text |
 | Keys, facets (third lot) | Tables carry keys: `Table.AddKey(table, columns, isPrimary)` (a column the table lacks, or a second primary key, is an error; the values are not checked for uniqueness), `Table.ReplaceKeys(table, keys)` (`[Columns, Primary]` records), `Table.Keys(table)` (the reference's example); `Value.Type` of the table gives them to `Type.TableKeys`, `Value.ReplaceType` takes those of the new type, and the functions that keep a table's columns and pick some of its rows (`Table.SelectRows`, `Sort`, `FirstN`, `Skip`, `Distinct`, …) keep them; others give a table without keys. `Type.Facets(type)`: a record of `NumericPrecisionBase`, `NumericPrecision`, `NumericScale`, `DateTimePrecision`, `MaxLength`, `IsVariableLength`, `NativeTypeName`, `NativeDefaultExpression`, `NativeExpression` (the facet columns of `Table.Schema`; the reference page lists none), null unless set; the named number types (`Int64.Type`, …) set none, which is our reading. `Type.ReplaceFacets(type, facets)`: exactly the record's facets (an unknown name or a value of another kind is an error; null leaves one unset); `Table.Schema` shows a column type's facets |
@@ -444,7 +474,7 @@ compared with Desktop.
 | Fuzzy clusters (fourth lot) | `Table.AddFuzzyClusterColumn(table, column, newColumn, options)`: a last column holding each row's representative value: the column's values are grouped as `Table.FuzzyGroup` groups keys (the same options and similarity, with `Threshold`, `IgnoreCase`, `IgnoreSpace`, `TransformationTable`), and a group's representative is its most frequent value as written (the first on a tie); null stays null; a value that is not a text is an error. `SimilarityColumnName` adds each value's similarity to its representative (null for null). The reference's example is a test |
 | Traits, environment (fourth lot) | The reference marks `Value.Lineage` and `Value.Traits` for internal use and describes no result: BIcraft keeps no lineage or traits, so `Value.Lineage` gives null and `Value.Traits` an empty table (no column, no row). `Value.VersionIdentity` gives null (no value has versions). BIcraft's evaluation environment defines no variables: `Variable.Value(name)` is an error naming it, `Variable.ValueOrDefault(name, default)` the default (null when omitted). `Function.InvokeAfter(function, delay)` calls the function at once: an evaluation never waits on a query's timers (a negative delay is an error) |
 | Expression trees (fifth lot, 2026-12-02) | `RowExpression.From(function)` and `ItemExpression.From(function)` give the tree of a one-parameter function's body as records with a `Kind` field: the parameter is `RowExpression.Row` / `ItemExpression.Item` (both `[Kind = "Identifier", Name = "_"]`, our reading), `x[c]` is `FieldAccess` (`Expression`, `MemberName`; `RowExpression.Column(c)` builds it), `x{k}` `ElementAccess` (`Collection`, `Key`), a call `Invocation` (`Function`, `Arguments`), `not`, `-`, `+` `Unary` (`Operator` `Not`, `Negative`, `Positive`; `Expression`), the binary operators `Binary` (`Operator` `Equals`, `NotEquals`, `LessThan`, `LessThanOrEquals`, `GreaterThan`, `GreaterThanOrEquals`, `And`, `Or`, `Add`, `Subtract`, `Multiply`, `Divide`, `Concatenate`, `Coalesce`; `Left`, `Right`), `if` `If` (`Condition`, `TrueCase`, `FalseCase`). A part that does not use the parameter is evaluated in the function's environment and becomes `[Kind = "Constant", Value = …]` (a library function or another step is a constant). A part that uses the parameter in anything else (`let`, a list or record, `try`, an optional access `[c]?`), a library function, or a function of another arity is an error; trees deeper than 256 levels too. `Value.Expression(value)`: BIcraft keeps no expression behind a value, so a `Constant` node holding it. Operator names and the parameter node are our reading |
-| Well-Known Text (fifth lot) | `Geography.FromWellKnownText`, `Geometry.FromWellKnownText` read OGC Well-Known Text (shape names and `EMPTY` in any case, an optional `Z`, `M` or `ZM` tag, without a tag a third number is `Z` and a fourth `M`; an optional `SRID=n;` prefix becomes a last `SRID` field) into records: `Kind` (`POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION`), a point's `Longitude`/`Latitude` (geography) or `X`/`Y` (geometry) then `Z`, `M`; `Points` (a line string), `Rings` (a polygon, each ring a line string), `Components` (the others; a multipoint's points written with or without parentheses). `ToWellKnownText(record, omitSRID)` writes them back (`POINT (1 2)`, `POLYGON ((…), (…))`, `MULTIPOINT ((1 2), (3 4))`, an `M` tag when the first point has `M` but no `Z`, `SRID=n;` first when the record has `SRID` and `omitSRID` is not true; coordinates in their shortest form). `GeographyPoint.From(longitude, latitude, z, m, srid)` and `GeometryPoint.From(x, y, z, m, srid)` build a point (`Z`, `M`, `SRID` only when given). Null gives null; a malformed text is a `DataFormat.Error`; non-finite coordinates, an `SRID` that is not a whole number, a record without its fields and collections nested over 64 levels are errors. Spacing, the `SRID` prefix and the fields' order are our reading |
+| Well-Known Text (fifth lot) | `Geography.FromWellKnownText`, `Geometry.FromWellKnownText` read OGC Well-Known Text (shape names and `EMPTY` in any case, an optional `Z`, `M` or `ZM` tag, without a tag a third number is `Z` and a fourth `M`; an optional `SRID=n;` prefix becomes a last `SRID` field) into records: `Kind` (`POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION`), a point's `Longitude`/`Latitude` (geography) or `X`/`Y` (geometry) then `Z`, `M`; `Points` (a line string), `Rings` (a polygon, each ring a line string), `Components` (the others; a multipoint's points written with or without parentheses). `ToWellKnownText(record, omitSRID)` writes them back (`POINT(1 2)`, `POLYGON ((…), (…))`, `MULTIPOINT ((1 2), (3 4))`, an `M` tag when the first point has `M` but no `Z`, `SRID=n;` first when the record has `SRID` and `omitSRID` is not true; coordinates in their shortest form). `GeographyPoint.From(longitude, latitude, z, m, srid)` and `GeometryPoint.From(x, y, z, m, srid)` build a point (`Z`, `M`, `SRID` only when given). Null gives null; a malformed text is a `DataFormat.Error`; non-finite coordinates, an `SRID` that is not a whole number, a record without its fields and collections nested over 64 levels are errors. Spacing, the `SRID` prefix and the fields' order are our reading |
 | Inference (fifth lot) | `Text.InferNumberType(text, culture)`: `Percentage.Type` for a trailing `%`, `Int64.Type` for a whole number written without the culture's decimal separator or an exponent that fits 64 bits, else `Double.Type`; text that is not a number in the culture is a `DataFormat.Error`. `Binary.InferContentType(binary)`: `[Content.Type]` from the first 64 KB: the leading bytes of PDF, the Open Packaging packages (spreadsheet, document, presentation, else `application/zip`), compound files (`application/x-ole-storage`), PNG, JPEG, GIF, gzip, Parquet and SQLite; else text (a UTF-8 or UTF-16 byte order mark, or valid UTF-8 without NUL) with `Content.Encoding` (65001, 1200, 1201): `text/html` (a doctype or `<html` first), `text/xml` (another `<` first), `application/json` (an object or list that parses), `text/csv` when the first 50 non-empty lines all split into the same number of fields (at least two) at a comma, semicolon, tab or vertical bar (double quotes enclose fields), with `Csv.PotentialDelimiter` (a table of `PotentialDelimiter` and `ColumnCount`, most columns first), else `text/plain`; other bytes are `application/octet-stream`. The rules, the table's columns and the MIME names are BIcraft's own; fixed-width text (`Csv.PotentialPositionalDelimiter`) is not detected |
 | Functions, host (fifth lot) | `Function.ScalarVector(scalarFunctionType, vectorFunction)`: a function of the scalar type (`Value.Type` gives it, its argument count is checked) that passes the vector function a one-row table of its arguments (a column per parameter, named and typed as the type says) and gives the one item of the list it returns (another count or a non-list is an error). BIcraft never batches the calls of a column, which gives the same results when the vector function gives each row its own result, as the reference requires. `Function.IsDataSource(function)`: true for `File.Contents`, `Folder.Contents`, `Folder.Files`, an allowed connector's function and the connector namespaces BIcraft never opens, false otherwise. The reference marks the next ones for internal use and describes no result: `Function.InvokeWithErrorContext(function, context)` calls the function without arguments, `Action.WithErrorContext(action, context)` gives the action, `Table.WithErrorContext(table, context)` and `Table.ReplaceRelationshipIdentity(table, identity)` give the table (BIcraft keeps no error context or relationship identity), `Value.Versions(value)` an empty table and `Module.Versions()` an empty record (no versions, no extension module). `Diagnostics.ActivityId()` and `Diagnostics.CorrelationId()`: two different GUID-shaped texts of BIcraft's own, the same for every call of an evaluation, drawn from the caller's clock; null without it. `Comparer.Ordinal` and `Comparer.OrdinalIgnoreCase` are catalogue functions now (two parameters, a number back), as `#shared` lists them, and behave as before. The context and identity parameters are typed `any`, our reading |
 | Native queries, Arrow, workbook (sixth lot, 2026-12-11) | `Value.NativeQuery(target, query, parameters, options)` runs a query in the source's own language on a database's node of an allowed SQL connector (*Native queries* under *Connectors* below); on any other value it is an `Expression.Error`. `Arrow.Document`, `Arrow.FromBinary` and `Arrow.ToBinary` read Arrow IPC files and streams and write streams ([arrow.md](arrow.md)). `Excel.CurrentWorkbook()` reads the workbook a query runs in, which only Excel hosts: refused with that reason. Left, with the reason: `Pdf.Tables` (no PDF reader in the tree: decoding content streams, fonts and text positions, then finding tables in the layout, is a reader of its own; its pages added by the ninth lot, below), `Access.Database` (not attempted: it needs a description of the Access file format under a permissive licence; mdbtools is GPL and is not read; added by the tenth lot, below, from Jackcess), `RData.FromBinary` (not attempted: R's serialization format still needs a source BIcraft may learn from; added by the eleventh lot, below, from the MIT `rdata` and `librdata` readers), `Tables.GetRelationships` and `Table.FilterWithDataTable` (the reference describes no result; BIcraft's tables carry no foreign keys to relate; both added by the seventh lot, below) |
@@ -459,8 +489,183 @@ compared with Desktop.
 | OLE DB providers BIcraft stands in for (2026-12-15) | `OleDb.DataSource` and `OleDb.Query` whose connection string (OLE DB's grammar: quotes, `==`, the last of a repeated keyword) names a SQL Server provider (`MSOLEDBSQL`, `MSOLEDBSQL19`, `SQLOLEDB`, `SQLNCLI*`) run as `Sql.Database` (hierarchical navigation by default, as Learn documents), the ACE or Jet provider as `Access.Database(File.Contents(path))`, `MSOLAP` over HTTP(S) as `AnalysisServices.Database`, `MSDASQL` (or no provider) through the ODBC mapping; credentials and privacy of the mapped kind; user names, passwords and tokens refused by keyword, never with a value; other providers external sources named by provider ([oledb.md](oledb.md)). Fake servers and the Access fixtures only; not compared with Desktop |
 | ODBC drivers BIcraft stands in for (2026-12-15) | `Odbc.DataSource` and `Odbc.Query` whose connection string names Microsoft's ODBC driver for SQL Server (`ODBC Driver 18 for SQL Server`, 17, 13.1, 13, 11, SQL Server Native Client, `SQL Server`), psqlODBC (`PostgreSQL Unicode`, `PostgreSQL ANSI`, `(x64)`) or MySQL Connector/ODBC (`MySQL ODBC <version> Driver`, and `Unicode`/`ANSI` names) run as `Sql.Database` (`Sql.Databases` without a database), `PostgreSQL.Database` or `MySQL.Database` with the server, port and database the string names (and, also since 2026-12-15, MariaDB's, Snowflake's, ClickHouse's, the Databricks and Simba Spark drivers and IBM's Db2 driver as `MariaDB.Contents`, `Snowflake.Databases`, `ClickHouse.Database`, `DatabricksMultiCloud.Catalogs`, `ApacheSpark.Tables`, `DB2.Database`, navigated to the database and schema the string names): the same navigation table, folding, credentials (kind `sqlserver`, `postgresql`, `mysql`) and privacy level; `Odbc.Query` as `Value.NativeQuery` over that database. Attributes per `SQLDriverConnect` (braces, the first of a repeated keyword), capped; a user name or password in the string, Windows sign-in, `TrustServerCertificate=yes`, unencrypted SSL modes and unknown keywords refused by keyword, never with a value; a DSN or another driver stays an external source, its error naming it ([odbc.md](odbc.md)). Fake servers only; not compared with Desktop |
 | R data files (eleventh lot, 2026-12-13) | `RData.FromBinary(stream)` reads R workspaces (`.RData`, `.rda`) and `.rds` files in the XDR format, versions 2 and 3, plain or gzip-compressed, with `bicraft-rdata` ([rdata.md](rdata.md)): a record with a field per data frame, named as the object (a `.rds` file's is `Data`, BIcraft's reading), each a table typed from its columns (logical, `Int32.Type`, `Double.Type`, text, factors as their levels' text, `Date` as date, `POSIXct` as datetimezone at UTC), R's `NA` as null; objects that are not data frames are left out; list, complex, raw, matrix and `integer64` columns are errors in their cells; bzip2, xz and zstd compression and the ASCII and native formats are refused by name. Tested on files written by the MIT Python package `rdata`'s writer and on streams BIcraft's tests write; R itself was not run and nothing was compared with Desktop |
+| Delta Lake tables (twelfth lot, 2026-12-23) | `DeltaLake.Table(directory, options)`: the rows of the last version of a Delta table, from the listing of its folder as a tree (`Folder.Contents`): *Delta Lake tables* below. `DeltaLake.Metadata` is left out: its Learn page says it returns the table's log entries and names none of their columns |
 | Scripts (2026-12-13) | `Python.Execute(script, arguments)` and `R.Execute(script, arguments)` (one or two arguments, as `#shared` counts them) run the script with the user's own Python (pandas) or R through the script connectors `bicraft-scripts` registers when the caller allows `python` or `r` ([scripts.md](scripts.md)): each table field of `arguments` becomes a data frame of that name, the result is a `Name`/`Value` navigation table of the data frames the script leaves (BIcraft's reading of the step Desktop writes, `Source{[Name = "dataset"]}[Value]`), typed as scripts.md's table says; another argument value is an `Expression.Error`, the script's failure a `DataSource.Error` with the interpreter's message. Learn has no reference page for either; nothing was compared with Desktop, and R was not run |
-| Web pages (G69, 2026-12-01) | `Web.Page(html)` and `Html.Table(html, columnNameSelectorPairs, options)` read a text or a binary value (UTF-8 unless a byte order mark says otherwise) with BIcraft's own tolerant HTML reader (`crates/data/src/html.rs`, written from the public HTML and CSS Selectors standards: not a conforming HTML5 parser). It closes what pages leave open (paragraphs, list items, table sections, rows and cells; a row straight in a table goes into an implied `tbody`, as browsers do), skips comments, `script` and `style` content, and decodes numeric character references and the common named ones (markup, spaces and punctuation, Latin-1; an unknown name stays as written). `Web.Page` gives one row per `table` element in page order (nested tables too), columns `Caption` (the `caption` text, null when none), `Source` (`Table`), `ClassName` and `Id` (the attributes, null when absent), `Data` (the table), then one row `Document` (`Caption` and `Source` both `Document`) whose `Data` is the page as a tree: rows `Kind`, `Name`, `Children`, `Text`, an element's attributes first (`Attribute`, its name, its value in `Text`), then its child elements (`Element`, the upper-case tag name, their own rows in `Children`) and texts (`Text`; text that is only white space left out). A table's rows are its header section, its bodies and loose rows, then its footer, as a page shows them; `rowspan` and `colspan` repeat the cell's text in every place it covers (a `rowspan` stops at the end of its section, `0` reaches it; `colspan` at most 1000); the header rows are the `thead`'s, else the leading rows made only of `th` cells; a column is named by its header texts joined with a space (repeats from spans once), `Column<n>` when none, `_1`, `_2`… added to a repeated name; a cell's text has its white space runs made one space and a `br` a line break; a row shorter than the table ends with nulls. `Html.Table`: a column per `{name, selector}` or `{name, selector, transform}`; a column's value is the matched element's text, or what `transform` gives for the record `[TextContent, Attributes]` (`Attributes` a record of the element's attributes). With the option `RowSelector`, a row per element it matches, each column taking its first match from that element up to the next row's start (so the public reference's example, a name in the row element and a title just after it, reads as the reference shows); without it, each column lists its matches in page order and shorter columns end with nulls. Selectors: type (case-insensitive), `*`, `#id`, `.class`, `[attr]`, `[attr=v]`, `~=`, `^=`, `$=`, `*=`, `|=`, `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`, `:nth-last-of-type()` (`an+b`, `odd`, `even`), `:first-child`, `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, comma lists, and the descendant, `>`, `+`, `~` combinators; anything else is an `Expression.Error`. The reference's two examples are tests. Bounds of ours: 16 nodes per allowed row (at most 4 million), elements nested at most 256 deep (deeper ones kept flat), a table's grid at most 16 million cells and the evaluation's column cap, a cell's text cut at the cell size cap, and the work of texts, tables and selector matching counted against the evaluation's steps (a cap error beyond). `Web.BrowserContents` (a page run as a browser would, scripts included) is not provided |
+| Web pages (G69, 2026-12-01) | `Web.Page(html)` and `Html.Table(html, columnNameSelectorPairs, options)` read a text or a binary value (UTF-8 unless a byte order mark says otherwise; since 2026-12-23 bytes that name their code page in a `<meta charset=…>` of their first 1024 bytes are read in it, when it is UTF-8 or single-byte, and bytes that name none and are not UTF-8 in Windows-1252, the HTML standard's usual fallback) with BIcraft's own tolerant HTML reader (`crates/data/src/html.rs`, written from the public HTML and CSS Selectors standards: not a conforming HTML5 parser). It closes what pages leave open (paragraphs, list items, table sections, rows and cells; a row straight in a table goes into an implied `tbody`, as browsers do), skips comments, `script` and `style` content, and decodes numeric character references and the common named ones (markup, spaces and punctuation, Latin-1; an unknown name stays as written). `Web.Page` gives one row per `table` element in page order (nested tables too), columns `Caption` (the `caption` text, null when none), `Source` (`Table`), `ClassName` and `Id` (the attributes, null when absent), `Data` (the table), then one row `Document` (`Caption` and `Source` both `Document`) whose `Data` is the page as a tree: rows `Kind`, `Name`, `Children`, `Text`, an element's attributes first (`Attribute`, its name, its value in `Text`), then its child elements (`Element`, the upper-case tag name, their own rows in `Children`) and texts (`Text`; text that is only white space left out). A table's rows are its header section, its bodies and loose rows, then its footer, as a page shows them; `rowspan` and `colspan` repeat the cell's text in every place it covers (a `rowspan` stops at the end of its section, `0` reaches it; `colspan` at most 1000); the header rows are the `thead`'s, else the leading rows made only of `th` cells; a column is named by its header texts joined with a space (repeats from spans once), `Column<n>` when none, `_1`, `_2`… added to a repeated name; a cell's text has its white space runs made one space and a `br` a line break; a row shorter than the table ends with nulls. `Html.Table`: a column per `{name, selector}` or `{name, selector, transform}`; a column's value is the matched element's text, or what `transform` gives for the record `[TextContent, Attributes]` (`Attributes` a record of the element's attributes). With the option `RowSelector`, a row per element it matches, each column taking its first match from that element up to the next row's start (so the public reference's example, a name in the row element and a title just after it, reads as the reference shows); without it, each column lists its matches in page order and shorter columns end with nulls. Selectors: type (case-insensitive), `*`, `#id`, `.class`, `[attr]`, `[attr=v]`, `~=`, `^=`, `$=`, `*=`, `|=`, `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`, `:nth-last-of-type()` (`an+b`, `odd`, `even`), `:first-child`, `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:empty`, `:not()`, `:is()` and `:where()` of lists of simple selectors without a combinator, the `i` flag of an attribute test (these since 2026-12-23), comma lists, and the descendant, `>`, `+`, `~` combinators; anything else is an `Expression.Error`. The reference's two examples are tests. Bounds of ours: 16 nodes per allowed row (at most 4 million), elements nested at most 256 deep (deeper ones kept flat), a table's grid at most 16 million cells and the evaluation's column cap, a cell's text cut at the cell size cap, and the work of texts, tables and selector matching counted against the evaluation's steps (a cap error beyond). `Web.BrowserContents` (a page run as a browser would, scripts included) is not provided |
+
+#### Second pass over the reference pages (2026-12-23)
+
+Arguments and forms the reference pages (same URL scheme) describe, which BIcraft ignored or refused.
+The tests (`crates/data/src/m/tests_criteria.rs`, `tests_table_args.rs`, `tests_text_args.rs`) are our own cases, one per
+rule. None was compared with Desktop; the readings BIcraft chose where a page is silent are listed
+in [G108](../gaps-open.md#g108-m-library-left-delta-lake-tables-2026-12-23).
+
+| Area | Behaviour |
+|---|---|
+| Equation criteria of lists (`lib/criteria.rs`) | `List.Contains`, `ContainsAll`, `ContainsAny`, `Difference`, `Distinct`, `Intersect`, `IsDistinct`, `Mode`, `Modes`, `PositionOf`, `PositionOfAny`, `RemoveMatchingItems`, `ReplaceMatchingItems` and `Union` match by a key selector (applied to both values), a comparer (true or 0: they match) or `{key selector, comparer}`. A library function that can be called with one value (`Text.Lower`) is a key selector. Anything else is an error |
+| Equation criteria of tables | `Table.Contains`, `ContainsAll`, `ContainsAny`, `PositionOf`, `PositionOfAny`, `RemoveMatchingRows`, `ReplaceMatchingRows`, `Distinct`, `IsDistinct`: a column, a list of columns each with its own comparer (`{{"a", Comparer.OrdinalIgnoreCase}, "b"}`), a key selector or a comparer of the rows as records, or `{key selector, comparer}`. Plain columns keep the path by blocks of columns; a function runs row by row. `Table.PositionOf` honours its `occurrence` |
+| `Table.Group`'s comparer | Any function: with `GroupKind.Local` a row for which it answers other than 0 (or true) starts a group; with `GroupKind.Global` a row joins the first group it matches |
+| Comparison criteria | `List.Max` and `List.Min` (an `Order`, a key selector, a comparer, or a list), with `includeNulls`; `Table.Max` and `Table.Min` take the criteria of `Table.Sort`; `List.MaxN` counts nulls by default; `List.MinN` with a null count gives the smallest item |
+| Averages | `List.Average` of dates, times, datetimes and datetimezones; `List.Median` of any values, the first of the two middle ones unless they are all numbers, durations, times or datetimes, by a comparison criterion |
+| Missing columns | `MissingField.UseNull` adds the column, null, in `Table.TransformColumns`, `TransformColumnTypes` (a `[Culture, MissingField]` record), `RenameColumns`, `ReorderColumns`, `Record.TransformFields` and `RenameFields` |
+| Tables | `Table.ClearDown(table, columns)`: the columns are null in a row that repeats all of them from the row before. `Table.SplitColumn`'s `extraColumns`: with `ExtraValues.List` the last column holds lists. `Table.TransformColumnNames`' `MaxLength` and `Comparer`: a cut or repeated name ends with the first number that makes it new. `Table.FromValue`'s `DefaultColumnName`; `Table.Combine` into a table type; `#table(null, rows)`; `Table.ExpandListColumn` of tables, `Table.ExpandTableColumn` of lists of records; an inner `Table.Join` on keys of one name; `Table.FuzzyNestedJoin`'s `SimilarityColumnName` |
+| Texts | `startAtEnd` of `Splitter.SplitTextByAnyDelimiter`, `ByLengths` and `ByPositions`; `{n, RelativePosition.FromEnd}` in `Text.AfterDelimiter`, `BeforeDelimiter` and `BetweenDelimiters`; `Text.ToBinary` in the single-byte code pages BIcraft reads (`?` for a character they lack) and with a byte order mark; `Text.Upper` and `Lower` in Turkish and Azerbaijani; `Text.From` of a binary (base-64); `Lines.FromText` and `FromBinary` with quoted line breaks, the breaks kept, and an options record |
+| Culture comparers | `Comparer.FromCulture(culture, ignoreCase)` called with two texts answers by the culture's linguistic order (`bicraft-collation`), the lower case first between texts that differ by case alone; `List.Sort` takes one |
+| Dates and times | `Time.FromText` of an hour or of `HHmm`; the standard formats (`d`, `s`, `o`, …) and the offset (`z`, `K`) in the `FromText` functions; a month name followed by a time; `DateTime.From` of a time; `DateTimeZone.From` of a value without an offset takes the caller's (`clock_local_offset_minutes`), and stays refused without it |
+| Numbers | `Number.Mod` and `IntegerDivide` with `Precision.Decimal` (exact); `Number.Random`, `Number.RandomBetween` and `Text.NewGuid` (version 4) from the generator of `List.Random`, refused without the caller's clock |
+| Values, binaries | `Value.FromText` of a percentage and of a duration; `Record.FieldOrDefault` of null; a value that is not a format in `BinaryFormat.Record` is the field's value; `BinaryFormat.Choice`'s combine function; `Compression.None`; `Uri.Parts` of a host without a scheme |
+
+Constants added, with the values their pages list: `RelativePosition`, `BufferMode`, `TraceLevel`,
+`JoinSide`, `JoinAlgorithm`, `Compression.None`, and the enumerations' types (`JoinKind.Type`, …).
+
+#### Answers that follow their page (G330, 2026-12-23)
+
+Each function's reference page (same URL scheme) gives the answer; the tests are in
+`crates/data/src/m/tests_reference.rs`. None was compared with Desktop.
+
+| Area | Behaviour |
+|---|---|
+| Digits of a time | Seven, in literals, arithmetic, `FromText` (ISO 8601, a culture's date, a month's name, a `Format`), `ToText`, JSON, `Expression.Constant` and the readers of DuckDB, file times and folders; digits after the seventh are dropped. The ends of a day and an hour are `….9999999`. A number read as a date, time or duration is rounded to the millisecond; a datetime read as a number keeps milliseconds. The Parquet, Arrow, RData and Access readers and the connectors still give milliseconds |
+| `ar-SA` | With a `Format`, `Date.FromText`, `Date.ToText` and the other date and time functions use the Hijri calendar: .NET's documented `HijriCalendar` (a cycle of 30 years, the leap years <https://learn.microsoft.com/en-us/dotnet/api/system.globalization.hijricalendar> lists), from 18 July 622, which gives both examples of the pages (`1400` is 1979-11-20, 2000-01-01 is in `1420`). `MMM` and `MMMM` print the Arabic month names of CLDR. A date before the calendar is an error; `o`, `s` and `u` stay Gregorian, and so does a text without a `Format`. `crates/data/src/m/hijri.rs` |
+| A `datetimezone` as another type | `Date.From`, `Time.From`, `DateTime.From`, `Number.From` and a column's type change give the local equivalent, at the caller's offset (`clock_local_offset_minutes`); without one, the clock as written (`Number.From`: at UTC). `DateTime.Date`, `DateTimeZone.RemoveZone` and a load into a model keep the clock as written (the load as Desktop does) |
+| Last digits | `12.3%` is read as the double nearest 0.123; `Number.Log(x, 10)` is the base 10 logarithm; `Duration.TotalDays`, `TotalHours`, `TotalMinutes` and `TotalSeconds` multiply the ticks by the unit's reciprocal |
+| Errors | `List.Modes({})`; `List.LastN` without a count or a condition; a sum or a difference of durations past what a duration holds, and a `List.Dates` or `List.DateTimes` value past the year 9999 (2026-12-23; they gave the largest duration and a date of the year 10000) |
+| Texts | A point is written `POINT(1 2)` by `Geography.ToWellKnownText` and `Geometry.ToWellKnownText`; the page shows no other shape, and they keep their blank |
+
+`Number.ToText(x, "P1")` in `en-US` stays `25.6%`, as Desktop 2.158.1304.0 answered, where the page
+shows a blank before `%`.
+
+#### Forms of Csv.Document, comparers and offsets (2026-12-23)
+
+**Sources** (G108). The reference pages of `Csv.Document`, `CsvStyle.Type`, `ExtraValues.Type`,
+`Table.SplitColumn`, `Text.Contains`, `Text.PositionOf`, `Text.Proper`, `Table.TransformColumnTypes` and
+`DateTimeZone.From` (same URL scheme). They do not name a list of positions: users' queries for files of
+fixed width show it
+(<https://community.fabric.microsoft.com/t5/Power-Query/Not-all-rows-imported-by-Power-Query-from-a-fixed-width-text/m-p/3492436>),
+and an answer on Microsoft Q&A says an unpaired quote merges the lines after it
+(<https://learn.microsoft.com/en-us/answers/questions/5004884/power-query-import-from-txt-(fixed-width-method)-m>).
+Tests: `crates/data/src/m/tests_forms.rs`, `tests_columns.rs`. Not compared with Desktop.
+
+| Form | Behaviour |
+|---|---|
+| `Csv.Document`, a list of texts as delimiter | Any of them ends a field, the first of the list when several fit; an empty list or an empty text in it is an error |
+| An empty delimiter | A run of white space ends a field; white space at either end of a line gives an empty field, as with `Splitter.SplitTextByWhitespace` |
+| A list of numbers | Fields start at these positions, in characters, as with `Splitter.SplitTextByPositions`. Quotes stay in the text; with `QuoteStyle.Csv` a line break after an odd number of them stays in the row |
+| `CsvStyle.QuoteAlways` | A quote opens a quoted part anywhere in a field; another number than 0 or 1 is an error |
+| `ExtraValues.List` | The last column holds the list of the fields from there on, in each row that reaches it |
+| A comparer of the query in `Text.Contains`, `StartsWith`, `EndsWith`, `PositionOf` | Called with each part of the text as long as the one searched for, and that one; true or 0 is a match; matches do not overlap |
+| `Text.Proper` in Turkish and Azerbaijani | `i` and `İ`, `ı` and `I` |
+| A column changed to `datetimezone` | A text, date, datetime, time or number without an offset takes the caller's (`clock_local_offset_minutes`), as `DateTimeZone.From`; without one, refused. A text that is no date is an error in its cell |
+| A date as text | An offset after the time in a culture's form (`13/08/2025 15:43:00 -03:00`); the words between the parts of the culture's long date (`13 de agosto de 2025` in `pt-BR`) |
+
+The paths by blocks and for whole files leave these forms of `Csv.Document` to the evaluator's reader.
+
+#### Metadata on values (G331, 2026-12-23)
+
+**Sources.** The M language specification, *Operators and metadata* and *Metadata operator*
+(<https://learn.microsoft.com/en-us/powerquery-m/m-spec-operators>) and *Metadata*
+(<https://learn.microsoft.com/en-us/powerquery-m/m-spec-introduction>); the pages of
+`Value.Metadata`, `Value.ReplaceMetadata` and `Value.RemoveMetadata`. Not compared with Desktop.
+
+- `x meta y` merges the record `y` into the metadata `x` has. `Value.ReplaceMetadata` replaces it
+  (null: none), `Value.RemoveMetadata` removes it, or the fields named. Any value may have metadata,
+  and a metadata record and its fields too. Comparisons, types and every other function do not see it.
+- **Kept** where a value is only passed on: `let`, `if`, a function's argument and result, `try`, an
+  item or field read, a query or parameter read by name.
+- **Dropped** by every operator but `meta` (the specification: the only one whose result carries
+  metadata; so `as`, `??` and unary `+` drop it too) and by the library functions, which make a new value.
+- **Items.** The items of a list, the fields of a record and the cells of a table made by `#table`,
+  `Table.FromRows` or `Table.FromRecords` keep theirs. `&` and the functions that only move items
+  carry it along: `List.First`, `Last`, `FirstN`, `LastN`, `Skip`, `RemoveFirstN`, `RemoveLastN`,
+  `RemoveRange`, `Range`, `Reverse`, `Repeat`, `Alternate`, `Single`, `SingleOrDefault`, `Buffer`,
+  `InsertRange`, `ReplaceRange`, `Combine`, `Select`, `Transform`, `Generate`, `Accumulate`;
+  `Record.Field`, `FieldOrDefault`, `FieldValues`, `ToList`, `FromList`, `AddField`, `RemoveFields`,
+  `SelectFields`, `RenameFields`, `ReorderFields`, `TransformFields`, `Combine`; `Function.Invoke`.
+  The others, and every step over a table, give items without metadata.
+- **How it is held** (`crates/data/src/m/described.rs`). A value with metadata is a wrapper around the
+  plain value, with the metadata of its items beside it, so a list, record or table never holds a
+  wrapped value: functions, blocks of columns and loads read plain values, and a value without
+  metadata is held as before.
+
+### Delta Lake tables (`DeltaLake.Table`, G108, 2026-12-23)
+
+**Sources.** Microsoft Learn, *DeltaLake.Table*
+(<https://learn.microsoft.com/en-us/powerquery-m/deltalake-table>): the signature
+`DeltaLake.Table(directory as table, optional options as nullable record) as any`, and that it
+returns the table's contents; it describes neither `directory` nor `options`. *DeltaLake.Metadata*
+(<https://learn.microsoft.com/en-us/powerquery-m/deltalake-metadata>). *AzureStorage.DataLake*
+(<https://learn.microsoft.com/en-us/powerquery-m/azurestorage-datalake>): its
+`HierarchicalNavigation` option gives the files as a tree of folders instead of a flat list. The
+Delta Transaction Log Protocol
+(<https://github.com/delta-io/delta/blob/master/PROTOCOL.md>, Apache-2.0), read as a
+specification on 2026-12-23; no source code of a Delta implementation was read.
+
+**The argument.** Learn leaves its shape open. The Microsoft Fabric blog's post on the function
+(<https://blog.fabric.microsoft.com/en-us/blog/read-data-from-delta-lake-tables-with-the-deltalake-table-m-function>)
+is reported by a web search to pass `AzureStorage.DataLake` with `HierarchicalNavigation = true`,
+the folder being the one that holds `_delta_log`, and to name two options, `MaxDepth` and
+`UseStatistics`; the page itself could not be opened from the session that wrote this. BIcraft
+follows that example: `directory` is a listing as a tree, with the columns `Name` and `Content` (a
+file's bytes, a folder's own listing), which `Folder.Contents` gives for a local folder. A flat
+listing (`Folder.Files`) is an error naming `Folder.Contents`. Any option is refused by name.
+
+**The log.** The files of `_delta_log` are read by their names: 20-digit versions, JSON commits,
+and checkpoints that are classic, in parts (used only when no part is missing) or named with a UUID
+(Parquet or JSON), with their sidecars. The newest whole checkpoint is the starting state, then
+each later commit is applied in order; without a checkpoint the log starts at version 0. A
+missing version is an error, never skipped, and so is a table whose last commits are gone: a checkpoint,
+even one in parts that lacks some, says that the table has reached its version. Checksums, compacted commits and `_last_checkpoint` are
+not needed and not read. `add` and `remove` are matched by path (its escapes decoded) and
+deletion vector; actions and fields the protocol does not require are ignored.
+
+**The rows.** The schema's columns in its order, typed by the schema; rows by file, in the order
+the log added the files.
+
+| Delta type | M type |
+|---|---|
+| `string`, `binary`, `boolean` | text, binary, logical |
+| `byte`, `short`, `integer`, `long` | `Int8.Type`, `Int16.Type`, `Int32.Type`, `Int64.Type` |
+| `float`, `double`, `decimal(p,s)` | `Single.Type`, `Double.Type`, `Decimal.Type` |
+| `date` | date |
+| `timestamp` | datetimezone at UTC (as `Parquet.Document` types it; `INT96` values are UTC) |
+| `timestamp_ntz` | datetime |
+| `void` | any, always null |
+
+- A partition column's value comes from the log, never from the file, converted from its text to
+  the column's type; an empty text is null.
+- A column the file lacks is null; one of another type is an error, and so are two columns that would read
+  one column of the file. Names match by case first,
+  then without it (the protocol keeps them unique whatever their case).
+- Column mapping by name is followed when the protocol asks for it (reader version 2, or 3 with
+  the feature `columnMapping`): files and partition values by the physical names.
+
+**Refused by name**, rather than answered with rows that may be wrong: a file with a deletion
+vector (a table that only supports them is read), reader versions over 3, reader features other
+than `columnMapping`, `deletionVectors`, `timestampNtz`, `v2Checkpoint` and
+`vacuumProtocolCheck` (so type widening, variants and catalog-managed tables), column mapping by
+id, struct, array, map and variant columns, data files in another format than Parquet, absolute
+paths, a partition timestamp without a time zone (it is in the one of the system that wrote
+it, which the table does not name), and a binary partition value with bytes over 127.
+**Errors** (`DataFormat.Error`): a line that is not JSON, a commit without an action or that adds and
+removes the same file, a path that leaves the folder, a version out of range, a file or a partition
+value that does not fit its type. A file the log names that is not in the folder is a
+`DataSource.Error`. No path of the log is opened on the disk: files are only taken from the listing.
+
+**Caps.** 100,000 commits after the checkpoint and `Limits::max_bytes` of them in all, 1,000,000
+files, 32 M checkpoint values; the rows, cells and text of all the files together under the caps
+of one Parquet read.
+
+**Source and privacy.** The function opens no source: the folder is the source of the call that
+lists it, for `sources.list`, the external connectors' list and the privacy firewall, whose levels
+follow the folder's data into the table.
+
+Code: `crates/data/src/m/lib/delta_log.rs` (the log), `delta.rs` (the rows), nested Parquet columns
+for the checkpoints ([parquet.md](parquet.md), *Nested columns*). Tests:
+`crates/data/src/m/tests_delta.rs`, on tables the tests write. Also read by hand, 2026-12-23, and
+equal in rows, sums, nulls and partition values to that package's own reading: three tables
+written by the Python package `deltalake` 1.7.0 (partitioned by text, date and timestamp, deletes, a
+compaction, its checkpoints, `timestamp_ntz`), not kept in the repository. Not compared with Power
+BI Desktop.
 
 ### The shared environment (`#shared`, `#sections`, `Expression.Evaluate`, G108, 2026-12-14)
 
@@ -804,12 +1009,52 @@ records load without building an M value per cell, as CSV and Parquet files do
   generated JSON lists (numbers in every form, escapes, surrogate pairs, BOM, keys in another
   order, extra, repeated and missing keys, nested values). Cells go through the same
   conversions (`Table.TransformColumnTypes`, then the load), with exact fast forms for whole
-  numbers, amounts with up to 4 decimals, whole date serials and ISO dates.
+  numbers, amounts with up to 4 decimals, numbers of at most 15 digits, whole date serials, ISO
+  dates and texts.
+- **Packed columns** (since 2026-12-23, G261, `packed.rs`). A column is filled as a CSV file's: one
+  machine number per row, or the distinct texts and a code per row. A column without a type holds
+  the type of the values met so far, and the parts of the table are typed together at the end, as
+  their cells would be. A JSON text is cut before records into blocks of 4 MiB the scan pool reads;
+  a cut is a guess (`}, {` may be inside a string), so a block counts only when it starts where the
+  one before it stopped, and is read again from there otherwise. A worksheet cell written
+  `<c r="A1" s="1" t="s"><v>7</v></c>` is read whole (`Lexer::plain_cell`), any other form token by
+  token.
 - **Limits.** `max_rows` and `max_columns` apply; a JSON document past a cap and an error the
   evaluator reports run in the evaluator, which reports them with its own messages. The rows go
-  to a refresh's sink 65,536 at a time as the sheet is read, when every column has a type (an
-  untyped column's type is inferred from all its rows: one chunk at the end). Not checked: a row cap or step limit the workbook's other
+  to a refresh's sink 65,536 (a sheet) or a block (JSON) at a time as they are read, when every
+  column has a type (an untyped column's type is inferred from all its rows: every chunk at the
+  end). Not checked: a row cap or step limit the workbook's other
   items would hit when read whole.
+
+### Fast loading of database files
+
+A table of a DuckDB or SQLite file ([duckdb.md](duckdb.md#as-a-data-source),
+[sqlite.md](sqlite.md#as-a-data-source)), as the Navigator writes the query, alone or followed by one
+`Table.TransformColumnTypes` step, with `Table.SelectColumns` and `Table.RemoveColumns` steps (plain
+names) before or after it, loads block by block into packed columns
+(`crates/data/src/m/fastdb.rs`, 2026-12-23), as CSV and Parquet do. The evaluator navigates to the table, so the sandbox, the
+privacy firewall and the refresh stamps are its own; a block is a DuckDB row group
+(`Database::groups`) or 4 MiB of SQLite leaf pages (`Database::blocks`; for a `WITHOUT ROWID` table,
+the rows its interior pages hold come between them, in key order), read and converted by
+whichever thread of the scan pool takes it, two blocks per thread in flight.
+
+- Whole numbers, doubles and dates load as one number per row, texts as their distinct values and
+  codes (a DuckDB dictionary is never written out row by row), and a type step converts each distinct
+  text once. Any other value goes through the evaluator's own conversion, one by one.
+- A SQLite column without a type (dates, booleans, undeclared columns) takes the type its values
+  give, as the evaluator infers it from the whole column: a first pass over the blocks finds it.
+- SQLite's `VIRTUAL` columns are computed for each block's rows by the thread that reads it (their
+  expressions read their own row only). A column BIcraft does not read (one DuckDB computes) is
+  blank, an error counted for each row, as the evaluator's error cells load.
+- The evaluator runs the query when a value does not load into its column's type (its error names the
+  row), for views, full-text tables, a nested column that no step removes (it does not load), and any
+  other step.
+- The file is held in memory while it is read: it counts against `max_load_bytes` and the process-wide
+  memory limit, no longer against `max_bytes`, which refused files over 256 MiB.
+
+Same names, types, values and errors as the evaluator, checked on the DuckDB fixtures and on SQLite
+files in both text encodings with random type steps (`tests_fastdb.rs`); times in
+[benchmarks.md](../benchmarks.md#tables-of-duckdb-and-sqlite-files-2026-12-23).
 
 ### Workbook files read as streams
 
@@ -925,31 +1170,53 @@ values, the error that stops a step and its row, the row order, and the steps co
   `RemoveColumns`, `SelectColumns`, `ReorderColumns`, `DuplicateColumn`, `AddIndexColumn`,
   `ReplaceValue` (with a library replacer), `FillDown`, `FillUp`, `SelectRowsWithErrors`,
   `RemoveRowsWithErrors`, `FirstN`, `LastN`, `Skip`, `RemoveLastN` and `Range`, `Sort` by columns,
-  `Distinct` and `Group` by columns (not local, no comparer that ignores case), `NestedJoin` and
+  `Distinct` and `Group` by columns (texts whatever their case too, `GroupKind.Local` too, not with
+  a function as comparer), `NestedJoin` and
   `Join` of every kind, `ExpandTableColumn` of the column a join made, and, in
   `m/lib/reshape.rs`, `Combine`, `Unpivot` and `UnpivotOtherColumns`, `Pivot`, `SplitColumn` by
-  delimiters, positions or lengths, `CombineColumns` by a delimiter, and `ExpandRecordColumn`. A
+  any library splitter (not one whose characters are tested by a function), `CombineColumns` by a
+  delimiter or a function the workers may call (below), and `ExpandRecordColumn`. A
   step whose result would pass the row limit takes the row form, which says so. A table of fewer than 256 rows held as values
   keeps the row form.
 - **Row functions.** `each` (or a function of one untyped parameter) is compiled once when it is
   made of field reads (`[A]?` too), literals, names whose value is a scalar already evaluated,
-  operators, `if`, `let`, `try … otherwise`, `is` and `as` of a primitive type,
+  operators, `if`, `let`, `try` (`otherwise`, `catch`, or the `[HasError]` and `[Value]` of its
+  record), a field of a record written there, `is` and `as` of a primitive type, a function of the
+  query (its body takes the place of the call),
   `List.Contains` of a list of literals or of a name whose list is already evaluated, and the
   library functions of a list that only read their arguments and the culture (text, number, date
-  and duration functions, `blocks::PURE`). A name of a `let` is evaluated where a row first
-  reads it, once; `try` catches what the row evaluator would raise. Anything else (another
-  function, a list or a record as a value, `try … catch`, a function of the query) takes the row
-  evaluator for every row, in row order: a step with a side effect or an unknown function is
-  never split.
+  and duration functions, `blocks::PURE`; on a list written there, `List.Sum`, `Text.Combine`,
+  `Text.Split(…){0}` and the others of `blocks::OF_LIST` and `TO_LIST`). A name of a `let` is
+  evaluated where a row first reads it, once; `try` catches what the row evaluator would raise; what
+  reads the error a `catch` is given is the row evaluator's.
+- **Functions carried to the workers** (`m/eval/carried.rs`, since 2026-12-23). A function without a
+  compiled form whose every name is its own, a value already evaluated, a function of the query or a
+  library function that reads only its arguments, the culture and the limits is copied into a form a
+  thread may take (its expression and the values it reads, at most 20,000 parts, 40 deep). Each
+  worker makes it again and calls it with a row evaluator of its own, 1,024 rows at a time, from
+  1,024 rows on; a list or a record it gives is made again on the evaluator's thread. A worker has no
+  clock, connector, file or query, goes at most 40 expressions deeper than the step, and counts
+  against the steps left: a row that raises an error, meets one of these or gives another kind of
+  value is the row evaluator's, in row order. Anything else (`#shared`, a file, a connector, a table
+  of the query, a function that calls itself by its query's name) takes the row evaluator for every
+  row: a step with a side effect or an unknown function is never split.
 - **Aggregations of `Group`** (`m/lib/grouped.rs`). `Table.RowCount`, `each Table.RowCount(_)`,
   and `each F([c])` where `F` is `List.Sum`, `List.Average`, `List.Min`, `List.Max`, `List.Count`,
   `List.NonNullCount` or `List.Count(List.Distinct(…))` are read off the groups' cells by the
-  workers. Any other aggregation, and a group with a value these do not take (a text to add, an
-  error value), is the evaluator's, called on the group's table in the evaluator's order.
+  workers. Any other function that may be carried to the workers (above) is called there on each
+  group's table (`List.Sum([a]) / List.Sum([b])`, `Text.Combine([c], ", ")`,
+  `List.Sum(Table.SelectRows(_, …)[a])`), unless the table has keys or a column of nested tables it
+  may read. The others, and a group with a value these do not take (a text to add, an error value),
+  are the evaluator's, called on the group's table in the evaluator's order.
 - **Rows given up.** A row whose compiled form meets anything but a plain result (a value of the
   wrong type, an error value, a function that raises) is evaluated again by the row evaluator, in
   row order, which gives the error or the value. When half the rows of a run do, the rest takes
   the row evaluator alone.
+- **Sources.** A SQLite or DuckDB table, the rows of `Table.FromRecords`, of a Parquet file and of a
+  connector (256 or more) are written into columns as they are read (since 2026-12-23, G261 and
+  G248); a workbook gives rows of values, turned into columns by the first step (columns from the
+  start took 1.2 times less, most of the time being the reading of its XML); the records of a JSON list whose
+  names are the same share them.
 - **Laziness.** A name not evaluated yet is not evaluated for the function: the first row goes to
   the row evaluator, which evaluates it if it reads it, and the function is compiled again. A
   name only some rows read is evaluated when one does. *First rows only* applies as before: a
@@ -979,18 +1246,24 @@ Since 2026-12-22 (G248), a refresh hands the encoder the columns of M's result a
   order and the codes are those of a row by row pass. A column holding a value that does not load
   into its type (an error value, a list, a text among numbers) takes that pass. Texts are made
   canonical once, on the distinct ones (G236).
-- **Numbers and dates of a CSV or Parquet file** (`CodedColumn::extend_numbers`,
-  `crates/vertipaq/src/coded.rs`, since 2026-12-23) come as one machine number per row. They are looked up 64
+- **Numbers and dates of a CSV, Parquet, JSON or Excel file, or of M's result**
+  (`CodedColumn::extend_numbers`, `crates/vertipaq/src/coded.rs`, since 2026-12-23) come as one machine number per row. They are looked up 64
   rows at a time in a table that holds each number beside its code; the index of the values of every kind
   is completed when a value is next looked up there. The values, their order and the codes are those
   of a row by row pass ([benchmarks.md](../benchmarks.md#a-csv-file-into-a-pbix-2026-12-23)).
 - **Encoding** (`crates/pbix/src/structural.rs`). A table of 4,096 rows or more has its columns
-  encoded several at once, as many as take about 512 MiB; the files are written in the same order
-  as before. Each is read back and compared with its values in one pass over the rows, which gives
-  its distinct ids too (`read_back`, since 2026-12-23).
+  encoded several at once, as many as take about 512 MiB, those of the most distinct values first and
+  the next one as soon as one ends (`encode_ahead`); the files are written in the same order as
+  before. The segments of a column are encoded, then read back and compared with the ids of its
+  values, each as a task of the scan pool (`encode_coded_on`, `rows_read_back`); the distinct values are
+  compared once, by their ids (`read_back`). No column keeps an id per row (since 2026-12-23, G262).
 - **Sorting** (`crates/vertipaq/src/system/attribute.rs`, `Collation::sort_bytes`). The members of a
   hierarchy are sorted on keys made once per text instead of at each comparison, and numbers of one
-  kind on their bits (`number_order`, since 2026-12-23).
+  kind on their bits (`number_order`, since 2026-12-23), unless their ids already give the order, as a
+  value-encoded column's do.
+- **Reading the file back.** Only the blocks that hold the backup's directory and `metadata.sqlitedb` are
+  decompressed (`read_data_model_ranged`, `crates/pbix/src/large.rs`): the whole part was decompressed and
+  compared with the backup before it went into the file, whose CRC-32 is checked.
 
 The files are the same byte for byte (checked on four refreshes of 40,000 to 1,000,000 rows, and on an
 import of 10,000,000 rows for the changes of 2026-12-23).
@@ -1036,9 +1309,11 @@ whole, so a preview after an edit of step k starts from step k−1's table inste
 - **Privacy firewall.** A kept table carries the protected sources whose data the firewall
   followed into it: the step that reads it inherits them, so a request carrying that data is
   refused as when the step is evaluated (`tests_reuse.rs`).
-- **Memory.** The session keeps at most 128 MiB of tables (estimated), one table at most a
-  quarter of that, the least recently used dropped first; the steps over a large file before a
-  group by are therefore not kept, the group by's result is.
+- **Memory.** The session keeps at most 128 MiB of tables, the least recently used dropped first. A
+  column that several steps share counts once, and its texts are kept once each where they repeat.
+  One table takes at most a quarter of that, but for the large tables above a small one (the
+  steps over a large file before a group by; since 2026-12-23, G244): they are kept from the last
+  one up, while they and the small tables of the query take at most three quarters of it.
 - **Report.** The answer of `query.preview` lists the steps read from kept tables
   (`kept_steps`) and those evaluated (`evaluated_steps`).
 
@@ -1074,8 +1349,10 @@ positional form `(source, columns, delimiter, extraValues, encoding)` is also ac
     starts a new row (Desktop does the same).
 - **Width.** `Columns` gives the width. Without it, the **first** record does.
   - Extra fields are dropped.
-  - Missing fields are `""` (empty text, not `null`).
+  - Missing fields are `""` (empty text, not `null`), as Desktop 2.158.1304.0 gave.
 - **Values.** Every value is text, in columns `Column1…N`.
+- **Other forms** (a list of delimiters, white space, positions, `ExtraValues.List`, `CsvStyle`):
+  [below](#forms-of-csvdocument-comparers-and-offsets-2026-12-23).
 
 **`Json.Document(source)`.** Objects become records (key order kept), arrays lists and numbers
 numbers. Nesting and the number of values are capped.
@@ -1159,7 +1436,8 @@ source) carries what both tables' own queries would; a nested join left unexpand
 tables' queries as the row path does, each checked with what it carries itself.
 
 **Requests.** Before a request is sent (`File.Contents`, a folder listing, `Web.Contents`, a
-navigation listing or key lookup, a remote table's query), every followed source (protected, or
+navigation listing or key lookup, a remote table's query, the question about its columns that folding a
+step asks), every followed source (protected, or
 without a level) whose data it may carry must be allowed to send to the request's source;
 otherwise nothing is sent and the evaluation stops (`try` cannot catch it) with
 `Error::Evaluation { reason: "Formula.Firewall" }`. When the source has no level, the message is
@@ -1184,11 +1462,19 @@ remote table read at the end of a query is named after the last of its own steps
   the request, before anything is sent;
 - in one step, reading a private source and then any other source is refused even when no value
   passes (BIcraft does not follow single values, only steps), as Learn's partition rule refuses
-  it; split the step or reference another query.
+  it; split the step or reference another query;
+- in one step, reading a public source and an organizational or private one is refused whichever
+  comes first (2026-12-23; before, only when the public one came last): Learn's *Behind the
+  scenes* page lets one partition read two sources only when both are public or both
+  organizational. What another step or query read from a public source goes anywhere. Steps are
+  not grouped into larger partitions as that page describes, so BIcraft allows some queries
+  Desktop refuses: a public and an organizational source read by two steps of one query.
+- the document `OData.Feed` reads when it is called is a request like the others: it is checked
+  before it is sent (2026-12-23; it was sent first, with whatever the URL held).
 
 Metadata reads of a table already named (its columns) are not checked again: they carry nothing
 new. Lazy contents a source listed (a folder's files, a SharePoint file) are read without a
-check, as part of the listing. One evaluation follows at most 64 protected or unset sources
+check, as part of the listing. One evaluation follows at most 63 protected or unset sources
 (more is a limit error).
 
 ### Static checks without evaluation (`m::analyze`, M9.7)
@@ -1493,7 +1779,7 @@ are compared). While a remote table has not been fetched:
 | `Table.FirstN(t, n)` | `LIMIT n` | `n` a whole number (not a condition) |
 | `Table.SelectRows(t, each …)` | the filter | no limit before it; the function has one parameter and its body is a conjunction (`and`) of comparisons and lists below |
 | `Table.Sort(t, keys)` | the sort (`RemoteQuery::sort`; a later sort's keys first) | only for a source whose `folds_sort` is true (SQL Server, PostgreSQL, MySQL, OData), no limit before it, every key a visible column the source compares as M does, and not text |
-| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate a two-item `{name, each F}` (no type) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`, or, for PostgreSQL and MySQL (`folds_products`, 2026-12-03 for products, 2026-12-08 for the rest) and Snowflake, SQL Server and Databricks (2026-12-08), one of the four list functions of `Table.TransformRows(_, each e)` where `e` is a row expression of at most 32 parts (`AggFn::Row`, `RowExpr`): fields, number constants, `-x`, `a * b`, `a ?? b`, `List.Sum({a, b, …})`, `if c then e else null`, `if c then a else b` (2026-12-09; branches of one kind, or whole with double) and `a / (if b = 0 then null else b)` or `a / n` by a constant other than 0 (2026-12-09; whole numbers and doubles only, a double), `c` an `and`, `or` or `not` (`or`, `not` 2026-12-09) of comparisons whose sides are never null (constants, `x ?? constant`), of `List.Contains({whole numbers}, x)` and (2026-12-12) of `List.Contains({texts}, [c])` of a text column the source groups and compares as M does (as a key: a binary collation, or `BIN` / `BIN2`, MySQL `utf8mb4_bin` or an explicit binary collation under DirectQuery's stored texts), written `c IN (…)` with the texts as a filter's (`RowCond::Texts`); numbers that are whole with doubles, or whole with decimals (a decimal with a double, two decimals multiplied, a decimal in a division and a decimal branch beside another kind are not taken). The SQL keeps M's meaning: `List.Sum({a, b})` is `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(b, 0) END`, `??` is `COALESCE`, `if` is `CASE WHEN c THEN e [ELSE f] END` (M's comparisons of values never null agree with SQL's, and `List.Contains` of a null is false as SQL's `IN` is not true; under a `not` it is `x IS NOT NULL AND x IN (…)`, so the `NOT` of a null's list is true as in M), a division `(1.0 * a / NULLIF(b, 0))` with the source's double 1.0 first (no source divides whole numbers or decimals; the `NULLIF` left out for a constant divisor); PostgreSQL casts whole columns and constants to `bigint` (its `integer` overflows at 2^31), the columns of a condition too (2026-12-08), or every column to `double precision` when the value has a double, MySQL to `SIGNED` and starts a product of doubles from `1e0`; Snowflake computes in its exact `NUMBER` and casts every column to `DOUBLE` when the value has a double; SQL Server casts whole columns and constants to `bigint` (its `int` overflows at 2^31), the columns of a condition too, or every column to `float`, and counts with `COUNT_BIG`; Databricks casts whole columns and constants to `DECIMAL(38,0)` (Spark's integers wrap past their width without ANSI mode), the columns of a condition too, or every column to `DOUBLE`; a double constant is `CAST(5e-1 AS DOUBLE)` (`float` for SQL Server); decimals stay exact ([model-objects.md](model-objects.md) "Iterators sent to the source" says what each source computes). Unlike M, which computes in double precision, a value of whole numbers is the source's exact 64-bit one (a row past it fails the query) and one with a decimal the source's exact decimal. Nothing folds after it. The aggregates take the source's types (M gives them none) and a sum of fractions the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
+| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate a two-item `{name, each F}` (no type) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`, or, for PostgreSQL and MySQL (`folds_products`, 2026-12-03 for products, 2026-12-08 for the rest) and Snowflake, SQL Server and Databricks (2026-12-08), one of the four list functions of `Table.TransformRows(_, each e)` where `e` is a row expression of at most 32 parts (`AggFn::Row`, `RowExpr`): fields, number constants, `-x`, `a * b`, `a ?? b`, `List.Sum({a, b, …})`, `if c then e else null`, `if c then a else b` (2026-12-09; branches of one kind, or whole with double) and `a / (if b = 0 then null else b)` or `a / n` by a constant other than 0 (2026-12-09; whole numbers and doubles only, a double), `c` an `and`, `or` or `not` (`or`, `not` 2026-12-09) of comparisons whose sides are never null (constants, `x ?? constant`), of `List.Contains({whole numbers}, x)` and (2026-12-12) of `List.Contains({texts}, [c])` of a text column the source groups and compares as M does (as a key: a binary collation, or `BIN` / `BIN2`, MySQL `utf8mb4_bin` or an explicit binary collation under DirectQuery's stored texts), written `c IN (…)` with the texts as a filter's (`RowCond::Texts`); numbers that are whole with doubles, or whole with decimals (a decimal with a double, two decimals multiplied, a decimal in a division and a decimal branch beside another kind are not taken). The SQL keeps M's meaning: `List.Sum({a, b})` is `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(b, 0) END`, `??` is `COALESCE`, `if` is `CASE WHEN c THEN e [ELSE f] END` (M's comparisons of values never null agree with SQL's, and `List.Contains` of a null is false as SQL's `IN` is not true; under a `not` it is `x IS NOT NULL AND x IN (…)`, so the `NOT` of a null's list is true as in M), a division `(1.0 * a / NULLIF(b, 0))` with the source's double 1.0 first (no source divides whole numbers or decimals; the `NULLIF` left out for a constant divisor); PostgreSQL casts whole columns and constants to `bigint` (its `integer` overflows at 2^31), the columns of a condition too (2026-12-08), or every column to `double precision` when the value has a double, MySQL to `SIGNED` and starts a product of doubles from `1e0`; Snowflake computes in its exact `NUMBER` and casts every column to `DOUBLE` when the value has a double; SQL Server casts whole columns and constants to `bigint` (its `int` overflows at 2^31), the columns of a condition too, or every column to `float`, and counts with `COUNT_BIG`; Databricks casts whole columns and constants to `DECIMAL(38,0)` (Spark's integers wrap past their width without ANSI mode), the columns of a condition too, or every column to `DOUBLE`; a double constant is `CAST(5e-1 AS DOUBLE)` (`float` for SQL Server); decimals stay exact ([model-objects.md](model-objects.md) "Iterators sent to the source" says what each source computes). Unlike M, which computes in double precision, a value of whole numbers is the source's exact 64-bit one (a row past it fails the query) and one with a decimal the source's exact decimal. After it, `Table.SelectRows`, `Table.Sort` and `Table.FirstN` over the groups' columns fold on PostgreSQL, MySQL and MariaDB (`Source::folds_having`, 2026-12-23): `SELECT … FROM (SELECT … GROUP BY …) AS bicraft_groups WHERE … ORDER BY … LIMIT n`; nothing else does, nor anything on the other sources. The aggregates take the source's types (M gives them none) and a sum of fractions the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
 | `Table.NestedJoin(l, lkeys, r, rkeys, name, JoinKind.LeftOuter)` then `Table.ExpandTableColumn(…, name, columns, newNames)` | a left join (`RemoteQuery::joins`: `LEFT JOIN (SELECT rkey AS alias, column AS newName … FROM r WHERE …) AS bicraft_joinN ON lkey = alias`), whose rows list the table's kept columns, then each join's columns once (with no column list, every column of the table: SQL Server, PostgreSQL and MySQL name them, Snowflake and Databricks write `bicraft_table.*` over `FROM table AS bicraft_table`, since a bare `*` would also list the joins' keys and columns; 2026-12-10) | only for a source whose `folds_join` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01); `r` a remote table of the same connection (the same connector function with the same arguments) only selected and filtered, its filter holding `[key] <> null` for each right key (M's join matches two nulls, SQL's does not); no sort or limit on either side; each key pair a group key (above) of the same type or both numbers; since 2026-12-18, for DirectQuery evaluation (`stored_text`), also two text keys each compared exactly up to trailing spaces, as their own (padded) collation does or under the explicit binary collation one of them has, written on both sides (`ON k COLLATE c = alias COLLATE c`, `JoinKey::collation`; two different ones do not fold), whose matches the caller checks ([model-objects.md](model-objects.md), *Text keys*). Also since 2026-12-18, for DirectQuery evaluation and on PostgreSQL, MySQL, SQL Server, Snowflake and Databricks (`folds_upper_key`), a key pair each computed by `Table.AddColumn(t, name, each Text.Upper([k]))` or `each Text.Upper(Text.TrimEnd([k], " "))` (no type) over such a text column, both alike: the `ON` compares `UPPER(RTRIM(k))` of both sides (`JoinKey::upper`; under the key's explicit binary collation where it has one; PostgreSQL `UPPER(… COLLATE "C")`, whose case mapping changes ASCII letters only). The sources agree with M's `Text.Upper` on ASCII letters only, so the caller checks the keys' values (ASCII). The added column reaches no query but the `ON`: a grouping drops it, and a table read with it (no grouping) gets it computed here, in its place; while a table has one, only `Table.AddColumn`, joins, filters and a grouping fold. After the join only filters and a grouping fold. A nested join that is not expanded, or any other kind, runs locally (the right table fetched on its own) |
 | `Table.Combine({t1, t2, …})` | one `UNION ALL` (`RemoteQuery::union`: `FROM (SELECT columns FROM t1 WHERE … UNION ALL SELECT … FROM t2 …) AS bicraft_union`; the rows of every branch, duplicates kept; 2026-12-17, G10) | only for a source whose `folds_union` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL, each over tables and not over its own SQL query; not Redshift, Vertica or Data Virtuality); at least two tables, each remote on the same connection, only selected and filtered, with the same visible columns in the same order. After it, a selection narrows every branch and a filter before any join goes into every branch; the other steps above (sort, limit, join, grouping) fold over the union as over one table, the union being their `FROM`. Any other combine runs locally |
 

@@ -1107,12 +1107,13 @@ fn pages_are_drawn_in_high_contrast() {
 }
 
 /// #35, G175: a drawing route draws the page from the reader's scroll positions (the query's
-/// `s`, `<visual index>.<first>[.<across>]` joined by `-`), its hit map carries the scroll bar's
+/// `s`, `<visual index>.<first>[.<across>[.<legend>]]` joined by `-`), its hit map carries the scroll bar's
 /// region and each slicer item's check, a drawing is kept per position, and malformed or
 /// out-of-range positions are refused.
 #[test]
 fn drawn_pages_scroll_from_the_readers_positions() {
     let rows: Vec<Value> = (0..30).map(|i| json!([format!("A{i:02}")])).collect();
+    let stack: Vec<Value> = (0..30).map(|i| json!(["k", format!("A{i:02}"), 1])).collect();
     let snap = json!({
         "revision": 1,
         "model": {"culture": "en-US", "tables": []},
@@ -1120,7 +1121,12 @@ fn drawn_pages_scroll_from_the_readers_positions() {
             "visuals": [{"name": "s", "type": "slicer", "x": 10, "y": 10, "width": 200, "height": 150,
                 "slicer": {"mode": "list"},
                 "data": {"status": "ok", "columns": [{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"}], "rows": rows},
-                "fields": [{"role": "Values", "kind": "column", "table": "Sales", "name": "Region"}]}]}]}
+                "fields": [{"role": "Values", "kind": "column", "table": "Sales", "name": "Region"}]},
+                {"name": "c", "type": "columnChart", "x": 10, "y": 170, "width": 300, "height": 120,
+                "data": {"status": "ok", "columns": [
+                    {"name": "K", "role": "Category", "kind": "column", "data_type": "string"},
+                    {"name": "S", "role": "Series", "kind": "column", "data_type": "string"},
+                    {"name": "V", "role": "Y", "kind": "measure"}], "rows": stack}}]}]}
     });
     let view = start();
     let addr = view.addr();
@@ -1178,9 +1184,31 @@ fn drawn_pages_scroll_from_the_readers_positions() {
     );
     // the tooltip route takes them too
     assert_eq!(drawn("/api/drawn/0?s=0.10").1["first"].as_u64(), Some(10));
+    // the fourth part is a legend's position
+    let legend = |path: &str| {
+        let hits = json_body(&get(addr, path))["hits"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        hits.iter()
+            .find(|h| h["scroll"]["unit"] == "entries")
+            .and_then(|h| h["scroll"]["first"].as_u64())
+    };
+    assert_eq!(legend("/api/contrast/0"), Some(0));
+    assert_eq!(legend("/api/contrast/0?s=1.0.0.5"), Some(5));
     // hostile positions
     let many = vec!["0.1"; 65].join("-");
-    for bad in ["1.1", "0.x", "0.", "0.1.2.3", "0.1000001", "0.-1", "x", &many] {
+    for bad in [
+        "2.1",
+        "0.x",
+        "0.",
+        "0.1.2.x",
+        "0.1.2.3.4",
+        "0.1000001",
+        "0.-1",
+        "x",
+        &many,
+    ] {
         assert_eq!(
             get(addr, &format!("/api/contrast/0?s={bad}")).status,
             400,

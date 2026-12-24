@@ -39,7 +39,7 @@ use super::convert::{self, CultureInfo};
 use super::csvrows::{Part, Shape};
 use super::eval::{Env, Interp};
 use super::lib::{self, opt_number, text};
-use super::value::{Column, Facet, Flow, Func, Kind, MType, Num, Value};
+use super::value::{Facet, Flow, Func, Kind, MType, Num, Value};
 use crate::csvscan::{self, Budget, Dialect, Quoting, Rec, Scan, Stop};
 use crate::value::{self as cv, Coercion};
 use crate::{
@@ -264,8 +264,9 @@ fn plan(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Result<Plan, 
         if let Some(q) = r.get("QuoteStyle") {
             quote_style = opt_number(q).map_err(|_| Fallback)?.unwrap_or(1.0);
         }
-        if let Some(Value::Number(n)) = r.get("CsvStyle")
-            && n.f() != 0.0
+        if let Some(s) = r.get("CsvStyle")
+            && !matches!(s, Value::Null)
+            && !matches!(s, Value::Number(n) if n.f() == 0.0)
         {
             return Err(Fallback);
         }
@@ -557,16 +558,11 @@ impl<'p> Loader<'p, '_> {
         }
         let mut names: Vec<Rc<str>> = Vec::with_capacity(width);
         if self.plan.promote {
-            let mut cols: Vec<Column> = Vec::with_capacity(width);
+            let mut unique = lib::table::UniqueNames::default();
             for i in 0..width {
                 let s = rec.field(text, i).map_or("", |f| f.0);
                 let default = format!("Column{}", i + 1);
-                let name = lib::table::unique_name(&cols, if s.is_empty() { &default } else { s });
-                cols.push(Column {
-                    name: name.clone(),
-                    ty: MType::any(),
-                });
-                names.push(name);
+                names.push(unique.name(if s.is_empty() { &default } else { s }));
             }
             self.records = 1;
             interp.tick(2).map_err(Outcome::from)?;

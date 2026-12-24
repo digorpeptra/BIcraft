@@ -6,6 +6,8 @@
 
 use std::rc::Rc;
 
+use super::ast::TableRef;
+use super::collate::Coll;
 use super::exec::{Catalog, ColMeta, Fam, Found, Rel, TableKey, ViewDef, run_query};
 use super::val::{IntTy, Val};
 use super::{Dialect, parse, parse_view};
@@ -22,7 +24,11 @@ const VIEWS: &[(&str, &str)] = &[
         "CREATE VIEW w (x, y) AS SELECT a, count(*) FROM t GROUP BY a",
     ),
     ("loop", "CREATE VIEW loop AS SELECT * FROM loop"),
-    ("bad", "CREATE VIEW bad AS SELECT a FROM t UNION SELECT a FROM u"),
+    ("bad", "CREATE VIEW bad AS SELECT a FROM t NATURAL JOIN u"),
+    (
+        "both",
+        "CREATE VIEW both AS SELECT a FROM t UNION SELECT a FROM u",
+    ),
     (
         "win",
         "CREATE VIEW win AS WITH x AS (SELECT a, b FROM t) SELECT a, rank() OVER (ORDER BY b) FROM x",
@@ -40,6 +46,11 @@ fn col(name: &str, fam: Fam, aff: char) -> ColMeta {
         fam,
         int: None,
         unnamed: None,
+        coll: match (name, aff) {
+            ("b", 't') => Some(Coll::NoCase),
+            _ => None,
+        },
+        merged: false,
     }
 }
 
@@ -48,8 +59,8 @@ impl Catalog for Fixed {
         self.0
     }
 
-    fn find(&self, _schema: Option<&str>, name: &str, _scope: Option<&str>) -> Res<Found> {
-        let name = name.to_ascii_lowercase();
+    fn find(&self, t: &TableRef, _scope: Option<&str>) -> Res<Found> {
+        let name = t.name.to_ascii_lowercase();
         if let Some((n, sql)) = VIEWS.iter().find(|(n, _)| *n == name) {
             return Ok(Found::View(ViewDef {
                 schema: "main".into(),
@@ -129,7 +140,7 @@ impl Catalog for Fixed {
 }
 
 /// Parses `sql` as a statement and as a view in both dialects, and runs each statement that
-/// parses over the built-in tables `t` and `u` and views `v`, `w`, `loop`, `bad` and `win`. Any input
+/// parses over the built-in tables `t` and `u` and views `v`, `w`, `loop`, `bad`, `both` and `win`. Any input
 /// gives rows or an error; a panic is a bug the fuzzers report.
 pub fn exercise(sql: &str) {
     let opts = SourceOptions {

@@ -88,6 +88,29 @@ impl Node {
     pub(crate) fn fl(&self, id: u16) -> &[Node] {
         self.field(id).map(Node::list).unwrap_or(&[])
     }
+
+    /// The schema and name of an object: storage version 69 writes them as one path in field
+    /// `path` (`qualified_name.cpp`: the catalog, the schema with the schemas it lies in, the
+    /// name), earlier ones as two fields.
+    pub(crate) fn qualified(&self, path: u16, schema: u16, name: u16) -> (String, String) {
+        match self.field(path).map(|p| p.fl(100)) {
+            Some(path) if !path.is_empty() => path_names(path),
+            _ => (self.fs(schema), self.fs(name)),
+        }
+    }
+}
+
+/// The schema and the name a qualified name's path holds, from its end: the name, then the
+/// schemas down to the one that holds it, joined by dots (DuckDB 2.0 nests schemas), the first
+/// part being the catalog (written empty when the statement named none).
+pub(crate) fn path_names(path: &[Node]) -> (String, String) {
+    let parts: Vec<String> = path.iter().filter_map(Node::str).collect();
+    match parts.as_slice() {
+        [] => Default::default(),
+        [name] => (String::new(), name.clone()),
+        [schema, name] => (schema.clone(), name.clone()),
+        [_, schemas @ .., name] => (schemas.join("."), name.clone()),
+    }
 }
 
 /// How a field is written.
@@ -141,6 +164,12 @@ pub(crate) enum C {
     CaseCheck,
     OrderBy,
     QualifiedName,
+    Path,
+    Literal,
+    DependencyFlags,
+    FunctionArgument,
+    OnConflict,
+    UpdateSet,
     Modifier,
     Select,
     QueryNode,
@@ -177,6 +206,7 @@ const LLT: K = K::L(&LT);
 const PSEL: K = K::P(&K::O(C::Select));
 const PQN: K = K::P(&K::O(C::QueryNode));
 const PREF: K = K::P(&K::O(C::TableRef));
+const PATH: K = K::O(C::Path);
 const PSAMPLE: K = K::P(&K::O(C::Sample));
 const ORDERS: K = K::L(&K::O(C::OrderBy));
 const MSS: K = K::M(&K::S, &K::S);
@@ -251,6 +281,8 @@ fn class(c: C) -> Class {
                 (107, VAL),
                 (108, MSS),
                 (109, K::O(C::DependencyList)),
+                (110, S),
+                (111, PATH),
             ],
             poly: Some((100, create_kind)),
             then: None,
@@ -269,8 +301,19 @@ fn class(c: C) -> Class {
             ],
         ),
         C::DependencyList => plain("dependency list", &[(100, K::L(&K::O(C::Dependency)))]),
-        C::Dependency => plain("dependency", &[(100, K::O(C::CatalogEntryInfo)), (101, S)]),
-        C::CatalogEntryInfo => plain("catalog entry name", &[(100, U), (101, S), (102, S)]),
+        C::Dependency => plain(
+            "dependency",
+            &[
+                (100, K::O(C::CatalogEntryInfo)),
+                (101, S),
+                (102, K::O(C::DependencyFlags)),
+            ],
+        ),
+        C::DependencyFlags => plain("dependency flags", &[(100, U)]),
+        C::CatalogEntryInfo => plain(
+            "catalog entry name",
+            &[(100, U), (101, S), (102, S), (103, LS), (104, S)],
+        ),
         C::LogicalType => plain("type", &[(100, U), (101, K::P(&K::O(C::ExtraTypeInfo)))]),
         C::ExtraTypeInfo => Class {
             name: "type details",
@@ -296,13 +339,21 @@ fn class(c: C) -> Class {
         },
         C::Expr => Class {
             name: "expression",
-            fields: &[(100, U), (101, U), (102, S), (103, U)],
+            fields: &[(100, U), (101, U), (102, S), (103, U), (104, U)],
             poly: Some((100, expr_kind)),
             then: None,
         },
         C::CaseCheck => plain("CASE branch", &[(100, PE), (101, PE)]),
         C::OrderBy => plain("ORDER BY item", &[(100, U), (101, U), (102, PE)]),
         C::QualifiedName => plain("column name", &[(100, S), (101, S), (102, S), (103, S)]),
+        C::Path => plain("qualified name", &[(100, LS)]),
+        C::Literal => plain("literal", &[(100, U), (101, S)]),
+        C::FunctionArgument => plain("function argument", &[(100, S), (101, PE)]),
+        C::OnConflict => plain(
+            "ON CONFLICT clause",
+            &[(100, U), (101, LS), (102, K::P(&K::O(C::UpdateSet))), (103, PE)],
+        ),
+        C::UpdateSet => plain("UPDATE's SET clause", &[(100, PE), (101, LS), (102, LP)]),
         C::Modifier => Class {
             name: "query modifier",
             fields: &[(100, U)],
@@ -321,11 +372,17 @@ fn class(c: C) -> Class {
             then: None,
         },
         C::CteMap => plain("WITH clause", &[(100, K::M(&K::S, &K::P(&K::O(C::CteInfo))))]),
-        C::CteInfo => plain("WITH item", &[(100, LS), (101, PSEL), (102, U), (103, LP)]),
-        C::Sample => plain("sample", &[(100, VAL), (101, B), (102, U), (103, I)]),
+        C::CteInfo => plain(
+            "WITH item",
+            &[(100, LS), (101, PSEL), (102, U), (103, LP), (104, LP), (105, PQN)],
+        ),
+        C::Sample => plain(
+            "sample",
+            &[(100, VAL), (101, B), (102, U), (103, I), (104, B), (105, K::F64)],
+        ),
         C::TableRef => Class {
             name: "FROM item",
-            fields: &[(100, U), (101, S), (102, PSAMPLE), (103, U)],
+            fields: &[(100, U), (101, S), (102, PSAMPLE), (103, U), (104, U)],
             poly: Some((100, table_ref_kind)),
             then: None,
         },
@@ -351,6 +408,7 @@ fn class(c: C) -> Class {
                 (203, S),
                 (204, U),
                 (205, B),
+                (206, PATH),
             ],
             poly: Some((200, alter_kind)),
             then: Some((300, alter_sub_kind)),
@@ -419,15 +477,21 @@ fn alter_sub_kind(alter: u64, kind: u64) -> Option<Fields> {
         // RENAME TO; RENAME VIEW
         (1, 2) | (2, 1) => Some(&[(300, U), (400, S)]),
         // ADD COLUMN: the column, IF NOT EXISTS
-        (1, 3) => Some(&[(300, U), (400, K::O(C::ColumnDefinition)), (401, B)]),
+        (1, 3) => Some(&[
+            (300, U),
+            (400, K::O(C::ColumnDefinition)),
+            (401, B),
+            (402, B),
+            (403, B),
+        ]),
         // DROP COLUMN: the name, IF EXISTS, CASCADE
         (1, 4) => Some(&[(300, U), (400, S), (401, B), (402, B)]),
         // ALTER COLUMN TYPE: the name, the type, the USING expression
-        (1, 5) => Some(&[(300, U), (400, S), (401, LT), (402, PE)]),
+        (1, 5) => Some(&[(300, U), (400, S), (401, LT), (402, PE), (403, LS)]),
         // SET DEFAULT / DROP DEFAULT
-        (1, 6) => Some(&[(300, U), (400, S), (401, PE)]),
+        (1, 6) => Some(&[(300, U), (400, S), (401, PE), (402, LS)]),
         // SET NOT NULL, DROP NOT NULL
-        (1, 8) | (1, 9) => Some(&[(300, U), (400, S)]),
+        (1, 8) | (1, 9) => Some(&[(300, U), (400, S), (401, LS)]),
         // ADD CONSTRAINT
         (1, 11) => Some(&[(300, U), (400, K::P(&K::O(C::Constraint)))]),
         _ => None,
@@ -443,11 +507,12 @@ fn entry_kind(kind: u64) -> Option<Fields> {
             (102, U),
             (103, K::L(&K::O(C::BlockPointer))),
             (104, K::L(&K::O(C::IndexStorageInfo))),
+            (105, U),
         ]),
         // index: its root
         4 => Some(&[(101, K::O(C::BlockPointer))]),
-        // schema, view, sequence, type, macro, table macro
-        2 | 3 | 6 | 8 | 30 | 31 => Some(&[]),
+        // schema, view, sequence, type, trigger, macro, table macro
+        2 | 3 | 6 | 8 | 11 | 30 | 31 => Some(&[]),
         _ => None,
     }
 }
@@ -465,7 +530,7 @@ fn create_kind(kind: u64) -> Option<Fields> {
             (206, K::M(&K::S, &PE)),
         ]),
         // schema
-        2 => Some(&[]),
+        2 => Some(&[(200, K::M(&K::S, &PE))]),
         // view
         3 => Some(&[
             (200, S),
@@ -475,6 +540,7 @@ fn create_kind(kind: u64) -> Option<Fields> {
             (204, LS),
             (205, K::L(&VAL)),
             (206, MSV),
+            (207, U),
         ]),
         // index
         4 => Some(&[
@@ -498,9 +564,22 @@ fn create_kind(kind: u64) -> Option<Fields> {
             (204, I),
             (205, I),
             (206, B),
+            (207, K::P(&K::I)),
         ]),
         // type
         8 => Some(&[(200, S), (201, LT)]),
+        // trigger
+        11 => Some(&[
+            (200, S),
+            (201, PREF),
+            (204, U),
+            (205, U),
+            (206, LS),
+            (207, U),
+            (208, PQN),
+            (209, S),
+            (210, S),
+        ]),
         // macro, table macro
         30 | 31 => Some(&[
             (200, S),
@@ -540,6 +619,7 @@ fn constraint_kind(kind: u64) -> Option<Fields> {
             (204, S),
             (205, LU),
             (206, LU),
+            (207, PATH),
         ]),
         _ => None,
     }
@@ -550,7 +630,7 @@ fn expr_kind(kind: u64) -> Option<Fields> {
         // CASE
         2 => Some(&[(200, K::L(&K::O(C::CaseCheck))), (201, PE)]),
         // CAST
-        3 => Some(&[(200, PE), (201, LT), (202, B)]),
+        3 => Some(&[(200, PE), (201, LT), (202, B), (203, PE)]),
         // column reference
         4 => Some(&[(200, LS)]),
         // comparison
@@ -558,7 +638,7 @@ fn expr_kind(kind: u64) -> Option<Fields> {
         // AND / OR
         6 => Some(&[(200, LP)]),
         // constant
-        7 => Some(&[(200, VAL)]),
+        7 => Some(&[(200, VAL), (201, K::O(C::Literal))]),
         // DEFAULT
         8 => Some(&[]),
         // function call
@@ -572,6 +652,9 @@ fn expr_kind(kind: u64) -> Option<Fields> {
             (206, B),
             (207, B),
             (208, S),
+            (209, K::L(&K::O(C::FunctionArgument))),
+            (210, PATH),
+            (211, B),
         ]),
         // operator
         10 => Some(&[(200, LP)]),
@@ -607,6 +690,10 @@ fn expr_kind(kind: u64) -> Option<Fields> {
             (214, U),
             (215, B),
             (216, ORDERS),
+            (217, B),
+            (218, K::L(&K::O(C::FunctionArgument))),
+            (219, PATH),
+            (220, B),
         ]),
         // parameter
         15 => Some(&[(200, S)]),
@@ -621,14 +708,14 @@ fn expr_kind(kind: u64) -> Option<Fields> {
         // lambda reference
         20 => Some(&[(200, U), (201, S)]),
         // type expression
-        21 => Some(&[(200, S), (201, S), (202, S), (203, LP)]),
+        21 => Some(&[(200, S), (201, S), (202, S), (203, LP), (204, PATH)]),
         _ => None,
     }
 }
 
 fn modifier_kind(kind: u64) -> Option<Fields> {
     match kind {
-        1 | 4 => Some(&[(200, PE), (201, PE)]),
+        1 | 4 => Some(&[(200, PE), (201, PE), (202, U)]),
         2 => Some(&[(200, ORDERS)]),
         3 => Some(&[(200, LP)]),
         _ => None,
@@ -653,6 +740,28 @@ fn query_kind(kind: u64) -> Option<Fields> {
         2 => Some(&[(200, U), (201, PQN), (202, PQN), (203, B), (204, K::L(&PQN))]),
         // recursive WITH
         4 => Some(&[(200, S), (201, B), (202, PQN), (203, PQN), (204, LS), (205, LP)]),
+        // UPDATE, DELETE and INSERT, the actions of a trigger
+        7 => Some(&[
+            (200, PREF),
+            (201, PREF),
+            (202, LP),
+            (203, K::P(&K::O(C::UpdateSet))),
+            (204, B),
+        ]),
+        8 => Some(&[(200, PE), (201, PREF), (202, K::L(&PREF)), (203, LP)]),
+        9 => Some(&[
+            (200, PSEL),
+            (201, LS),
+            (202, S),
+            (203, S),
+            (204, S),
+            (205, LP),
+            (206, K::P(&K::O(C::OnConflict))),
+            (207, PREF),
+            (208, B),
+            (209, U),
+            (210, PATH),
+        ]),
         // WITH
         5 => Some(&[(200, S), (201, PQN), (202, PQN), (203, LS), (204, U)]),
         _ => None,
@@ -668,6 +777,7 @@ fn table_ref_kind(kind: u64) -> Option<Fields> {
             (202, LS),
             (203, S),
             (204, K::P(&K::O(C::AtClause))),
+            (205, PATH),
         ]),
         // subquery
         2 => Some(&[(200, PSEL), (201, LS)]),
@@ -682,6 +792,10 @@ fn table_ref_kind(kind: u64) -> Option<Fields> {
             (206, B),
             (207, LP),
             (208, B),
+            (209, PE),
+            (210, U),
+            (211, U),
+            (212, B),
         ]),
         // table function
         5 => Some(&[(200, PE), (201, LS), (202, U)]),
@@ -700,7 +814,7 @@ fn table_ref_kind(kind: u64) -> Option<Fields> {
             (206, B),
         ]),
         // SHOW
-        10 => Some(&[(200, S), (201, PQN), (202, U), (203, S), (204, S)]),
+        10 => Some(&[(200, S), (201, PQN), (202, U), (203, S), (204, S), (205, PATH)]),
         _ => None,
     }
 }
@@ -748,7 +862,7 @@ fn val_phys(ty: &Node) -> Result<ValPhys> {
     let extra = ty.field(101);
     Ok(match id {
         10 => ValPhys::Bool,
-        1 | 11..=20 | 32 | 35 => ValPhys::Int,
+        1 | 11..=20 | 32 | 33 | 35 => ValPhys::Int,
         21 => {
             let width = extra.map(|e| e.fu(200)).unwrap_or(18);
             if width > 18 { ValPhys::Hi } else { ValPhys::Int }

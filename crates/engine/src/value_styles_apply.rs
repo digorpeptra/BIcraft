@@ -971,6 +971,7 @@ pub(crate) fn apply(s: &mut Session, scope: &Scope) -> Result<Value, String> {
                 let field = c.field();
                 let kind = value_kind(model, &field);
                 let fills = value_fills(v, &field, model);
+                let keys = crate::datasrc::member_keys(model);
                 // a value's colour under a rule set; a theme colour the theme lacks gives none
                 let colour_of = |set: &RuleSet, sc: Option<&Scalar>| {
                     vs::style_for(set, sc)
@@ -1099,7 +1100,10 @@ pub(crate) fn apply(s: &mut Session, scope: &Scope) -> Result<Value, String> {
                     let Some(lit) = lit_of(val, kind) else {
                         continue;
                     };
-                    let existing = fills.iter().find(|f| f.lit.same(&lit));
+                    let existing = fills
+                        .iter()
+                        .find(|f| f.lit.same(&lit))
+                        .or_else(|| fills.iter().find(|f| f.lit.same_value(&lit, &keys)));
                     let write = match (existing, &target) {
                         (None, None) => false,
                         (None, Some(_)) => true,

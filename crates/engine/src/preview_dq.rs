@@ -34,6 +34,7 @@
 
 #[path = "preview_dq_agg.rs"]
 mod agg;
+pub(super) use agg::formats::DONE as FORMATS_DONE;
 #[path = "preview_dq_codes.rs"]
 pub(super) mod codes;
 #[path = "preview_dq_runs.rs"]
@@ -100,9 +101,15 @@ pub(super) struct Cache {
     /// The distinct values of a text column as the source holds them (`None`: not asked of the
     /// source), by the same key.
     texts: HashMap<Key, Option<Arc<Vec<String>>>>,
-    /// Whether a dimension's key column holds each non-null value once at the source
-    /// (`preview_dq_agg.rs`), by the key of its distinct-keys query.
-    unique: HashMap<Key, bool>,
+    /// How many keys a dimension has when its key column holds each non-null value once at the
+    /// source (`preview_dq_agg.rs`; `None`: it does not), by the key of its distinct-keys query.
+    unique: HashMap<Key, Option<usize>>,
+    /// The distinct values of a relationship's column (`preview_dq_others.rs`; `None`: the source
+    /// did not say), by the key of the query that groups them.
+    keys: HashMap<Key, Option<Arc<Vec<CellValue>>>>,
+    /// How many rows a table has under the conditions sent (`preview_dq_agg.rs`, `spread`;
+    /// `None`: the source did not say), by the key of the query that counts them.
+    counts: HashMap<Key, Option<usize>>,
     /// Whether the source's upper-cased join of a text relationship meets the keys the model
     /// relates (`preview_dq_agg.rs`, `upper_agrees`), by the key of its query.
     upper: HashMap<Key, bool>,
@@ -604,11 +611,13 @@ fn measures_narrow(model: &SemanticModel, v: &Visual, applied: &Applied) -> bool
     let mut todo: Vec<usize> = Vec::new();
     let mut named: Vec<String> = Vec::new();
     for it in &applied.items {
-        if let Item::Cond(c) = it {
-            for o in c.operands() {
-                if let Operand::Measure { name, .. } = o {
-                    named.push(name.to_lowercase());
-                }
+        let operands = match it {
+            Item::Cond(c) => c.operands(),
+            Item::TopN(t) => vec![&t.by],
+        };
+        for o in operands {
+            if let Operand::Measure { name, .. } = o {
+                named.push(name.to_lowercase());
             }
         }
     }
@@ -803,7 +812,8 @@ fn texts(s: &Session, model: &SemanticModel, t: &Table, column: &str) -> Option<
 /// [`MAX_EXCLUDED`], with `[source] <> null` unless it keeps blanks); else as the runs of the
 /// values it keeps in the source's order (`(… >= … and … <= …) or …`, [`runs::runs`], at most
 /// [`MAX_RANGES`]; `or [source] = null` when it keeps blanks). `None` otherwise, or when it keeps
-/// every value and blanks.
+/// every value and blanks, or when it keeps blanks and `t` is the one side of a relationship
+/// ([`one_side`]).
 fn text_condition(
     s: &Session,
     model: &SemanticModel,
@@ -815,6 +825,9 @@ fn text_condition(
     let lang = TextOrder::for_culture(model.culture.as_deref());
     let cc = CCond::compile(cond, &|_| Some(0), &|_| None, lang)?;
     let blank = cc.holds(&[V::Blank]);
+    if blank && one_side(model, t) {
+        return None;
+    }
     let values = texts(s, model, t, source)?;
     let culture = model.culture.as_deref().unwrap_or("en-US");
     let storage = bicraft_vertipaq::system::TextStorage::for_culture(culture, true);
@@ -867,6 +880,17 @@ fn text_condition(
     Some(Pushed {
         column: source.to_string(),
         m,
+    })
+}
+
+/// Whether `t` is the one side of a relationship: rows of another table belong to its blank row
+/// when their key has no row in it. A condition on `t` that keeps blanks keeps that row too, so
+/// sending it would move there the rows of the values it drops.
+fn one_side(model: &SemanticModel, t: &Table) -> bool {
+    let one = |c: Option<&str>, default: bool| c.map_or(default, |c| c.eq_ignore_ascii_case("one"));
+    model.relationships.iter().any(|r| {
+        (r.to_table.eq_ignore_ascii_case(&t.name) && one(r.to_cardinality.as_deref(), true))
+            || (r.from_table.eq_ignore_ascii_case(&t.name) && one(r.from_cardinality.as_deref(), false))
     })
 }
 
@@ -1026,10 +1050,35 @@ pub(super) fn isolated(st: &State) -> State {
     }
 }
 
-/// The data of visual `v` under `applied` (`super::compute`): with its sendable filters sent to
+/// The data of visual `v` under `applied` (`super::compute`): [`compute_under`], its top N filters
+/// answered by the source first where it can tell which values they keep (`agg::having::tops`),
+/// the statements sent for that in its note as `top_n`.
+pub(super) fn compute(
+    s: &Session,
+    st: &mut State,
+    v: &Visual,
+    applied: &Applied,
+    limits: &PreviewLimits,
+) -> Value {
+    let over = st.dq_model.clone();
+    let tops = over
+        .as_deref()
+        .or(s.model.as_ref())
+        .and_then(|model| agg::having::tops(s, st, model, v, applied));
+    let Some((applied, queries)) = tops else {
+        return compute_under(s, st, v, applied, limits);
+    };
+    let mut d = compute_under(s, st, v, &applied, limits);
+    if let Some(o) = d.get_mut("direct_query").and_then(Value::as_object_mut) {
+        o.insert("top_n".into(), json!(queries));
+    }
+    d
+}
+
+/// The data of visual `v` under `applied`: with its sendable filters sent to
 /// the DirectQuery sources and only the columns it may need read, on a state of its own, else on
 /// `st`; then the `direct_query` note. The model is `st`'s own when it has one.
-pub(super) fn compute(
+fn compute_under(
     s: &Session,
     st: &mut State,
     v: &Visual,

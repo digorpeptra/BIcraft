@@ -9,6 +9,9 @@
 //! compared with Desktop's, as JSON values (object key order ignored). The negative tests check
 //! that perturbed output is reported. Method and Desktop's rules: `docs/formats/legacy-layout-bb.md`.
 
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -202,10 +205,8 @@ fn run_oracle(oracle: &Path, scratch: &Path, older_desktop: bool) -> (usize, Vec
 #[test]
 fn committed_pairs_match_desktop() {
     let oracle = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/layout-oracle");
-    let scratch =
-        std::env::temp_dir().join(format!("bicraft-layout-oracle-committed-{}", std::process::id()));
+    let scratch = tempdir::TempDir::new("layout-oracle-committed");
     let (n, failures) = run_oracle(&oracle, &scratch, false);
-    let _ = std::fs::remove_dir_all(&scratch);
     assert!(n >= 2, "{n} committed cases");
     assert!(failures.is_empty(), "differences with Desktop in {failures:?}");
 }
@@ -227,9 +228,8 @@ fn local_pairs_match_desktop() {
         );
         return;
     }
-    let scratch = std::env::temp_dir().join(format!("bicraft-layout-oracle-{}", std::process::id()));
+    let scratch = tempdir::TempDir::new("layout-oracle");
     let (_, failures) = run_oracle(&oracle, &scratch, true);
-    let _ = std::fs::remove_dir_all(&scratch);
     assert!(failures.is_empty(), "differences with Desktop in {failures:?}");
 }
 
@@ -409,7 +409,7 @@ fn the_comparison_reports_every_kind_of_difference() {
 #[test]
 fn perturbed_conversions_are_caught() {
     let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/layout-oracle/visuals");
-    let scratch = std::env::temp_dir().join(format!("bicraft-layout-oracle-neg-{}", std::process::id()));
+    let scratch = tempdir::TempDir::new("layout-oracle-neg");
     assert!(
         compare_case(&case, &scratch).is_empty(),
         "the unperturbed case matches"
@@ -446,5 +446,4 @@ fn perturbed_conversions_are_caught() {
             .iter()
             .any(|x| x.contains("only ours"))
     );
-    let _ = std::fs::remove_dir_all(&scratch);
 }

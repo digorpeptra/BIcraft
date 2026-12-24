@@ -1,7 +1,7 @@
 //! `H$` attribute hierarchies: the sort order of a column's distinct values.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::{
     BLANK_DATA_ID, Collation, SystemColumn, SystemTableData, SystemTableError, SystemTableKind, check_rows,
@@ -47,13 +47,82 @@ pub struct AttributeHierarchy {
     pub max_value: Option<CellValue>,
     /// `StringValueMaxLength`: longest string member in UTF-16 units (0 for other types).
     pub string_value_max_length: u64,
-    positions: HashMap<u32, u32>,
+    positions: Positions,
+}
+
+/// The place of each data id in a list of distinct ones.
+#[derive(Debug, Clone)]
+enum Positions {
+    /// By id, [`Positions::NONE`] for one not in the list: ids close together, as a column's are.
+    Table(Vec<u32>),
+    Map(HashMap<u32, u32>),
+}
+
+impl Positions {
+    const NONE: u32 = u32::MAX;
+
+    /// `Err`: an id that is there twice.
+    fn of(ids: &[u32]) -> Result<Positions, u32> {
+        let len = ids.iter().max().map_or(0, |&m| m as usize).saturating_add(1);
+        if len <= ids.len().saturating_mul(4).saturating_add(1024) {
+            let mut table = vec![Self::NONE; len];
+            for (p, id) in ids.iter().enumerate() {
+                match table.get_mut(*id as usize) {
+                    Some(slot) if *slot == Self::NONE => *slot = u32::try_from(p).unwrap_or(u32::MAX),
+                    _ => return Err(*id),
+                }
+            }
+            return Ok(Positions::Table(table));
+        }
+        let mut map = HashMap::with_capacity(ids.len());
+        for (p, id) in ids.iter().enumerate() {
+            if map.insert(*id, u32::try_from(p).unwrap_or(u32::MAX)).is_some() {
+                return Err(*id);
+            }
+        }
+        Ok(Positions::Map(map))
+    }
+
+    fn get(&self, id: u32) -> Option<u32> {
+        match self {
+            Positions::Table(t) => t.get(id as usize).copied().filter(|&p| p != Self::NONE),
+            Positions::Map(m) => m.get(&id).copied(),
+        }
+    }
+
+    /// The places in the order of their ids.
+    fn by_id(&self) -> Vec<u32> {
+        match self {
+            Positions::Table(t) => t.iter().copied().filter(|&p| p != Self::NONE).collect(),
+            Positions::Map(m) => {
+                let mut all: Vec<(u32, u32)> = m.iter().map(|(id, p)| (*id, *p)).collect();
+                all.sort_unstable();
+                all.into_iter().map(|(_, p)| p).collect()
+            }
+        }
+    }
+}
+
+/// The same places, however they are held.
+impl PartialEq for Positions {
+    fn eq(&self, other: &Self) -> bool {
+        let len = |p: &Positions| match p {
+            Positions::Table(t) => t.iter().filter(|&&p| p != Self::NONE).count(),
+            Positions::Map(m) => m.len(),
+        };
+        let held = |id: u32| self.get(id) == other.get(id);
+        len(self) == len(other)
+            && match self {
+                Positions::Table(t) => (0..t.len()).all(|id| u32::try_from(id).is_ok_and(held)),
+                Positions::Map(m) => m.keys().all(|&id| held(id)),
+            }
+    }
 }
 
 impl AttributeHierarchy {
     /// Sort position of a data id (`None` if it is not a member).
     pub fn position_of(&self, data_id: u32) -> Option<u32> {
-        self.positions.get(&data_id).copied()
+        self.positions.get(data_id)
     }
 
     /// The member order of a stored attribute hierarchy: the first `DistinctDataCount` values
@@ -62,15 +131,7 @@ impl AttributeHierarchy {
     /// (`min_value`, …) are left empty.
     pub fn from_members(members: Vec<u32>) -> Result<Self, SystemTableError> {
         check_rows(members.len())?;
-        let mut positions = HashMap::with_capacity(members.len());
-        for (p, id) in members.iter().enumerate() {
-            if positions
-                .insert(*id, u32::try_from(p).unwrap_or(u32::MAX))
-                .is_some()
-            {
-                return Err(SystemTableError::DuplicateDataId(*id));
-            }
-        }
+        let positions = Positions::of(&members).map_err(SystemTableError::DuplicateDataId)?;
         Ok(AttributeHierarchy {
             table: SystemTableData {
                 kind: SystemTableKind::AttributeHierarchy,
@@ -107,7 +168,6 @@ pub fn build_attribute_hierarchy_with(
     options: &AttributeHierarchyOptions<'_>,
 ) -> Result<AttributeHierarchy, SystemTableError> {
     check_rows(entries.len())?;
-    let mut seen = HashSet::with_capacity(entries.len());
     let mut max_id = BLANK_DATA_ID;
     let mut has_blank = false;
     for (id, value) in entries {
@@ -117,14 +177,13 @@ pub fn build_attribute_hierarchy_with(
         if (*id == BLANK_DATA_ID) != matches!(value, CellValue::Null) {
             return Err(SystemTableError::BlankMismatch(*id));
         }
-        if !seen.insert(*id) {
-            return Err(SystemTableError::DuplicateDataId(*id));
-        }
         has_blank |= *id == BLANK_DATA_ID;
         max_id = max_id.max(*id);
     }
+    let ids: Vec<u32> = entries.iter().map(|(id, _)| *id).collect();
+    let places = Positions::of(&ids).map_err(SystemTableError::DuplicateDataId)?;
     let order = match options.sort_by {
-        None => number_order(entries),
+        None => number_order(entries, &places),
         Some(_) => None,
     };
     let order = order.unwrap_or_else(|| sorted_order(entries, collation, options));
@@ -136,10 +195,7 @@ pub fn build_attribute_hierarchy_with(
     let mut pos_to_id = members.clone();
     pos_to_id.resize(stored_len.max(members.len()), 0);
 
-    let mut positions = HashMap::with_capacity(members.len());
-    for (p, id) in members.iter().enumerate() {
-        positions.insert(*id, u32::try_from(p).unwrap_or(u32::MAX));
-    }
+    let positions = Positions::of(&members).map_err(SystemTableError::DuplicateDataId)?;
     let member_count = u32::try_from(members.len()).unwrap_or(u32::MAX);
 
     let mut columns = vec![SystemColumn::new("POS_TO_ID", pos_to_id, 0, 32, 7)];
@@ -153,9 +209,9 @@ pub fn build_attribute_hierarchy_with(
         if let Some(slot) = id_to_pos.get_mut(1) {
             *slot = member_count;
         }
-        for (id, p) in &positions {
+        for (p, id) in members.iter().enumerate() {
             if let Some(slot) = id_to_pos.get_mut(*id as usize) {
-                *slot = *p;
+                *slot = u32::try_from(p).unwrap_or(u32::MAX);
             }
         }
         columns.push(SystemColumn::new("ID_TO_POS", id_to_pos, 0, 32, 5));
@@ -219,7 +275,10 @@ fn sorted_order(
 
 /// [`sorted_order`] by their own values when they are blanks and numbers of one kind, whose bits
 /// give the order [`compare_values`] does; `None` for others.
-fn number_order(entries: &[(u32, CellValue)]) -> Option<Vec<usize>> {
+///
+/// `places`: where each id is in `entries`. The ids of a value-encoded column are in the order of
+/// its values: that order is tried before the entries are sorted.
+fn number_order(entries: &[(u32, CellValue)], places: &Positions) -> Option<Vec<usize>> {
     let kind = |v: &CellValue| std::mem::discriminant(v);
     let first = entries
         .iter()
@@ -239,6 +298,18 @@ fn number_order(entries: &[(u32, CellValue)]) -> Option<Vec<usize>> {
             CellValue::Text(_) | CellValue::Bool(_) => return None,
         };
         keys.push((key, *id, u32::try_from(i).ok()?));
+    }
+    let by_id = places.by_id();
+    let mut before = None;
+    let sorted = by_id.len() == keys.len()
+        && by_id.iter().all(|&i| {
+            let key = keys.get(i as usize).map(|(key, ..)| key);
+            let follows = key.is_some() && before <= key;
+            before = key;
+            follows
+        });
+    if sorted {
+        return Some(by_id.into_iter().map(|i| i as usize).collect());
     }
     keys.sort_unstable();
     Some(keys.into_iter().map(|(_, _, i)| i as usize).collect())
@@ -416,13 +487,32 @@ mod tests {
                 if turned {
                     entries.reverse();
                 }
-                assert_eq!(number_order(&entries), Some(general(&entries)), "{entries:?}");
+                assert_eq!(by_number(&entries), Some(general(&entries)), "{entries:?}");
                 let mixed = columns[(i + 1) % 4].first().cloned().unwrap();
                 entries.push((90, mixed));
-                assert_eq!(number_order(&entries), None);
+                assert_eq!(by_number(&entries), None);
             }
         }
-        assert_eq!(number_order(&[(3, text("a"))]), None);
+        assert_eq!(by_number(&[(3, text("a"))]), None);
+        // ids in the order of the values, as value encoding gives them, but for two of them; the
+        // entries in another order; ids close together, then far apart
+        for (step, swapped) in [(1, false), (1, true), (1000, false), (1000, true)] {
+            let mut entries: Vec<(u32, CellValue)> = (0..500)
+                .map(|i| (3 + i * step, CellValue::Int(i64::from(i) / 2 - 9)))
+                .collect();
+            if swapped {
+                entries[250].0 = 3 + 7 * step;
+                entries[7].0 = 3 + 250 * step;
+            }
+            entries.push((2, CellValue::Null));
+            let entries: Vec<_> = (0..501).map(|i| entries[i * 7 % 501].clone()).collect();
+            assert_eq!(by_number(&entries), Some(general(&entries)), "{step} {swapped}");
+        }
+    }
+
+    fn by_number(entries: &[(u32, CellValue)]) -> Option<Vec<usize>> {
+        let ids: Vec<u32> = entries.iter().map(|e| e.0).collect();
+        number_order(entries, &Positions::of(&ids).unwrap())
     }
 
     #[test]

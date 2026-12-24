@@ -20,21 +20,22 @@ compare them.
 | `palette` | `theme` (the report theme's data colours), `bicraft` (BIcraft's own) | `theme` |
 | `rounded`, `gradient`, `shadow`, `animation`, `card` | true / false | true, except under `minimal` (false) |
 | `pills` (value chips) | true / false | true under `bold`, else false |
+| `direction` (reading direction) | `ltr`, `rtl`, `auto` (the host's language) | `ltr` ([community-visuals.md](../community-visuals.md#reading-direction)) |
 
 Where they live:
 
 - The chart visuals: format object `style` (`preset`, `palette`, `rounded`, `gradient`, `card`, `pills`,
-  `shadow`, `animation`), the same object as the bullet's `vertical` and the dumbbell's `slope`.
+  `shadow`, `animation`, `direction`), the same object as the bullet's `vertical` and the dumbbell's `slope`.
   The layout reads `options.style`.
 - The chart pack: format object `style` with the same properties; the layout reads them as flat
   options `stylePreset`, `stylePalette`, `styleRounded`, `styleGradient`, `styleShadow`,
-  `styleAnimation`, `styleCard`, `stylePills`.
+  `styleAnimation`, `styleCard`, `stylePills`, `styleDirection`.
 - The Spec visual: the spec's `style` object with the same keys (checked like every spec key:
   an unknown key or value is an error naming it), and since 1.3.0.0 the format object `style`
   of its Style card, whose settings win over the spec's (`snapshot_fields` merges the valid ones
   into the snapshot's `spec.style`; the visual merges them before laying out).
 
-The format pane shows them in the Style card (group "Look" / "Apparence", EN and FR): two
+The format pane shows them in the Style card (group "Look" / "Apparence", EN and FR): three
 drop-down lists (enumeration properties) and six switches ("Card background" / "Fond en carte",
 "Value chips" / "Pastilles de valeur" besides the four first ones).
 
@@ -132,6 +133,30 @@ the dot; legends use rounded swatches.
   edges in the background colour.
 - Typography: a system font stack (`system-ui, -apple-system, "Segoe UI", Roboto, …`, named
   only; no font file is bundled).
+
+## High contrast
+
+With one ink, series and values are told apart by something else than colour (G312). A layout leaves on
+a mark what it stands for; only the drawing in high contrast reads it (`inked` in
+`visual_runtime/contrast.ts`, `Ink` in `crates/render/src/inks.rs`), so nothing else moves and it is no
+part of the golden files. A test holds the marks of both drawers equal.
+
+| Mark | Drawn as | Where |
+|---|---|---|
+| `hatch` n | plain, two diagonals, level, upright, crossed, dots, grid; wider from the ninth | Marimekko, Spec bars and stacked areas; a fall of the Waterfall+ (1) |
+| `veil` n | the same, see-through, over an outline | Venn sets, areas that overlap, the band between two values |
+| `dash` n | solid and five dash patterns; wider from the seventh | lines, a dumbbell's stem (0) |
+| `shape` n | disc, square, triangle, diamond, each full then hollow | Scatter+, Spec points |
+| `hollow` | a ring | a dumbbell's start |
+| `size` t | a square of 30 to 100 % of its cell | calendar days, Spec tiles by value, density cells |
+| `empty` | an outline | the full mark behind its highlighted part, an org chart's card |
+
+A legend's swatch takes the mark of its series. In Power BI everything is in the host's foreground and
+background, texts with an edge of the background colour; BIcraft's renderer keeps its bright colours by
+hue as well and clears the page under a text.
+
+The renderer's own charts (columns, lines, pies, maps…) take the same drawings from the same module
+([render.md](../render.md), "High contrast").
 
 ## Motion
 

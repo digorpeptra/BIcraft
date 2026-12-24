@@ -43,6 +43,9 @@ const VALUES: &[&str] = &[
     "\"\\ud83d\\ude00\"",
     "\"05/01/2026\"",
     "\"a\\\"b\\\\c\\/d\"",
+    // what looks like the end of a record and the start of the next one
+    "\"}, {\"",
+    "\"a},{\\\"K0\\\":1\"",
     "true",
     "false",
     "null",
@@ -225,4 +228,48 @@ fn the_navigators_query_of_a_json_list_takes_the_fast_path() {
     // (the evaluator refuses the document for its number of values: the fast path may leave
     // that to it)
     compare(json_fast, &query(&p, false, &types, None), &opts, true);
+}
+
+/// A block cut inside a string can read as records of its own: it counts only where the block
+/// before it stopped.
+#[test]
+fn a_block_cut_inside_a_string_is_read_again() {
+    // in the first key's value: the end of a record, then what reads as `{",":5}` up to the next
+    // cut, in the second key (which no column has)
+    let pad = " ".repeat(200);
+    let one = format!("{{\",\":\"{pad}}},{{{pad}\",\":5}},{{\":1}}");
+    let dir = TempDir::new("fastjson-cut");
+    let path = dir.join("cut.json");
+    std::fs::write(&path, format!("[{{\",\":\"\"}},{}]", vec![one; 40].join(","))).unwrap();
+    let p = path.to_str().unwrap().replace('"', "\"\"");
+    let opts = SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    for types in [&[][..], &[(",".into(), "type text")]] {
+        assert!(compare(json_fast, &query(&p, false, types, None), &opts, false));
+    }
+}
+
+/// A document of more values than the evaluator reads is refused, however few its rows.
+#[test]
+fn a_document_of_too_many_values_is_the_evaluators() {
+    let dir = TempDir::new("fastjson-items");
+    let path = dir.join("items.json");
+    let extra: Vec<String> = (0..40).map(|i| format!("\"X{i}\":{i}")).collect();
+    let more = format!(",{{\"A\":1,{}}}", extra.join(",")).repeat(5);
+    std::fs::write(&path, format!("[{{\"A\":1}}{more}]")).unwrap();
+    let p = path.to_str().unwrap().replace('"', "\"\"");
+    let opts = |max_rows| SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        limits: crate::Limits {
+            max_rows,
+            ..crate::Limits::default()
+        },
+        ..SourceOptions::default()
+    };
+    let q = query(&p, false, &[], None);
+    assert!(load_m_with(&q, &opts(10)).is_err());
+    assert!(!compare(json_fast, &q, &opts(10), true));
+    assert!(compare(json_fast, &q, &opts(20), false));
 }

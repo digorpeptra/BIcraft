@@ -49,6 +49,16 @@ pub(crate) const MAX_WHOLE_BYTES: usize = 256 << 20;
 /// Most keys of results found larger than [`MAX_WHOLE_BYTES`] remembered, so that their next
 /// windows are not evaluated whole again.
 pub(crate) const MAX_TOO_LARGE: usize = 16;
+/// What a visual's data holds besides its rows, which `as_table` leaves out: the levels, the
+/// highlighted part and the marks that only the visual itself draws.
+pub(crate) const NOT_OF_A_TABLE: &[&str] = &[
+    "subtotals",
+    "totals",
+    "highlights",
+    "error_bars",
+    "anomalies",
+    "row_colors",
+];
 /// Longest search taken, in characters.
 const MAX_SEARCH: usize = 200;
 
@@ -204,7 +214,9 @@ fn count(p: &Value, key: &str, default: usize, min: usize, max: usize) -> Result
 /// gives it, its rows from `offset` (`data.offset`), under the reader's state (slicer selections,
 /// cross-filters) as the visual shows it; `search`: a slicer's, a table's or a multi-row card's
 /// rows whose first value's label (as the reader sees it) holds it, case ignored (`data.search`,
-/// `data.total_rows` their count).
+/// `data.total_rows` their count); `as_table`: the rows of any visual as a table lists them (Show
+/// as a table), one per row of its result in the visual's order, without its subtotals, totals
+/// and highlights.
 pub(crate) fn visual_rows(s: &Session, p: &Value) -> Result<Value, String> {
     rows_in(s, &s.interactions, p)
 }
@@ -214,7 +226,12 @@ pub(crate) fn visual_rows(s: &Session, p: &Value) -> Result<Value, String> {
 /// one per reader). The whole results kept for its windows are keyed by the filters under that
 /// state ([`Wholes`]), so two readers' windows never come from one another's results.
 pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "visual", "offset", "limit", "search"])?;
+    allow(p, &["page", "visual", "offset", "limit", "search", "as_table"])?;
+    let as_table = match p.get("as_table") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`as_table` must be true or false".into()),
+    };
     let offset = count(p, "offset", 0, 0, MAX_OFFSET)?;
     let limit = count(p, "limit", MAX_WINDOW, 1, MAX_WINDOW)?;
     let search = match p.get("search") {
@@ -238,20 +255,26 @@ pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Res
     let effective = crate::interact::effective_shown(s, view, base);
     let report = effective.as_ref().map_or(base, |e| &e.data);
     let (page, v) = crate::interact::find_visual(report, p)?;
-    if search.is_some() && !by_rows(v) {
+    if search.is_some() && (as_table || !by_rows(v)) {
         return Err("`search` reads the rows of a slicer of one field, a table or a multi-row card".into());
     }
-    let mut data = crate::preview::visual_window(s, report, page, v, offset, limit, search);
+    let mut data = crate::preview::visual_window(s, report, page, v, (offset, limit), search, as_table);
     if let Some(o) = data.as_object_mut() {
         o.insert("offset".into(), json!(offset));
     }
-    Ok(json!({
+    let mut out = json!({
         "page": page.name,
         "visual": v.name,
         "offset": offset,
         "limit": limit,
         "data": data,
-    }))
+    });
+    // (small multiples and matrix columns are placed by the page)
+    if !as_table && !by_rows(v) {
+        let culture = s.model.as_ref().and_then(|m| m.culture.as_deref());
+        bicraft_render::mark_texts(&mut out, culture);
+    }
+    Ok(out)
 }
 
 /// Whether visual `v`'s windows are ranges of its rows: a table, a multi-row card, a slicer of one
@@ -565,6 +588,14 @@ impl Held {
                         })
                         .collect(),
                 ),
+                "anomalies" => match v.as_object() {
+                    Some(m) => Value::Object(
+                        m.iter()
+                            .map(|(k, a)| (k.clone(), if a.is_array() { pick(a) } else { a.clone() }))
+                            .collect(),
+                    ),
+                    None => v.clone(),
+                },
                 "row_colors" => match v.as_object() {
                     Some(m) => Value::Object(m.iter().map(|(k, a)| (k.clone(), pick(a))).collect()),
                     None => v.clone(),
@@ -1288,6 +1319,9 @@ pub(crate) fn keep_rows(o: &mut Map<String, Value>, keep: &[bool]) {
                 }
             }
         }
+    }
+    if let Some(m) = o.get_mut("anomalies").and_then(Value::as_object_mut) {
+        m.values_mut().for_each(kept);
     }
     if let Some(m) = o.get_mut("row_colors").and_then(Value::as_object_mut) {
         m.values_mut().for_each(kept);

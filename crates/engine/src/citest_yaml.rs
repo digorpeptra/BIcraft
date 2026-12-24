@@ -202,13 +202,22 @@ pub(crate) fn parse(text: &str) -> Result<Value, String> {
     let mut b = Builder::default();
     // The parser is third-party code: a panic in it is reported as a parse error, never a crash.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // event by event, and no further than the first error: the parser's own `load` calls itself
+        // for each level of a document, so a deep one would overflow the stack
         let mut parser = Parser::new_from_str(text);
-        parser.load(&mut b, true).map_err(|e| e.to_string())
+        loop {
+            let (event, mark) = parser.next_token().map_err(|e| e.to_string())?;
+            let last = event == Event::StreamEnd;
+            b.on_event(event, mark);
+            if last || b.error.is_some() {
+                return Ok(());
+            }
+        }
     }));
     match outcome {
         Err(_) => return Err("the YAML parser failed on this text".into()),
         Ok(Err(e)) => return Err(e),
-        Ok(Ok(())) => {}
+        Ok(Ok::<(), String>(())) => {}
     }
     if let Some(e) = b.error {
         return Err(e);

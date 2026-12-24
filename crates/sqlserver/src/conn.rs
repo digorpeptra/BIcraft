@@ -3,6 +3,7 @@
 //! within the connect and command timeouts, however slowly the server sends
 //! ([`wire::Timed`]).
 
+use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,6 +86,37 @@ pub fn server_error(m: &ServerMessage) -> ConnectError {
         ConnectErrorKind::DataSource
     };
     ConnectError::new(kind, format!("Microsoft SQL: {}", m.text))
+}
+
+/// `columns` with a name of its own each, as a table needs: an expression without an alias is
+/// `Column1`, `Column2`, … by its place, a repeated name gets `_1`, `_2`, …
+fn named(mut columns: Vec<Column>) -> Vec<Column> {
+    let mut taken: HashSet<String> = columns.iter().map(|c| c.name.clone()).collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(columns.len());
+    let mut next: HashMap<String, usize> = HashMap::new();
+    for (i, c) in columns.iter_mut().enumerate() {
+        if c.name.is_empty() {
+            c.name = format!("Column{}", i.saturating_add(1));
+            if taken.insert(c.name.clone()) {
+                seen.insert(c.name.clone());
+                continue;
+            }
+        } else if seen.insert(c.name.clone()) {
+            continue;
+        }
+        let n = next.entry(c.name.clone()).or_insert(0);
+        // at most one step per column: every name tried is another column's
+        loop {
+            *n = n.saturating_add(1);
+            let name = format!("{}_{n}", c.name);
+            if taken.insert(name.clone()) {
+                seen.insert(name.clone());
+                c.name = name;
+                break;
+            }
+        }
+    }
+    columns
 }
 
 /// Connects and logs in.
@@ -240,7 +272,7 @@ impl Conn {
                 Token::Columns(c) => {
                     sets += 1;
                     if sets == 1 {
-                        out.columns = c;
+                        out.columns = named(c);
                     }
                 }
                 Token::Row(r) if sets == 1 => {
@@ -293,5 +325,27 @@ impl Conn {
             return Err(protocol("an unexpected answer to the liveness check"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::token::Tokens;
+
+    #[test]
+    fn every_column_of_a_result_gets_a_name_of_its_own() {
+        // COLMETADATA of int columns with these names
+        let names = ["", "a", "a", "a_1", "", "Column5", "a"];
+        let mut s = vec![0x81, 7, 0];
+        for n in names {
+            s.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0x38, u8::try_from(n.len()).unwrap()]);
+            s.extend_from_slice(&crate::wire::to_utf16(n));
+        }
+        let Some(Token::Columns(c)) = Tokens::new(s.as_slice(), 1).next_token().unwrap() else {
+            panic!("columns");
+        };
+        let got: Vec<String> = named(c).into_iter().map(|c| c.name).collect();
+        assert_eq!(got, ["Column1", "a", "a_2", "a_1", "Column5_1", "Column5", "a_3"]);
     }
 }

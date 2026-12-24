@@ -15,7 +15,7 @@ use crate::actions::{self, Call, PAGE_TYPES};
 use crate::app::{Confirm, Then, clip};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// Height of the tab strip.
 pub const TABS_H: f32 = 32.0;
@@ -60,11 +60,22 @@ pub fn steps(app: &mut App, ui: &mut Ui) {
     let prev = at(pos.and_then(|p| p.checked_sub(1)));
     let next = at(pos.and_then(|p| p.checked_add(1)));
     let mut go = None;
-    for (icon, label, page) in [
-        (Icon::ChevronLeft, l.t("Previous page", "Page précédente"), prev),
-        (Icon::ChevronRight, l.t("Next page", "Page suivante"), next),
+    for (icon, label, why, page) in [
+        (
+            Icon::ChevronLeft,
+            l.t("Previous page", "Page précédente"),
+            l.t("Already the first page.", "Déjà la première page."),
+            prev,
+        ),
+        (
+            Icon::ChevronRight,
+            l.t("Next page", "Page suivante"),
+            l.t("Already the last page.", "Déjà la dernière page."),
+            next,
+        ),
     ] {
-        if widgets::icon_toggle(ui, icon, label, page.is_some(), false).clicked() {
+        let r = widgets::icon_toggle(ui, icon, label, page.is_some(), false);
+        if r.why(page.is_some(), why).clicked() {
             go = page.map(|p| p.0.clone());
         }
     }
@@ -198,12 +209,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         if let Some((rn, buf)) = &mut st.renaming
                             && *rn == p.name
                         {
-                            let r = ui.add(
-                                egui::TextEdit::singleline(buf)
-                                    .char_limit(200)
-                                    .desired_width(140.0)
-                                    .font(theme::font(13.0)),
-                            );
+                            let r = ui
+                                .add(
+                                    crate::text_box::TextEdit::singleline(buf)
+                                        .char_limit(200)
+                                        .desired_width(140.0)
+                                        .font(theme::font(13.0)),
+                                )
+                                .accessible_name(l.t("Page name", "Nom de la page"));
                             if rename_fresh {
                                 r.request_focus();
                             }
@@ -376,6 +389,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             }
                             if ui
                                 .add_enabled(n > 1, egui::Button::new(l.t("Delete", "Supprimer")))
+                                .why(
+                                    n > 1,
+                                    l.t(
+                                        "A report keeps at least one page.",
+                                        "Un rapport garde au moins une page.",
+                                    ),
+                                )
                                 .clicked()
                             {
                                 act = Some(Act::Delete(p.name.clone(), p.label.clone()));
@@ -404,6 +424,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.separator();
                             if ui
                                 .add_enabled(i > 0, egui::Button::new(l.t("Move left", "Déplacer à gauche")))
+                                .why(i > 0, l.t("Already the first page.", "Déjà la première page."))
                                 .clicked()
                             {
                                 act = Some(Act::Move(p.name.clone(), i.saturating_sub(1)));
@@ -414,6 +435,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                     i + 1 < n,
                                     egui::Button::new(l.t("Move right", "Déplacer à droite")),
                                 )
+                                .why(i + 1 < n, l.t("Already the last page.", "Déjà la dernière page."))
                                 .clicked()
                             {
                                 act = Some(Act::Move(p.name.clone(), i + 1));

@@ -11,7 +11,10 @@ use crate::{Error, FileKind};
 
 /// A column after id assignment.
 pub(super) struct Assigned {
-    pub ids: Vec<u32>,
+    /// The data id of each distinct value, by its code ([`CodedColumn::codes`]).
+    pub by_code: Vec<u32>,
+    /// Value encoding: the distinct ids of the non-blank values, ascending.
+    pub sorted: Vec<u32>,
     pub kind: EncodingKind,
     pub storage_type: StorageType,
     pub base_id: i64,
@@ -91,20 +94,12 @@ fn physical_of<'a>(
     })
 }
 
-/// The data id of each row from the id of each distinct value.
-fn row_ids(col: &CodedColumn, by_code: &[u32]) -> Vec<u32> {
-    col.codes()
-        .iter()
-        .map(|&c| by_code.get(c as usize).copied().unwrap_or(NULL_DATA_ID))
-        .collect()
-}
-
-/// Distinct non-blank ids among `ids`.
-fn count_distinct(ids: &[u32]) -> u64 {
+/// The distinct non-blank ids among `ids`, ascending.
+fn sorted_distinct(ids: &[u32]) -> Vec<u32> {
     let mut sorted: Vec<u32> = ids.iter().copied().filter(|&i| i != NULL_DATA_ID).collect();
     sorted.sort_unstable();
     sorted.dedup();
-    sorted.len() as u64
+    sorted
 }
 
 fn variant_name(v: &CellValue) -> &'static str {
@@ -153,7 +148,7 @@ pub(super) fn assign(
                 && let Some(a) = value(values, logical, None)?
                 && a.distinct > 0
                 && (values.len() as u64) <= a.distinct.saturating_mul(INT64_VALUE_ROWS_PER_VALUE)
-                && a.ids.iter().all(|&id| id < 1 << 31)
+                && a.sorted.last().is_none_or(|&id| id < 1 << 31)
             {
                 return Ok(a);
             }
@@ -240,16 +235,16 @@ fn hash(
     for (code, v) in values.distinct().iter().enumerate() {
         by_code.push(b.add(physical_of(values, code, v, logical)?)?);
     }
-    let ids = row_ids(values, &by_code);
     // ids used by the rows (every distinct value but the blank occurs in a row)
-    let distinct = count_distinct(by_code.get(1..).unwrap_or_default());
+    let distinct = sorted_distinct(by_code.get(1..).unwrap_or_default()).len() as u64;
     let dictionary = match storage {
         StorageType::String => DictionaryValues::Text(b.texts.into_iter().map(str::to_owned).collect()),
         StorageType::Real => DictionaryValues::Real(b.reals),
         _ => DictionaryValues::Long(b.longs),
     };
     Ok(Assigned {
-        ids,
+        by_code,
+        sorted: Vec::new(),
         kind: EncodingKind::Hash,
         storage_type: storage,
         base_id: 2,
@@ -315,15 +310,15 @@ fn value(
         };
         ids.push(id);
     }
-    let distinct = count_distinct(ids.get(1..).unwrap_or_default());
-    let ids = row_ids(col, &ids);
+    let sorted = sorted_distinct(ids.get(1..).unwrap_or_default());
     Ok(Some(Assigned {
-        ids,
+        by_code: ids,
+        distinct: sorted.len() as u64,
+        sorted,
         kind: EncodingKind::Value,
         storage_type: StorageType::Long,
         base_id,
         magnitude,
-        distinct,
         dictionary: None,
     }))
 }
@@ -426,15 +421,15 @@ fn value_real(
         };
         ids.push(id);
     }
-    let distinct = count_distinct(ids.get(1..).unwrap_or_default());
-    let ids = row_ids(col, &ids);
+    let sorted = sorted_distinct(ids.get(1..).unwrap_or_default());
     Ok(Some(Assigned {
-        ids,
+        by_code: ids,
+        distinct: sorted.len() as u64,
+        sorted,
         kind: EncodingKind::Value,
         storage_type: StorageType::Real,
         base_id,
         magnitude,
-        distinct,
         dictionary: None,
     }))
 }
@@ -504,7 +499,7 @@ mod tests {
             (a.magnitude, a.base_id, a.storage_type),
             (10.0, 1, StorageType::Real)
         );
-        assert_eq!(a.ids.first(), Some(&3));
+        assert_eq!(a.by_code.get(1), Some(&3));
         let thirds: Vec<CellValue> = (1..=10).map(|i| CellValue::Real(f64::from(i) / 3.0)).collect();
         assert!(
             value_real(&coded(&thirds), LogicalType::Double, None)
@@ -519,7 +514,7 @@ mod tests {
         let a = value_real(&coded(&sixteenths), LogicalType::Double, Some(p))
             .unwrap()
             .unwrap();
-        assert_eq!(a.ids.first(), Some(&3));
+        assert_eq!(a.by_code.get(1), Some(&3));
         let bad = ValueParams {
             base_id: 0,
             magnitude: 3.0,
@@ -539,8 +534,8 @@ mod tests {
         let a = value_real(&coded(&vals), LogicalType::Double, Some(p))
             .unwrap()
             .unwrap();
-        assert_eq!(a.ids.first(), Some(&3));
-        assert_eq!(a.ids.last(), Some(&4_999_003));
+        assert_eq!(a.by_code.get(1), Some(&3));
+        assert_eq!(a.by_code.last(), Some(&4_999_003));
         assert!(value_real(&coded(&[CellValue::Real(1.5e12)]), LogicalType::Double, Some(p)).is_err());
         assert!(value_real(&coded(&[CellValue::Real(0.5)]), LogicalType::Double, Some(p)).is_err());
         let p16 = ValueParams {

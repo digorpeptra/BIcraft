@@ -3,7 +3,8 @@
 //! The gate runs in groups so the GitHub jobs can run them side by side:
 //!
 //! - `lint`: fmt --check, conflicts (no git conflict marker), layers, docs, module-docs (every
-//!   non-test module has its `//!` role line and Role line), assets, lang (the
+//!   non-test module has its `//!` role line and Role line), temp-dirs (temporary folders come from the
+//!   guards that remove them), assets, lang (the
 //!   interface's catalogue files), profiles, clippy -D warnings, a check of the cargo-fuzz targets;
 //! - `test`: the tests, with cargo-nextest when it is installed (`cargo test` otherwise), then
 //!   the doctests; the heavy tests of [`crate::heavy`] are left out;
@@ -44,6 +45,7 @@ const STEPS: &[(&str, Group, StepFn)] = &[
     ("layers", Group::Lint, |_| crate::cmd_layers()),
     ("docs", Group::Lint, |_| crate::docs_check::cmd()),
     ("module-docs", Group::Lint, |_| crate::codemap::modules::cmd(&[])),
+    ("temp-dirs", Group::Lint, |_| crate::temp_dirs::cmd()),
     ("assets", Group::Lint, |_| crate::assets::cmd()),
     ("lang", Group::Lint, |_| crate::lang::cmd(&["--check".into()])),
     ("profiles", Group::Lint, |_| crate::profiles::check()),
@@ -367,6 +369,7 @@ mod tests {
                 "layers",
                 "docs",
                 "module-docs",
+                "temp-dirs",
                 "assets",
                 "lang",
                 "profiles",

@@ -19,7 +19,7 @@ use super::table::TOO_MANY;
 use crate::m::cols::{Cell, Cells, Col, Joined, NONE, Rows, concat, gather, span, tag};
 use crate::m::eval::Interp;
 use crate::m::eval::blocks::{BLOCK, Stop, Worker};
-use crate::m::value::{Column, Func, Native, Res, Table, Value, expr_err};
+use crate::m::value::{Column, Func, Native, Places, Res, Table, Value, expr_err};
 
 /// `n` rows as picked by the steps here; `None` past the limits.
 fn fits(interp: &Interp, n: usize) -> Option<()> {
@@ -190,6 +190,8 @@ struct Parts {
     text: String,
     spans: Vec<u64>,
     ends: Vec<usize>,
+    /// The steps the splitter counts beside the parts.
+    steps: u64,
 }
 
 /// The parts `Table.SplitColumn` makes of the column `c`: how many a row has at most, and the
@@ -220,10 +222,12 @@ pub(super) fn split(interp: &mut Interp, t: &Table, c: usize, f: &Value) -> Res<
             text: String::new(),
             spans: Vec::new(),
             ends: Vec::with_capacity(BLOCK),
+            steps: 0,
         };
         for row in from..from.saturating_add(BLOCK).min(rows) {
             if let Some(Cell::Text(t)) = view.cell(row) {
                 let parts = by.parts(&t);
+                out.steps = out.steps.saturating_add(by.steps(&t));
                 if parts.len() > max {
                     return None;
                 }
@@ -244,8 +248,10 @@ pub(super) fn split(interp: &mut Interp, t: &Table, c: usize, f: &Value) -> Res<
     // the row; and for a text the call of the splitter and its parts
     let texts = null.iter().filter(|n| !**n).count();
     let parts = blocks.iter().fold(0usize, |n, b| n.saturating_add(b.spans.len()));
+    let read = blocks.iter().fold(0u64, |n, b| n.saturating_add(b.steps));
     interp.tick(
         (rows as u64)
+            .saturating_add(read)
             .saturating_add(texts as u64)
             .saturating_add(parts as u64),
     )?;
@@ -293,7 +299,8 @@ impl Splits {
     }
 }
 
-/// The texts `Table.CombineColumns` makes of the columns `src` by `Combiner.CombineTextByDelimiter`.
+/// What `Table.CombineColumns` makes of the columns `src` by `f`: `Combiner.CombineTextByDelimiter`, or
+/// a function the workers may call.
 pub(super) fn combine_columns(
     interp: &mut Interp,
     t: &Table,
@@ -301,15 +308,21 @@ pub(super) fn combine_columns(
     f: &Value,
 ) -> Res<Option<Rc<Col>>> {
     let Value::Function(func) = f else { return Ok(None) };
-    let Func::Native(Native::CombineByDelimiter(d, csv)) = &**func else {
-        return Ok(None);
-    };
     let Some(cols) = interp.cols(t) else {
         return Ok(None);
     };
     let of: Option<Vec<_>> = src.iter().map(|&c| cols.get(c)?.cells()).collect();
     let Some(of) = of else { return Ok(None) };
     let views: Vec<_> = of.iter().map(|c| c.view()).collect();
+    let mut slow = |interp: &mut Interp, row: usize| {
+        interp.tick(1)?;
+        let vals = of.iter().map(|c| c.value(row)).collect();
+        Value::store(interp.call(f, vec![Value::list(vals)]))
+    };
+    let Func::Native(Native::CombineByDelimiter(d, csv)) = &**func else {
+        let made = interp.called_on_lists(f, &views, t.rows.len(), &mut slow)?;
+        return Ok(made.map(|c| Rc::new(Col::Cells(c))));
+    };
     let (d, csv, most): (&str, bool, usize) = (d, *csv, interp.limits.max_cell_bytes);
     let kernel = |w: &mut Worker<'_>, row: usize| {
         // the row, the call and the texts
@@ -334,11 +347,6 @@ pub(super) fn combine_columns(
             return Err(Stop::Slow);
         }
         Ok(Cell::Text(out.into()))
-    };
-    let mut slow = |interp: &mut Interp, row: usize| {
-        interp.tick(1)?;
-        let vals = of.iter().map(|c| c.value(row)).collect();
-        Value::store(interp.call(f, vec![Value::list(vals)]))
     };
     let made = interp.column_by_blocks(t.rows.len(), &kernel, &mut slow)?;
     Ok(Some(Rc::new(Col::Cells(made))))
@@ -365,13 +373,15 @@ pub(super) fn expand_record(
     }
     interp.tick(rows as u64)?;
     let mut made: Vec<Joined> = fields.iter().map(|_| Joined::with_capacity(rows)).collect();
+    let mut places = Places::default();
     for row in 0..rows {
-        let record = match cells.odd_at(row) {
-            Some(Value::Record(r)) => Some(r),
-            _ => None,
-        };
-        for (f, out) in fields.iter().zip(&mut made) {
-            out.push(record.and_then(|r| r.get(f)).unwrap_or(&Value::Null));
+        match cells.odd_at(row) {
+            Some(Value::Record(r)) => {
+                for (v, out) in places.values(r, fields).zip(&mut made) {
+                    out.push(v.unwrap_or(&Value::Null));
+                }
+            }
+            _ => made.iter_mut().for_each(|out| out.push(&Value::Null)),
         }
     }
     let mut out = cols.to_vec();

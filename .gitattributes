@@ -16,5 +16,8 @@ testsupport/rendertest/** -text
 *.der binary
 *.rda binary
 *.rds binary
-# the maintainers' development scripts stay out of the public tree, which is made with `git archive`
+# the maintainers' development scripts and agent skills stay out of the public tree, which is made with
+# `git archive`
 /oracles export-ignore
+/.agents export-ignore
+/.claude export-ignore

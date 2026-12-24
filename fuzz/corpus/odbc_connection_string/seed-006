@@ -1,0 +1,1 @@
+Driver={Snowflake ODBC};Server=a.snowflakecomputing.com;Warehouse=W;Database=D;Schema=S;Role=R

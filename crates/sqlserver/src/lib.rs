@@ -51,6 +51,7 @@
     clippy::unreachable
 )]
 
+mod codepage;
 mod conn;
 pub mod datamarts;
 pub mod fabric;
@@ -861,6 +862,10 @@ impl Source for SqlSource {
         })
     }
 
+    fn may_hold_binary(&self) -> bool {
+        true
+    }
+
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         let name = self.table(path)?;
         let cols = self.table_columns(&name)?;
@@ -1037,6 +1042,26 @@ mod tests {
             native.native(&RemoteQuery::default()).unwrap().unwrap(),
             "DECLARE @id bigint = 5;\nDECLARE @name nvarchar(max) = N'O''Brien';\nDECLARE @ok bit = 1;\n\
              DECLARE @rate float = 5e-1;\nDECLARE @none sql_variant = NULL;\nselect * from t where id = @id"
+        );
+        let at = Arg::DateTime {
+            year: 2026,
+            month: 2,
+            day: 1,
+            millis: 36_000_005,
+            offset_minutes: Some(-330),
+        };
+        let dated = Arg::Record(vec![("at".into(), at), ("t".into(), Arg::Time(29_100_000))]);
+        let mut native = all
+            .native_query(&["db".into()], &q(dated, false))
+            .unwrap()
+            .unwrap();
+        let sent = native.native(&RemoteQuery::default()).unwrap().unwrap();
+        assert!(
+            sent.starts_with(
+                "DECLARE @at datetimeoffset(3) = '2026-02-01T10:00:00.005-05:30';\n\
+                 DECLARE @t time(3) = '08:05:00.000';\n"
+            ),
+            "{sent}"
         );
         // the server's node, a list of parameters, an irregular or repeated name are refused
         assert!(all.native_query(&[], &q(Arg::Null, false)).is_err());

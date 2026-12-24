@@ -10,10 +10,8 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
         .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
 }
 
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("bicraft-export-data-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&d);
-    d.join(name)
+fn tmp(name: &str) -> crate::tempdir::TempPath {
+    crate::tempdir::TempPath::new("export-data", name)
 }
 
 /// Sales(Product, Amount, Qty) related to Product(Product, Category), a Total measure, and a
@@ -674,7 +672,8 @@ fn an_export_with_values_writes_the_rows_the_visual_shows() {
 fn hostile_and_missing_params_are_errors() {
     let mut s = shop();
     let v = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Total]"}]));
-    let out = tmp("card.csv").display().to_string();
+    let card = tmp("card.csv");
+    let out = card.display().to_string();
     for p in [
         json!({"visual": v, "out": ""}),
         json!({"visual": v, "out": "  "}),
@@ -696,10 +695,11 @@ fn hostile_and_missing_params_are_errors() {
         assert!(s.execute("report.settings", &p).is_err(), "{p}");
     }
     // a card exports its one value; `format` wins over the extension
+    let dat = tmp("card.dat");
     let r = run(
         &mut s,
         "visual.export_data",
-        json!({"visual": v, "out": tmp("card.dat").display().to_string(), "format": "csv"}),
+        json!({"visual": v, "out": dat.display().to_string(), "format": "csv"}),
     );
     assert_eq!(r["rows"], 1);
     // no report
@@ -739,8 +739,8 @@ fn cells_are_quoted_dated_and_lettered() {
     assert_eq!(csv_text(&json!("@x"), &text), "'@x");
     assert_eq!(csv_text(&json!(true), &text), "True");
     // a visual's export: as Desktop 2.160 writes it (docs/formats/export-data.md)
-    assert_eq!(visual_csv_text(&json!("@x"), &text, en), "'@x");
-    assert_eq!(visual_csv_text(&json!(true), &text, en), "true");
+    assert_eq!(visual_csv_text(&json!("@x"), &text, None, en), "'@x");
+    assert_eq!(visual_csv_text(&json!(true), &text, None, en), "true");
     assert_eq!(xml_escape("a<b>&\"\u{1}"), "a&lt;b&gt;&amp;&quot;");
     let mut o = String::new();
     csv_field(&mut o, "a\"b");
@@ -971,8 +971,7 @@ fn without_out_the_file_comes_back_in_the_answer_and_nothing_is_written() {
     assert_eq!(r["media_type"], "application/pdf");
     assert!(inline(&r).starts_with(b"%PDF-"));
     // without `out`, both commands are open to readers; `out` writes and is not
-    let dir = std::env::temp_dir().join(format!("bicraft-export-roles-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("export-roles");
     let server = Session::server(crate::ServerConfig::new(&dir).unwrap());
     for id in crate::VIEW_EXPORTS {
         assert!(server.reader_check(id, &json!({"visual": v})).is_ok(), "{id}");
@@ -2887,6 +2886,14 @@ fn an_export_sorted_by_a_value_beside_time_intelligence_writes_the_rows_the_visu
 #[test]
 fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
     let _deadline = SlowMachine::lift_deadline();
+    // the general evaluator takes over 1 ms a group: 6,000 rows are written, not the 30,000 of a
+    // CSV file (the other exports past the caps write those); `BICRAFT_EXPORT_ROWS` sets another
+    // number (30,000 in the nightly run, `xtask/src/heavy.rs`)
+    let limit = bicraft_env::var("BICRAFT_EXPORT_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .map_or(6_000, |n| n.clamp(1, 30_000));
+    super::CSV_LIMIT.with(|c| c.set(Some(limit as usize)));
     // 60,000 groups sorted by their sum of K, beside a measure only the general evaluator
     // computes (its filter replaces the group's K): refused before; descending, the largest K
     // first; ascending, every K has a sum, so the rows are counted. Both measures computed over
@@ -2928,10 +2935,10 @@ fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
                 r["truncated"].as_bool(),
                 r["total_rows"].as_u64()
             ),
-            (Some(30_000), Some(true), total),
+            (Some(u64::from(limit)), Some(true), total),
             "{dir}: {r}"
         );
-        let ks: Vec<u32> = (0..30_000)
+        let ks: Vec<u32> = (0..limit)
             .map(|i| if dir == "desc" { 59_999 - i } else { i })
             .collect();
         let want: Vec<Vec<String>> = ks
@@ -2941,6 +2948,7 @@ fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
         assert!(read_csv(&out)[1..] == want[..], "{dir}: the first rows differ");
     }
     crate::preview::set_cells_off(false);
+    super::CSV_LIMIT.with(|c| c.set(None));
 }
 
 #[test]

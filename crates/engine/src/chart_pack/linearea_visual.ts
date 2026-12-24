@@ -7,17 +7,18 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, lineOptions, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, ownFormatsOf, lineOptions, namesOfColumns, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, MS_PER_DAY, Out, cellText, optNum } from "./kit";
 import { Look, color as colorOf } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_ROWS, MAX_SERIES, layoutLineArea } from "./linearea";
 import { objectValue } from "./runtime/data";
 import { Slice, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
+import { word } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
-const AXIS = { en: "Axis", fr: "Axe" };
-const VALUE = { en: "Value", fr: "Valeur" };
+const AXIS = "Axis";
+const VALUE = "Value";
 
 function choice(dv: any, object: string, prop: string, items: string[], def: string): string {
     const v = objectValue(dv, object, prop, def);
@@ -37,11 +38,13 @@ function zeroByDefault(dv: any): boolean {
 
 /** The default colours of the first, second and third threshold or rule (the layout's). */
 const RULE_COLORS = ["#E23D4F", "#BF8700", "#1C8FCC"];
-const SIDES: [string, string, string][] = [["above", "Above", "Au-dessus"], ["below", "Below", "En dessous"]];
-const RULE_MODES: [string, string, string][] = [["none", "None", "Aucun"], ["above", "Above a value", "Au-dessus d'une valeur"], ["below", "Below a value", "En dessous d'une valeur"]];
+const THRESHOLDS = ["Threshold", "Second threshold", "Third threshold"];
+const RULES = ["Color rule", "Second color rule", "Third color rule"];
+const SIDES: [string, string][] = [["above", "Above"], ["below", "Below"]];
+const RULE_MODES: [string, string][] = [["none", "None"], ["above", "Above a value"], ["below", "Below a value"]];
 
-function items(list: [string, string, string][], fr: boolean): { value: string; displayName: string }[] {
-    return list.map(([value, en, f]) => ({ value, displayName: fr ? f : en }));
+function items(list: [string, string][], locale: string): { value: string; displayName: string }[] {
+    return list.map(([value, name]) => ({ value, displayName: word(locale, name) }));
 }
 
 export class Visual extends PackVisual implements IVisual {
@@ -63,8 +66,8 @@ export class Visual extends PackVisual implements IVisual {
 
     protected required() {
         return [
-            { role: "axis", en: AXIS.en, fr: AXIS.fr },
-            { role: "value", en: VALUE.en, fr: VALUE.fr },
+            { role: "axis", label: AXIS },
+            { role: "value", label: VALUE },
         ];
     }
 
@@ -121,6 +124,8 @@ export class Visual extends PackVisual implements IVisual {
         return {
             rows: this.rows,
             formats: formatsOf(this.cols),
+            own: ownFormatsOf(this.cols),
+            names: namesOfColumns(this.cols),
             // today at midnight UTC, for a forecast from `today`
             today: Math.floor(Date.now() / MS_PER_DAY) * MS_PER_DAY,
             options,
@@ -178,61 +183,62 @@ export class Visual extends PackVisual implements IVisual {
             labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 20, k.value), k.label, o.labelMode !== "none"),
             x: this.shownText(text, "x", k.tick, k.text, true),
             y: this.shownText(text, "y", k.tick, k.text, true),
+            xTitle: this.shownText(text, "xTitle", k.tick, k.text, false, false),
+            yTitle: this.shownText(text, "yTitle", k.tick, k.text, false, false),
             legend: this.shownText(text, "legend", k.name, k.label, o.showLegend !== false),
         };
     }
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
-        const fr = this.locale.toLowerCase().startsWith("fr");
-        const show = fr ? "Afficher" : "Show";
-        const lines = card("lines", fr ? "Lignes" : "Lines", [
-            group("lines_group", fr ? "Lignes" : "Lines", [
-                color("lines", "color", fr ? "Couleur" : "Color", objectValue(dv, "lines", "color", "#4A5BE8")),
-                number("lines", "width", fr ? "Largeur" : "Width", objectValue(dv, "lines", "width", 2.5), 0.5, 8),
-                toggle("lines", "markers", fr ? "Marqueurs" : "Markers", objectValue(dv, "lines", "markers", false)),
-                textInput("lines", "emphasize", fr ? "Série mise en avant" : "Emphasized series", objectValue(dv, "lines", "emphasize", "")),
+        const L = (text: string) => word(this.locale, text);
+        const show = L("Show");
+        const lines = card("lines", L("Lines"), [
+            group("lines_group", L("Lines"), [
+                color("lines", "color", L("Color"), objectValue(dv, "lines", "color", "#4A5BE8")),
+                number("lines", "width", L("Width"), objectValue(dv, "lines", "width", 2.5), 0.5, 8),
+                toggle("lines", "markers", L("Markers"), objectValue(dv, "lines", "markers", false)),
+                textInput("lines", "emphasize", L("Emphasized series"), objectValue(dv, "lines", "emphasize", "")),
             ]),
         ]);
-        const area = card("area", fr ? "Aire" : "Area", [
-            group("area_group", fr ? "Aire" : "Area", [
+        const area = card("area", L("Area"), [
+            group("area_group", L("Area"), [
                 toggle("area", "show", show, objectValue(dv, "area", "show", false)),
-                color("area", "fill", fr ? "Couleur" : "Color", objectValue(dv, "area", "fill", "#4A5BE8")),
-                number("area", "opacity", fr ? "Opacité (%)" : "Opacity (%)", objectValue(dv, "area", "opacity", 25), 0, 100),
-                toggle("area", "stacked", fr ? "Empiler les séries" : "Stack the series", objectValue(dv, "area", "stacked", false)),
-                toggle("area", "percent", fr ? "Empiler à 100 %" : "Stack to 100 %", objectValue(dv, "area", "percent", false)),
+                color("area", "fill", L("Color"), objectValue(dv, "area", "fill", "#4A5BE8")),
+                number("area", "opacity", L("Opacity (%)"), objectValue(dv, "area", "opacity", 25), 0, 100),
+                toggle("area", "stacked", L("Stack the series"), objectValue(dv, "area", "stacked", false)),
+                toggle("area", "percent", L("Stack to 100 %"), objectValue(dv, "area", "percent", false)),
             ]),
         ]);
-        const band = card("band", fr ? "Bande entre les valeurs" : "Band between values", [
-            group("band_group", fr ? "Bande entre les valeurs" : "Band between values", [
+        const band = card("band", L("Band between values"), [
+            group("band_group", L("Band between values"), [
                 toggle("band", "show", show, objectValue(dv, "band", "show", true)),
-                color("band", "up", fr ? "Première valeur au-dessus" : "First value above", objectValue(dv, "band", "up", "#0E9F84")),
-                color("band", "down", fr ? "Première valeur en dessous" : "First value below", objectValue(dv, "band", "down", "#E23D4F")),
-                number("band", "opacity", fr ? "Opacité (%)" : "Opacity (%)", objectValue(dv, "band", "opacity", 30), 5, 100),
+                color("band", "up", L("First value above"), objectValue(dv, "band", "up", "#0E9F84")),
+                color("band", "down", L("First value below"), objectValue(dv, "band", "down", "#E23D4F")),
+                number("band", "opacity", L("Opacity (%)"), objectValue(dv, "band", "opacity", 30), 5, 100),
             ]),
         ]);
         // the first, second and third threshold and colour rule: one card each
-        const nth = (i: number, en: string, f: string) => (i === 1 ? (fr ? f : en) : fr ? (i === 2 ? "Deuxième " : "Troisième ") + f.toLowerCase() : (i === 2 ? "Second " : "Third ") + en.toLowerCase());
         const thresholds = [1, 2, 3].map((i) => {
             const o = i === 1 ? "threshold" : "threshold" + i;
-            const name = nth(i, "Threshold", "Seuil");
+            const name = L(THRESHOLDS[i - 1]);
             return card(o, name, [
                 group(o + "_group", name, [
                     toggle(o, "show", show, objectValue(dv, o, "show", false)),
-                    number(o, "value", fr ? "Valeur" : "Value", objectValue(dv, o, "value", 0)),
-                    dropdown(o, "side", fr ? "Ombrer" : "Shade", choice(dv, o, "side", ["above", "below"], "above"), items(SIDES, fr)),
-                    color(o, "color", fr ? "Couleur" : "Color", objectValue(dv, o, "color", RULE_COLORS[i - 1])),
+                    number(o, "value", L("Value"), objectValue(dv, o, "value", 0)),
+                    dropdown(o, "side", L("Shade"), choice(dv, o, "side", ["above", "below"], "above"), items(SIDES, this.locale)),
+                    color(o, "color", L("Color"), objectValue(dv, o, "color", RULE_COLORS[i - 1])),
                 ]),
             ]);
         });
         const rules = [1, 2, 3].map((i) => {
             const o = i === 1 ? "rule" : "rule" + i;
-            const name = nth(i, "Color rule", "Règle de couleur");
+            const name = L(RULES[i - 1]);
             return card(o, name, [
                 group(o + "_group", name, [
-                    dropdown(o, "mode", "Mode", choice(dv, o, "mode", ["none", "above", "below"], "none"), items(RULE_MODES, fr)),
-                    number(o, "value", fr ? "Valeur" : "Value", objectValue(dv, o, "value", 0)),
-                    color(o, "color", fr ? "Couleur" : "Color", objectValue(dv, o, "color", RULE_COLORS[i - 1])),
+                    dropdown(o, "mode", L("Mode"), choice(dv, o, "mode", ["none", "above", "below"], "none"), items(RULE_MODES, this.locale)),
+                    number(o, "value", L("Value"), objectValue(dv, o, "value", 0)),
+                    color(o, "color", L("Color"), objectValue(dv, o, "color", RULE_COLORS[i - 1])),
                 ]),
             ]);
         });
@@ -241,35 +247,35 @@ export class Visual extends PackVisual implements IVisual {
         const names = this.seriesNames();
         const swatches: Slice[] = [];
         for (let i = 1; i <= MAX_SERIES; i++) {
-            const name = names[i - 1] ? names[i - 1] : (fr ? "Série " : "Series ") + i;
+            const name = names[i - 1] ? names[i - 1] : word(this.locale, "Series {0}", i);
             swatches.push(color("seriesColors", "series" + i, name, objectValue(dv, "seriesColors", "series" + i, colorOf(k, i - 1))));
         }
-        const seriesColors = card("seriesColors", fr ? "Couleurs des séries" : "Series colors", [group("seriesColors_group", fr ? "Couleurs des séries" : "Series colors", swatches)]);
-        const forecast = card("forecast", fr ? "Prévision" : "Forecast", [
-            group("forecast_group", fr ? "Prévision" : "Forecast", [
-                textInput("forecast", "from", fr ? "À partir du (aaaa-mm-jj ou today)" : "From date (yyyy-mm-dd or today)", objectValue(dv, "forecast", "from", ""), "2025-01-01"),
-                color("forecast", "color", fr ? "Couleur des lignes" : "Line color", objectValue(dv, "forecast", "color", k.axis)),
+        const seriesColors = card("seriesColors", L("Series colors"), [group("seriesColors_group", L("Series colors"), swatches)]);
+        const forecast = card("forecast", L("Forecast"), [
+            group("forecast_group", L("Forecast"), [
+                textInput("forecast", "from", L("From date (yyyy-mm-dd or today)"), objectValue(dv, "forecast", "from", ""), "2025-01-01"),
+                color("forecast", "color", L("Line color"), objectValue(dv, "forecast", "color", k.axis)),
             ]),
         ]);
-        const labels = card("labels", fr ? "Étiquettes" : "Labels", [
-            group("labels_group", fr ? "Étiquettes" : "Labels", [
-                dropdown("labels", "mode", "Mode", choice(dv, "labels", "mode", ["last", "minmax", "all", "none"], "last"), items([["last", "Last point", "Dernier point"], ["minmax", "Lowest and highest", "Plus bas et plus haut"], ["all", "All points", "Tous les points"], ["none", "None", "Aucun"]], fr)),
-                number("labels", "fontSize", fr ? "Taille du texte" : "Text size", objectValue(dv, "labels", "fontSize", 11), 8, 20),
-                toggle("labels", "endLabels", fr ? "Noms des séries en bout de ligne" : "Series names at line ends", objectValue(dv, "labels", "endLabels", true)),
+        const labels = card("labels", L("Labels"), [
+            group("labels_group", L("Labels"), [
+                dropdown("labels", "mode", L("Mode"), choice(dv, "labels", "mode", ["last", "minmax", "all", "none"], "last"), items([["last", "Last point"], ["minmax", "Lowest and highest"], ["all", "All points"], ["none", "None"]], this.locale)),
+                number("labels", "fontSize", L("Text size"), objectValue(dv, "labels", "fontSize", 11), 8, 20),
+                toggle("labels", "endLabels", L("Series names at line ends"), objectValue(dv, "labels", "endLabels", true)),
             ]),
         ]);
-        const axes = card("axes", "Axes", [
-            group("axes_group", "Axes", [
-                dropdown("axes", "type", fr ? "Type d'axe" : "Axis type", choice(dv, "axes", "type", ["auto", "category"], "auto"), items([["auto", "Automatic", "Automatique"], ["category", "Categories", "Catégories"]], fr)),
-                toggle("axes", "zero", fr ? "Commencer à zéro" : "Start at zero", objectValue(dv, "axes", "zero", zeroByDefault(dv))),
+        const axes = card("axes", L("Axes"), [
+            group("axes_group", L("Axes"), [
+                dropdown("axes", "type", L("Axis type"), choice(dv, "axes", "type", ["auto", "category"], "auto"), items([["auto", "Automatic"], ["category", "Categories"]], this.locale)),
+                toggle("axes", "zero", L("Start at zero"), objectValue(dv, "axes", "zero", zeroByDefault(dv))),
             ]),
         ]);
-        const legend = card("legend", fr ? "Légende" : "Legend", [
-            group("legend_group", fr ? "Légende" : "Legend", [toggle("legend", "show", show, objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
+        const legend = card("legend", L("Legend"), [
+            group("legend_group", L("Legend"), [toggle("legend", "show", show, objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
         ]);
-        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [
-            group("valueAxis_range", fr ? "Plage" : "Range", this.rangeRows("valueAxis")),
-            group("valueAxis_grid", fr ? "Quadrillage" : "Gridlines", this.gridRows()),
+        const valueAxis = card("valueAxis", L("Y axis"), [
+            group("valueAxis_range", L("Range|axis"), this.rangeRows("valueAxis")),
+            group("valueAxis_grid", L("Gridlines"), this.gridRows()),
         ]);
         return this.pane([lines, seriesColors, area, band].concat(thresholds, rules, [forecast, labels, axes, legend, valueAxis]), [this.plotAreaCard()]) as any;
     }

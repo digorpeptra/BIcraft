@@ -8,39 +8,39 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, lineOptions, lineStyleItems, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
+import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, ownFormatsOf, lineOptions, lineStyleItems, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, optNum } from "./kit";
 import { Look, minimal, mix } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_MEASURES, MAX_ROWS, fmtNum, layoutWaterfall, pctText, signed } from "./waterfall";
-import { objectValue } from "./runtime/data";
+import { objectValue, rowFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Slice, card, color, colorRule, group, number, toggle } from "./runtime/formatting";
 import { fillsOfView } from "./runtime/fills";
-import { pick } from "./runtime/strings";
+import { langOf, word } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
-const VALUE = { en: "Value", fr: "Valeur" };
-const STEP = { en: "Step", fr: "Étape" };
-const RUNNING = { en: "Running total", fr: "Cumul" };
-const CHANGE = { en: "Change", fr: "Variation" };
-const SUBTOTAL = { en: "Subtotal", fr: "Sous-total" };
-const TARGET = { en: "Target", fr: "Cible" };
-const VARIANCE = { en: "Variance", fr: "Écart" };
+const VALUE = "Value";
+const STEP = "Step";
+const RUNNING = "Running total";
+const CHANGE = "Change";
+const SUBTOTAL = "Subtotal";
+const TARGET = "Target";
+const VARIANCE = "Variance";
 const ORIENTATIONS = [
-    { value: "vertical", en: "Vertical", fr: "Vertical" },
-    { value: "horizontal", en: "Horizontal", fr: "Horizontal" },
+    { value: "vertical", name: "Vertical" },
+    { value: "horizontal", name: "Horizontal" },
 ];
 const COLOR_BY = [
-    { value: "sign", en: "By sign", fr: "Par signe" },
-    { value: "category", en: "By category", fr: "Par catégorie" },
-    { value: "rule", en: "By rule", fr: "Par règle" },
+    { value: "sign", name: "By sign" },
+    { value: "category", name: "By category" },
+    { value: "rule", name: "By rule" },
 ];
 const LABELS = [
-    { value: "value", en: "Value", fr: "Valeur" },
-    { value: "percent", en: "Percent", fr: "Pourcentage" },
-    { value: "both", en: "Value and percent", fr: "Valeur et pourcentage" },
-    { value: "none", en: "None", fr: "Aucune" },
+    { value: "value", name: "Value" },
+    { value: "percent", name: "Percent" },
+    { value: "both", name: "Value and percent" },
+    { value: "none", name: "None" },
 ];
 
 /** A drop-down of fixed items for an `enumeration` property (the API's `ItemDropdown`). */
@@ -127,7 +127,7 @@ export class Visual extends PackVisual implements IVisual {
     }
 
     protected required() {
-        return [{ role: "values", en: "Values", fr: "Valeurs" }];
+        return [{ role: "values", label: "Values" }];
     }
 
     protected input(dv: any): any {
@@ -138,6 +138,7 @@ export class Visual extends PackVisual implements IVisual {
         const input: any = {
             rows: rowsOf(all),
             formats: formatsOf(all),
+            own: ownFormatsOf(all),
             // the colours a measure sets row by row (the format pane's fx)
             fills: fillsOfView(dv, MAX_ROWS),
             names: this.measures.map((m) => m.name),
@@ -195,28 +196,30 @@ export class Visual extends PackVisual implements IVisual {
         const f = m ? m.format : "";
         // without a format string, as the labels write numbers (`1 490` in French; the runtime's
         // general format wrote `1490` in Desktop 2.160.1151.0, 2026-12-02)
-        const lang = this.locale.toLowerCase().startsWith("fr") ? "fr" : "en";
+        const lang = langOf(this.locale);
         const value = (v: number) => (f.trim() === "" && isFinite(v) ? fmtNum(v, "", lang) : formatValue(v, f, this.locale));
-        const name = m && m.name !== "" ? m.name : pick(this.locale, VALUE);
+        const name = m && m.name !== "" ? m.name : word(this.locale, VALUE);
         let tip: TooltipItem[] = [];
         if (hit.kind === "step") {
             if (hit.row >= 0) {
                 tip = tip.concat(tipLine(category, hit.row, this.locale), tipLine(groupCol, hit.row, this.locale));
             } else {
-                tip.push({ displayName: pick(this.locale, STEP), value: String(hit.label) });
+                tip.push({ displayName: word(this.locale, STEP), value: String(hit.label) });
             }
-            tip.push({ displayName: name, value: signed(hit.value, value(hit.value)) });
-            tip.push({ displayName: pick(this.locale, RUNNING), value: value(hit.end) });
+            // the step's own format, when its measure's is dynamic
+            const own = m && hit.row >= 0 ? rowFormat(m.source, hit.row) : null;
+            tip.push({ displayName: name, value: signed(hit.value, own !== null ? formatValue(hit.value, own, this.locale) : value(hit.value)) });
+            tip.push({ displayName: word(this.locale, RUNNING), value: value(hit.end) });
             if (hit.start !== 0) {
-                tip.push({ displayName: pick(this.locale, CHANGE), value: pctText(hit.value / Math.abs(hit.start), this.locale) });
+                tip.push({ displayName: word(this.locale, CHANGE), value: pctText(hit.value / Math.abs(hit.start), this.locale) });
             }
             if (hit.row >= 0) {
                 tip = tip.concat(tooltipLines(this.tips, hit.row, this.locale));
             }
         } else if (hit.kind === "sub" || hit.kind === "total") {
-            tip.push({ displayName: hit.kind === "total" ? "Total" : pick(this.locale, SUBTOTAL), value: String(hit.label) });
+            tip.push({ displayName: hit.kind === "total" ? word(this.locale, "Total") : word(this.locale, SUBTOTAL), value: String(hit.label) });
             const first = this.measures[0];
-            tip.push({ displayName: first && first.name !== "" ? first.name : pick(this.locale, VALUE), value: value(hit.value) });
+            tip.push({ displayName: first && first.name !== "" ? first.name : word(this.locale, VALUE), value: value(hit.value) });
         } else {
             const t = typeof hit.target === "number" ? hit.target : hit.value;
             const diff = hit.total - t;
@@ -224,9 +227,9 @@ export class Visual extends PackVisual implements IVisual {
             if (t !== 0) {
                 s += " (" + pctText(diff / Math.abs(t), this.locale) + ")";
             }
-            tip.push({ displayName: pick(this.locale, TARGET), value: value(t) });
-            tip.push({ displayName: "Total", value: value(hit.total) });
-            tip.push({ displayName: pick(this.locale, VARIANCE), value: s });
+            tip.push({ displayName: word(this.locale, TARGET), value: value(t) });
+            tip.push({ displayName: word(this.locale, "Total"), value: value(hit.total) });
+            tip.push({ displayName: word(this.locale, VARIANCE), value: s });
         }
         const keys = [category, groupCol, subtotal];
         let id: any = undefined;
@@ -253,51 +256,51 @@ export class Visual extends PackVisual implements IVisual {
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
-        const fr = this.locale.toLowerCase().startsWith("fr");
-        const items = (l: { value: string; en: string; fr: string }[]) => l.map((c) => ({ value: c.value, displayName: fr ? c.fr : c.en }));
-        const waterfall = card("waterfall", fr ? "Cascade" : "Waterfall", [
-            group("waterfall_group", fr ? "Cascade" : "Waterfall", [
-                dropdown("waterfall", "orientation", "Orientation", choice(dv, "waterfall", "orientation", ORIENTATIONS), items(ORIENTATIONS)),
-                toggle("waterfall", "showTotal", fr ? "Afficher le total" : "Show the total", objectValue(dv, "waterfall", "showTotal", true)),
-                number("waterfall", "subtotalEvery", fr ? "Sous-total toutes les N étapes (0 : aucun)" : "Subtotal every N steps (0: none)", objectValue(dv, "waterfall", "subtotalEvery", 0), 0, 100),
-                toggle("waterfall", "connectors", fr ? "Connecteurs" : "Connectors", objectValue(dv, "waterfall", "connectors", true)),
-                toggle("waterfall", "breakdown", fr ? "Détailler chaque mesure par catégorie" : "Break each measure down by category", objectValue(dv, "waterfall", "breakdown", false)),
-                color("waterfall", "connectorColor", fr ? "Couleur des connecteurs" : "Connector color", objectValue(dv, "waterfall", "connectorColor", this.look().axis)),
-                number("waterfall", "barWidth", fr ? "Largeur des barres (% de l'emplacement)" : "Bar width (% of the slot)", objectValue(dv, "waterfall", "barWidth", minimal(this.look()) ? 60 : 68), 10, 100),
+        const L = (text: string) => word(this.locale, text);
+        const items = (l: { value: string; name: string }[]) => l.map((c) => ({ value: c.value, displayName: L(c.name) }));
+        const waterfall = card("waterfall", L("Waterfall"), [
+            group("waterfall_group", L("Waterfall"), [
+                dropdown("waterfall", "orientation", L("Orientation"), choice(dv, "waterfall", "orientation", ORIENTATIONS), items(ORIENTATIONS)),
+                toggle("waterfall", "showTotal", L("Show the total"), objectValue(dv, "waterfall", "showTotal", true)),
+                number("waterfall", "subtotalEvery", L("Subtotal every N steps (0: none)"), objectValue(dv, "waterfall", "subtotalEvery", 0), 0, 100),
+                toggle("waterfall", "connectors", L("Connectors"), objectValue(dv, "waterfall", "connectors", true)),
+                toggle("waterfall", "breakdown", L("Break each measure down by category"), objectValue(dv, "waterfall", "breakdown", false)),
+                color("waterfall", "connectorColor", L("Connector color"), objectValue(dv, "waterfall", "connectorColor", this.look().axis)),
+                number("waterfall", "barWidth", L("Bar width (% of the slot)"), objectValue(dv, "waterfall", "barWidth", minimal(this.look()) ? 60 : 68), 10, 100),
             ]),
         ]);
-        const colors = card("colors", fr ? "Couleurs" : "Colors", [
-            group("colors_group", fr ? "Couleurs" : "Colors", [
-                dropdown("colors", "colorBy", fr ? "Couleur selon" : "Color by", choice(dv, "colors", "colorBy", COLOR_BY), items(COLOR_BY)),
-                colorRule("colors", "increase", fr ? "Hausse" : "Increase", objectValue(dv, "colors", "increase", "#1F9D55")),
-                colorRule("colors", "decrease", fr ? "Baisse" : "Decrease", objectValue(dv, "colors", "decrease", "#D64545")),
-                color("colors", "total", "Total", objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8")),
-                color("colors", "subtotal", fr ? "Sous-total" : "Subtotal", objectValue(dv, "colors", "subtotal", mix(objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8"), "#FFFFFF", 0.35))),
-                number("colors", "ruleValue", fr ? "Seuil de la règle" : "Rule threshold", objectValue(dv, "colors", "ruleValue", 0)),
-                color("colors", "ruleAbove", fr ? "Au seuil ou au-dessus" : "At or above the threshold", objectValue(dv, "colors", "ruleAbove", "#1C8FCC")),
-                color("colors", "ruleBelow", fr ? "Sous le seuil" : "Below the threshold", objectValue(dv, "colors", "ruleBelow", "#BF8700")),
+        const colors = card("colors", L("Colors"), [
+            group("colors_group", L("Colors"), [
+                dropdown("colors", "colorBy", L("Color by"), choice(dv, "colors", "colorBy", COLOR_BY), items(COLOR_BY)),
+                colorRule("colors", "increase", L("Increase"), objectValue(dv, "colors", "increase", "#1F9D55")),
+                colorRule("colors", "decrease", L("Decrease"), objectValue(dv, "colors", "decrease", "#D64545")),
+                color("colors", "total", L("Total"), objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8")),
+                color("colors", "subtotal", L("Subtotal"), objectValue(dv, "colors", "subtotal", mix(objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8"), "#FFFFFF", 0.35))),
+                number("colors", "ruleValue", L("Rule threshold"), objectValue(dv, "colors", "ruleValue", 0)),
+                color("colors", "ruleAbove", L("At or above the threshold"), objectValue(dv, "colors", "ruleAbove", "#1C8FCC")),
+                color("colors", "ruleBelow", L("Below the threshold"), objectValue(dv, "colors", "ruleBelow", "#BF8700")),
             ]),
         ]);
-        const labels = card("labels", fr ? "Étiquettes" : "Labels", [
-            group("labels_group", fr ? "Étiquettes" : "Labels", [
-                dropdown("labels", "mode", fr ? "Afficher" : "Show", choice(dv, "labels", "mode", LABELS), items(LABELS)),
-                number("labels", "fontSize", fr ? "Taille du texte" : "Text size", objectValue(dv, "labels", "fontSize", this.look().value), 8, 20),
-                toggle("labels", "enableBackground", fr ? "Arrière-plan" : "Background", objectValue(dv, "labels", "enableBackground", false)),
-                color("labels", "backgroundColor", fr ? "Couleur d'arrière-plan" : "Background color", objectValue(dv, "labels", "backgroundColor", "#FFFFFF")),
-                number("labels", "backgroundTransparency", fr ? "Transparence de l'arrière-plan (%)" : "Background transparency (%)", objectValue(dv, "labels", "backgroundTransparency", 0), 0, 100),
+        const labels = card("labels", L("Labels"), [
+            group("labels_group", L("Labels"), [
+                dropdown("labels", "mode", L("Show"), choice(dv, "labels", "mode", LABELS), items(LABELS)),
+                number("labels", "fontSize", L("Text size"), objectValue(dv, "labels", "fontSize", this.look().value), 8, 20),
+                toggle("labels", "enableBackground", L("Background"), objectValue(dv, "labels", "enableBackground", false)),
+                color("labels", "backgroundColor", L("Background color"), objectValue(dv, "labels", "backgroundColor", "#FFFFFF")),
+                number("labels", "backgroundTransparency", L("Background transparency (%)"), objectValue(dv, "labels", "backgroundTransparency", 0), 0, 100),
             ]),
         ]);
-        const target = card("target", fr ? "Cible" : "Target", [
-            group("target_group", fr ? "Cible" : "Target", [
-                color("target", "fill", fr ? "Couleur de la cible" : "Target color", objectValue(dv, "target", "fill", this.look().label)),
-                number("target", "width", fr ? "Épaisseur de la cible" : "Target width", objectValue(dv, "target", "width", minimal(this.look()) ? 2 : 3), 1, 10),
-                dropdown("target", "style", fr ? "Style de la cible" : "Target style", choice(dv, "target", "style", lineStyleItems(fr)), lineStyleItems(fr)),
-                color("target", "varianceColor", fr ? "Couleur du texte de l'écart" : "Variance text color", objectValue(dv, "target", "varianceColor", this.look().label)),
+        const target = card("target", L("Target"), [
+            group("target_group", L("Target"), [
+                color("target", "fill", L("Target color"), objectValue(dv, "target", "fill", this.look().label)),
+                number("target", "width", L("Target width"), objectValue(dv, "target", "width", minimal(this.look()) ? 2 : 3), 1, 10),
+                dropdown("target", "style", L("Target style"), choice(dv, "target", "style", lineStyleItems(this.locale)), lineStyleItems(this.locale)),
+                color("target", "varianceColor", L("Variance text color"), objectValue(dv, "target", "varianceColor", this.look().label)),
             ]),
         ]);
-        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [
-            group("valueAxis_range", fr ? "Plage" : "Range", this.rangeRows("valueAxis")),
-            group("valueAxis_grid", fr ? "Quadrillage" : "Gridlines", this.gridRows()),
+        const valueAxis = card("valueAxis", L("Y axis"), [
+            group("valueAxis_range", L("Range|axis"), this.rangeRows("valueAxis")),
+            group("valueAxis_grid", L("Gridlines"), this.gridRows()),
         ]);
         return this.pane([waterfall, colors, labels, target, valueAxis], [this.plotAreaCard(), this.outlineCard()]) as any;
     }

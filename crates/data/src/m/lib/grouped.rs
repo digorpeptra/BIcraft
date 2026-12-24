@@ -4,18 +4,22 @@
 //! Role: evaluate table aggregation (fast-path)
 //!
 //! `each List.Sum([Amount])` and the few others of [`Agg`] are read off the group's rows by the
-//! workers. Any other aggregation, and a group whose rows give anything but a plain result (a text
-//! to add, an error value), is the evaluator's, called on the group's table. Both go group by group
+//! workers. Any other function that reads only the group is called by the workers on the group's
+//! table ([`Carried`]). The others, and a group whose rows give anything but a plain result (a text
+//! to add, an error value), are the evaluator's, called on the group's table. All go group by group
 //! in its order, the steps it counts counted.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::columns::{Dict, Groups, compare, hash, on_pool, same_key};
 use super::table::make_rows;
 use crate::m::ast::Expr;
-use crate::m::cols::{Cells, Col, Joined, Rows, View, gather, tag};
-use crate::m::eval::blocks::{BLOCK, library};
+use crate::m::cols::{Cells, Col, Flat, Joined, Rows, View, gather, tag};
+use crate::m::eval::blocks::{BLOCK, CARRIED_BLOCK, CARRIED_MIN, fields_read, library};
+use crate::m::eval::carried::{Carried, Got, Plain, Simple};
 use crate::m::eval::{Env, Interp};
 use crate::m::value::{Column, Func, Res, Table, Value};
 
@@ -36,12 +40,14 @@ pub(super) enum Agg {
 }
 
 /// What a worker makes of a group.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Made {
     Null,
     Number(f64),
     /// The value of this row of the column.
     Row(u32),
+    /// What a function called on the group's table gives, and its steps.
+    Called(Box<(Plain, u64)>),
     /// Left to the evaluator.
     Slow,
 }
@@ -53,9 +59,96 @@ impl Made {
             Made::Null => Some(Value::Null),
             Made::Number(x) => Some(Value::num(x)),
             Made::Row(r) => Some(cells.value(r as usize)),
-            Made::Slow => None,
+            Made::Called(..) | Made::Slow => None,
         }
     }
+}
+
+/// An aggregation the workers call on the table of each group.
+struct Called<'a> {
+    function: Carried,
+    names: Vec<(&'a str, Simple)>,
+    /// The columns it may read; the others are nulls in the table it is given.
+    views: Vec<Option<&'a Arc<Flat>>>,
+}
+
+impl<'a> Called<'a> {
+    /// `f` called on groups of rows of `t`, whose columns are `cols`, `cells` those held as cells; `None`:
+    /// the evaluator calls it.
+    fn of(interp: &Interp, f: &Value, t: &'a Table, cells: &'a [Option<Cow<'a, Cells>>]) -> Option<Self> {
+        // a table's keys and types are not among what is carried
+        if t.rows.len() < CARRIED_MIN || !t.keys.is_empty() || t.partition.is_some() || is_itself(f) {
+            return None;
+        }
+        let names = t.columns.iter().map(|c| Some((&*c.name, Simple::of(&c.ty)?)));
+        let used = fields_read(f, t);
+        let views = cells.iter().enumerate().map(|(i, c)| {
+            match (used.as_ref().is_none_or(|u| u.get(i) == Some(&true)), c) {
+                (false, _) => Some(None),
+                (true, Some(c)) => Some(Some(c.flat())),
+                // the tables of a join stay with the evaluator
+                (true, None) => None,
+            }
+        });
+        Some(Self {
+            names: names.collect::<Option<_>>()?,
+            views: views.collect::<Option<_>>()?,
+            function: Carried::of(interp, f).filter(|c| !c.pending)?,
+        })
+    }
+
+    /// The function called on each group of `run`.
+    fn run(&self, groups: &Groups, run: Range<usize>, stopped: &(dyn Fn() -> bool + Sync)) -> Vec<Made> {
+        let mut own = self.function.own();
+        let columns: Vec<Column> = self
+            .names
+            .iter()
+            .map(|(name, ty)| Column {
+                name: Rc::from(*name),
+                ty: ty.make(),
+            })
+            .collect();
+        let cols: Vec<Option<Rc<Col>>> = self
+            .views
+            .iter()
+            .map(|v| v.map(|f| Rc::new(Col::Cells(Cells::new(Arc::clone(f), Vec::new())))))
+            .collect();
+        let one = |g: usize| {
+            let rows = groups.rows(g);
+            let odd = |v: &Arc<Flat>| rows.iter().any(|&r| v.view().tag(r as usize) == tag::ODD);
+            if stopped() || self.views.iter().flatten().any(|v| odd(v)) {
+                return Made::Slow;
+            }
+            let pick = Rc::new(rows.to_vec());
+            let mut nulls = None;
+            let cols = cols.iter().map(|c| match c {
+                Some(c) => Rc::new(Col::Pick(Rc::clone(c), Rc::clone(&pick))),
+                None => Rc::clone(nulls.get_or_insert_with(|| Rc::new(Col::Cells(Cells::nulls(rows.len()))))),
+            });
+            let table = Table {
+                columns: columns.clone(),
+                rows: Rows::of_cols(rows.len(), cols.collect()),
+                keys: Vec::new(),
+                partition: None,
+                cube: None,
+            };
+            match own.call(vec![Value::table(table)]) {
+                Ok((Got::Cell(c), steps)) => Made::Called(Box::new((Plain::Cell(c), steps))),
+                Ok((Got::Other(v), steps)) => Made::Called(Box::new((v, steps))),
+                Err(_) => Made::Slow,
+            }
+        };
+        run.map(one).collect()
+    }
+}
+
+/// Whether `f` gives the group's table itself (`each _`), which holds its rows without a copy.
+fn is_itself(f: &Value) -> bool {
+    let Value::Function(f) = f else { return false };
+    let Func::Closure { params, body, .. } = &**f else {
+        return false;
+    };
+    matches!((params.as_slice(), &**body), ([p], Expr::Ident(n)) if *n == p.name)
 }
 
 /// The library function `e` calls with one argument, and the argument.
@@ -215,12 +308,12 @@ impl Agg {
     }
 }
 
-/// The groups in runs of about a block of rows.
-fn runs(groups: &Groups) -> Vec<Range<usize>> {
+/// The groups in runs of about `size` rows.
+fn runs(groups: &Groups, size: usize) -> Vec<Range<usize>> {
     let (mut out, mut from, mut rows) = (Vec::new(), 0, 0usize);
     for g in 0..groups.len() {
         rows = rows.saturating_add(groups.rows(g).len());
-        if rows >= BLOCK {
+        if rows >= size {
             out.push(from..g + 1);
             (from, rows) = (g + 1, 0);
         }
@@ -244,12 +337,30 @@ pub(super) fn group(
 ) -> Res<Value> {
     let aggs: Vec<Option<Agg>> = fns.iter().map(|f| Agg::of(interp, f, t)).collect();
     // what each reads: nested tables are the evaluator's
-    let read: Vec<Option<std::borrow::Cow<'_, Cells>>> = aggs
+    let read: Vec<Option<Cow<'_, Cells>>> = aggs
         .iter()
         .map(|a| cols.get(a.and_then(Agg::column)?)?.cells())
         .collect();
     let views: Vec<Option<View<'_>>> = read.iter().map(|c| c.as_ref().map(|c| c.view())).collect();
-    let runs = runs(groups);
+    let cells: Vec<Option<Cow<'_, Cells>>> = cols.iter().map(|c| c.cells()).collect();
+    let called: Vec<Option<Called<'_>>> = fns
+        .iter()
+        .zip(&aggs)
+        .map(|(f, a)| {
+            if a.is_none() {
+                Called::of(interp, f, t, &cells)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let size = if called.iter().any(Option::is_some) {
+        CARRIED_BLOCK
+    } else {
+        BLOCK
+    };
+    let runs = runs(groups, size);
+    let stopped = interp.stopped();
     let by = std::hash::RandomState::new();
     // a run of groups by one aggregation at a time
     let n = fns.len();
@@ -257,25 +368,35 @@ pub(super) fn group(
         let (Some(run), f) = (i.checked_div(n).and_then(|r| runs.get(r)), i.checked_rem(n)) else {
             return Vec::new();
         };
+        if let Some(Some(called)) = f.and_then(|f| called.get(f)) {
+            return called.run(groups, run.clone(), &stopped);
+        }
         let agg = f.and_then(|f| Some(((*aggs.get(f)?)?, *views.get(f)?)));
         let Some((agg, view)) = agg else { return Vec::new() };
         run.clone().map(|g| agg.run(view, groups.rows(g), &by)).collect()
     });
     interp.check_stop()?;
     let mut out: Vec<Joined> = fns.iter().map(|_| Joined::with_capacity(groups.len())).collect();
+    let mut names = None;
     for (run, made) in runs.iter().zip(made.chunks(n.max(1))) {
         for (i, g) in run.clone().enumerate() {
             let rows = groups.rows(g);
             let mut table = None;
             for (f, out) in out.iter_mut().enumerate() {
-                let made = made.get(f).and_then(|m| m.get(i)).copied().unwrap_or(Made::Slow);
+                let made = made.get(f).and_then(|m| m.get(i)).unwrap_or(&Made::Slow);
                 let v = match made {
                     Made::Null => Value::Null,
-                    Made::Number(x) => Value::num(x),
+                    Made::Number(x) => Value::num(*x),
+                    Made::Called(called) => {
+                        let (v, steps) = &**called;
+                        interp.tick(steps.saturating_add(1))?;
+                        out.push(&v.value_after(&mut names));
+                        continue;
+                    }
                     Made::Row(r) => read
                         .get(f)
                         .and_then(Option::as_ref)
-                        .map_or(Value::Null, |c| c.value(r as usize)),
+                        .map_or(Value::Null, |c| c.value(*r as usize)),
                     Made::Slow => {
                         interp.tick(1)?;
                         let of = table.get_or_insert_with(|| Value::table(groups.table(t, cols, g)));

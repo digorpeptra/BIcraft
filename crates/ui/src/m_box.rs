@@ -14,6 +14,7 @@ use egui::{Id, Key, Modifiers, RichText, Stroke, Ui, vec2};
 
 use bicraft_mlang::{Item, ItemKind};
 
+use crate::bidi_code::Code;
 use crate::formula;
 use crate::i18n::Lang;
 use crate::theme::Tokens;
@@ -113,9 +114,11 @@ pub fn show(
     }
     let out = ui
         .add_enabled_ui(enabled, |ui| {
-            let edit = egui::TextEdit::multiline(text)
+            let edit = crate::text_box::TextEdit::multiline(text)
                 .id(id)
                 .code_editor()
+                .code(Code::M)
+                .lock_focus(false)
                 .desired_rows(rows.max(1))
                 .desired_width(w)
                 .char_limit(1 << 20);
@@ -268,7 +271,7 @@ fn hover_ui(
     if !out.galley.rect.contains(local.to_pos2()) {
         return;
     }
-    let ch = out.galley.cursor_from_pos(local).index.0;
+    let ch = crate::caret::cursor_at(&out.galley, local).index.0;
     let at = bicraft_mlang::byte_of_char(text, ch);
     let Some(h) = bicraft_mlang::hover(text, at, &names.scope()) else {
         return;

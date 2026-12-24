@@ -10,4 +10,5 @@
 /dist
 /log
 /target-*/
-/.claude/
+/.claude/*
+!/.claude/skills

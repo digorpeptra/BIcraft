@@ -4,8 +4,8 @@
 //!
 //! Role: parse duckdb
 
-use std::cell::Cell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::{Error, Result, corrupt, unsupported};
 
@@ -21,8 +21,14 @@ const META_COUNT: u64 = 64;
 /// BIcraft reads.
 pub const STORAGE_VERSION: u64 = 64;
 /// The newest storage version BIcraft reads: 65 to 68 are the versions of DuckDB 1.2 to 1.5,
-/// written when a database is attached with their `STORAGE_VERSION`.
-pub const LATEST_STORAGE_VERSION: u64 = 68;
+/// written when a database is attached with their `STORAGE_VERSION`; 69 is the one DuckDB 2.0
+/// writes by default.
+pub const LATEST_STORAGE_VERSION: u64 = 69;
+/// What DuckDB 2.0 and later write in the main header in place of the storage version, which the
+/// database headers then hold (`single_file_block_manager.cpp`).
+const VERSION_IN_DATABASE_HEADER: u64 = 999;
+/// The first storage version the database headers hold.
+const FIRST_IN_DATABASE_HEADER: u64 = 69;
 /// The smallest and largest block allocation sizes DuckDB accepts.
 const MIN_ALLOC: u64 = 16384;
 const MAX_ALLOC: u64 = 262_144;
@@ -32,7 +38,8 @@ pub(crate) const VECTOR_SIZE: u64 = 2048;
 /// What the headers of a DuckDB file say.
 #[derive(Debug, Clone)]
 pub struct Header {
-    /// The storage version of the main header (64 for the files DuckDB 1.x writes by default).
+    /// The storage version: the main header's (64 for the files DuckDB 1.x writes by default), or
+    /// from DuckDB 2.0 on the database header's (69).
     pub version: u64,
     /// The DuckDB release that last wrote the file (`v1.5.6`), as it recorded it.
     pub library: String,
@@ -47,7 +54,7 @@ pub struct Header {
     /// Where the catalog starts (a metadata pointer), `u64::MAX` for an empty database.
     pub meta_block: u64,
     /// The serialization version of the catalog and table data: 1 for storage version 64, then
-    /// 4 to 7 for DuckDB 1.2 to 1.5 (`storage_info.cpp`).
+    /// 4 to 7 for DuckDB 1.2 to 1.5 (`storage_info.cpp`), the storage version itself from 69 on.
     pub serialization: u64,
     /// The database's identifier (storage versions 67 and later; zeros before), which its
     /// `.wal` names.
@@ -101,8 +108,8 @@ pub(crate) struct Image {
     bytes: Vec<u8>,
     alloc: usize,
     blocks: u64,
-    /// Per block: 0 not checked yet, 1 checksum good.
-    checked: Vec<Cell<u8>>,
+    /// Per block: 0 not checked yet, 1 checksum good (several threads may read one block).
+    checked: Vec<AtomicU8>,
 }
 
 impl Image {
@@ -113,13 +120,18 @@ impl Image {
             return Err(Error::NotDuckDb("the magic bytes DUCK are missing at offset 8"));
         }
         let main = header_body(&bytes, 0, "main header")?;
-        let version = le_u64(main, 4).unwrap_or_default();
-        if !(STORAGE_VERSION..=LATEST_STORAGE_VERSION).contains(&version) {
-            return Err(unsupported(format!(
+        let stated = le_u64(main, 4).unwrap_or_default();
+        let newest = |version: u64| {
+            unsupported(format!(
                 "storage version {version} (BIcraft reads versions {STORAGE_VERSION} to {LATEST_STORAGE_VERSION}, which \
-                 DuckDB 0.9 to 1.5 write; open the file in DuckDB and EXPORT/IMPORT it, or attach it with \
+                 DuckDB 0.9 to 2.0 write; open the file in DuckDB and EXPORT/IMPORT it, or attach it with \
                  STORAGE_VERSION 'v1.5.0')"
-            )));
+            ))
+        };
+        if stated != VERSION_IN_DATABASE_HEADER
+            && !(STORAGE_VERSION..=LATEST_STORAGE_VERSION).contains(&stated)
+        {
+            return Err(newest(stated));
         }
         let flags = le_u64(main, 12).unwrap_or_default();
         if flags & 1 != 0 {
@@ -139,13 +151,26 @@ impl Image {
             }
             let [iteration, meta, _free, count, alloc, vector, compat] = f;
             // Version 64 has no serialization version field: its serialization is version 1.
-            let serialization = if version == STORAGE_VERSION { 1 } else { compat };
+            let serialization = if stated == STORAGE_VERSION { 1 } else { compat };
             if best.is_none_or(|(it, _)| iteration > it) {
                 best = Some((iteration, [meta, count, alloc, vector, serialization, 0]));
             }
         }
         let Some((iteration, [meta_block, block_count, alloc, vector, serialization, _])) = best else {
             return Err(corrupt("no database header"));
+        };
+        let version = if stated == VERSION_IN_DATABASE_HEADER {
+            if serialization > LATEST_STORAGE_VERSION {
+                return Err(newest(serialization));
+            }
+            if serialization < FIRST_IN_DATABASE_HEADER {
+                return Err(corrupt(format!(
+                    "storage version {serialization} in a database header"
+                )));
+            }
+            serialization
+        } else {
+            stated
         };
         let alloc = if alloc == 0 { MAX_ALLOC } else { alloc };
         if !(MIN_ALLOC..=MAX_ALLOC).contains(&alloc) || !alloc.is_power_of_two() {
@@ -160,7 +185,7 @@ impl Image {
         let alloc_us = usize::try_from(alloc).map_err(|_| corrupt("block size"))?;
         let in_file = (bytes.len().saturating_sub(BLOCK_START) / alloc_us) as u64;
         let blocks = block_count.min(in_file);
-        let checked = (0..blocks).map(|_| Cell::new(0)).collect();
+        let checked = (0..blocks).map(|_| AtomicU8::new(0)).collect();
         let header = Header {
             version,
             library,
@@ -203,11 +228,11 @@ impl Image {
             .checked
             .get(i)
             .ok_or_else(|| corrupt(format!("block {id}")))?;
-        if state.get() == 0 {
+        if state.load(Ordering::Relaxed) == 0 {
             if le_u64(sum, 0).unwrap_or_default() != checksum(body) {
                 return Err(corrupt(format!("the checksum of block {id} does not match")));
             }
-            state.set(1);
+            state.store(1, Ordering::Relaxed);
         }
         Ok(body)
     }
@@ -218,7 +243,7 @@ impl Image {
         let in_file = (self.bytes.len().saturating_sub(BLOCK_START) / self.alloc) as u64;
         if in_file > self.blocks {
             self.blocks = in_file;
-            self.checked.resize_with(in_file as usize, || Cell::new(0));
+            self.checked.resize_with(in_file as usize, || AtomicU8::new(0));
         }
     }
 

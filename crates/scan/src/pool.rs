@@ -82,6 +82,13 @@ fn pool() -> Option<&'static rayon_core::ThreadPool> {
 /// Runs `task(i)` for every `i` in `0..n`, in parallel: the calling thread runs `task(0)` and
 /// the pool the others. Returns when all are done; `false` when one of them panicked.
 pub fn run(n: usize, task: impl Fn(usize) + Sync) -> bool {
+    run_dyn(n, &task)
+}
+
+/// [`run`], compiled once: the scopes, spawns and panic guards below would otherwise be generated
+/// again in every crate for each closure given to [`run`], [`map`] and [`each`]. The price is one
+/// indirect call per task, against the microseconds it takes to hand a task to a worker.
+fn run_dyn(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
     let failed = AtomicBool::new(false);
     let one = |i: usize| {
         if catch_unwind(AssertUnwindSafe(|| task(i))).is_err() {

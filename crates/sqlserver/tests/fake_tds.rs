@@ -91,6 +91,9 @@ fn foreign_keys() -> Vec<u8> {
     t
 }
 
+/// `varbinary(8)` (`[MS-TDS]` 2.2.5.4.3, `BIGVARBINTYPE`).
+const VARBINARY: &[u8] = &[0xA5, 8, 0];
+
 /// The answers of the fake `Sales` database.
 fn answer(sql: &str) -> Option<Vec<u8>> {
     let all = "SELECT [id], [day], [qty], [amount], CAST([status] AS nvarchar(50)) AS [status], [city] FROM [dbo].[Orders]";
@@ -99,6 +102,12 @@ fn answer(sql: &str) -> Option<Vec<u8>> {
         s if s == sql::foreign_keys(None) || s == sql::foreign_keys(Some("Sales")) => foreign_keys(),
         ORDERS_COLUMNS => orders_meta(tok::VARCHAR),
         s if s == all => orders_rows(),
+        "SELECT TOP (0) * FROM [dbo].[Recent]" => tok::columns(&[("id", tok::INT), ("raw", VARBINARY)]),
+        "SELECT [id] FROM [dbo].[Recent]" => {
+            let mut t = tok::columns(&[("id", tok::INT)]);
+            t.extend_from_slice(&tok::row(&[&tok::int(Some(7))]));
+            t
+        }
         "SELECT TOP (2) [id], [qty] FROM [dbo].[Orders] WHERE [qty] >= 2 AND [day] >= DATEFROMPARTS(2026, 1, 1) ORDER BY [qty] DESC, [id] ASC" =>
         {
             let mut t = tok::columns(&[("id", tok::INT), ("qty", tok::INT)]);
@@ -223,6 +232,23 @@ fn desktop_navigation_query_loads_a_table() {
     assert_eq!(seen.batches[0], sql::objects(None));
     assert_eq!(seen.batches[1], ORDERS_COLUMNS);
     assert!(seen.batches[2].contains("CAST([status] AS nvarchar(50)) AS [status]"));
+}
+
+/// A table with a binary column loads without it, said, and the server is not asked for it.
+#[test]
+fn a_table_with_a_binary_column_loads_the_others() {
+    let srv = server();
+    let m = format!(
+        "Sql.Database(\"{}\", \"Sales\"){{[Schema=\"dbo\",Item=\"Recent\"]}}[Data]",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&connector(USER, PASSWORD, true))).unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(7)]);
+    assert_eq!(t.left_out(), ["raw"]);
+    assert_eq!(
+        srv.seen().batches.last().unwrap(),
+        "SELECT [id] FROM [dbo].[Recent]"
+    );
 }
 
 #[test]
@@ -634,6 +660,34 @@ fn refused_logins_and_connections() {
     assert!(load_m_with(&q3, &options(&connector(USER, PASSWORD, true))).is_err());
 }
 
+/// The certificate a SQL Server makes for itself (X.509 version 1) is taken when the user trusts
+/// any certificate, and refused otherwise.
+#[test]
+fn a_self_signed_version_1_certificate_needs_trust() {
+    let srv = fake::start(Script {
+        self_signed: true,
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let e = load(&srv, " in dbo_Orders").unwrap_err();
+    assert!(e.to_string().contains("TLS"), "{e}");
+    assert!(srv.seen().logins.is_empty());
+    let trusting = Arc::new(SqlServerConnector::new(
+        Arc::new(|_| {
+            Ok(Credential::Sql {
+                user: USER.into(),
+                password: Password::new(PASSWORD),
+            })
+        }),
+        Settings {
+            trust_server_certificate: true,
+            ..Settings::default()
+        },
+    ));
+    let q = format!("Table.RowCount(Sql.Database(\"{}\", \"Sales\"))", srv.server());
+    load_m_with(&format!("#table({{\"n\"}}, {{{{{q}}}}})"), &options(&trusting)).unwrap();
+}
+
 /// Against a real SQL Server, only when `BICRAFT_SQLSERVER_TEST_SERVER` (and
 /// `BICRAFT_SQLSERVER_USER`, `BICRAFT_SQLSERVER_PASSWORD`, optionally
 /// `BICRAFT_SQLSERVER_TEST_DATABASE`, default `master`) are set.
@@ -669,7 +723,8 @@ fn real_server_opt_in() {
     let t = load_m_with(&m, &options(&c)).unwrap();
     assert_eq!(col(&t, "i"), [CellValue::Int(1)]);
     assert_eq!(col(&t, "n"), [CellValue::Text("ü".into())]);
-    let m = format!("Table.FirstN(Sql.Database(\"{server}\", \"{db}\"), 5)");
+    // the navigation table without its tables, which no model column holds
+    let m = format!("Table.RemoveColumns(Sql.Database(\"{server}\", \"{db}\"), {{\"Data\"}})");
     load_m_with(&m, &options(&c)).unwrap();
 }
 

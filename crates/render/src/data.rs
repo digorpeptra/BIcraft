@@ -4,13 +4,15 @@
 //! `chartData`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use bicraft_locale::collation::TextOrder;
+use bicraft_locale::collation::{EquivalenceKey, TextIdentity, TextOrder};
 use serde_json::Value;
 
 use crate::canvas::Rgb;
 use crate::fmt::{ColFmt, Locale, fmt_cell, fmt_parts, iso_serial, month_name};
 use crate::fonts::FontBook;
+use crate::places::Meaning;
 
 pub const PT: f32 = 4.0 / 3.0;
 /// The viewer's placeholder phase range (kept as written there, not 2π).
@@ -149,11 +151,20 @@ pub fn clampf(v: f32, a: f32, b: f32) -> f32 {
     if v.is_nan() { a } else { v.max(a).min(b) }
 }
 
-/// Case-insensitive value key (Power BI compares text without case).
-pub fn sel_key(x: &Value) -> String {
+/// What tells one value of a column from another ([`sel_key`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SelKey {
+    Text(EquivalenceKey),
+    Other(String),
+}
+
+/// The key of a value a slicer selects, a click marks or a colour is set for: texts are one value
+/// as the model's language stores them (`same`: [`Ctx::identity`]), as the engine filters by
+/// them.
+pub fn sel_key(same: TextIdentity, x: &Value) -> SelKey {
     match x {
-        Value::String(s) => format!("s:{}", s.to_lowercase()),
-        _ => key_of(x),
+        Value::String(s) => SelKey::Text(same.key(s)),
+        _ => SelKey::Other(key_of(x)),
     }
 }
 pub fn key_of(x: &Value) -> String {
@@ -178,13 +189,32 @@ pub fn cmp_raw(lang: TextOrder, a: &Value, b: &Value) -> std::cmp::Ordering {
     if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
         return x.partial_cmp(&y).unwrap_or(Ordering::Equal);
     }
-    lang.compare_listed(&st(a), &st(b))
+    lang.compare(&st(a), &st(b))
 }
 
 /// Orders two values of column `c`: by their model sort-by keys when the column has them (a
 /// value without one after those with one), then as `cmp_raw`.
 pub fn cmp_col(lang: TextOrder, c: Option<&Col>, a: &Value, b: &Value) -> std::cmp::Ordering {
-    if let Some(keys) = c.and_then(|c| c.sort_keys.as_ref()) {
+    cmp_by(lang, c.and_then(|c| c.sort_keys.as_deref()), a, b)
+}
+
+/// A column's model sort-by keys: the key of each of its values ([`key_of`]).
+type SortKeys = HashMap<String, Value>;
+
+/// The `sort_keys` of a data column of the snapshot.
+fn sort_keys_of(c: &Value) -> Option<SortKeys> {
+    let pairs = arr(get(c, "sort_keys"));
+    (!pairs.is_empty()).then(|| {
+        pairs
+            .iter()
+            .take(5000)
+            .filter_map(|p| Some((key_of(p.get(0)?), p.get(1)?.clone())))
+            .collect()
+    })
+}
+
+fn cmp_by(lang: TextOrder, keys: Option<&SortKeys>, a: &Value, b: &Value) -> std::cmp::Ordering {
+    if let Some(keys) = keys {
         let o = match (keys.get(&key_of(a)), keys.get(&key_of(b))) {
             (Some(x), Some(y)) => cmp_raw(lang, x, y),
             (Some(_), None) => std::cmp::Ordering::Less,
@@ -196,6 +226,139 @@ pub fn cmp_col(lang: TextOrder, c: Option<&Col>, a: &Value, b: &Value) -> std::c
         }
     }
     cmp_raw(lang, a, b)
+}
+
+/// Writes the values `visual`'s selection and colours name (`slicer.selected`,
+/// `interaction.selected.points`, `format.series_colors`) as its rows spell them: the page, which
+/// cannot tell which texts the model's language takes for one value, then finds them by equality.
+/// A value no row holds stays as it is.
+fn mark_spellings(visual: &mut Value, same: TextIdentity) {
+    // each value named: where it is and the data column it is of
+    let mut named: Vec<(String, Option<usize>)> = Vec::new();
+    let column = |v: &Value, k: &str| get(v, k).as_u64().and_then(|c| usize::try_from(c).ok());
+    for i in 0..arr(get(get(visual, "slicer"), "selected")).len().min(1000) {
+        named.push((format!("/slicer/selected/{i}"), Some(0)));
+    }
+    let points = arr(get(get(get(visual, "interaction"), "selected"), "points"));
+    for (i, p) in points.iter().enumerate().take(1000) {
+        for (j, e) in arr(p).iter().enumerate().take(16) {
+            named.push((format!("/interaction/selected/points/{i}/{j}/v"), column(e, "c")));
+        }
+    }
+    let colors = arr(get(get(visual, "format"), "series_colors"));
+    for (i, c) in colors.iter().enumerate().take(500) {
+        named.push((format!("/format/series_colors/{i}/value"), column(c, "column")));
+    }
+    let data = get(visual, "data");
+    let rows = arr(get(data, "rows"));
+    let at = |r: &Value, c: usize| r.get(c).and_then(Value::as_str).map(str::to_string);
+    let mut spelled: HashMap<usize, (HashSet<String>, Option<HashMap<EquivalenceKey, String>>)> =
+        HashMap::new();
+    let mut changes: Vec<(String, String)> = Vec::new();
+    for (path, column) in named {
+        let (Some(c), Some(Value::String(x))) = (column, visual.pointer(&path)) else {
+            continue;
+        };
+        let (texts, keyed) = spelled
+            .entry(c)
+            .or_insert_with(|| (rows.iter().filter_map(|r| at(r, c)).collect(), None));
+        if texts.contains(x) {
+            continue;
+        }
+        let keyed = keyed.get_or_insert_with(|| {
+            let mut first = HashMap::new();
+            for t in rows.iter().filter_map(|r| at(r, c)) {
+                first.entry(same.key(&t)).or_insert(t);
+            }
+            first
+        });
+        if let Some(t) = keyed.get(&same.key(x)) {
+            changes.push((path, t.clone()));
+        }
+    }
+    for (path, t) in changes {
+        if let Some(v) = visual.pointer_mut(&path) {
+            *v = Value::String(t);
+        }
+    }
+}
+
+/// Tells the web page what it has no way to compute, the order and the identity of texts
+/// ([`mark_orders`]'s fields, and the values a selection or a colour names written as the rows
+/// spell them, docs/view-snapshot.md). `culture`: the model's language.
+pub fn mark_texts(visual: &mut Value, culture: Option<&str>) {
+    mark_spellings(visual, TextIdentity::for_culture(culture));
+    mark_orders(visual, culture.unwrap_or_default());
+}
+
+/// Tells the web page the order this renderer lists a visual's values in, which a browser has no
+/// way to compute (docs/view-snapshot.md): `data.columns[].order` on the grouping columns of texts
+/// (dates aside) or with a sort-by column, `"rows"` when the rows come in the order of the values,
+/// else the first row of each value in that order; and
+/// `slicer.missing`, the selected values no row holds, in order, each with how many of the rows'
+/// values come before it. `culture`: the model's language.
+fn mark_orders(visual: &mut Value, culture: &str) {
+    let lang = TextOrder::for_culture(Some(culture));
+    // (these list their rows as they come)
+    let by_rows = matches!(sk(visual, "type"), "tableEx" | "multiRowCard");
+    let slicer = !arr(get(get(visual, "slicer"), "selected")).is_empty();
+    let data = get(visual, "data");
+    let rows = arr(get(data, "rows"));
+    if rows.is_empty() || (by_rows && !slicer) {
+        return;
+    }
+    let mut orders: Vec<(usize, Value)> = Vec::new();
+    let mut missing: Vec<Value> = Vec::new();
+    for (i, c) in arr(get(data, "columns")).iter().enumerate() {
+        if sk(c, "kind") != "column" {
+            continue;
+        }
+        let at = |r: usize| rows.get(r).and_then(|r| r.get(i)).unwrap_or(&Value::Null);
+        let mut seen = std::collections::HashSet::new();
+        let mut firsts: Vec<usize> = (0..rows.len()).filter(|r| seen.insert(key_of(at(*r)))).collect();
+        let keys = sort_keys_of(c);
+        let cmp = |a: &Value, b: &Value| cmp_by(lang, keys.as_ref(), a, b);
+        let sorted = firsts.is_sorted_by(|a, b| cmp(at(*a), at(*b)).is_le());
+        if !sorted {
+            firsts.sort_by(|a, b| cmp(at(*a), at(*b)));
+        }
+        if i == 0 && slicer {
+            let mut absent: Vec<&Value> = arr(get(get(visual, "slicer"), "selected"))
+                .iter()
+                .take(1000)
+                .filter(|x| !seen.contains(&key_of(x)))
+                .collect();
+            absent.sort_by(|a, b| cmp(a, b));
+            missing = absent
+                .into_iter()
+                .map(|x| serde_json::json!([x, firsts.partition_point(|r| cmp(at(*r), x).is_lt())]))
+                .collect();
+        }
+        let texts = sk(c, "data_type") != "dateTime" && firsts.iter().any(|r| at(*r).is_string());
+        if !by_rows && firsts.len() > 1 && (texts || keys.is_some()) {
+            orders.push((
+                i,
+                if sorted {
+                    Value::from("rows")
+                } else {
+                    serde_json::json!(firsts)
+                },
+            ));
+        }
+    }
+    for (i, order) in orders {
+        if let Some(c) = visual
+            .pointer_mut(&format!("/data/columns/{i}"))
+            .and_then(Value::as_object_mut)
+        {
+            c.insert("order".into(), order);
+        }
+    }
+    if !missing.is_empty()
+        && let Some(s) = visual.get_mut("slicer").and_then(Value::as_object_mut)
+    {
+        s.insert("missing".into(), Value::Array(missing));
+    }
 }
 
 // --- context -------------------------------------------------------------------------------
@@ -235,6 +398,8 @@ pub struct Ctx<'a> {
     pub loc: Locale,
     /// The order of texts in the model's language (whatever culture the numbers are drawn in).
     pub order: TextOrder,
+    /// Which texts are one value in the model's language.
+    pub identity: TextIdentity,
     fmts: HashMap<(String, String), String>,
     fmts_by_name: HashMap<String, String>,
     types: HashMap<(String, String), String>,
@@ -243,6 +408,8 @@ pub struct Ctx<'a> {
     col_fmts: HashMap<(String, String), String>,
     /// The measures and columns with the Image URL data category: their values are images.
     images: HashSet<(String, String)>,
+    /// What the columns with a geographic data category name (a map's locations).
+    places: HashMap<(String, String), Meaning>,
     /// The report's pages, for page navigators.
     pub pages: Vec<NavPage>,
     /// The report's bookmarks in their order (the snapshot's `bookmarks`), for bookmark
@@ -267,6 +434,9 @@ pub struct Ctx<'a> {
     strings: Value,
     /// The language of those phrases (`ui.strings_language`, e.g. `fr`), empty when absent.
     pub ui_lang: String,
+    /// The reader's own language tag (`ui.language`, e.g. `ar-SA`), whose phrases may fall back to
+    /// English: a visual that reads as its reader's language is written follows it.
+    pub locale: String,
     /// The hit map being recorded (`RenderOptions::hits`) and the visual being drawn.
     pub ix: crate::hits::Ix,
     /// Where the reader's pointer is (`RenderOptions::pointer`): the button, shape or navigator
@@ -277,9 +447,13 @@ pub struct Ctx<'a> {
     /// The first item the reader scrolled each visual to, by visual name
     /// (`RenderOptions::scroll`).
     pub scroll: HashMap<String, usize>,
+    /// An organization chart's tree is drawn whole (`RenderOptions::whole_trees`).
+    pub whole_trees: bool,
     /// The visuals whose rows past those given the app reads as the reader scrolls
     /// (`RenderOptions::read_further`).
     pub read_further: std::collections::HashSet<String>,
+    /// Not drawn again as the reader scrolls (`RenderOptions::still`).
+    pub still: bool,
     /// The reader's today, a serial day (`RenderOptions::today`).
     pub today: Option<f64>,
     /// The theme's `good` and `bad` sentiment colours (`theme.good`, `theme.bad`), when it sets
@@ -378,6 +552,13 @@ impl<'a> Ctx<'a> {
         self.scroll.get(&self.ix.page_visual().1).copied().unwrap_or(0)
     }
 
+    /// The first entry the reader scrolled the legend of the chart being drawn to
+    /// (`RenderOptions::scroll` under [`crate::hits::legend_key`]; 0 when not scrolled).
+    pub fn scrolled_legend(&self) -> usize {
+        let key = crate::hits::legend_key(&self.ix.page_visual().1);
+        self.scroll.get(&key).copied().unwrap_or(0)
+    }
+
     /// Whether the app reads the rows of the visual being drawn past those given
     /// (`RenderOptions::read_further`, #35).
     pub fn reads_further(&self) -> bool {
@@ -410,6 +591,7 @@ impl<'a> Ctx<'a> {
         let mut types = HashMap::new();
         let mut col_fmts = HashMap::new();
         let mut images = HashSet::new();
+        let mut places = HashMap::new();
         let image_url = |v: &Value| sk(v, "data_category").eq_ignore_ascii_case("ImageUrl");
         let mut n = 0usize;
         'outer: for tb in arr(get(model, "tables")) {
@@ -439,6 +621,10 @@ impl<'a> Ctx<'a> {
                 if image_url(c) {
                     images.insert((tn.clone(), sk(c, "name").to_string()));
                 }
+                let place = Meaning::of(sk(c, "data_category"));
+                if place != Meaning::Any {
+                    places.insert((tn.clone(), sk(c, "name").to_string()), place);
+                }
                 types.insert(
                     (tn.clone(), sk(c, "name").to_string()),
                     sk(c, "data_type").to_string(),
@@ -448,6 +634,20 @@ impl<'a> Ctx<'a> {
                         (tn.clone(), sk(c, "name").to_string()),
                         clip(sk(c, "format_string"), 200),
                     );
+                }
+            }
+            // a hierarchy's level shown under its own name holds its column's texts
+            for l in arr(get(tb, "hierarchy_levels"))
+                .iter()
+                .flat_map(|h| arr(get(h, "levels")))
+                .take(1000)
+            {
+                let (level, column) = (sk(l, "name"), sk(l, "column"));
+                let named = |n: &str| (tn.clone(), n.to_string());
+                if !types.contains_key(&named(level))
+                    && let Some(p) = places.get(&named(column)).copied()
+                {
+                    places.insert(named(level), p);
                 }
             }
         }
@@ -483,7 +683,9 @@ impl<'a> Ctx<'a> {
             pointer: None,
             gantt: HashMap::new(),
             scroll: HashMap::new(),
+            whole_trees: false,
             read_further: std::collections::HashSet::new(),
+            still: false,
             today: None,
             theme_good: Rgb::from_value(get(t, "good")),
             theme_bad: Rgb::from_value(get(t, "bad")),
@@ -495,6 +697,7 @@ impl<'a> Ctx<'a> {
             classes,
             strings: get(get(snap, "ui"), "strings").clone(),
             ui_lang: sk(get(snap, "ui"), "strings_language").chars().take(20).collect(),
+            locale: sk(get(snap, "ui"), "language").chars().take(40).collect(),
             fg2: if default {
                 Rgb(0x60, 0x5e, 0x5c)
             } else {
@@ -536,11 +739,13 @@ impl<'a> Ctx<'a> {
                     .unwrap_or("en-US"),
             ),
             order: TextOrder::for_culture(get(model, "culture").as_str()),
+            identity: TextIdentity::for_culture(get(model, "culture").as_str()),
             fmts,
             fmts_by_name,
             types,
             col_fmts,
             images,
+            places,
             pages,
             bookmarks,
             bookmark,
@@ -660,7 +865,11 @@ pub struct Col {
     pub rc: Rc,
     pub kind: String,
     pub typ: String,
+    /// Its format: the measure's static one, or, when its values have their own ([`Col::own`]), what
+    /// a value drawn without its cell (an axis' tick) takes.
     pub fmt: String,
+    /// Set by [`settle_formats`] when its values have formats of their own.
+    pub own: Option<OwnFmts>,
     pub func: String,
     /// A sparkline column's look (its cells are drawn as small charts).
     pub spark: Option<SparkStyle>,
@@ -669,6 +878,17 @@ pub struct Col {
     pub sort_keys: Option<std::sync::Arc<HashMap<String, Value>>>,
     /// An Image URL measure or column: its cells draw the image their URL holds.
     pub image: bool,
+    /// What its texts name, from the column's data category.
+    pub place: Meaning,
+}
+
+/// The formats of a column whose values have their own ([`CellFormats`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnFmts {
+    /// The measure's static format, that of a value without its own.
+    fixed: Arc<str>,
+    /// The format in the visual's own filter context.
+    total: Arc<str>,
 }
 
 impl Col {
@@ -678,6 +898,25 @@ impl Col {
             kind: self.kind.clone(),
             data_type: self.typ.clone(),
         }
+    }
+    /// [`Col::cf`] for a value of the data, `own` its own format when it has one ([`CellFormats`]).
+    pub fn cf_as(&self, own: Option<&Arc<str>>) -> ColFmt {
+        self.with(own.or(self.own.as_ref().map(|o| &o.fixed)))
+    }
+    /// Whether its values have formats of their own ([`Dataset::cf`]).
+    pub fn has_own_formats(&self) -> bool {
+        self.own.is_some()
+    }
+    /// The format of a total, in the visual's own filter context.
+    pub fn total_cf(&self) -> ColFmt {
+        self.with(self.own.as_ref().map(|o| &o.total))
+    }
+    fn with(&self, fmt: Option<&Arc<str>>) -> ColFmt {
+        let mut cf = self.cf();
+        if let Some(f) = fmt {
+            cf.fmt = f.to_string();
+        }
+        cf
     }
     pub fn is_num_type(&self) -> bool {
         let t = self.typ.to_lowercase();
@@ -827,10 +1066,16 @@ fn field_col(f: &Value, ctx: &Ctx<'_>) -> Col {
         kind: kind.to_string(),
         typ,
         fmt,
+        own: None,
         func: func.to_string(),
         spark: None,
         sort_keys: None,
         image: matches!(kind, "measure" | "column") && ctx.images.contains(&(t.to_string(), n.to_string())),
+        place: ctx
+            .places
+            .get(&(t.to_string(), n.to_string()))
+            .copied()
+            .unwrap_or_default(),
     }
 }
 
@@ -860,10 +1105,12 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
             kind: String::new(),
             typ: String::new(),
             fmt: ctx.fmts_by_name.get(name).cloned().unwrap_or_default(),
+            own: None,
             func: String::new(),
             spark: None,
             sort_keys: None,
             image: false,
+            place: Meaning::Any,
         },
     };
     let rc = match role_class(role) {
@@ -909,25 +1156,16 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
         } else {
             clip(sk(c, "format_string"), 200)
         },
+        own: None,
         func: base.func,
         image: base.image,
+        place: base.place,
         spark: (sk(c, "kind") == "sparkline").then(|| SparkStyle {
             x_name: clip(sk(c, "x_name"), 200),
             y_name: clip(sk(c, "y_name"), 200),
             ..SparkStyle::of(get(c, "sparkline"))
         }),
-        sort_keys: {
-            let pairs = arr(get(c, "sort_keys"));
-            (!pairs.is_empty()).then(|| {
-                std::sync::Arc::new(
-                    pairs
-                        .iter()
-                        .take(5000)
-                        .filter_map(|p| Some((key_of(p.get(0)?), p.get(1)?.clone())))
-                        .collect(),
-                )
-            })
-        },
+        sort_keys: sort_keys_of(c).map(std::sync::Arc::new),
     }
 }
 
@@ -1073,6 +1311,63 @@ pub struct CellStyle {
     pub cat: Option<Rgb>,
 }
 
+/// The formats of the values whose measure has a dynamic format string (`data.formats`): by data
+/// column, then row. Empty without one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CellFormats(HashMap<usize, Vec<Option<Arc<str>>>>);
+
+impl CellFormats {
+    pub fn get(&self, row: usize, col: usize) -> Option<&Arc<str>> {
+        self.0.get(&col)?.get(row)?.as_ref()
+    }
+
+    /// The formats with each column at the place `to` gives it, those it gives none left out.
+    pub fn moved(&self, to: impl Fn(usize) -> Option<usize>) -> CellFormats {
+        CellFormats(
+            self.0
+                .iter()
+                .filter_map(|(c, f)| Some((to(*c)?, f.clone())))
+                .collect(),
+        )
+    }
+
+    /// The formats of the rows `at`, in that order.
+    pub fn of_rows(&self, at: &[usize]) -> CellFormats {
+        let pick = |f: &Vec<Option<Arc<str>>>| at.iter().map(|r| f.get(*r).cloned().flatten()).collect();
+        CellFormats(self.0.iter().map(|(c, f)| (*c, pick(f))).collect())
+    }
+}
+
+/// `data.formats`: the formats of the rows, of each column's total, and of each subtotal level.
+fn formats(d: &Value) -> (CellFormats, HashMap<usize, Option<Arc<str>>>, Vec<CellFormats>) {
+    let f = get(d, "formats");
+    let texts: Vec<Arc<str>> = arr(get(f, "texts"))
+        .iter()
+        .take(200_000)
+        .map(|t| Arc::from(clip(t.as_str().unwrap_or(""), 200)))
+        .collect();
+    let text = |i: &Value| texts.get(usize::try_from(i.as_u64()?).ok()?).cloned();
+    let (mut rows, mut total, mut levels) =
+        (CellFormats::default(), HashMap::new(), Vec::<CellFormats>::new());
+    for e in arr(get(f, "columns")).iter().take(40) {
+        let Some(c) = get(e, "c").as_u64().and_then(|c| usize::try_from(c).ok()) else {
+            continue;
+        };
+        rows.0
+            .insert(c, arr(get(e, "rows")).iter().take(5000).map(text).collect());
+        total.insert(c, text(get(e, "total")));
+        for (i, l) in arr(get(e, "subtotals")).iter().take(64).enumerate() {
+            if levels.len() <= i {
+                levels.resize_with(i + 1, CellFormats::default);
+            }
+            if let Some(slot) = levels.get_mut(i) {
+                slot.0.insert(c, arr(l).iter().take(5000).map(text).collect());
+            }
+        }
+    }
+    (rows, total, levels)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Dataset {
     pub fake: bool,
@@ -1081,6 +1376,10 @@ pub struct Dataset {
     pub rows: Vec<Vec<Value>>,
     pub truncated: bool,
     pub styles: HashMap<(usize, usize), CellStyle>,
+    /// The formats of the rows' values (a total's: [`Col::total_cf`]).
+    pub fmts: CellFormats,
+    /// Why values are left without their dynamic format (`data.formats_reason`).
+    pub unformatted_values: Option<String>,
     /// Filters were ignored (the reason).
     pub note: Option<String>,
     /// Why the values are made up.
@@ -1118,6 +1417,9 @@ pub struct Dataset {
     /// data gives are those of `count` multiples from multiple `offset` of the `all` the whole
     /// result has, in the grid's order (`crate::multiple_ranks`).
     pub multiples: Option<CatWindow>,
+    /// The legend's values over the whole visual, for a small multiple's panel: its series keep
+    /// their place and colour whichever of them the panel has.
+    pub legend: Vec<Value>,
     /// `data.highlights`: the highlighted part of each row (a selection in another visual).
     pub hl: Option<Vec<Vec<Value>>>,
     /// `data.row_colors`: colours a conditional format sets row by row on a property of
@@ -1125,6 +1427,8 @@ pub struct Dataset {
     pub row_colors: std::collections::BTreeMap<String, Vec<Option<String>>>,
     /// `data.error_bars`: each error bar's series column and its bounds per row.
     pub errs: Vec<ErrRows>,
+    /// The estimates and limits of the chart's analytics.
+    pub analytics: Analytics,
     /// `data.gradient_legend`: the range and colours of a chart's gradient data colours.
     pub gradient: Option<GradientLegend>,
 }
@@ -1138,6 +1442,22 @@ pub struct GradientLegend {
     pub colors: Vec<Rgb>,
 }
 
+impl Dataset {
+    /// How the value of row `row`, column `col` displays.
+    pub fn cf(&self, row: usize, col: usize) -> Option<ColFmt> {
+        Some(self.cols.get(col)?.cf_as(self.fmts.get(row, col)))
+    }
+
+    /// [`Dataset::cf`] of a value of `row`, one of `rows` itself (found by address).
+    pub fn cf_in(&self, row: &[Value], col: usize) -> Option<ColFmt> {
+        if self.fmts.0.is_empty() {
+            return self.cols.get(col).map(Col::cf);
+        }
+        let k = self.rows.iter().position(|r| std::ptr::eq(r.as_slice(), row));
+        Some(self.cols.get(col)?.cf_as(k.and_then(|k| self.fmts.get(k, col))))
+    }
+}
+
 fn gradient_legend(v: &Value) -> Option<GradientLegend> {
     let colors: Vec<Rgb> = arr(get(v, "colors"))
         .iter()
@@ -1146,6 +1466,103 @@ fn gradient_legend(v: &Value) -> Option<GradientLegend> {
         .collect();
     let (min, max) = (fin(get(v, "min"))?, fin(get(v, "max"))?);
     (colors.len() >= 2 && min <= max).then_some(GradientLegend { min, max, colors })
+}
+
+/// `data.anomalies`, `data.forecast`, `data.lines` and `data.analytics_limits`.
+#[derive(Debug, Clone, Default)]
+pub struct Analytics {
+    /// The anomalies' data column and each row's estimate.
+    pub anomalies: Option<(usize, Vec<Option<crate::anomaly::Expected>>)>,
+    pub forecast: Option<Forecasts>,
+    /// The analysis lines' values, from every row of the result.
+    pub lines: Vec<crate::lines::Lines>,
+    pub limits: Vec<crate::limits::Limit>,
+}
+
+/// `data.forecast`: the data column forecast and, per legend value (`Null` without a legend), the
+/// axis value and value of the last point used, then of each point forecast with its interval.
+#[derive(Debug, Clone, Default)]
+pub struct Forecasts {
+    pub column: usize,
+    pub series: Vec<ForecastLine>,
+}
+
+/// One series' forecast.
+#[derive(Debug, Clone)]
+pub struct ForecastLine {
+    pub legend: Value,
+    pub from: (f64, f64),
+    pub steps: Vec<crate::forecast::Step>,
+}
+
+impl Analytics {
+    /// Whether the analytics of `kind` are drawn: no limit says they are not.
+    pub fn draws(&self, kind: &str) -> bool {
+        !self.limits.iter().any(|l| l.kind == kind && !l.drawn)
+    }
+
+    fn of(d: &Value) -> Analytics {
+        let bounded = |x: &Value| fin(x).filter(|n| n.abs() <= 1e18);
+        let a = get(d, "anomalies");
+        let anomalies = get(a, "column")
+            .as_u64()
+            .and_then(|c| usize::try_from(c).ok())
+            .map(|c| {
+                let (expected, low, high) =
+                    (arr(get(a, "expected")), arr(get(a, "low")), arr(get(a, "high")));
+                let flags = arr(get(a, "anomaly"));
+                let rows = (0..expected.len().min(crate::anomaly::MAX_POINTS))
+                    .map(|i| {
+                        Some(crate::anomaly::Expected {
+                            expected: expected.get(i).and_then(bounded)?,
+                            low: low.get(i).and_then(bounded)?,
+                            high: high.get(i).and_then(bounded)?,
+                            anomaly: flags.get(i) == Some(&Value::Bool(true)),
+                        })
+                    })
+                    .collect();
+                (c, rows)
+            });
+        let f = get(d, "forecast");
+        let forecast = get(f, "column")
+            .as_u64()
+            .and_then(|c| usize::try_from(c).ok())
+            .map(|column| Forecasts {
+                column,
+                series: arr(get(f, "series"))
+                    .iter()
+                    .take(12)
+                    .filter_map(|s| {
+                        let from = get(s, "from");
+                        Some(ForecastLine {
+                            legend: get(s, "legend").clone(),
+                            from: (
+                                crate::forecast::axis_value(get(from, "at"))?,
+                                bounded(get(from, "value"))?,
+                            ),
+                            steps: arr(get(s, "steps"))
+                                .iter()
+                                .take(crate::forecast::MAX_STEPS)
+                                .filter_map(|p| {
+                                    Some(crate::forecast::Step {
+                                        x: crate::forecast::axis_value(get(p, "at"))?,
+                                        value: bounded(get(p, "value"))?,
+                                        low: bounded(get(p, "low"))?,
+                                        high: bounded(get(p, "high"))?,
+                                    })
+                                })
+                                .collect(),
+                        })
+                    })
+                    .collect(),
+            });
+        Analytics {
+            anomalies,
+            forecast,
+            lines: crate::lines::of_data(d),
+            limits: crate::limits::of_data(d),
+        }
+    }
 }
 
 /// One error bar's bounds (`data.error_bars` entry): per row, the upper and lower value.
@@ -1185,14 +1602,17 @@ pub struct Level {
     pub rows: usize,
     pub cols: usize,
     pub data: Vec<Vec<Value>>,
+    /// The formats of its values.
+    pub fmts: CellFormats,
 }
 
 /// `data.subtotals` (at most 64 levels of 5000 rows).
-fn levels(d: &Value) -> Vec<Level> {
+fn levels(d: &Value, fmts: &[CellFormats]) -> Vec<Level> {
     arr(get(d, "subtotals"))
         .iter()
         .take(64)
-        .filter_map(|l| {
+        .enumerate()
+        .filter_map(|(i, l)| {
             Some(Level {
                 rows: usize::try_from(get(l, "rows").as_u64()?).ok()?,
                 cols: usize::try_from(get(l, "columns").as_u64()?).ok()?,
@@ -1202,9 +1622,42 @@ fn levels(d: &Value) -> Vec<Level> {
                     .take(5000)
                     .cloned()
                     .collect(),
+                fmts: fmts.get(i).cloned().unwrap_or_default(),
             })
         })
         .collect()
+}
+
+/// Gives each column of `totals` (their format in the visual's own filter context, when it is not
+/// the static one) its [`Col::own`], and as `fmt` that total's format when its values' formats all
+/// write the same text around the digits, none when they do not or when it writes no digit: a
+/// value drawn without its cell, as an axis' tick, is then a plain number.
+fn settle_formats(
+    cols: &mut [Col],
+    totals: HashMap<usize, Option<Arc<str>>>,
+    rows: &[Vec<Value>],
+    fmts: &CellFormats,
+    levels: &[Level],
+) {
+    for (c, total) in totals {
+        let Some(col) = cols.get_mut(c) else { continue };
+        let fixed: Arc<str> = std::mem::take(&mut col.fmt).into();
+        let total = total.unwrap_or_else(|| fixed.clone());
+        let mut met: HashSet<&str> = HashSet::new();
+        let parts = levels.iter().map(|l| (l.data.as_slice(), &l.fmts));
+        for (rows, fmts) in std::iter::once((rows, fmts)).chain(parts) {
+            for (k, r) in rows.iter().enumerate() {
+                if r.get(c).is_some_and(|x| !x.is_null()) {
+                    met.insert(fmts.get(k, c).unwrap_or(&fixed));
+                }
+            }
+        }
+        let shared = crate::fmt::around(&total);
+        if shared.is_some() && met.iter().all(|f| crate::fmt::around(f) == shared) {
+            col.fmt = total.to_string();
+        }
+        col.own = Some(OwnFmts { fixed, total });
+    }
 }
 
 /// A window of a matrix's body rows (`data.body`, #35): the rows its data gives are the members
@@ -1364,7 +1817,7 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
         .collect();
     let d = get(v, "data");
     if d.is_object() && sk(d, "status") == "ok" {
-        let cols: Vec<Col> = arr(get(d, "columns"))
+        let mut cols: Vec<Col> = arr(get(d, "columns"))
             .iter()
             .take(40)
             .map(|c| data_col(c, &fields, ctx))
@@ -1433,7 +1886,15 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                 let r = sk(d, "filters_ignored_reason");
                 clip(if r.is_empty() { "filters not applied" } else { r }, 600)
             });
+            let (fmts, totals, level_fmts) = formats(d);
+            let subtotals = levels(d, &level_fmts);
+            settle_formats(&mut cols, totals, &rows, &fmts, &subtotals);
             let mut ds = Dataset {
+                fmts,
+                unformatted_values: Some(sk(d, "formats_reason"))
+                    .filter(|r| !r.is_empty())
+                    .map(|r| clip(r, 600)),
+                legend: Vec::new(),
                 fake: false,
                 empty: false,
                 cols,
@@ -1446,7 +1907,7 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                 unformatted: Some(sk(d, "formatting_ignored_reason"))
                     .filter(|r| !r.is_empty())
                     .map(|r| clip(r, 600)),
-                subtotals: levels(d),
+                subtotals,
                 row_levels: get(d, "row_levels")
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok()),
@@ -1463,6 +1924,7 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                 cats: cat_window(get(d, "categories")),
                 multiples: cat_window(get(d, "multiples")),
                 errs: err_rows(d),
+                analytics: Analytics::of(d),
                 gradient: gradient_legend(get(d, "gradient_legend")),
                 row_colors: crate::bvis::fills_of(get(d, "row_colors")),
                 hl: get(d, "highlights").as_array().map(|a| {
@@ -1540,6 +2002,7 @@ fn drop_hidden(ds: &mut Dataset, hidden: &[bool]) {
             new_of.push(None);
         }
     }
+    let moved = |c: usize| new_of.get(c).copied().flatten();
     let keep_row = |r: &[Value]| -> Vec<Value> {
         r.iter()
             .enumerate()
@@ -1563,7 +2026,9 @@ fn drop_hidden(ds: &mut Dataset, hidden: &[bool]) {
         for r in &mut l.data {
             *r = keep_row(r);
         }
+        l.fmts = l.fmts.moved(moved);
     }
+    ds.fmts = ds.fmts.moved(moved);
     if let Some(h) = &mut ds.hl {
         for r in h.iter_mut() {
             *r = keep_row(r);
@@ -1578,6 +2043,21 @@ fn drop_hidden(ds: &mut Dataset, hidden: &[bool]) {
         .filter_map(|mut e| {
             e.column = new_of.get(e.column).copied().flatten()?;
             Some(e)
+        })
+        .collect();
+    ds.analytics.anomalies =
+        std::mem::take(&mut ds.analytics.anomalies).and_then(|(c, rows)| Some((moved(c)?, rows)));
+    ds.analytics.forecast = std::mem::take(&mut ds.analytics.forecast).and_then(|f| {
+        Some(Forecasts {
+            column: moved(f.column)?,
+            ..f
+        })
+    });
+    ds.analytics.lines = std::mem::take(&mut ds.analytics.lines)
+        .into_iter()
+        .filter_map(|mut l| {
+            l.column = moved(l.column)?;
+            Some(l)
         })
         .collect();
 }
@@ -1864,7 +2344,7 @@ pub struct Axis {
 }
 
 /// A date bound of a continuous category axis as an OLE serial.
-fn date_bound(v: &Value) -> Option<f64> {
+pub(crate) fn date_bound(v: &Value) -> Option<f64> {
     match v {
         Value::String(s) => crate::fmt::iso_serial(s.trim()),
         _ => fin(v).map(|x| {
@@ -1928,7 +2408,17 @@ pub struct TitleF {
 pub struct Colors {
     pub def: Option<Rgb>,
     pub by_col: HashMap<usize, Rgb>,
-    pub by_val: HashMap<String, Rgb>,
+    pub by_val: HashMap<SelKey, Rgb>,
+}
+
+impl Colors {
+    /// The colour set for the value `x`.
+    pub fn of_value(&self, same: TextIdentity, x: &Value) -> Option<Rgb> {
+        if self.by_val.is_empty() {
+            return None;
+        }
+        self.by_val.get(&sel_key(same, x)).copied()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2040,7 +2530,7 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
             continue;
         };
         if c.get("value").is_some() {
-            colors.by_val.insert(sel_key(get(c, "value")), col);
+            colors.by_val.insert(sel_key(ctx.identity, get(c, "value")), col);
         } else if let Some(i) = get(c, "column").as_u64() {
             colors.by_col.insert(i as usize, col);
         } else {
@@ -2241,7 +2731,7 @@ fn visual_styles(f: &mut Fmt, s: &Value) {
 }
 
 /// Sets `path` in `v` (objects made where missing; a non-object on the way is replaced).
-fn set_path(v: &mut Value, path: &[&str], x: Value) {
+pub(crate) fn set_path(v: &mut Value, path: &[&str], x: Value) {
     let Some((last, head)) = path.split_last() else {
         return;
     };
@@ -2350,12 +2840,21 @@ pub struct Series {
     pub pts: Vec<Option<Rgb>>,
     /// Conditional data label colour of each category (`labels.color` by rule).
     pub lpts: Vec<Option<Rgb>>,
+    /// The format of each category's value, when it has one of its own ([`CellFormats`]).
+    pub fmts: Vec<Option<Arc<str>>>,
     pub color: Rgb,
     pub base: Option<Vec<f64>>,
     /// The highlighted part of each category (`data.highlights`), when the visual is highlighted.
     pub hvals: Option<Vec<Option<f64>>>,
     /// Error bar bounds per category, (upper, lower); empty without error bars.
     pub err: Vec<(Option<f64>, Option<f64>)>,
+    /// The expected range of each category (`data.anomalies`); empty without.
+    pub est: Vec<Option<crate::anomaly::Expected>>,
+    /// The values of its analysis lines, from every row (`data.lines`); `None`: the points held
+    /// give them.
+    pub lines: Option<crate::lines::Lines>,
+    /// How the tooltip writes those bounds; `None`: not there.
+    pub(crate) err_tip: Option<crate::error_text::BoundFormat>,
     /// The data column the values come from: `j`, or a legend's value column (every legend
     /// series shares it, and so the error bars set on it).
     pub src: Option<usize>,
@@ -2365,6 +2864,26 @@ impl Series {
     /// Color of category `i` (conditional or per-category first).
     pub fn ptc(&self, i: usize) -> Rgb {
         self.pts.get(i).copied().flatten().unwrap_or(self.color)
+    }
+
+    /// How the value of category `i` displays.
+    pub fn cf(&self, i: usize) -> ColFmt {
+        self.col.cf_as(self.fmts.get(i).and_then(Option::as_ref))
+    }
+
+    /// A row's value, whose own format is `f`, is about to be added to category `i`: its format,
+    /// or none once several rows are added up there.
+    fn set_format(&mut self, i: usize, f: Option<&Arc<str>>) {
+        if f.is_none() && self.fmts.len() <= i {
+            return;
+        }
+        let first = self.vals.get(i).copied().flatten().is_none();
+        if self.fmts.len() <= i {
+            self.fmts.resize(i + 1, None);
+        }
+        if let Some(slot) = self.fmts.get_mut(i) {
+            *slot = f.filter(|_| first).cloned();
+        }
     }
 }
 
@@ -2388,6 +2907,10 @@ pub struct ChartData {
 }
 
 pub const BLANK: &str = "(Blank)";
+
+/// Most series a chart draws: a stack that left some out would be too low without a word.
+/// BIcraft's limit.
+const MAX_SERIES: usize = 60;
 
 fn add_to(a: &mut Vec<Option<f64>>, i: usize, x: &Value) {
     if a.len() <= i {
@@ -2548,10 +3071,14 @@ pub(crate) fn chart_data_of(
         j,
         pts: Vec::new(),
         lpts: Vec::new(),
+        fmts: Vec::new(),
         color: DEFAULT_COLORS[0],
         base: None,
         hvals: None,
         err: Vec::new(),
+        est: Vec::new(),
+        lines: None,
+        err_tip: None,
         src: j,
     };
     // the highlighted part of each row's values (`data.highlights`), as the viewer's `ds.hl`
@@ -2562,12 +3089,14 @@ pub(crate) fn chart_data_of(
     };
     if let (Some(li), Some(&v0)) = (li, v1.first()) {
         let mut s_at: HashMap<String, usize> = HashMap::new();
+        let mut over = false;
         let mut add = |lv: &Value, series: &mut Vec<Series>| -> Option<usize> {
             let k = key_of(lv);
             if let Some(s) = s_at.get(&k) {
                 return Some(*s);
             }
-            if s_at.len() >= 12 {
+            if s_at.len() >= MAX_SERIES {
+                over = true;
                 return None;
             }
             let (lc, vc) = (cols.get(li)?, cols.get(v0)?);
@@ -2583,7 +3112,7 @@ pub(crate) fn chart_data_of(
             Some(series.len() - 1)
         };
         // a window's series are the whole result's, in the same order whatever it holds
-        for lv in window.into_iter().flat_map(|w| &w.series) {
+        for lv in window.into_iter().flat_map(|w| &w.series).chain(&ds.legend) {
             add(lv, &mut series);
         }
         for (ri, r) in rows.iter().enumerate() {
@@ -2594,6 +3123,7 @@ pub(crate) fn chart_data_of(
             };
             if let Some(s) = series.get_mut(si) {
                 s.src = Some(v0);
+                s.set_format(i, ds.fmts.get(ri, v0));
                 add_to(&mut s.vals, i, r.get(v0).unwrap_or(&Value::Null));
                 if let Some(h) = hl(ri, v0) {
                     add_to(s.hvals.get_or_insert_with(Vec::new), i, h);
@@ -2612,6 +3142,7 @@ pub(crate) fn chart_data_of(
                 }
             }
         }
+        cd.truncated |= over;
         series.sort_by(|a, b| cmp_col(ctx.order, cols.get(li), &a.raw, &b.raw));
         let extra: Vec<usize> = vi
             .iter()
@@ -2632,6 +3163,7 @@ pub(crate) fn chart_data_of(
                 let Some(i) = cat_of(r, &mut cd) else { continue };
                 let x = r.get(j).unwrap_or(&Value::Null);
                 if fin(x).is_some() {
+                    s.set_format(i, ds.fmts.get(ri, j));
                     add_to(&mut s.vals, i, x);
                     if n.len() <= i {
                         n.resize(i + 1, 0);
@@ -2680,7 +3212,7 @@ pub(crate) fn chart_data_of(
     } else {
         series = vi
             .iter()
-            .take(12)
+            .take(MAX_SERIES)
             .filter_map(|&j| {
                 cols.get(j)
                     .map(|c| mk(c.name.clone(), c, c.rc == Rc::Y2, Value::Null, Some(j)))
@@ -2690,9 +3222,18 @@ pub(crate) fn chart_data_of(
             let Some(i) = cat_of(r, &mut cd) else { continue };
             for s in &mut series {
                 let j = s.j.unwrap_or(0);
+                s.set_format(i, ds.fmts.get(k, j));
                 add_to(&mut s.vals, i, r.get(j).unwrap_or(&Value::Null));
                 if let Some(h) = hl(k, j) {
                     add_to(s.hvals.get_or_insert_with(Vec::new), i, h);
+                }
+                if let Some((_, rows)) = ds.analytics.anomalies.as_ref().filter(|(c, _)| *c == j) {
+                    if s.est.len() <= i {
+                        s.est.resize(i + 1, None);
+                    }
+                    if let Some(slot) = s.est.get_mut(i) {
+                        *slot = rows.get(k).copied().flatten();
+                    }
                 }
                 // the error bars of this series: the bounds of the category's row
                 if let Some(e) = ds.errs.iter().find(|e| e.column == j) {
@@ -2781,6 +3322,9 @@ pub(crate) fn chart_data_of(
             if !s.pts.is_empty() {
                 s.pts = order.iter().map(|i| s.pts.get(*i).copied().flatten()).collect();
             }
+            if !s.fmts.is_empty() {
+                s.fmts = order.iter().map(|i| s.fmts.get(*i).cloned().flatten()).collect();
+            }
             if !s.lpts.is_empty() {
                 s.lpts = order.iter().map(|i| s.lpts.get(*i).copied().flatten()).collect();
             }
@@ -2798,7 +3342,7 @@ pub(crate) fn chart_data_of(
         let mut c = None;
         if let Some(cs) = colors {
             c = if li.is_some() && !s.y2 {
-                cs.by_val.get(&sel_key(&s.raw)).copied()
+                cs.of_value(ctx.identity, &s.raw)
             } else {
                 s.j.and_then(|j| cs.by_col.get(&j).copied())
             };
@@ -2807,6 +3351,15 @@ pub(crate) fn chart_data_of(
             }
         }
         s.color = c.unwrap_or_else(|| ctx.color(i));
+        s.err_tip = f
+            .and_then(|f| {
+                f.lines.iter().find(|l| {
+                    sk(l, "kind") == "error_bars"
+                        && get(l, "column").as_u64().and_then(|c| usize::try_from(c).ok()) == s.src
+                })
+            })
+            .filter(|l| !s.err.is_empty() && get(l, "tooltip") != &Value::Bool(false))
+            .map(|l| crate::error_text::BoundFormat::of(sk(l, "tooltip_format")));
     }
     if let Some(cs) = colors
         && !cs.by_val.is_empty()
@@ -2817,10 +3370,10 @@ pub(crate) fn chart_data_of(
     {
         s.pts.resize(n, None);
         for (i, x) in cd.raw.iter().enumerate() {
-            if let (Some(c), Some(p)) = (cs.by_val.get(&sel_key(x)), s.pts.get_mut(i))
+            if let (Some(c), Some(p)) = (cs.of_value(ctx.identity, x), s.pts.get_mut(i))
                 && p.is_none()
             {
-                *p = Some(*c);
+                *p = Some(c);
             }
         }
     }
@@ -2836,6 +3389,17 @@ pub(crate) fn chart_data_of(
         .unwrap_or_default();
     cd.ci = ci;
     cd.li = li;
+    // lines made without the categories the axis' ends leave out, when it has some
+    let cut = f.is_some_and(|f| crate::timeaxis::has_ends(&cd, cols, f));
+    for s in &mut series {
+        let legend = (li.is_some() && !s.y2).then_some(&s.raw);
+        s.lines = ds
+            .analytics
+            .lines
+            .iter()
+            .find(|l| l.is_of(s.j, legend) && l.clipped == cut)
+            .cloned();
+    }
     cd.series = series;
     cd
 }

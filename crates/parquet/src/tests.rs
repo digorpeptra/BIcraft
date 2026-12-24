@@ -355,13 +355,11 @@ fn first_rows_read_only_the_groups_they_need() {
     assert_eq!(doc.columns[0].values.len(), 2050);
     assert_eq!(doc.columns[0].values[2049], crate::Value::Int(2049));
     // a file on disk reads the same
-    let dir = std::env::temp_dir().join(format!("bicraft-parquet-src-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("parquet-src");
     let path = dir.join("f.parquet");
     std::fs::write(&path, &f).unwrap();
     let mut r = crate::Reader::open(crate::FileSource::open(&path).unwrap(), &caps).unwrap();
     assert_eq!(r.read_rows(Some(2050)).unwrap(), doc);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every row group of `f` decoded into typed buffers (`read`'s typed twin).
@@ -748,4 +746,36 @@ fn a_column_given_by_its_codes_holds_the_same_rows() {
         assert_eq!(got.decode(), want, "round {round}");
     }
     assert!(coded > 100 && plain > 100, "{coded} coded, {plain} not");
+}
+
+/// A damaged length that runs past the page is a truncated page for both decodes, however long it
+/// says the value is; a value that is there but over the cap is the cap's error for both.
+#[test]
+fn a_damaged_text_length_is_the_same_error_in_both_decodes() {
+    let texts = vec![Some("a text to damage"), Some("another")];
+    let sound = File::new().column(C::text("s", texts).required()).to_bytes();
+    let at = sound
+        .windows(4)
+        .position(|w| w == b"a te")
+        .and_then(|p| p.checked_sub(4))
+        .unwrap();
+    let said = |f: &[u8], caps: &Caps| {
+        let mut r = crate::Reader::open(f, caps).unwrap();
+        let mut budget = crate::Budget::new(caps.max_value_bytes, caps.max_value_total);
+        let value = r.read_group(0, 2, &mut budget).unwrap_err().to_string();
+        let typed = r.read_group_typed(0, 2, &mut budget).unwrap_err().to_string();
+        (value, typed)
+    };
+    let mut damaged = sound.clone();
+    damaged[at + 3] = 0x7f;
+    let (value, typed) = said(&damaged, &Caps::default());
+    assert!(value.contains("truncated"), "{value}");
+    assert_eq!(value, typed);
+    let few = Caps {
+        max_value_bytes: 8,
+        ..Caps::default()
+    };
+    let (value, typed) = said(&sound, &few);
+    assert!(value.contains("longer than 8 bytes"), "{value}");
+    assert_eq!(value, typed);
 }

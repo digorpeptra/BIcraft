@@ -66,7 +66,7 @@ fn data_type(t: DataType) -> Option<ScalarType> {
 
 /// A text the engine cannot convert to a number or a date: empty, or without any digit
 /// (`"2024-01-01"` and `"12"` convert; `"x"` and `""` do not).
-fn not_numeric(text: &str) -> bool {
+pub(super) fn not_numeric(text: &str) -> bool {
     !text.bytes().any(|b| b.is_ascii_digit())
 }
 
@@ -93,6 +93,10 @@ const ARITHMETIC: &[&str] = &["+", "-", "*", "/", "^"];
 
 impl Checker<'_, '_> {
     fn runtime(&mut self, code: &'static str, span: Span, message: String) {
+        // A failure there is what these two are asked about.
+        if self.callers.iter().any(|c| c == "ISERROR" || c == "IFERROR") {
+            return;
+        }
         self.warning(code, span, format!("{message} (fails when evaluated)"));
     }
 
@@ -136,6 +140,12 @@ impl Checker<'_, '_> {
                     Some(ScalarType::Decimal)
                 }
             }
+            Expr::Chain { operands, .. } => {
+                for x in operands {
+                    self.sure_type(x, next)?;
+                }
+                Some(ScalarType::Decimal)
+            }
             Expr::Column { .. } => {
                 if let Some((_, c)) = self.model_column(e) {
                     return data_type(c.data_type);
@@ -148,10 +158,7 @@ impl Checker<'_, '_> {
                 }
             }
             Expr::Name { name, .. } => {
-                let i = self
-                    .vars
-                    .iter()
-                    .rposition(|(n, _)| n.eq_ignore_ascii_case(name))?;
+                let i = self.vars.position(name)?;
                 self.sure_vars.get(i).copied().flatten()
             }
             Expr::Call { name, args, .. } => {
@@ -230,8 +237,7 @@ impl Checker<'_, '_> {
             self.check_comparison(lhs, rhs, span, "a comparison");
         } else if ARITHMETIC.contains(&op) {
             for e in [lhs, rhs] {
-                self.check_literal_conversion(e, ScalarType::Decimal, "an arithmetic operator");
-                self.check_text_operand(e, "a number", "an arithmetic operator");
+                self.check_arithmetic_operand(e);
             }
         } else if op == "&&" || op == "||" {
             for e in [lhs, rhs] {
@@ -239,6 +245,16 @@ impl Checker<'_, '_> {
                 self.check_text_operand(e, "True/False", "a logical operator");
             }
         }
+    }
+
+    /// One operand of `+`, `-`, `*` or `/`.
+    pub(super) fn check_arithmetic_operand(&mut self, e: &Expr) {
+        // Diagnostics only: nothing to do while inferring another object's type.
+        if !self.report {
+            return;
+        }
+        self.check_literal_conversion(e, ScalarType::Decimal, "an arithmetic operator");
+        self.check_text_operand(e, "a number", "an arithmetic operator");
     }
 
     /// A text value (not a literal: those are checked exactly) used where a number or a boolean
@@ -489,9 +505,8 @@ impl Checker<'_, '_> {
             }
             "SWITCH" => {
                 if let (Some(sig), Some(subject)) = (self.signature(up), arg(0)) {
-                    let argc = args.len();
-                    for i in 1..argc {
-                        if bind_args(sig, args).get(i).copied().flatten() == Some(1)
+                    for (i, to) in bind_args(sig, args).into_iter().enumerate().skip(1) {
+                        if to == Some(1)
                             && let Some(v) = arg(i)
                         {
                             self.check_comparison(subject, v, v.span(), "SWITCH");

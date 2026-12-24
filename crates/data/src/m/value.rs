@@ -39,6 +39,14 @@ impl Num {
     /// places and fits a decimal (`123456789012345678`, `0.1234567890123456789`, `1e-16`;
     /// extra digits rounded), else a double (`2.50`, `1e-15`, `1e30`).
     pub fn parse(s: &str) -> Option<Num> {
+        match plain_real(s) {
+            Some(x) => Some(Num::F(x)),
+            None => Num::parse_any(s),
+        }
+    }
+
+    /// [`Num::parse`] of a text of any form.
+    fn parse_any(s: &str) -> Option<Num> {
         match Dec::parse(s) {
             Some(d) => Some(Num::classify(d, || s.parse::<f64>().ok())),
             None => s.parse::<f64>().ok().map(Num::F),
@@ -87,6 +95,9 @@ pub(crate) struct MError {
     pub parameters: Value,
     /// `ErrorCode`: the identifier an `Error.Record` was given (null when none).
     pub code: Value,
+    /// Raised from a record of `Error.Record`: `try` shows its `Message.Format`,
+    /// `Message.Parameters` and `ErrorCode` too, null when they were not given.
+    pub described: bool,
     /// Raised from a record `Table.ViewError` (or `Value.ViewError`, `Binary.ViewError`) made: a
     /// view does not fall back to its own table when a handler raises it.
     pub view: bool,
@@ -110,6 +121,7 @@ pub(crate) fn err<T>(reason: &str, message: impl Into<String>) -> Res<T> {
         parameters: Value::Null,
         code: Value::Null,
         view: false,
+        described: false,
     })))
 }
 
@@ -314,6 +326,28 @@ impl Record {
     }
 }
 
+/// Where some fields are in the records of a list, looked up once for records that share their names.
+#[derive(Default)]
+pub(crate) struct Places {
+    names: Option<Rc<Vec<Rc<str>>>>,
+    at: Vec<Option<usize>>,
+}
+
+impl Places {
+    /// The values of `fields` in `r`, in their order.
+    pub fn values<'r>(
+        &mut self,
+        r: &'r Record,
+        fields: &[Rc<str>],
+    ) -> impl Iterator<Item = Option<&'r Value>> {
+        if !self.names.as_ref().is_some_and(|n| Rc::ptr_eq(n, &r.names)) {
+            self.at = fields.iter().map(|f| r.index(f)).collect();
+            self.names = Some(Rc::clone(&r.names));
+        }
+        self.at.iter().map(|at| r.values.get((*at)?))
+    }
+}
+
 /// One table column.
 #[derive(Debug, Clone)]
 pub(crate) struct Column {
@@ -369,14 +403,14 @@ pub(crate) enum Native {
     /// quotes are read, and whether a quote opens a quoted part anywhere (`CsvStyle.QuoteAlways`)
     /// rather than only at the start of a field.
     SplitByDelimiter(Rc<str>, bool, bool),
-    /// `Splitter.SplitTextByAnyDelimiter(delimiters, quoteStyle)`.
-    SplitByAnyDelimiter(Rc<Vec<Rc<str>>>, bool),
+    /// `Splitter.SplitTextByAnyDelimiter(delimiters, quoteStyle, startAtEnd)`.
+    SplitByAnyDelimiter(Rc<Vec<Rc<str>>>, bool, bool),
     /// `Splitter.SplitByNothing()`.
     SplitByNothing,
-    /// `Splitter.SplitTextByPositions(positions)`.
-    SplitByPositions(Rc<Vec<usize>>),
-    /// `Splitter.SplitTextByLengths(lengths)`.
-    SplitByLengths(Rc<Vec<usize>>),
+    /// `Splitter.SplitTextByPositions(positions, startAtEnd)`.
+    SplitByPositions(Rc<Vec<usize>>, bool),
+    /// `Splitter.SplitTextByLengths(lengths, startAtEnd)`.
+    SplitByLengths(Rc<Vec<usize>>, bool),
     /// `Splitter.SplitTextByEachDelimiter(delimiters, quoteStyle, startAtEnd)`.
     SplitByEachDelimiter(Rc<Vec<Rc<str>>>, bool, bool),
     /// `Splitter.SplitTextByRanges(ranges, startAtEnd)`: (offset, count) pairs.
@@ -395,9 +429,13 @@ pub(crate) enum Native {
     /// `Combiner.CombineTextByRanges`, `ByLengths` and `ByPositions`: (offset, length or whole)
     /// per text, written over the template.
     CombineByRanges(Rc<Vec<(usize, Option<usize>)>>, Rc<str>),
-    /// `Comparer.FromCulture(culture, ignoreCase)` (`ordinal` false) / `Comparer.Ordinal` /
+    /// `Comparer.FromCulture(culture, ignoreCase)` / `Comparer.Ordinal` /
     /// `Comparer.OrdinalIgnoreCase`.
-    Comparer { ignore_case: bool, ordinal: bool },
+    Comparer {
+        ignore_case: bool,
+        /// The culture's name; `None` for the ordinal comparers.
+        culture: Option<Rc<str>>,
+    },
     /// A reader built by the `BinaryFormat.*` combinators (`lib::binfmt`).
     BinaryFormat(Rc<super::lib::binfmt::Fmt>),
     /// `Function.From(type, function)`: a function of that type that calls `function` with its
@@ -463,14 +501,41 @@ pub(crate) struct Bin {
     bytes: std::cell::OnceCell<Rc<Vec<u8>>>,
     file: Option<LazyFile>,
     remote: Option<(std::sync::Arc<dyn crate::connect::LazyContent>, usize)>,
+    /// What `Value.Metadata` gives (a web answer's status and headers): a record.
+    pub metadata: Option<Value>,
 }
 
 impl Bin {
+    fn held(bytes: Vec<u8>, metadata: Option<Value>) -> Self {
+        let cell = std::cell::OnceCell::new();
+        let _ = cell.set(Rc::new(bytes));
+        Self {
+            bytes: cell,
+            file: None,
+            remote: None,
+            metadata,
+        }
+    }
+
+    /// The same bytes without [`Bin::metadata`]; `None` when they are not read yet (such bytes have
+    /// none).
+    pub fn undescribed(&self) -> Option<Self> {
+        let cell = std::cell::OnceCell::new();
+        cell.set(Rc::clone(self.bytes.get()?)).ok()?;
+        Some(Self {
+            bytes: cell,
+            file: None,
+            remote: None,
+            metadata: None,
+        })
+    }
+
     pub fn file(file: LazyFile) -> Self {
         Self {
             bytes: std::cell::OnceCell::new(),
             file: Some(file),
             remote: None,
+            metadata: None,
         }
     }
 
@@ -480,6 +545,7 @@ impl Bin {
             bytes: std::cell::OnceCell::new(),
             file: None,
             remote: Some((content, max)),
+            metadata: None,
         }
     }
 
@@ -566,10 +632,26 @@ impl Bin {
 /// How a [`LazyTable`] is read: run once, with the evaluator.
 pub(crate) type MakeTable = Box<dyn FnOnce(&mut super::eval::Interp) -> Res<Rc<Table>>>;
 
+/// A table of an open database file.
+#[derive(Clone)]
+pub(crate) enum Stored {
+    Duckdb {
+        db: Rc<bicraft_duckdb::Database>,
+        schema: String,
+        name: String,
+    },
+    Sqlite {
+        db: Rc<bicraft_sqlite::Database>,
+        name: String,
+    },
+}
+
 /// A table read the first time it is used (the tables of an `Access.Database` navigation
 /// table): its maker runs once and its outcome, rows or error, is kept, so a table that fails to
 /// read fails only where it is used.
 pub(crate) struct LazyTable {
+    /// The database table it is, whole, when it is one the fast path reads (`fastdb`).
+    stored: Option<Stored>,
     make: std::cell::RefCell<Option<MakeTable>>,
     done: std::cell::OnceCell<Res<Rc<Table>>>,
 }
@@ -585,9 +667,22 @@ impl std::fmt::Debug for LazyTable {
 impl LazyTable {
     pub fn new(make: MakeTable) -> Self {
         Self {
+            stored: None,
             make: std::cell::RefCell::new(Some(make)),
             done: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The same, of a table of a database file.
+    pub fn of(stored: Stored, make: MakeTable) -> Self {
+        Self {
+            stored: Some(stored),
+            ..Self::new(make)
+        }
+    }
+
+    pub fn stored(&self) -> Option<&Stored> {
+        self.stored.as_ref()
     }
 
     /// The table, read on the first call.
@@ -613,13 +708,13 @@ pub(crate) enum Value {
     Text(Rc<str>),
     /// Days since 1899-12-30.
     Date(i64),
-    /// Milliseconds since 1899-12-30T00:00.
+    /// Ticks of 100 ns since 1899-12-30T00:00.
     DateTime(i64),
-    /// Local milliseconds since 1899-12-30T00:00 and the offset in minutes.
+    /// Local ticks since 1899-12-30T00:00 and the offset in minutes.
     DateTimeZone(i64, i32),
-    /// Milliseconds since midnight.
+    /// Ticks since midnight.
     Time(i64),
-    /// Milliseconds.
+    /// Ticks.
     Duration(i64),
     Binary(Rc<Bin>),
     List(Rc<Vec<Value>>),
@@ -641,6 +736,10 @@ pub(crate) enum Value {
     /// A record a connector reads the first time it is used ([`DeferredRecord`]): read where a
     /// [`Value::QueryRef`] is, so only records, lists and tables hold one.
     Deferred(Rc<DeferredRecord>),
+    /// A value with metadata, its own or its items' (`described`): what an expression's value or a
+    /// step's may be, never found inside a list, record or table nor given to a library function
+    /// that has not asked for it.
+    Described(Rc<super::described::Described>),
 }
 
 /// The record behind a [`Value::Deferred`] (`crate::connect::RemoteValue::Entity`): read once,
@@ -699,13 +798,12 @@ impl Value {
 
     /// A binary value holding `bytes`.
     pub fn bytes(bytes: Vec<u8>) -> Self {
-        let cell = std::cell::OnceCell::new();
-        let _ = cell.set(Rc::new(bytes));
-        Self::Binary(Rc::new(Bin {
-            bytes: cell,
-            file: None,
-            remote: None,
-        }))
+        Self::Binary(Rc::new(Bin::held(bytes, None)))
+    }
+
+    /// [`Value::bytes`] with the record `metadata`.
+    pub fn described_bytes(bytes: Vec<u8>, metadata: Value) -> Self {
+        Self::Binary(Rc::new(Bin::held(bytes, Some(metadata))))
     }
 
     pub fn text(s: impl Into<Rc<str>>) -> Self {
@@ -766,6 +864,7 @@ impl Value {
             Value::Type(_) => Kind::Type,
             Value::Error(_) => Kind::None,
             Value::QueryRef(_) => Kind::Any,
+            Value::Described(d) => d.value.kind(),
         }
     }
 
@@ -775,5 +874,65 @@ impl Value {
 
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
+    }
+}
+
+/// The double a number of at most 15 digits (`-?` digits, then `.` and digits or not) reads as: its
+/// digits and the power of ten are exact doubles, so their quotient is the nearest one to the
+/// text's value.
+pub(crate) fn plain_real(t: &str) -> Option<f64> {
+    let (neg, digits) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t),
+    };
+    let (mut whole, mut n, mut point) = (0u64, 0usize, None);
+    for c in digits.bytes() {
+        match c {
+            b'0'..=b'9' if n < 15 => {
+                whole = whole * 10 + u64::from(c - b'0');
+                n += 1;
+            }
+            b'.' if point.is_none() && n > 0 => point = Some(n),
+            _ => return None,
+        }
+    }
+    let decimals = n - point.unwrap_or(n);
+    if n == 0 || (point.is_some() && decimals == 0) {
+        return None;
+    }
+    let x = whole as f64 / super::csvrows::POW10_F.get(decimals)?;
+    Some(if neg { -x } else { x })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::m::tests_fastexcel::Rng;
+
+    /// A number read digit by digit is the double the evaluator's reading gives, bit for bit.
+    #[test]
+    fn plain_numbers_are_the_evaluators() {
+        let mut rng = Rng(0x6c62_272e_07bb_0142);
+        let mut read = 0;
+        for _ in 0..200_000 {
+            let mut s = String::from(["", "-", "+"][rng.below(9) / 4]);
+            s.extend((0..rng.below(17)).map(|_| char::from(b'0' + rng.below(10) as u8)));
+            if rng.below(3) > 0 {
+                s.push('.');
+                s.extend((0..rng.below(12)).map(|_| char::from(b'0' + rng.below(10) as u8)));
+            }
+            if rng.below(20) == 0 {
+                s.push_str(["e2", ".", "-", " "][rng.below(4)]);
+            }
+            if let Some(x) = plain_real(&s) {
+                let want = Num::parse_any(&s).map(|n| match n {
+                    Num::F(x) => x.to_bits(),
+                    Num::D(_) => panic!("{s} is a decimal"),
+                });
+                assert_eq!(Some(x.to_bits()), want, "{s}");
+                read += 1;
+            }
+        }
+        assert!(read > 50_000, "{read}");
     }
 }

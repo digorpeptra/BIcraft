@@ -70,7 +70,10 @@ pub const COMMANDS: &[&str] = &[
     "function.add",
     "function.set",
     "function.rename",
+    "function.references",
+    "function.rename_parameter",
     "function.remove",
+    crate::dax_query_tools::QUICK,
     "tmdl.script",
     "table.rename",
     "table.remove",
@@ -139,6 +142,8 @@ enum Via {
     Invoke,
     /// Its form, with these values (the edits, whose values are all optional).
     Form,
+    /// As it is, whatever optional values it could take.
+    Send,
 }
 
 /// What a gesture in the pane asks for.
@@ -269,7 +274,7 @@ impl Explorer {
         self.drawing.clear();
         let name = l.t("Search the model", "Rechercher dans le modèle");
         ui.add(
-            egui::TextEdit::singleline(&mut self.query)
+            crate::text_box::TextEdit::singleline(&mut self.query)
                 .char_limit(MAX_QUERY)
                 .hint_text(l.t("Search", "Rechercher"))
                 .desired_width(ui.available_width()),
@@ -401,7 +406,26 @@ impl Explorer {
                 out.sel = Some(Some(sel));
             }
         }
-        menu_on(&r, cx, out, menu);
+        if self.tab == Tab::Model {
+            crate::keyboard::context_menu(&r, |ui| {
+                ui.set_min_width(200.0);
+                items(ui, cx, out, menu);
+                if !menu.is_empty() {
+                    ui.separator();
+                }
+                for (all, text) in [
+                    (true, cx.l.t("Expand all", "Tout développer")),
+                    (false, cx.l.t("Collapse all", "Tout réduire")),
+                ] {
+                    if ui.button(text).clicked() {
+                        self.set_all(all, cx.model);
+                        ui.close();
+                    }
+                }
+            });
+        } else {
+            menu_on(&r, cx, out, menu);
+        }
         if open {
             body(self, ui, out);
         }
@@ -558,21 +582,23 @@ impl Explorer {
                             if resp.double_clicked() && cx.editable {
                                 out.form = Some(("function.set", edit.clone()));
                             }
-                            menu_on(
-                                &resp,
-                                cx,
-                                out,
-                                &[
-                                    ("function.set", edit, Via::Form),
-                                    ("function.rename", json!({"name": name}), Via::Invoke),
-                                    ("function.remove", json!({"name": name}), Via::Invoke),
-                                    (
-                                        "tmdl.script",
-                                        json!({"objects": [{"kind": "function", "name": name}]}),
-                                        Via::Invoke,
-                                    ),
-                                ],
-                            );
+                            let menu = [
+                                ("function.set", edit, Via::Form),
+                                ("function.rename", json!({"name": name}), Via::Invoke),
+                                ("function.rename_parameter", json!({"name": name}), Via::Invoke),
+                                ("function.references", json!({"name": name}), Via::Send),
+                                ("function.remove", json!({"name": name}), Via::Invoke),
+                                (
+                                    "tmdl.script",
+                                    json!({"objects": [{"kind": "function", "name": name}]}),
+                                    Via::Invoke,
+                                ),
+                            ];
+                            crate::keyboard::context_menu(&resp, |ui| {
+                                ui.set_min_width(200.0);
+                                function_queries(ui, cx, out, Some(name));
+                                items(ui, cx, out, &menu);
+                            });
                         }
                     },
                 );
@@ -1279,6 +1305,55 @@ fn menu_on(r: &egui::Response, cx: &Cx<'_>, out: &mut Out, menu: &[(&'static str
     });
 }
 
+/// Quick queries: the queries on a user-defined function that the DAX query view runs in a new
+/// tab (`function` `None`: those of the Functions node).
+fn function_queries(ui: &mut Ui, cx: &Cx<'_>, out: &mut Out, function: Option<&str>) {
+    let l = cx.l;
+    let st = state(cx, crate::dax_query_tools::QUICK);
+    let kinds = [
+        ("evaluate_function", true, l.t("Evaluate", "Évaluer")),
+        (
+            "define_function",
+            true,
+            l.t("Define and evaluate", "Définir et évaluer"),
+        ),
+        (
+            "define_function_with_references",
+            true,
+            l.t(
+                "Define with references and evaluate",
+                "Définir avec les références et évaluer",
+            ),
+        ),
+        (
+            "define_new_function",
+            false,
+            l.t("Define new function", "Définir une nouvelle fonction"),
+        ),
+        (
+            "define_functions",
+            false,
+            l.t(
+                "Define all functions in this model",
+                "Définir toutes les fonctions de ce modèle",
+            ),
+        ),
+    ];
+    ui.menu_button(l.t("Quick queries", "Requêtes rapides"), |ui| {
+        for (kind, on_function, text) in kinds {
+            let mut p = json!({"kind": kind});
+            if on_function {
+                let Some(f) = function else { continue };
+                p["function"] = json!(f);
+            }
+            if crate::menus::item(ui, text, &st, l) {
+                out.picked = Some((crate::dax_query_tools::QUICK, p));
+                ui.close();
+            }
+        }
+    });
+}
+
 /// The menu's items: the registry's button text, greyed with the reason when unavailable.
 fn items(ui: &mut Ui, cx: &Cx<'_>, out: &mut Out, menu: &[(&'static str, Value, Via)]) {
     for (id, p, via) in menu {
@@ -1288,7 +1363,15 @@ fn items(ui: &mut Ui, cx: &Cx<'_>, out: &mut Out, menu: &[(&'static str, Value, 
             match via {
                 Via::Invoke => out.picked = Some((c.id, p.clone())),
                 Via::Form => out.form = Some((c.id, p.clone())),
+                Via::Send => out.run = Some((c.id, p.clone())),
             }
+            ui.close();
+        }
+        // the script on the clipboard rather than in a tab
+        if *id == crate::tmdl_view::SCRIPT
+            && crate::menus::item(ui, cx.l.t("Copy TMDL script", "Copier le script TMDL"), &st, cx.l)
+        {
+            out.extra = Some(crate::object_menus::Extra::CopyTmdl(p.clone()));
             ui.close();
         }
     }

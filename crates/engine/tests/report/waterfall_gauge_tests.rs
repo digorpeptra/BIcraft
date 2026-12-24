@@ -760,6 +760,24 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             500.0,
             400.0,
         ),
+        // the value's own dynamic format; the scale's stays the field's
+        (
+            "gauge_own_format",
+            "gauge",
+            json!({"rows": [["2024-01-01", 800000, 900000], ["2024-02-01", 1250000, 900000]], "formats": ["", "#,0", "#,0"],
+                   "own": [null, ["$#,0", "#,0.0,,\" M€\""], null], "options": {"gaugeStyle": "bullet", "compareTo": "previous"}}),
+            400.0,
+            200.0,
+        ),
+        (
+            "waterfall_own_formats",
+            "waterfall",
+            json!({"rows": [["a", null, null, null, 1250000], ["b", null, null, null, -400], ["c", null, null, null, 90]],
+                   "formats": ["", "", "", "", "#,0"], "names": ["Sales"],
+                   "own": [null, null, null, null, ["#,0.0,,\" M€\"", "$#,0", null]], "options": {"labelMode": "both"}}),
+            500.0,
+            300.0,
+        ),
         (
             "gauge_small",
             "gauge",
@@ -951,7 +969,13 @@ fn ts_results() -> Option<Value> {
          var out = {{}};\n\
          for (var i = 0; i < cases.length; i++) {{\n\
            var c = cases[i];\n\
-           out[c.name] = M.layout(c.kind, c.input, c.w, c.h);\n\
+           var o = M.layout(c.kind, c.input, c.w, c.h);\n\
+           // what high contrast outlines or fills (the renderer has its own high contrast)\n\
+           var marks = (o.hollow || []).concat(o.solid || []);\n\
+           // an outline stands for no value, a filled area for one\n\
+           var points = {{}}; o.hits.forEach(function (h) {{ points[h.prim] = true; }});\n\
+           var wrong = (o.hollow || []).some(function (i) {{ return points[i]; }}) || (o.solid || []).some(function (i) {{ return !points[i]; }}) || (c.name === 'gauge_arc' && marks.length === 0);\n\
+           out[c.name] = wrong || marks.some(function (i) {{ return !o.prims[i]; }}) ? {{error: 'bad marks'}} : {{prims: o.prims, hits: o.hits}};\n\
          }}\n\
          fs.writeFileSync(process.argv[3], JSON.stringify(out));\n",
         layout_script().unwrap()
@@ -1911,7 +1935,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "1.0.13.0"), ("gauge", "1.0.13.0")] {
+    for (kind, version) in [("waterfall", "1.0.18.0"), ("gauge", "1.0.18.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));

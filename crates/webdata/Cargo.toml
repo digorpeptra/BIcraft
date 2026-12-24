@@ -11,20 +11,24 @@ exclude.workspace = true
 
 [features]
 # A scripted HTTP server on 127.0.0.1 for the tests of this crate, the engine and the UI (src/fake.rs).
-fake-server = ["dep:bicraft-opc"]
+fake-server = []
 
 [dependencies]
 bicraft-data.workspace = true
 # the dates of WebHDFS listings (milliseconds since 1970) as calendar dates (`hdfs.rs`)
 bicraft-locale.workspace = true
 serde_json.workspace = true
-# the small workbooks the fake Google Drive exports (`fake::workbook`, feature `fake-server` only)
-bicraft-opc = { workspace = true, optional = true }
+# the size check before an XML text is parsed; the small workbooks the fake Google Drive exports
+# (`fake::workbook`, feature `fake-server`)
+bicraft-opc.workspace = true
 # Blocking HTTP(S) client with rustls (aws-lc-rs) and the bundled Mozilla roots, the configuration
 # bicraft-databricks already uses: no async runtime, no OpenSSL. Licences: MIT/Apache-2.0 (ureq),
 # Apache-2.0/ISC/MIT (rustls), ISC AND Apache-2.0 (aws-lc-rs), CDLA-Permissive-2.0 (webpki-roots);
 # THIRD_PARTY_NOTICES.md.
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+# `gzip` and `deflate` response bodies (`http.rs`), under the same cap as plain ones; MIT OR
+# Apache-2.0, already in the tree through zip.
+flate2.workspace = true
 # OData $metadata (CSDL XML), read-only, no DTD; MIT OR Apache-2.0, already in the tree through usvg.
 roxmltree = "0.21"
 

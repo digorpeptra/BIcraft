@@ -34,11 +34,14 @@
 //!   - `clear: true`: first removes every entry with that target's selector.
 //!
 //! Both are patches: properties not named stay as they are. Values are compared by meaning, so
-//! re-applying what [`extract`] returns changes nothing. Entries whose selector is neither of the
+//! re-applying what [`extract`] returns changes nothing. A text value names the entry of another
+//! spelling the model stores as one value with it (`NORD` for `Nord`, docs/text-order.md): the entry
+//! of the very text when there is one, and no other entry keeps the property. Entries whose selector is neither of the
 //! two shapes above (`id`, roles, wildcards) are left alone and not extracted.
 
 use bicraft_model::SemanticModel;
 use bicraft_report::{FieldRef, Visual};
+use bicraft_vertipaq::system::TextStorage;
 use bicraft_visuals::PropType;
 use serde_json::{Map, Value, json};
 
@@ -101,10 +104,16 @@ pub(crate) enum EntryOp {
 /// JSON equality by meaning: literals (`"Value"` strings) compare as query literals (`12L` =
 /// `12D`, colors case-insensitively), numbers by value, object keys in any order.
 pub(crate) fn same_json(a: &Value, b: &Value) -> bool {
-    same_json_at(a, b, 0)
+    same_json_at(a, b, None, 0)
 }
 
-fn same_json_at(a: &Value, b: &Value, depth: usize) -> bool {
+/// [`same_json`] of two selectors, whose texts are values of the data: they name the same one when
+/// the model stores them as one (`keys`).
+pub(crate) fn same_selector(a: &Value, b: &Value, keys: &TextStorage) -> bool {
+    same_json_at(a, b, Some(keys), 0)
+}
+
+fn same_json_at(a: &Value, b: &Value, keys: Option<&TextStorage>, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return a == b;
     }
@@ -114,36 +123,100 @@ fn same_json_at(a: &Value, b: &Value, depth: usize) -> bool {
                 && x.iter().all(|(k, va)| {
                     y.get(k)
                         .is_some_and(|vb| match (k.as_str(), va.as_str(), vb.as_str()) {
-                            ("Value", Some(sa), Some(sb)) => same_literal(sa, sb),
-                            _ => same_json_at(va, vb, depth + 1),
+                            ("Value", Some(sa), Some(sb)) => same_literal(sa, sb, keys),
+                            _ => same_json_at(va, vb, keys, depth + 1),
                         })
                 })
         }
         (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_json_at(p, q, depth + 1))
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_json_at(p, q, keys, depth + 1))
         }
         (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
         _ => a == b,
     }
 }
 
-fn same_literal(a: &str, b: &str) -> bool {
+fn same_literal(a: &str, b: &str, keys: Option<&TextStorage>) -> bool {
     if a == b {
         return true;
     }
     match (parse_lit(a), parse_lit(b)) {
         (Lit::Text(x), Lit::Text(y)) if is_color(&x) && is_color(&y) => x.eq_ignore_ascii_case(&y),
-        (x, y) => x.same(&y),
+        (x, y) => keys.map_or_else(|| x.same(&y), |k| x.same_value(&y, k)),
     }
 }
 
 /// Whether `entry`'s selector is one of `selectors`. `Value::Null` in `selectors` stands for the
-/// entry without a selector (the visual's default, e.g. a single-series chart's color).
-fn selector_in(entry: &Value, selectors: &[Value]) -> bool {
+/// entry without a selector (the visual's default, e.g. a single-series chart's color). `keys`: the
+/// values the model stores as one are one; `None`: only the same text is.
+fn selector_in(entry: &Value, selectors: &[Value], keys: Option<&TextStorage>) -> bool {
     match entry.get("selector") {
-        Some(s) if !s.is_null() => selectors.iter().any(|x| !x.is_null() && same_json(s, x)),
+        Some(s) if !s.is_null() => selectors
+            .iter()
+            .any(|x| !x.is_null() && same_json_at(s, x, keys, 0)),
         _ => selectors.iter().any(Value::is_null),
     }
+}
+
+/// Whether `entry` sets `prop`.
+fn holds(entry: &Value, prop: &str) -> bool {
+    entry.get("properties").and_then(|p| p.get(prop)).is_some()
+}
+
+/// Whether `entry` has nothing but a selector and an empty property list.
+fn is_bare(entry: &Value) -> bool {
+    entry
+        .as_object()
+        .is_some_and(|o| o.keys().all(|k| k == "properties" || k == "selector"))
+        && entry
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+}
+
+/// After `op` set a property in entry `at` of `arr`: takes it from the entries that name the same
+/// value by another spelling, which would be drawn over it. An entry another of `ops` sets by its
+/// own spelling is left to that one, so that applying what [`extract`] gave changes nothing.
+fn drop_other_spellings(
+    arr: &mut Vec<Value>,
+    at: usize,
+    op: &EntryOp,
+    ops: &[EntryOp],
+    keys: &TextStorage,
+) -> bool {
+    let EntryOp::Set { object, prop, .. } = op else {
+        return false;
+    };
+    let Some(kept) = arr
+        .get(at)
+        .and_then(|e| e.get("selector"))
+        .filter(|s| !s.is_null())
+        .cloned()
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for (i, e) in arr.iter_mut().enumerate() {
+        let other = i != at
+            && holds(e, prop)
+            && e.get("selector")
+                .is_some_and(|s| same_selector(s, &kept, keys) && !same_json(s, &kept));
+        let named = other
+            && ops.iter().any(|x| {
+                matches!(x, EntryOp::Set { object: o, prop: p, selectors, .. }
+                    if o == object && p == prop && selector_in(e, selectors, None))
+            });
+        if other
+            && !named
+            && let Some(props) = e.get_mut("properties").and_then(Value::as_object_mut)
+        {
+            changed |= props.shift_remove(prop).is_some();
+        }
+    }
+    if changed {
+        arr.retain(|e| !(is_bare(e) && e.get("selector").is_some_and(|s| same_selector(s, &kept, keys))));
+    }
+    changed
 }
 
 /// Checks a value about to be written against the catalog (when it knows the object and
@@ -201,14 +274,15 @@ fn check_catalog(
 }
 
 /// Applies selector-entry edits to `v`, recording what changed. `check` asks for the catalog to
-/// vet each value that actually changes.
+/// vet each value that actually changes; `keys` says which texts the model stores as one value.
 pub(crate) fn apply_ops(
     v: &mut Visual,
     ops: &[EntryOp],
+    keys: &TextStorage,
     check: bool,
     changes: &mut Vec<String>,
 ) -> Result<(), String> {
-    apply_ops_in(v, "objects", ops, check, changes)
+    apply_ops_in(v, "objects", ops, keys, check, changes)
 }
 
 /// [`apply_ops`] on the entries under `root`: `objects`, or `visualContainerObjects` (the
@@ -217,6 +291,7 @@ pub(crate) fn apply_ops_in(
     v: &mut Visual,
     root: &str,
     ops: &[EntryOp],
+    keys: &TextStorage,
     check: bool,
     changes: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -254,13 +329,16 @@ pub(crate) fn apply_ops_in(
                     .ok_or_else(|| {
                         format!("the visual's `objects.{object}` is not a list; it cannot be edited")
                     })?;
-                let holding = arr.iter().position(|e| {
-                    selector_in(e, selectors) && e.get("properties").and_then(|p| p.get(prop)).is_some()
-                });
-                let idx = match holding.or_else(|| {
+                // the entry of the very value first, then of another spelling of it
+                let find = |keys: Option<&TextStorage>| {
                     arr.iter()
-                        .position(|e| selector_in(e, std::slice::from_ref(primary)))
-                }) {
+                        .position(|e| selector_in(e, selectors, keys) && holds(e, prop))
+                        .or_else(|| {
+                            arr.iter()
+                                .position(|e| selector_in(e, std::slice::from_ref(primary), keys))
+                        })
+                };
+                let idx = match find(None).or_else(|| find(Some(keys))) {
                     Some(i) => i,
                     // The default entry (no selector) goes first, as Desktop writes it.
                     None if primary.is_null() => {
@@ -283,14 +361,17 @@ pub(crate) fn apply_ops_in(
                     .get_mut("properties")
                     .and_then(Value::as_object_mut)
                     .ok_or_else(|| format!("the properties of `objects.{object}` are not an object"))?;
-                if props.get(prop).is_some_and(|old| same_json(old, value)) {
-                    continue;
+                let mut changed = !props.get(prop).is_some_and(|old| same_json(old, value));
+                if changed {
+                    if check {
+                        check_catalog(*what, visual_type.as_deref(), object, prop, value)?;
+                    }
+                    props.insert(prop.clone(), value.clone());
                 }
-                if check {
-                    check_catalog(*what, visual_type.as_deref(), object, prop, value)?;
+                changed |= drop_other_spellings(arr, idx, op, ops, keys);
+                if changed {
+                    changes.push(label.clone());
                 }
-                props.insert(prop.clone(), value.clone());
-                changes.push(label.clone());
             }
             EntryOp::Remove {
                 object,
@@ -305,12 +386,12 @@ pub(crate) fn apply_ops_in(
                 match prop {
                     None => {
                         let before = arr.len();
-                        arr.retain(|e| !selector_in(e, selectors));
+                        arr.retain(|e| !selector_in(e, selectors, Some(keys)));
                         changed = arr.len() != before;
                     }
                     Some(p) => {
                         for e in arr.iter_mut() {
-                            if !selector_in(e, selectors) {
+                            if !selector_in(e, selectors, Some(keys)) {
                                 continue;
                             }
                             if let Some(props) = e.get_mut("properties").and_then(Value::as_object_mut)
@@ -320,14 +401,7 @@ pub(crate) fn apply_ops_in(
                             }
                         }
                         // An entry left with nothing but its selector means nothing.
-                        arr.retain(|e| {
-                            !(selector_in(e, selectors)
-                                && e.as_object()
-                                    .is_some_and(|o| o.keys().all(|k| k == "properties" || k == "selector"))
-                                && e.get("properties")
-                                    .and_then(Value::as_object)
-                                    .is_some_and(Map::is_empty))
-                        });
+                        arr.retain(|e| !(is_bare(e) && selector_in(e, selectors, Some(keys))));
                     }
                 }
                 if arr.is_empty() {
@@ -345,7 +419,7 @@ pub(crate) fn apply_ops_in(
                         continue;
                     };
                     let before = arr.len();
-                    arr.retain(|e| !selector_in(e, selectors));
+                    arr.retain(|e| !selector_in(e, selectors, Some(keys)));
                     changed |= arr.len() != before;
                     if arr.is_empty() {
                         objects.shift_remove(&name);
@@ -595,6 +669,11 @@ fn split_value_target(text: &str) -> Option<(&str, &str)> {
 
 /// A column value from its text, typed by the column.
 fn value_from_text(text: &str, kind: ValueKind, what: &str) -> Result<Lit, String> {
+    if kind == ValueKind::Int
+        && let Ok(n) = text.trim().parse::<i64>()
+    {
+        return to_lit(&json!(n), kind, what);
+    }
     let json = match kind {
         ValueKind::Int | ValueKind::Double | ValueKind::Decimal => match text.trim().parse::<f64>() {
             Ok(n) if n.is_finite() => json!(n),
@@ -1177,6 +1256,8 @@ pub(crate) fn parse(
     Ok(ops)
 }
 
+/// The same target by its very text: two spellings of one value may both be there, as in a file that
+/// has an entry for each ([`extract`] gives both).
 fn same_target(a: &SeriesTarget, b: &SeriesTarget) -> bool {
     match (a, b) {
         (SeriesTarget::Field { query_ref: x, .. }, SeriesTarget::Field { query_ref: y, .. }) => x == y,

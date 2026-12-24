@@ -602,8 +602,7 @@ fn hostile_entered_tables_are_errors() {
 #[test]
 fn a_pdf_file_lists_its_pages_and_tables_with_typed_queries() {
     use crate::pdf::testpdf::{simple, table_page, text};
-    let dir = std::env::temp_dir().join(format!("bicraft-nav-pdf-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("nav-pdf");
     std::fs::write(
         dir.join("fruit.pdf"),
         simple(&[&table_page(), &text(72.0, 700.0, "Second page")]),
@@ -632,5 +631,4 @@ fn a_pdf_file_lists_its_pages_and_tables_with_typed_queries() {
             ("Amount".to_string(), DataType::Int64)
         ]
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

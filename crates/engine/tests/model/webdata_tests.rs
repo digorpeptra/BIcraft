@@ -190,7 +190,7 @@ fn odata_navigator_preview_load_and_pbix_round_trip() {
 /// An entity set with navigation, complex, collection and duration properties loads from the
 /// Navigator with the columns it loaded before they were read (G69) and its durations, says
 /// which it left out, and refreshes without a navigation request; the editor's preview still
-/// shows them. The Navigator lists the service's tables, not its singleton and functions.
+/// shows them. The Navigator lists the service's tables and its singleton, not its functions.
 #[test]
 fn odata_entity_set_with_navigation_loads_and_names_what_it_left_out() {
     let srv = shop();
@@ -206,7 +206,22 @@ fn odata_entity_set_with_navigation_loads_and_names_what_it_left_out() {
         .iter()
         .filter_map(|i| i["name"].as_str())
         .collect();
-    assert_eq!(names, ["Customers", "Orders"]);
+    assert_eq!(names, ["Customers", "Orders", "Me"]);
+    // the singleton is a table of one row, without its nested values
+    let me = nav["items"][2]["m"].as_str().unwrap().to_string();
+    let one = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": me, "limit": 3, "allow_connectors": ["odata"]}),
+    );
+    let cols: Vec<&str> = one["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(cols, ["ID", "Name", "Wait"], "{one}");
+    assert_eq!(one["rows"].as_array().map(Vec::len), Some(1), "{one}");
     let m = nav["items"]
         .as_array()
         .unwrap()

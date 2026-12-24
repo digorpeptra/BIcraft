@@ -23,6 +23,7 @@ mod bim;
 mod embedded;
 mod features;
 mod frame;
+mod functions;
 mod outline;
 mod position;
 mod project;

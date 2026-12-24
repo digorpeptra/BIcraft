@@ -32,7 +32,7 @@ pub const SNAPSHOT_POINTS: usize = 40_000;
 const MAX_KEYS: usize = 16;
 const MAX_KEY_CHARS: usize = 200;
 /// Deepest nesting of geometry collections followed.
-const MAX_DEPTH: usize = 8;
+pub(crate) const MAX_DEPTH: usize = 8;
 /// Longest file name kept.
 const MAX_NAME: usize = 200;
 /// The resource item type of a custom shape map (public PBIR `report.json` schema).
@@ -66,7 +66,7 @@ fn pair(v: &Value) -> Option<(f64, f64)> {
     Some((num(a.first()?)?, num(a.get(1)?)?))
 }
 
-fn key_text(v: &Value) -> Option<String> {
+pub(crate) fn key_text(v: &Value) -> Option<String> {
     let s = match v {
         Value::String(s) => s.trim().to_string(),
         Value::Number(n) => n.to_string(),
@@ -691,13 +691,103 @@ pub fn world_topojson() -> Vec<u8> {
     topo.to_string().into_bytes()
 }
 
-/// `shape_map.set_map {page, visual, path? | data? | builtin?, name?, remove?}`.
+/// The id of BIcraft's built-in shape maps of a country's regions.
+pub const COUNTRY_REGIONS: &str = "country_regions";
+/// The built-in maps, as `builtin` takes them.
+pub const BUILTINS: &[&str] = &[WORLD_COUNTRIES, COUNTRY_REGIONS];
+
+/// BIcraft's built-in map of the regions of country `key` (a name or an ISO code), from Natural
+/// Earth's 1:10m admin-1 areas (public domain, `bicraft_render::regions`), as an ordinary
+/// TopoJSON topology: one object `regions`, each region with `id` its ISO 3166-2 code (else its
+/// name) and the properties `name`, `iso_3166_2`, `name_en`, `name_fr` and `postal`; borders
+/// between regions are shared arcs. `level` 1 is the regions that group others (Bretagne), 2 the
+/// others (Finistère); without it, 1 where the country has them. Gives the file and its name.
+pub fn regions_topojson(key: &str, level: Option<u8>) -> Result<(Vec<u8>, String), String> {
+    let all = bicraft_render::regions::regions();
+    let nation = all
+        .nation(key)
+        .ok_or_else(|| format!("no country is named `{}`", clip(key, 80)))?;
+    let of = |l: u8| all.siblings(nation, l).collect::<Vec<usize>>();
+    let found = match level {
+        Some(l) => of(l),
+        None => Some(of(1)).filter(|r| !r.is_empty()).unwrap_or_else(|| of(2)),
+    };
+    let name = all.nations.get(nation).map_or("", |n| n.name.as_str());
+    if found.is_empty() {
+        return Err(format!(
+            "no region of {name} is bundled{}",
+            level.map_or_else(String::new, |l| format!(" at level {l}"))
+        ));
+    }
+    let q = |x: f64| (x * 100.0).round() as i64;
+    let mut arcs: Vec<Value> = Vec::new();
+    // each border's place among the topology's arcs
+    let mut at: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut geometries: Vec<Value> = Vec::new();
+    for (i, r) in found.iter().filter_map(|i| all.regions.get(*i).map(|r| (*i, r))) {
+        let mut rings: Vec<Value> = Vec::new();
+        for ring in r.borders() {
+            let mut list: Vec<i64> = Vec::new();
+            for (border, back) in ring {
+                let Some(pts) = all.border(border) else { continue };
+                let n = *at.entry(border).or_insert_with(|| {
+                    let mut prev = (0i64, 0i64);
+                    let arc = pts.iter().map(|&(x, y)| {
+                        let p = (q(x), q(y));
+                        let d = json!([p.0.saturating_sub(prev.0), p.1.saturating_sub(prev.1)]);
+                        prev = p;
+                        d
+                    });
+                    arcs.push(Value::Array(arc.collect()));
+                    arcs.len().saturating_sub(1)
+                });
+                let n = i64::try_from(n).map_err(|e| e.to_string())?;
+                list.push(if back { !n } else { n });
+            }
+            rings.push(json!(list));
+        }
+        let mut polygons: Vec<Value> = Vec::new();
+        for polygon in all.polygons(i) {
+            let list: Vec<&Value> = polygon.iter().filter_map(|n| rings.get(*n)).collect();
+            polygons.push(json!(list));
+        }
+        let mut props = Map::new();
+        for (k, v) in [
+            ("name", &r.name),
+            ("iso_3166_2", &r.iso),
+            ("name_en", &r.name_en),
+            ("name_fr", &r.name_fr),
+            ("postal", r.codes.first().unwrap_or(&String::new())),
+        ] {
+            if !v.is_empty() {
+                props.insert(k.into(), json!(v));
+            }
+        }
+        let id = if r.iso.is_empty() { &r.name } else { &r.iso };
+        geometries.push(json!({"type": "MultiPolygon", "id": id, "properties": props, "arcs": polygons}));
+    }
+    let topo = json!({
+        "type": "Topology",
+        "transform": {"scale": [0.01, 0.01], "translate": [0, 0]},
+        "objects": {"regions": {"type": "GeometryCollection", "geometries": geometries}},
+        "arcs": arcs,
+    });
+    Ok((
+        topo.to_string().into_bytes(),
+        format!("Regions of {name} (Natural Earth).topojson"),
+    ))
+}
+
+/// `shape_map.set_map {page, visual, path? | data? | builtin?, country?, level?, key?, name?,
+/// remove?}`.
 pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
-        &["page", "visual", "path", "data", "builtin", "name", "remove"],
+        &[
+            "page", "visual", "path", "data", "builtin", "country", "level", "key", "name", "remove",
+        ],
     )?;
-    let key = str_param(p, "page")?;
+    let page_key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let remove = opt_bool(p, "remove")?.unwrap_or(false);
     let name = opt_str(p, "name")?;
@@ -705,27 +795,61 @@ pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
         return Err(format!("`name` is longer than {MAX_NAME} characters"));
     }
     let builtin = opt_str(p, "builtin")?.filter(|b| !b.trim().is_empty());
+    let country = opt_str(p, "country")?.filter(|c| !c.trim().is_empty());
+    let level = match p.get("level") {
+        None | Some(Value::Null) => None,
+        Some(l) => Some(
+            l.as_u64()
+                .and_then(|l| u8::try_from(l).ok())
+                .filter(|l| matches!(l, 1 | 2))
+                .ok_or("`level` is 1 (regions that group others) or 2 (the others)")?,
+        ),
+    };
+    let of_regions = builtin.is_some_and(|b| b.trim().eq_ignore_ascii_case(COUNTRY_REGIONS));
+    if (country.is_some() || level.is_some()) && !of_regions {
+        return Err(format!(
+            "`country` and `level` go with `builtin: {COUNTRY_REGIONS}`"
+        ));
+    }
+    let key = opt_str(p, "key")?.map(str::trim).filter(|k| !k.is_empty());
+    if key.is_some() && remove {
+        return Err("give `key` with a map, not with `remove`".into());
+    }
     let file = match (builtin, map_param(p)?) {
         (Some(_), Some(_)) => return Err("give `builtin`, `path` or `data`, not several".into()),
         (Some(b), None) if b.trim().eq_ignore_ascii_case(WORLD_COUNTRIES) => {
             Some((world_topojson(), WORLD_COUNTRIES_FILE.to_string()))
         }
+        (Some(_), None) if of_regions => {
+            let country = country.ok_or_else(|| format!("`builtin: {COUNTRY_REGIONS}` needs `country`"))?;
+            Some(regions_topojson(country, level)?)
+        }
         (Some(b), None) => {
             return Err(format!(
-                "unknown built-in map `{}`: BIcraft's built-in map is `{WORLD_COUNTRIES}` (Natural Earth's \
-                 countries); Desktop's own built-in maps are Microsoft's map data",
+                "unknown built-in map `{}`: BIcraft's built-in maps are `{WORLD_COUNTRIES}` and \
+                 `{COUNTRY_REGIONS}` (Natural Earth's); Desktop's own built-in maps are Microsoft's map data",
                 clip(b, 80)
             ));
         }
         (None, f) => f,
     };
+    let mut file = file;
+    let mut properties = Vec::new();
+    if let (Some((bytes, _)), false) = (&mut file, remove) {
+        // the whole file is checked before anything of it is read again
+        parse_map(bytes)?;
+        properties = crate::shape_map_keys::properties(bytes);
+        if let Some(k) = key {
+            *bytes = crate::shape_map_keys::keyed(bytes, k)?;
+        }
+    }
     let map = match (&file, remove) {
         (Some(_), true) => {
             return Err("give a map (`path`, `data` or `builtin`) or `remove`, not both".into());
         }
         (None, false) => {
             return Err(
-                "shape_map.set_map needs a TopoJSON or GeoJSON map (`path` or `data`), `builtin: world_countries`, or `remove: true`"
+                "shape_map.set_map needs a TopoJSON or GeoJSON map (`path` or `data`), `builtin`, or `remove: true`"
                     .into(),
             );
         }
@@ -733,7 +857,7 @@ pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
         (None, true) => None,
     };
     let (_, r) = parts(s)?;
-    let pi = page_index(r, key)?;
+    let pi = page_index(r, page_key)?;
     let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
     let vi = visual_index(page, visual)?;
     let v = page
@@ -806,6 +930,18 @@ pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
     if changed {
         s.report_dirty = true;
     }
+    // how the visual's locations match the areas
+    let shown = s.report.as_ref().and_then(|r| {
+        let page = r.pages.get(pi)?;
+        Some((page.name.clone(), page.visuals.get(vi)?.clone()))
+    });
+    let matching = map
+        .as_ref()
+        .zip(shown)
+        .filter(|(_, (_, v))| v.fields.iter().any(|f| f.role == "Category"))
+        .and_then(|(m, (page, v))| {
+            crate::shape_map_keys::matching(m, &crate::preview::visual_data(s, &page, &v))
+        });
     let keys: Vec<Value> = map
         .as_ref()
         .map(|m| {
@@ -822,6 +958,8 @@ pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
         "shapes": map.as_ref().map_or(0, |m| m.shapes.len()),
         "points": map.as_ref().map_or(0, |m| m.points),
         "keys": keys,
+        "properties": properties,
+        "matching": matching,
         "changed": changed,
     }))
 }

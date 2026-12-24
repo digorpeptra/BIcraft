@@ -14,7 +14,7 @@ use crate::actions;
 use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The id of the dialog's output ([`Then::Output`]).
 pub const OUTPUT: &str = "export_data";
@@ -137,7 +137,7 @@ fn title(app: &App, page: &str, visual: &str) -> String {
 
 /// Draws the dialog when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut st) = app.cmd.export_data.clone() else {
+    let Some(mut st) = app.cmd.export_data.take() else {
         return;
     };
     let l = app.lang;
@@ -154,7 +154,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             widgets::dialog_body(ui, "bicraft-export-data-body", |ui| body(app, ui, &mut st, l));
             footer(app, ui, &mut st, l, &mut close);
         });
-    app.cmd.export_data = (open && !close).then_some(st);
+    app.cmd.export_data = (open && !close && !crate::keyboard::escape(ctx)).then_some(st);
 }
 
 /// Download or Export (with the system's Save dialog when the shell has one) and Cancel.
@@ -278,7 +278,7 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang) {
         st.kind = "underlying";
     }
     if !underlying_ok {
-        r.on_disabled_hover_text(l.t(
+        r.why_disabled(l.t(
             "The report's export setting allows summarized data only.",
             "Le paramètre d'export du rapport n'autorise que les données résumées.",
         ));
@@ -299,6 +299,13 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang) {
             l.t(".csv (up to 30,000 rows)", ".csv (jusqu'à 30 000 lignes)"),
         ),
     );
+    let r = r.why(
+        csv_ok,
+        l.t(
+            "A .csv file keeps no layout.",
+            "Un fichier .csv ne garde pas la disposition.",
+        ),
+    );
     if r.clicked() {
         st.format = "csv";
     }
@@ -308,12 +315,13 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang) {
             st.target = format!("{}.{}", stem(&name), st.format);
         }
         ui.horizontal(|ui| {
-            ui.label(l.t("File name", "Nom du fichier"));
+            let name = ui.label(l.t("File name", "Nom du fichier")).id;
             ui.add(
-                egui::TextEdit::singleline(&mut st.target)
+                crate::text_box::TextEdit::singleline(&mut st.target)
                     .char_limit(300)
                     .desired_width(220.0),
-            );
+            )
+            .labelled_by(name);
         });
     }
     if st.ran

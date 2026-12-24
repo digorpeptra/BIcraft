@@ -5,26 +5,33 @@
 //! cargo run --release -p bicraft-data --example m_steps_bench -- [ROWS] [DIR] [SHAPE]
 //! ```
 //!
-//! Five queries over generated CSV files, written into `DIR` (the OS temp dir when omitted):
+//! Five queries over generated CSV files, written into `DIR` (a temporary folder, removed at the end, when omitted):
 //! `steps`, the 30 applied steps of the editor's speed test (`crates/ui/src/tests/pq_speed_tests.rs`:
 //! filters, added columns, a merge with a small table, a group by); `wide`, 24 columns with a type
 //! change on each, a filter and a computed column; `merge`, two large tables joined on a key, one
 //! column expanded, then grouped; `group`, row functions with `let`, `try`, `is`, a list and an
 //! optional field, then a group by with eight aggregations; `shape`, tables combined,
-//! columns split, put together, unpivoted and pivoted, a full join. Each runs three times per form, on columns and row by row
+//! columns split, put together, unpivoted and pivoted, a full join; then the queries of [`ONE_STEP`], one
+//! kind of step each. Each runs three times per form, on columns and row by row
 //! (`SourceOptions::by_rows`); every run is printed. The numbers are indicative: they measure this
 //! machine in its current state.
 //!
 //! `SHAPE` = `write` only writes the files, and beside them each query as a `.m` file (with
 //! `rows`, the steps before the group by, and `names`, one text per order), for the engine's
-//! `refresh_bench`.
+//! `refresh_bench`. `SHAPE` = `edit` times the last step of `steps` shown by a session that keeps
+//! step tables (G244): first, then after an edit of the group by, of the step above it, and of the
+//! one three steps above it.
+
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
 
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
-use bicraft_data::m::load_m_with;
+use bicraft_data::m::{StepReuse, StepStore, load_m_with};
 use bicraft_data::{Limits, SourceOptions};
 
 const RUNS: usize = 3;
@@ -87,6 +94,86 @@ const SHAPE: &str = r#"
 in
     Wide"#;
 
+/// One kind of step each, over the typed `Orders`: a name, and the steps to `Out`.
+const ONE_STEP: &[(&str, &str)] = &[
+    (
+        "catch",
+        r#"Out = Table.AddColumn(Orders, "x", each try Number.From([Value]) + 1 catch (e) => -1)"#,
+    ),
+    (
+        "tried",
+        r#"Out = Table.AddColumn(Orders, "x", each let t = try [Order] / ([Client] + 1) in if t[HasError] then null else t[Value])"#,
+    ),
+    (
+        "lists",
+        r#"Most = Table.AddColumn(Orders, "x", each List.Max({[Order], [Client], [Value]})),
+    Out = Table.AddColumn(Most, "y", each Text.Combine({Text.From([Order]), Text.From([Client])}, "-"))"#,
+    ),
+    (
+        "calls",
+        r#"Net = (v, rate) => if v = null then null else v * (1 - rate),
+    Out = Table.AddColumn(Orders, "x", each Net([Value], 0.2))"#,
+    ),
+    (
+        "parts",
+        r#"Out = Table.AddColumn(Orders, "x", each Text.Split(Text.From([Value]), "."){0})"#,
+    ),
+    (
+        "records",
+        r#"Made = Table.AddColumn(Orders, "r", each [a = [Value] * 2, b = [Order] + [Client]]),
+    Out = Table.ExpandRecordColumn(Made, "r", {"a", "b"})"#,
+    ),
+    (
+        "ratio",
+        r#"Out = Table.Group(Orders, {"Client"}, {{"x", each List.Sum([Value]) / List.Sum([Order]), type number}, {"y", each List.Max([Value]) - List.Min([Value]), type number}})"#,
+    ),
+    (
+        "inner",
+        r#"Out = Table.Group(Orders, {"Client"}, {{"x", each List.Sum(List.Transform([Value], each _ * 2)), type number}})"#,
+    ),
+    (
+        "texts",
+        r#"Named = Table.TransformColumnTypes(Orders, {{"Order", type text}}),
+    Out = Table.Group(Named, {"Client"}, {{"x", each Text.Combine([Order], ", "), type text}})"#,
+    ),
+    (
+        "picked",
+        r#"Out = Table.Group(Orders, {"Client"}, {{"x", each List.Sum(Table.SelectRows(_, each [Value] > 300)[Value]), type number}})"#,
+    ),
+    (
+        "nocase",
+        r#"Named = Table.AddColumn(Orders, "Name", each (if Number.IsOdd([Order]) then "CLIENT " else "Client ") & Text.From([Client])),
+    Out = Table.Group(Named, {"Name"}, {{"x", each List.Sum([Value]), type number}}, GroupKind.Global, Comparer.OrdinalIgnoreCase)"#,
+    ),
+    (
+        "alike",
+        r#"Named = Table.AddColumn(Orders, "Name", each (if Number.IsOdd([Order]) then "CLIENT " else "Client ") & Text.From([Client])),
+    Out = Table.Distinct(Named, {"Name", Comparer.OrdinalIgnoreCase})"#,
+    ),
+    (
+        "lengths",
+        r#"Named = Table.TransformColumnTypes(Orders, {{"Order", type text}, {"Client", type text}}),
+    One = Table.SplitColumn(Named, "Order", Splitter.SplitTextByPositions({0, 2}), {"a", "b"}),
+    Out = Table.SplitColumn(One, "Client", Splitter.SplitTextByLengths({1, 2}), {"c", "d"})"#,
+    ),
+    (
+        "ends",
+        r#"Named = Table.TransformColumnTypes(Orders, {{"Order", type text}, {"Client", type text}}),
+    One = Table.SplitColumn(Named, "Order", Splitter.SplitTextByPositions({0, 2}, true), {"a", "b"}),
+    Out = Table.SplitColumn(One, "Client", Splitter.SplitTextByRepeatedLengths(2), {"c", "d"})"#,
+    ),
+    (
+        "merged",
+        r#"Named = Table.TransformColumnTypes(Orders, {{"Order", type text}, {"Client", type text}}),
+    Out = Table.CombineColumns(Named, {"Order", "Client"}, each Text.Combine(List.Reverse(_), "/"), "x")"#,
+    ),
+    (
+        "local",
+        r#"Block = Table.AddColumn(Orders, "Block", each Number.IntegerDivide([Order], 5)),
+    Out = Table.Group(Block, {"Block"}, {{"x", each List.Sum([Value]), type number}}, GroupKind.Local)"#,
+    ),
+];
+
 const CSV: &str = "[Delimiter = \",\", Encoding = 65001, QuoteStyle = QuoteStyle.None]";
 
 fn main() -> ExitCode {
@@ -105,10 +192,12 @@ fn run(args: &[String]) -> Result<(), String> {
         None => 1_000_000,
         Some(n) => n.parse::<usize>().map_err(|_| format!("not a row count: {n}"))?,
     };
-    let dir = args.get(1).map_or_else(
-        || std::env::temp_dir().join("bicraft-g248"),
-        std::path::PathBuf::from,
-    );
+    // without a folder given, one of its own, removed at the end
+    let given = args.get(1).map(std::path::PathBuf::from);
+    let own = given.is_none().then(|| tempdir::TempDir::new("bench"));
+    let dir = given
+        .or_else(|| own.as_ref().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
     let only = args.get(2).map(String::as_str);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     write_files(&dir, rows).map_err(|e| e.to_string())?;
@@ -151,13 +240,11 @@ fn run(args: &[String]) -> Result<(), String> {
             "{{\"Client\", Int64.Type}, {\"Name\", type text}, {\"Segment\", type text}}"
         )
     );
-    let group = format!(
-        "let\n    Orders = {},{GROUP}",
-        read(
-            "orders.csv",
-            "{{\"Order\", Int64.Type}, {\"Client\", Int64.Type}, {\"Value\", type number}}"
-        )
+    let orders = read(
+        "orders.csv",
+        "{{\"Order\", Int64.Type}, {\"Client\", Int64.Type}, {\"Value\", type number}}",
     );
+    let group = format!("let\n    Orders = {orders},{GROUP}");
     let shape = format!(
         "let\n    Orders = {},\n    Clients = {},{SHAPE}",
         read(
@@ -204,17 +291,26 @@ fn run(args: &[String]) -> Result<(), String> {
         },
         ..SourceOptions::default()
     };
+    if only == Some("edit") {
+        return edit(&steps, &columns);
+    }
     let by_rows = SourceOptions {
         by_rows: true,
         ..columns.clone()
     };
-    for (name, query) in [
+    let one_step: Vec<String> = ONE_STEP
+        .iter()
+        .map(|(_, steps)| format!("let\n    Orders = {orders},\n    {steps}\nin\n    Out"))
+        .collect();
+    let named = [
         ("steps", &steps),
         ("wide", &wide),
         ("merge", &merge),
         ("group", &group),
         ("shape", &shape),
-    ] {
+    ];
+    let one_step = ONE_STEP.iter().map(|(name, _)| *name).zip(&one_step);
+    for (name, query) in named.into_iter().chain(one_step) {
         if only.is_some_and(|o| o != name) {
             continue;
         }
@@ -224,7 +320,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ] {
             let mut tables = Vec::new();
             for (how, opts) in [("rows", &by_rows), ("columns", &columns)] {
-                let mut line = format!("{name:<6} {form:<8} {how:<8}");
+                let mut line = format!("{name:<8} {form:<8} {how:<8}");
                 for run in 0..RUNS {
                     let t = Instant::now();
                     let table = load_m_with(&m, opts).map_err(|e| format!("{name}: {e}"))?;
@@ -240,6 +336,40 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+/// Shows the last step of `steps` first, then after an edit of a step on the rows.
+fn edit(steps: &str, opts: &SourceOptions) -> Result<(), String> {
+    let edits = [
+        ("first", "", ""),
+        ("group by", "List.Sum([Total])", "List.Sum([HalfTotal])"),
+        ("one above", "\"HalfTotal\"}}", "\"Moitie\"}}"),
+        ("three above", "each [Total] / 2", "each [Total] / 4"),
+    ];
+    let mut lines: Vec<String> = edits.iter().map(|(name, ..)| format!("{name:<12}")).collect();
+    let mut kept = String::new();
+    for _ in 0..5 {
+        let store = Arc::new(StepStore::new(128 << 20));
+        for ((name, from, to), line) in edits.iter().zip(&mut lines) {
+            let query = steps.replacen(from, to, 1);
+            let shown = format!("let\n    __p =\n{query}\nin\n    Table.FirstN(__p, 1001)");
+            let opts = SourceOptions {
+                reuse: Some(StepReuse::new(Arc::clone(&store))),
+                ..opts.clone()
+            };
+            let t = Instant::now();
+            let got = load_m_with(&shown, &opts).map_err(|e| format!("{name}: {e}"))?;
+            line.push_str(&format!(" {:>6.3} s", t.elapsed().as_secs_f64()));
+            kept = format!("{} tables kept, {} MiB", store.len(), store.bytes() >> 20);
+            if got
+                != load_m_with(&shown, &SourceOptions { reuse: None, ..opts }).map_err(|e| e.to_string())?
+            {
+                return Err(format!("{name}: another table than without kept ones"));
+            }
+        }
+    }
+    println!("{}\n{kept}", lines.join("\n"));
     Ok(())
 }
 

@@ -934,6 +934,10 @@ impl Source for PgSource {
             .collect())
     }
 
+    fn may_hold_binary(&self) -> bool {
+        true
+    }
+
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         let name = self.table(path)?;
         self.table_columns(&name)
@@ -1032,6 +1036,11 @@ impl Source for PgSource {
     /// Data Virtuality, whose collation is not.
     fn folds_text_order(&self) -> bool {
         !self.redshift && !self.datavirtuality
+    }
+
+    /// PostgreSQL's own dialect only.
+    fn folds_having(&self) -> bool {
+        !self.redshift && !self.vertica && !self.datavirtuality
     }
 
     /// Not on Data Virtuality: the join's keys may be text.

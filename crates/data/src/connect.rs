@@ -35,6 +35,11 @@ pub trait Connector: Send + Sync {
     /// One call of `function` with its evaluated arguments: a navigation root. No network
     /// access is needed here (arguments are checked, the connection is opened lazily).
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError>;
+    /// Whether [`Connector::open`] may already send a request with its arguments: the privacy
+    /// firewall then checks it first.
+    fn opens_online(&self) -> bool {
+        false
+    }
     /// Whether the M function `function` returns a binary value (`Web.Contents`) rather than a
     /// navigation root: the evaluator then calls [`Connector::contents`] instead of `open`.
     fn returns_binary(&self, function: &str) -> bool {
@@ -58,6 +63,18 @@ pub trait Connector: Send + Sync {
             format!("`{function}` does not return a binary value"),
         ))
     }
+    /// [`Connector::contents`] with what `Value.Metadata` gives of the value (none by default).
+    fn described_contents(
+        &self,
+        function: &str,
+        args: &[Arg],
+        max_bytes: usize,
+    ) -> Result<Contents, ConnectError> {
+        self.contents(function, args, max_bytes).map(|bytes| Contents {
+            bytes,
+            metadata: Vec::new(),
+        })
+    }
     /// Whether the M function `function` runs a script (`Python.Execute`, `R.Execute`): the
     /// evaluator then reads its table arguments whole and calls [`Connector::run_script`].
     fn runs_script(&self, function: &str) -> bool {
@@ -80,6 +97,14 @@ pub trait Connector: Send + Sync {
             format!("`{function}` does not run a script"),
         ))
     }
+}
+
+/// What a binary function returned ([`Connector::described_contents`]).
+#[derive(Debug, Clone, Default)]
+pub struct Contents {
+    pub bytes: Vec<u8>,
+    /// The fields of the value's metadata record.
+    pub metadata: Vec<(String, RemoteValue)>,
 }
 
 /// The caps of one script run ([`Connector::run_script`]).
@@ -117,6 +142,14 @@ pub trait Source {
     fn structured(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
         let _ = path;
         Ok(Vec::new())
+    }
+    /// Whether the source's tables may have binary columns that reading them would transfer, or
+    /// that the source refuses to read: a model load then asks for the table's columns first
+    /// ([`Source::columns`]) and leaves the binary ones out of its query. By default no (a
+    /// warehouse that bills each statement is not sent one more): a binary column sent all the
+    /// same is dropped once read.
+    fn may_hold_binary(&self) -> bool {
+        false
     }
     /// The columns of the table at `path` whose values are durations ([`RemoteValue::Duration`])
     /// though their [`RemoteType`] is [`RemoteType::Any`]: the evaluator types them `duration`,
@@ -202,6 +235,17 @@ pub trait Source {
     fn folds_join(&self) -> bool {
         false
     }
+    /// Whether a grouping's rows may be filtered, sorted and cut at the source
+    /// ([`RemoteQuery::having`], and [`RemoteQuery::sort`] and [`RemoteQuery::limit`] beside
+    /// [`RemoteQuery::group`]): only when [`Source::folds_group`].
+    fn folds_having(&self) -> bool {
+        false
+    }
+    /// Whether a joined table may be cut to its first rows ([`RemoteQuery::join_limits`]): only
+    /// when [`Source::folds_join`].
+    fn folds_join_limit(&self) -> bool {
+        false
+    }
     /// Whether a join key may be an upper-cased text ([`JoinKey::upper`], written with the
     /// dialect's `UPPER` and `RTRIM`: `crate::sql_text::Dialect::upper`), for a caller that
     /// stores text as a model does ([`crate::SourceOptions::stored_text`]).
@@ -212,6 +256,17 @@ pub trait Source {
     /// tables of the same connector call (same function, same arguments) only then.
     fn folds_union(&self) -> bool {
         false
+    }
+    /// The value the connector call itself is, when it is neither a table nor a navigation table
+    /// (one entity or a number at an OData URL).
+    fn root_value(&mut self) -> Result<Option<RemoteValue>, ConnectError> {
+        Ok(None)
+    }
+    /// How many rows [`Source::fetch`] of `query` gives, asked of the source without reading them
+    /// (`Table.RowCount`); `None`: the rows must be read.
+    fn count(&mut self, query: &RemoteQuery) -> Result<Option<u64>, ConnectError> {
+        let _ = query;
+        Ok(None)
     }
     /// Whether the connector call itself is a table (a native query, `Sql.Database(…, [Query =
     /// …])`) rather than a navigation table: its rows are [`Source::fetch`] of an empty `table`
@@ -459,6 +514,18 @@ pub enum Arg {
         month: u8,
         day: u8,
     },
+    /// A time of day, in milliseconds since midnight.
+    Time(u32),
+    /// A `datetime` (`offset_minutes` `None`) or a `datetimezone` (its offset from UTC, the
+    /// clock local), to the millisecond.
+    DateTime {
+        year: i32,
+        month: u8,
+        day: u8,
+        /// Milliseconds since midnight.
+        millis: u32,
+        offset_minutes: Option<i16>,
+    },
     Text(String),
     /// The bytes of a binary value (a request body).
     Binary(Vec<u8>),
@@ -697,6 +764,24 @@ pub struct RemoteRows {
     pub rows: Vec<Vec<RemoteValue>>,
 }
 
+impl RemoteRows {
+    /// The rows with the columns `q` asks for only ([`RemoteQuery::columns`]), in the order they
+    /// have here: for a source that reads its rows whole.
+    pub fn of_query(mut self, q: &RemoteQuery) -> Self {
+        let Some(names) = &q.columns else {
+            return self;
+        };
+        let kept: Vec<bool> = self.columns.iter().map(|c| names.contains(&c.name)).collect();
+        let mut at = kept.iter();
+        self.columns.retain(|_| at.next().copied().unwrap_or(false));
+        for row in &mut self.rows {
+            let mut at = kept.iter();
+            row.retain(|_| at.next().copied().unwrap_or(false));
+        }
+        self
+    }
+}
+
 /// Rows in a chunk of [`Chunks`].
 pub const CHUNK_ROWS: usize = 65_536;
 
@@ -775,6 +860,10 @@ pub enum Literal {
         millis: u32,
         offset_minutes: Option<i16>,
     },
+    /// A time of day, in milliseconds since midnight; built as [`Literal::DateTime`] is.
+    Time(u32),
+    /// A duration, in milliseconds; built as [`Literal::DateTime`] is.
+    Duration(i64),
 }
 
 /// The error of a connector that writes no [`Literal::DateTime`] (the evaluator builds one only
@@ -782,9 +871,13 @@ pub enum Literal {
 pub const NO_DATETIME_LITERAL: &str = "a datetime comparison is not folded into this source";
 
 impl Literal {
-    /// Whether this is a [`Literal::DateTime`].
+    /// Whether this is a literal built only for a source that [`Source::folds_datetime`]: a
+    /// [`Literal::DateTime`], a [`Literal::Time`] or a [`Literal::Duration`].
     pub fn is_datetime(&self) -> bool {
-        matches!(self, Literal::DateTime { .. })
+        matches!(
+            self,
+            Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_)
+        )
     }
 }
 
@@ -957,14 +1050,17 @@ pub struct SortKey {
 /// `filter` holds, ordered by `sort` (empty: the source's order; set only when
 /// [`Source::folds_sort`]), at most `limit` rows (taken after the sort).
 ///
-/// With `group` (set only when [`Source::folds_group`], and then with no `sort` and no
-/// `limit`), the rows where every `filter` holds are grouped instead: one row per group, the
-/// key columns then the aggregates, in order; `columns` only says which columns the grouping may
-/// read.
+/// With `group` (set only when [`Source::folds_group`]), the rows where every `filter` holds are
+/// grouped instead: one row per group, the key columns then the aggregates, in order; `columns`
+/// only says which columns the grouping may read. `having`, `sort` and `limit` (set beside a
+/// `group` only when [`Source::folds_having`]) then apply to the groups, naming their columns:
+/// the groups where every `having` holds, sorted, at most `limit` of them.
 ///
-/// With `joins` (set only when [`Source::folds_join`], and then with no `sort` and no `limit`),
-/// each join adds columns to the rows of `table` before `filter` and `group` apply, which may
-/// then name the added columns; `columns` still lists the columns of `table` the rows keep.
+/// With `joins` (set only when [`Source::folds_join`], and then with no `sort` and no `limit` but
+/// a grouping's), each join adds columns to the rows of `table` before `filter` and `group` apply,
+/// which may then name the added columns; `columns` still lists the columns of `table` the rows
+/// keep. `join_limits` (only when [`Source::folds_join_limit`]) gives, for the join at an index,
+/// the most rows its table gives after its filter: its first ones, in no order.
 ///
 /// With `union` (set only when [`Source::folds_union`], two branches or more), the rows of
 /// `table` are those of every branch one after the other, duplicates kept (`UNION ALL`) and in
@@ -980,6 +1076,8 @@ pub struct RemoteQuery {
     pub group: Option<Grouping>,
     pub joins: Vec<Join>,
     pub union: Vec<Branch>,
+    pub having: Vec<Pred>,
+    pub join_limits: Vec<(usize, u64)>,
 }
 
 /// One part of a [`RemoteQuery::union`], in **M semantics** an item of `Table.Combine` whose

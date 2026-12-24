@@ -1,0 +1,1 @@
+{"resourceType":"CapabilityStatement","rest":[{"mode":"server","resource":[{"type":"Patient","searchParam":[{"name":"birthdate","definition":"http://hl7.org/fhir/SearchParameter/individual-birthdate","type":"date"},{"name":"gender","type":"token"},{"name":"x","definition":"http://e/x","type":"string"}]}]}]}

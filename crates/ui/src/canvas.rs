@@ -428,7 +428,7 @@ fn sel_bounds(items: &[Item], sel: &[String]) -> Option<Rect> {
 }
 
 /// The topmost pickable visual at report point `p`.
-fn hit(items: &[Item], p: Pos2) -> Option<&Item> {
+pub(crate) fn hit(items: &[Item], p: Pos2) -> Option<&Item> {
     items
         .iter()
         .filter(|i| i.pickable && i.rect.contains(p))

@@ -53,7 +53,7 @@ fn unsupported(what: impl Into<String>) -> Error {
     Error::Unsupported(what.into())
 }
 
-fn phys_type(e: &SchemaElement) -> Result<PhysType> {
+pub(crate) fn phys_type(e: &SchemaElement) -> Result<PhysType> {
     Ok(match e.ty {
         Some(0) => PhysType::Boolean,
         Some(1) => PhysType::Int32,
@@ -80,7 +80,7 @@ fn scale(s: i32) -> Result<u32> {
 
 /// The column type and conversion of a leaf, from its logical type, else its converted type,
 /// else its physical type.
-fn leaf_type(e: &SchemaElement, p: PhysType) -> Result<(ColumnType, Conv)> {
+pub(crate) fn leaf_type(e: &SchemaElement, p: PhysType) -> Result<(ColumnType, Conv)> {
     use ColumnType as T;
     use PhysType as P;
     let ints = matches!(p, P::Int32 | P::Int64);
@@ -351,7 +351,7 @@ pub fn convert(p: Phys, c: Conv, budget: &mut Budget) -> Result<Vec<Value>> {
 }
 
 /// `n` values of a data page's value section.
-fn values(
+pub(crate) fn values(
     cur: &mut Cur,
     encoding: i32,
     leaf: &Leaf,
@@ -468,7 +468,7 @@ fn levels(cur: &mut Cur, n: usize) -> Result<Option<Vec<u32>>> {
     Ok((!l.iter().all(|x| *x == 1)).then_some(l))
 }
 
-fn size(v: i32, caps: &Caps) -> Result<usize> {
+pub(crate) fn size(v: i32, caps: &Caps) -> Result<usize> {
     let n = usize::try_from(v).map_err(|_| bad("a negative page size"))?;
     if n > caps.max_page_bytes {
         return Err(Error::Limit(format!(
@@ -608,15 +608,8 @@ fn used(page: Cow<'_, [u8]>) -> Vec<u8> {
     }
 }
 
-fn read_chunk_into<T: Target>(
-    data: &[u8],
-    chunk: &ChunkMeta,
-    leaf: &Leaf,
-    (rows, take): (usize, usize),
-    (caps, pages): (&Caps, &Pages),
-    budget: &mut Budget,
-    target: &mut T,
-) -> Result<()> {
+/// Refuses a column chunk of another physical type than its leaf's.
+pub(crate) fn check_type(chunk: &ChunkMeta, leaf: &Leaf) -> Result<()> {
     let phys_code = match leaf.phys {
         PhysType::Boolean => 0,
         PhysType::Int32 => 1,
@@ -630,6 +623,64 @@ fn read_chunk_into<T: Target>(
     if chunk.ty != phys_code {
         return Err(bad("the column chunk's type differs from the schema's"));
     }
+    Ok(())
+}
+
+/// The values of a dictionary page's `body`, whose header is `h`.
+pub(crate) fn dictionary_page(
+    h: &meta::PageHeader,
+    codec: i32,
+    body: &[u8],
+    unc: usize,
+    phys: PhysType,
+    spare: Vec<u8>,
+) -> Result<(Phys, Vec<u8>)> {
+    let d = h
+        .dict
+        .as_ref()
+        .ok_or_else(|| bad("a dictionary page without its header"))?;
+    if d.encoding != enc::PLAIN && d.encoding != enc::PLAIN_DICTIONARY {
+        return Err(unsupported(format!(
+            "{} dictionary pages are not read",
+            enc::name(d.encoding)
+        )));
+    }
+    let n = usize::try_from(d.num_values).map_err(|_| bad("a negative value count"))?;
+    // its values differ, and take nothing of the page: no other count is checked against its size
+    if phys == PhysType::Fixed(0) && n > 1 {
+        return Err(bad("a dictionary of more than one empty value"));
+    }
+    let bytes = codec::decompress(codec, body, unc, spare)?;
+    let values = enc::plain(phys, &mut Cur::new(&bytes), n)?;
+    Ok((values, used(bytes)))
+}
+
+/// How many of the `n` rows of a page are decoded when the first `wanted` are: those, in an encoding
+/// read from its start on; else all of them, which a page of more rows than the caps is not.
+fn decoded(n: usize, wanted: usize, encoding: i32, caps: &Caps) -> Result<usize> {
+    if matches!(
+        encoding,
+        enc::PLAIN | enc::PLAIN_DICTIONARY | enc::RLE_DICTIONARY | enc::RLE
+    ) {
+        return Ok(n.min(wanted));
+    }
+    let most = usize::try_from(caps.max_cells).map_or(caps.max_rows, |c| c.min(caps.max_rows));
+    if n > wanted && n > most {
+        return Err(Error::Limit(format!("a Parquet page of more than {most} rows")));
+    }
+    Ok(n)
+}
+
+fn read_chunk_into<T: Target>(
+    data: &[u8],
+    chunk: &ChunkMeta,
+    leaf: &Leaf,
+    (rows, take): (usize, usize),
+    (caps, pages): (&Caps, &Pages),
+    budget: &mut Budget,
+    target: &mut T,
+) -> Result<()> {
+    check_type(chunk, leaf)?;
     if usize::try_from(chunk.num_values).ok() != Some(rows) {
         return Err(bad(
             "the column chunk's value count differs from its row group's rows",
@@ -656,25 +707,16 @@ fn read_chunk_into<T: Target>(
             .ok_or_else(|| bad("a page past its chunk"))?;
         pos = body_end;
         let left = goal.saturating_sub(target.len());
+        let wanted = stop.saturating_sub(target.len());
         match h.ty {
             meta::DICTIONARY_PAGE => {
                 if dict.is_some() {
                     return Err(bad("a second dictionary page"));
                 }
-                let d = h
-                    .dict
-                    .ok_or_else(|| bad("a dictionary page without its header"))?;
-                if d.encoding != enc::PLAIN && d.encoding != enc::PLAIN_DICTIONARY {
-                    return Err(unsupported(format!(
-                        "{} dictionary pages are not read",
-                        enc::name(d.encoding)
-                    )));
-                }
-                let n = usize::try_from(d.num_values).map_err(|_| bad("a negative value count"))?;
-                let bytes = codec::decompress(chunk.codec, body, unc, std::mem::take(&mut spare))?;
-                let p = enc::plain(leaf.phys, &mut Cur::new(&bytes), n)?;
+                let (p, buffer) =
+                    dictionary_page(&h, chunk.codec, body, unc, leaf.phys, std::mem::take(&mut spare))?;
                 dict = Some(target.dictionary(p, leaf, budget)?);
-                spare = used(bytes);
+                spare = buffer;
             }
             meta::DATA_PAGE => {
                 let d = h.data.ok_or_else(|| bad("a data page without its header"))?;
@@ -682,6 +724,7 @@ fn read_chunk_into<T: Target>(
                 if n > left {
                     return Err(bad("a page holds more values than its column chunk"));
                 }
+                let n = decoded(n, wanted, d.encoding, caps)?;
                 let bytes = codec::decompress(chunk.codec, body, unc, std::mem::take(&mut spare))?;
                 let mut cur = Cur::new(&bytes);
                 let lv = if leaf.optional {
@@ -709,6 +752,8 @@ fn read_chunk_into<T: Target>(
                 if d.rep_len != 0 {
                     return Err(bad("repetition levels in a flat column"));
                 }
+                let all = n;
+                let n = decoded(n, wanted, d.encoding, caps)?;
                 let def_len = usize::try_from(d.def_len).map_err(|_| bad("a negative level length"))?;
                 let (lv_bytes, vals_bytes) = body
                     .split_at_checked(def_len)
@@ -729,7 +774,7 @@ fn read_chunk_into<T: Target>(
                     return Err(bad("an uncompressed page of another size than its header's"));
                 };
                 let nn = lv.as_ref().map_or(n, |l| l.iter().filter(|x| **x == 1).count());
-                if usize::try_from(d.num_nulls).ok() != Some(n - nn) {
+                if n == all && usize::try_from(d.num_nulls).ok() != Some(n - nn) {
                     return Err(bad("a page's null count differs from its levels"));
                 }
                 target.page(
@@ -777,5 +822,97 @@ mod tests {
         // no row has one
         assert_eq!(read(&runs(&[(0, 60)]), 60).unwrap(), Some(vec![0; 60]));
         assert!(read(&runs(&[(2, 60)]), 60).is_err());
+    }
+
+    /// A page of the thrift field `field` (5 a data page, 7 a dictionary page) saying that it holds `n`
+    /// values in `encoding`.
+    fn page(kind: u8, field: u8, n: u64, encoding: u8, body: &[u8]) -> Vec<u8> {
+        let varint = |mut v: u64| {
+            let mut out = Vec::new();
+            while v >= 0x80 {
+                out.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+            out
+        };
+        let size = varint(body.len() as u64 * 2);
+        let mut out = vec![0x15, kind * 2, 0x15];
+        out.extend(&size);
+        out.push(0x15);
+        out.extend(&size);
+        out.extend([(field - 3) << 4 | 0x0C, 0x15]);
+        out.extend(varint(n * 2));
+        out.extend([0x15, encoding * 2]);
+        if field == 5 {
+            out.extend([0x15, 6, 0x15, 6]);
+        }
+        out.extend([0, 0]);
+        out.extend(body);
+        out
+    }
+
+    fn first(data: &[u8], phys: PhysType, n: usize, take: usize) -> Result<Vec<Value>> {
+        let chunk = ChunkMeta {
+            ty: if phys == PhysType::Int32 { 1 } else { 7 },
+            num_values: n as i64,
+            ..ChunkMeta::default()
+        };
+        let leaf = Leaf {
+            name: "c".into(),
+            phys,
+            optional: true,
+            ty: ColumnType::Int32,
+            conv: if phys == PhysType::Int32 {
+                Conv::Int
+            } else {
+                Conv::Bytes
+            },
+        };
+        let mut out = Vec::new();
+        let caps = Caps::default();
+        let mut budget = Budget::new(caps.max_value_bytes, caps.max_value_total);
+        let with = (&caps, &Pages::default());
+        read_chunk(data, &chunk, &leaf, (n, take), with, &mut budget, &mut out)?;
+        Ok(out)
+    }
+
+    /// The first rows of a page are read without the others, however many a few bytes say it has.
+    #[test]
+    fn the_first_rows_of_a_huge_page_cost_what_they_are() {
+        const HUGE: usize = 2_000_000_000;
+        // one run of `HUGE` rows at the level 0, or 1; its length first
+        let levels = |defined: u8| {
+            let run = [0x80, 0xD0, 0xAC, 0xF3, 0x0E, defined];
+            [&6u32.to_le_bytes()[..], &run].concat()
+        };
+        let nulls = page(0, 5, HUGE as u64, 0, &levels(0));
+        assert_eq!(
+            first(&nulls, PhysType::Int32, HUGE, 10).unwrap(),
+            vec![Value::Null; 10]
+        );
+        let numbers = [&levels(1)[..], &[7, 0, 0, 0, 8, 0, 0, 0]].concat();
+        let numbers = page(0, 5, HUGE as u64, 0, &numbers);
+        assert_eq!(
+            first(&numbers, PhysType::Int32, HUGE, 2).unwrap(),
+            [Value::Int(7), Value::Int(8)]
+        );
+        assert!(first(&numbers, PhysType::Int32, HUGE, 3).is_err());
+        // an encoding whose values are read together
+        let packed = page(0, 5, HUGE as u64, 5, &levels(0));
+        assert!(matches!(
+            first(&packed, PhysType::Int32, HUGE, 10),
+            Err(Error::Limit(_))
+        ));
+    }
+
+    /// Values of no byte take none of the page: a dictionary of many is not one.
+    #[test]
+    fn a_dictionary_of_empty_values_holds_one() {
+        let dictionary = page(2, 7, i32::MAX as u64, 0, &[]);
+        assert!(matches!(
+            first(&dictionary, PhysType::Fixed(0), 10, 10),
+            Err(Error::Malformed(_))
+        ));
     }
 }

@@ -86,6 +86,8 @@ struct PageImages {
 #[derive(Debug, Default)]
 struct VisualImages {
     image: Option<Placed>,
+    /// The icon `image` is, when `icon.add` inserted it (`icons::icon_of`).
+    icon: Option<Value>,
     background: Option<Placed>,
     /// A button's images: (state, `fill_image` or `icon_image`, the image).
     button: Vec<(&'static str, &'static str, Placed)>,
@@ -109,6 +111,8 @@ struct CustomVisual {
     name: String,
     display_name: Option<String>,
     icon: Option<Arc<ImageInfo>>,
+    /// The data roles its package declares.
+    roles: Option<crate::custom_visual_roles::CustomRoles>,
 }
 
 impl CustomVisual {
@@ -286,6 +290,14 @@ pub(crate) fn page_fields(
     }
 }
 
+/// The data roles of custom visual `v`, as its package declares them, named in the language `tag`
+/// (the snapshot's `roles` of a visual).
+pub(crate) fn custom_roles(v: &Visual, images: Option<&ReportImages>, tag: &str) -> Option<Value> {
+    let ty = v.visual_type.as_deref()?;
+    let c = images?.custom.iter().find(|c| c.name.eq_ignore_ascii_case(ty))?;
+    Some(c.roles.as_ref()?.json(tag))
+}
+
 /// Adds `image` (image visuals) and `format.background.image` / `image_fit` to a visual object.
 pub(crate) fn visual_fields(
     o: &mut Map<String, Value>,
@@ -328,6 +340,9 @@ pub(crate) fn visual_fields(
     if let Some(img) = &found.image {
         let mut x = img.image.json();
         x.insert("scaling".into(), json!(img.fit.as_deref().unwrap_or("normal")));
+        if let Some(icon) = &found.icon {
+            x.insert("icon".into(), icon.clone());
+        }
         o.insert("image".into(), Value::Object(x));
     }
     // a button's fill images and custom icons: the default state's on `button`, the others'
@@ -654,6 +669,7 @@ fn collect(r: &Report, theme: Option<&Theme>) -> ReportImages {
                 out.visuals.insert(
                     (p.name.clone(), v.name.clone()),
                     VisualImages {
+                        icon: image.as_ref().and_then(|_| crate::icons::icon_of(r, v)),
                         image,
                         background,
                         button,
@@ -662,12 +678,13 @@ fn collect(r: &Report, theme: Option<&Theme>) -> ReportImages {
             }
         }
     }
-    for (name, display_name, icon) in crate::custom_visuals::gallery(r) {
-        let icon = icon.and_then(|url| c.resolve(Source::Data(&url)));
+    for v in crate::custom_visuals::gallery(r) {
+        let icon = v.icon.and_then(|url| c.resolve(Source::Data(&url)));
         out.custom.push(CustomVisual {
-            name,
-            display_name,
+            name: v.name,
+            display_name: v.display_name,
             icon,
+            roles: v.roles,
         });
     }
     for (b, embedded) in crate::builtin_visuals::gallery(r) {

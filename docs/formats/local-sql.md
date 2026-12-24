@@ -37,37 +37,85 @@ One statement, one trailing `;` allowed, `--` and `/* */` comments:
 | `FROM table [[AS] alias]` | a table, a view or a `WITH` name, `schema.name` allowed (SQLite: `main` only) |
 | `FROM (query) [[AS] alias]` | a subquery in `FROM`, in joins too ([Subqueries](#subqueries)) |
 | `[INNER] JOIN … ON`, `LEFT [OUTER] JOIN … ON` | any number, evaluated left to right |
-| `WHERE`, `GROUP BY`, `HAVING` | `GROUP BY` takes expressions, result positions (`GROUP BY 1`) and result aliases |
-| `UNION ALL` | parts in parentheses too, as DuckDB records views |
+| `JOIN … USING (a, …)` | the columns equal on both sides; the bare name and `*` give the left side's, the right side's only with its table (`o.id`, `o.*`); with several tables on the left SQLite takes the first that has the column, DuckDB refuses the ambiguity (2026-12-23) |
+| `WHERE`, `GROUP BY`, `HAVING` | `GROUP BY` takes expressions, result positions (`GROUP BY 1`) and result aliases; DuckDB's `GROUP BY ALL`, every result expression without an aggregate (2026-12-23) |
+| Comma joins and `CROSS JOIN` | every row with every row, `WHERE` choosing (2026-12-23) |
+| SQLite's `iif(a, b, c)`, DuckDB's `if(a, b, c)` | read as `CASE WHEN a THEN b ELSE c END` (2026-12-23) |
+| DuckDB's `FROM t`, `FROM t SELECT …` | the `FROM` first, `*` when there is no list (2026-12-23) |
+| DuckDB's `database.schema.table`, `CREATE OR REPLACE VIEW`, a view naming its first columns only | as people type views, which DuckDB records as typed ([duckdb.md](duckdb.md#as-a-data-source); 2026-12-23) |
+| `UNION [ALL]`, `INTERSECT`, `EXCEPT`; DuckDB's `INTERSECT ALL`, `EXCEPT ALL` | parts in parentheses too, as DuckDB records views ([Set operators](#set-operators); 2026-12-23) |
+| DuckDB's `QUALIFY` | a condition on window functions, which may name the results; not in an aggregate query (2026-12-23) |
+| DuckDB's `* EXCLUDE (a, b)`, `t.* EXCLUDE a` | an error when a name is not a column (2026-12-23) |
+| DuckDB's `ORDER BY ALL [DESC] [NULLS …]` | every result column, left to right (2026-12-23) |
+| SQLite's `x COLLATE name` | `BINARY`, `NOCASE`, `RTRIM` ([Collations](#collations); 2026-12-23) |
 | `ORDER BY … [ASC \| DESC] [NULLS FIRST \| LAST]` | expressions, result positions, result names |
 | `LIMIT n [OFFSET m]`, `OFFSET m` | literal integers; SQLite reads a negative `LIMIT` as no limit |
 | Operators | `+ - * / %`, DuckDB's `//`, `\|\|`, `= == != <> < <= > >=`, `AND OR NOT`, `IS [NOT] NULL`, `[NOT] IN (list)`, `[NOT] IN (query)`, `[NOT] EXISTS (query)`, `(query)` as a value, `[NOT] BETWEEN`, `[NOT] LIKE`, DuckDB's `[NOT] ILIKE` and `~~ !~~ ~~* !~~*`, unary `-` and `+` |
 | `CASE [x] WHEN … THEN … [ELSE …] END` | both forms |
-| `CAST(x AS type)`, DuckDB's `x::type` | SQLite: any type name, by its affinity; DuckDB: `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `HUGEINT`, `DOUBLE`, `VARCHAR`, `BOOLEAN`, `DECIMAL(p,s)`, `DATE` |
-| Aggregates | `COUNT(*)`, `COUNT(x)`, `SUM`, `AVG`, `MIN`, `MAX` (DuckDB's `count_star()` too) |
+| `CAST(x AS type)`, DuckDB's `x::type` | SQLite: any type name, by its affinity; DuckDB: `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `HUGEINT`, `DOUBLE`, `VARCHAR`, `BOOLEAN`, `DECIMAL(p,s)`, `DATE`, `TIME`, `TIMESTAMP`, `INTERVAL` |
+| Aggregates | `COUNT(*)`, `COUNT(x)`, `SUM`, `AVG`, `MIN`, `MAX` (DuckDB's `count_star()` too), `GROUP_CONCAT`, `STRING_AGG`, DuckDB's `LISTAGG`; `f(DISTINCT x)`, `f(x ORDER BY y)`, `f(x) FILTER (WHERE …)` ([Aggregates](#aggregates); 2026-12-23) |
 | Window functions | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE` and the aggregates, with `OVER ([PARTITION BY …] [ORDER BY …] [frame])` ([Window functions](#window-functions)) |
 | Scalar functions | `LOWER`, `UPPER`, `LENGTH`, `SUBSTR` / `SUBSTRING`, `ABS`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`; stage 3: `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `INSTR`, `CONCAT`, `SIGN`, SQLite's `MAX`/`MIN` of several values, `TYPEOF`, `date`, `time`, `datetime`, `strftime`, DuckDB's `STRPOS`, `FLOOR`, `CEIL` / `CEILING`, `GREATEST`, `LEAST`, `date_trunc`, `year`, `month`, `day`, `strftime` ([Functions](#functions)) |
-| Literals | numbers, `'text'`, `NULL`, `TRUE`, `FALSE` |
+| Literals | numbers, `'text'`, `NULL`, `TRUE`, `FALSE`; DuckDB's `DATE '…'`, `TIME '…'`, `TIMESTAMP '…'` (a `CAST` of the text) and `INTERVAL` ([INTERVAL arithmetic](#interval-arithmetic)) |
 
 Refused by name: other statements, `WITH RECURSIVE` (and a `WITH` name its own query names),
-`UNION` without `ALL`, `EXCEPT`, `INTERSECT`, comma joins, `RIGHT`, `FULL`, `CROSS` and `NATURAL`
-joins, `USING`, `LATERAL`, a subquery of more than one column in `IN` or as a value, row values,
-a correlated subquery in an aggregate query's result or `HAVING`, window functions outside the
-result and `ORDER BY` of a query without aggregates, named windows (`WINDOW`, `OVER w`), frames
-other than those below (`RANGE` with offsets, `GROUPS`, `EXCLUDE`), `IGNORE NULLS`,
-`FILTER`, `DISTINCT` inside an aggregate, `GROUP BY ALL`,
-`QUALIFY`, `COLLATE`, `ESCAPE`, `GLOB`, `REGEXP`, `IS` other than `IS [NOT] NULL`, parameters,
-table functions, other functions and casts, blob and escaped string literals, `INTERVAL` values
-other than those of [INTERVAL arithmetic](#interval-arithmetic), typed literals
-(`DATE '2024-01-31'`), `LIMIT a, b`, and,
-in an aggregate query, a column neither grouped nor aggregated (SQLite would take it from an
-arbitrary row). A DuckDB `Odbc.Query` result column without `AS` that holds a window function, a
-subquery, a number with an exponent or another construct whose printing is not listed in
-[Names](#names) is refused naming it; a view's columns take the names DuckDB recorded for the view. A SQLite table that declares a
-`COLLATE` is refused, since its text would compare differently.
+SQLite's `EXCEPT ALL` and `INTERSECT ALL` (no such syntax there), `UNION BY NAME`, `RIGHT`, `FULL`
+and `NATURAL` joins, `LATERAL`, a subquery of more than one column in `IN` or as a value, row
+values, a correlated subquery in an aggregate query's result or `HAVING`, window functions outside
+the result, `ORDER BY` and `QUALIFY` of a query without aggregates, named windows (`WINDOW`,
+`OVER w`), frames other than those below (`RANGE` with offsets, `GROUPS`, a frame's `EXCLUDE`),
+`IGNORE NULLS`, `DISTINCT` and `ORDER BY` inside an aggregate over a window, `GROUP BY ALL` in
+SQLite or over `*`, `* REPLACE`, `* RENAME`, `COLLATE` in DuckDB, `ESCAPE`, `GLOB`, `REGEXP`, `IS`
+other than `IS [NOT] NULL`, parameters, table functions, other functions and casts, blob and escaped
+string literals, typed literals in SQLite, `LIMIT a, b`, and, in an aggregate query, a column neither
+grouped nor aggregated (SQLite would take it from an arbitrary row). A DuckDB `Odbc.Query` result
+column without `AS` that holds a window function, a subquery, a number with an exponent or another
+construct whose printing is not listed in [Names](#names) is refused naming it; a view's columns
+take the names DuckDB recorded for the view.
+
+### Set operators
+
+SQLite runs `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` from left to right (*SELECT*, "Compound
+Select Statements"); in DuckDB `INTERSECT` goes before the others. All but `ALL` give each row once,
+NULLs equal to each other; DuckDB's `INTERSECT ALL` and `EXCEPT ALL` count the copies. In DuckDB each
+column takes the common type of its parts (as CASE does; integers the widest), before rows are
+compared; in SQLite values keep their classes, `1` equals `1.0`, and text compares by the collation
+of the first part that has one. As SQLite answers: a statement with any of these operators but
+`UNION ALL` gives its rows sorted by every column before its `ORDER BY`, and of equal rows written
+differently `UNION` keeps the right side's (`1 UNION 1.0` is 1.0), the others the left side's.
+`ORDER BY` takes result columns (a name of the first part, a position), not other expressions.
+
+### Aggregates
+
+`f(DISTINCT x)` takes each value once (by its collation in SQLite); `f(x ORDER BY y, …)` takes the
+rows in that order (with `DISTINCT`, only its own argument); `FILTER (WHERE c)` takes the rows where
+`c` is true, over a window too. `GROUP_CONCAT(x [, separator])` and `STRING_AGG` join the texts of
+the values that are not NULL, a comma by default, NULL when there are none, in the rows' order
+without an `ORDER BY`. In SQLite the separator is each row's own, put before its value, none for a
+NULL one, and is not allowed with `DISTINCT`; `STRING_AGG` needs one. In DuckDB it is a text in
+quotes, and DOUBLE and FLOAT values are refused (their text is not reproduced).
+
+SQLite gives groups in the order of their `GROUP BY`. When a `GROUP BY` puts together values written
+differently (`a` and `A` by NOCASE, `1` and `1.0`) the group shows the first; beside a `MIN` or
+`MAX`, SQLite shows the row of that value, which BIcraft refuses.
+
+### Collations
+
+SQLite compares text by a collation (`datatype3.html` §7): `BINARY`, its bytes; `NOCASE`, ASCII
+letters without their case; `RTRIM`, spaces at the end left out. BIcraft follows them since
+2026-12-23 (`local_sql/collate.rs`; before, a query comparing a collated column was refused). A
+comparison takes the `COLLATE` written in its left side, else in its right side, else the collation
+of the column on its left, else of the one on its right (`CAST` and unary `+` keep a column's; any
+other expression has none). `x IN (list)` takes `x`'s; `x IN (query)` and `BETWEEN` compare as `=`,
+`>=` and `<=` do; `MIN`, `MAX`, `NULLIF` the first of their arguments that has one. `ORDER BY`,
+`GROUP BY`, `DISTINCT`, `PARTITION BY`, `USING` and the set operators go by it too, and a column of a
+view or a subquery keeps the one of its expression. `LIKE`, `INSTR` and `REPLACE` do not. A column
+whose collation the application defined itself (any other name), or a DuckDB column that declares
+one (`VARCHAR COLLATE NOCASE`), is refused where it would be compared, sorted or grouped; reading it
+runs.
 
 Precedence, lowest first. SQLite: `OR`; `AND`; `NOT`; `= == != <> IS IN LIKE BETWEEN`;
-`< <= > >=`; `+ -`; `* / %`; `||`; unary. DuckDB (PostgreSQL's grammar): `OR`; `AND`; `NOT`; `IS`;
+`< <= > >=`; `+ -`; `* / %`; `||`; unary; `COLLATE`. DuckDB (PostgreSQL's grammar): `OR`; `AND`; `NOT`; `IS`;
 comparisons; `BETWEEN IN LIKE ILIKE`; `||`; `+ -`; `* / % //`; unary `-`; `::`. So
 `'a' || 1 + 2` is `'a1' + 2` (2) in SQLite and `'a' || 3` (`a3`) in DuckDB.
 
@@ -141,6 +189,9 @@ functions share one `PARTITION BY` and `ORDER BY` gives its rows sorted by them,
 them (DuckDB's order is then unspecified); windows of different specifications with no `ORDER BY`
 give the rows sorted by the first window's.
 
+`SEMI`, `ANTI`, `ASOF` and `POSITIONAL` joins are refused by name (DuckDB); before 2026-12-23 the word was
+read as the alias of the table before it, and the join as an inner one.
+
 ## Names
 
 A view is expanded where it is named (at most 16 levels deep, 256 expansions per statement); an
@@ -164,6 +215,8 @@ and in DuckDB by the expression printed back as DuckDB v1.5.6 prints it (its ans
 | `x [NOT] BETWEEN a AND b` | `(x BETWEEN a AND b)`, `(NOT (x BETWEEN a AND b))` |
 | `CASE WHEN c THEN v … [ELSE e] END` | `CASE  WHEN (c) THEN (v) … ELSE e END` (two spaces, `ELSE NULL` when left out); `CASE x WHEN y` as `WHEN ((x = y))` |
 | `CAST(x AS t)`, `x::t` | `CAST(x AS t)` with `t` as DuckDB prints it: `INTEGER`, `BIGINT`, `SMALLINT`, `"TINYINT"`, `"HUGEINT"`, `"DOUBLE"`, `VARCHAR`, `BOOLEAN`, `"DATE"`, `DECIMAL`, `DECIMAL(p)`, `DECIMAL(p, s)` (synonyms by their canonical name) |
+| `f(DISTINCT x ORDER BY y DESC) FILTER (WHERE c)` | the same, `ASC` and `NULLS …` only as written: `count(DISTINCT city) FILTER (WHERE (id > 1))` |
+| `DATE 'text'`, `TIMESTAMP 'text'` | `CAST('text' AS "DATE")`, `CAST('text' AS TIMESTAMP)` |
 | `INTERVAL n unit` | the function DuckDB makes of it: `to_days(CAST(trunc(CAST(n AS DOUBLE)) AS INTEGER))` (`to_millennia`, `to_centuries`, `to_decades`, `to_years`, `to_quarters`, `to_months`, `to_weeks` alike), `AS BIGINT` for `to_hours`, `to_minutes` and `to_microseconds`, `to_seconds(CAST(n AS DOUBLE))` and `to_milliseconds` alike; `INTERVAL 'text'` as `CAST('text' AS INTERVAL)` |
 | functions | `name(arg, …)`, the name lower-cased, except `COALESCE` (also for `IFNULL`), `"nullif"`, `"replace"`, `"year"`, `"month"`, `"day"`, `main."substring"`, `main."trim"` and `count_star()` for `COUNT(*)` |
 
@@ -192,8 +245,8 @@ NULL unless the row says otherwise.
 | `TYPEOF(x)` (SQLite) | `'null'`, `'integer'`, `'real'`, `'text'` or `'blob'` | refused |
 
 Dates in SQLite (`date`, `time`, `datetime`, `strftime(format, …)`): the time value is text
-`YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS[.fff]]` (or with `T`), or `HH:MM[:SS[.fff]]` on 2000-01-01,
-spaces after it ignored (spaces before it give NULL); a day up to 31 is read in any month and
+`YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS[.fff]]` (or with `T`, or several blanks), or `HH:MM[:SS[.fff]]` on 2000-01-01,
+the digits after the third rounded to it, `24:00:00` the next midnight, spaces after it ignored (spaces before it give NULL); a day up to 31 is read in any month and
 carries into the next (`2023-02-31` is `2023-03-03`); other text gives NULL. An integer is a
 time value only before the `unixepoch` modifier (seconds since 1970). Modifiers, in order:
 `±N days`, `hours`, `minutes`, `seconds`, `months`, `years` (whole `N`; `months` and `years`
@@ -213,26 +266,38 @@ and refused.
 
 ### INTERVAL arithmetic
 
-DuckDB only: a DATE or TIMESTAMP plus or minus an interval, and an interval plus one, give a
-TIMESTAMP (a DATE at midnight). The interval is `INTERVAL n unit` (`n` a whole number: an integer
-literal, a string of one, or a parenthesized expression of an integer type; the unit `MILLENNIUM`,
-`CENTURY`, `DECADE`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `HOUR`, `MINUTE`, `SECOND`,
-`MILLISECOND` or `MICROSECOND`, singular or plural, `MILLENNIA` and `CENTURIES` included) or
-`INTERVAL 'text'` with text of whole amounts each followed by its unit (`'1 month 2 days 3
-hours'`, `'-90 minutes'`). As DuckDB adds one, the months apply first, the day clipped to the
-new month's last (`2017-12-31` minus a quarter is `2017-09-30`, `2000-02-29` plus a millennium
-`3000-02-28`); then the days; then the microseconds, carrying past midnight into the date.
-Subtracting adds the interval negated. Months and days are held to 32 bits and microseconds to
-64, as DuckDB holds them; past that, or past the TIMESTAMP range, the statement is an error. An
-infinite date stays infinite. DATE minus DATE is the days between them, as BIGINT.
+DuckDB only. An INTERVAL holds months, days and microseconds apart. It is written `INTERVAL n unit`
+(`n` a number, a string of one or a parenthesized expression; the unit `MILLENNIUM`, `CENTURY`,
+`DECADE`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND` or
+`MICROSECOND`, singular or plural, `MILLENNIA` and `CENTURIES` included), or `INTERVAL 'text'` with
+amounts each followed by its unit, then a time (`'1 month 2 days'`, `'-90 minutes'`,
+`'1 day 02:30:00'`). DuckDB drops the fraction of `n` (`INTERVAL '1.5' DAY` is one day) but for
+seconds and milliseconds, rounded to the microsecond; in text a fraction counts (`'1.5 days'` is
+`1 day 12:00:00`).
 
-Refused by name: an interval anywhere else (on its own, `TIMESTAMP - TIMESTAMP`, whose result is
-an INTERVAL), with a TIMESTAMPTZ, an interval minus a date, a fractional amount (`INTERVAL '1.5'
-DAY`, `INTERVAL (score) SECOND`) and other interval text (`'1:30:00'`, ISO 8601 forms).
+| Operation | Gives |
+|---|---|
+| DATE or TIMESTAMP `+`, `-` INTERVAL, INTERVAL `+` one | TIMESTAMP: the months first, the day clipped to the new month's last (`2017-12-31` minus a quarter is `2017-09-30`), then the days, then the time, carrying past midnight |
+| TIMESTAMP `-` TIMESTAMP, or with a DATE on one side | INTERVAL of whole days and a time, both of one sign (`-8769 days -22:00:00`) |
+| DATE `-` DATE; DATE `+`, `-` an integer of at most 32 bits | BIGINT days; DATE |
+| INTERVAL `+`, `-` INTERVAL, `-` INTERVAL, INTERVAL `*` an integer | INTERVAL, part by part |
+| comparing, sorting, `MIN`, `MAX`, `DISTINCT` | 24 hours carried into a day, then 30 days into a month, each toward zero: `'30 days'` equals `'1 month'`, `'1 month -1 day'` does not equal `'29 days'` |
+| `CAST AS VARCHAR`, `\|\|`, `CONCAT`, `STRING_AGG` | `1 year 2 months 3 days 04:05:06.5` |
+
+A result column of them loads as an M `duration`, a month counted as 30 days, as an INTERVAL column
+of a table does ([duckdb.md](duckdb.md#types)). Months and days are held to 32 bits and microseconds
+to 64, as DuckDB holds them; past that, or past the TIMESTAMP range, the statement is an error. An
+infinite date stays infinite. Checked against DuckDB v1.5.6's answers (`localsql-answers4.json`,
+`localsql-answers7.json`).
+
+Refused by name: an interval with a TIMESTAMPTZ or a TIME, an interval minus a date, `SUM` and `AVG`
+of intervals (`SUM` is an error in DuckDB too), an interval times or divided by a number that is not
+an integer, `INTERVAL '3'` without a unit, a fraction of weeks or longer units in text, and ISO 8601
+forms.
 
 Refused by name: `now` and the functions and modifiers that read the clock or the machine's time
 zone (`CURRENT_DATE`, `now()`, `localtime`, `utc`), Julian day numbers, time zones in time
-values, fractional modifier amounts, other modifiers (`auto`, `julianday`, `subsec`, `floor`,
+values (after a blank too), fractional modifier amounts, other modifiers (`auto`, `julianday`, `subsec`, `floor`,
 `ceiling`, `±YYYY-MM-DD…`), other `strftime` formats (`%G %g %V` in SQLite, `%c %x %X %z %Z %G %V`
 in DuckDB, and `%n`, whose nanoseconds DuckDB v1.5.6 prints followed by stray bytes), other
 `date_trunc` parts, and every other function. A text a function builds is held to 16 MiB.
@@ -241,7 +306,7 @@ in DuckDB, and `%n`, whose nanoseconds DuckDB v1.5.6 prints followed by stray by
 
 Values keep their engine's classes: SQLite's INTEGER, REAL, TEXT, BLOB and NULL; DuckDB's integer
 types (with their widths), FLOAT, DOUBLE, DECIMAL (exact, with its scale), VARCHAR, BLOB, BOOLEAN,
-DATE, TIME, TIMESTAMP and TIMESTAMPTZ. DuckDB's other values (nested values, INTERVAL, UUID, ENUM,
+DATE, TIME, TIMESTAMP, TIMESTAMPTZ and INTERVAL. DuckDB's other values (nested values, UUID, ENUM,
 TIMESTAMP_NS, ±infinity dates, unreadable columns) pass through unchanged but are refused in any
 operation, comparison, grouping or sort.
 
@@ -264,8 +329,8 @@ all NULL. This is BIcraft's choice: the ODBC drivers' column types were not obse
 | Text in arithmetic | its leading number (`'12abc' + 0` is 12, `'abc'` 0); a blob's bytes read as text the same way | refused |
 | DECIMAL arithmetic | — | `+ - %` at the larger scale, `*` at the sum of the scales, exact; past 38 digits an error |
 | Comparison result | INTEGER 1 or 0 | BOOLEAN |
-| Comparing classes | affinity first (datatype3 §4.2: a numeric column makes number-like text a number; a TEXT column makes a number text), then NULL < numbers < text < blobs | one type: numbers of any types together, a string literal read as the other side's type (`id = '3'`, `born > '2000-01-01'`); text against a number column is refused |
-| Text order | bytes (BINARY) | bytes |
+| Comparing classes | affinity first (datatype3 §4.2: a numeric column makes number-like text a number; a TEXT column makes a number text; the values of an `IN` list have none, and the numeric columns of a `UNION` keep one), then NULL < numbers < text < blobs | one type: numbers of any types together, a string literal read as the other side's type (`id = '3'`, `born > '2000-01-01'`); text against a number column is refused |
+| Text order | the collation's ([Collations](#collations)), bytes by default | bytes |
 | `LIKE` | `%`, `_`; ASCII letters without regard to case | exact; `ILIKE` without regard to case |
 | Truth | a number other than 0, text by its leading number | BOOLEAN; an integer other than 0 |
 | NULL order (no `NULLS`) | NULLs are the smallest values: first ascending, last descending | NULLs last both ways |
@@ -275,10 +340,10 @@ all NULL. This is BIcraft's choice: the ODBC drivers' column types were not obse
 | `ROUND(x [, n])` | always REAL; `n` < 0 is 0; the number's exact binary value rounded to `n` decimals, a tie away from zero (`round(2.675, 2)` is 2.67, `round(-1.25, 1)` is -1.3) | the argument's type: DOUBLE `round(x * 10ⁿ) / 10ⁿ`, DECIMAL exact half away from zero at scale `n`, integers to `10⁻ⁿ` |
 | `ABS` | of the minimum INTEGER an error; of text or a blob a REAL (0.0 when it holds no number) | in the argument's type, overflow an error |
 | `CAST` to integer | REAL truncated (saturating); text by its leading integer | DOUBLE rounded half to even, DECIMAL half away from zero; text must be an integer; out of range an error |
-| `CAST` to text | integers; a REAL's text is refused (SQLite prints it its own way) | integers, decimals (`1.50`), booleans (`true`), dates; DOUBLE refused |
-| `CAST` to number | `REAL`, `NUMERIC` (an integral value becomes INTEGER) by the leading number | `DOUBLE`, `DECIMAL(p,s)` (half away from zero, width checked) |
+| `CAST` to text | integers; a REAL's text is refused (SQLite prints it its own way) | integers, decimals (`1.50`), booleans (`true`), dates, times, timestamps, intervals; DOUBLE refused |
+| `CAST` to number | `REAL`; `NUMERIC`: a number stays as it is (`CAST(3.0 AS NUMERIC)` is REAL), a text by its leading number, INTEGER when whole | `DOUBLE`, `DECIMAL(p,s)` (half away from zero, width checked) |
 | `\|\|` | text of both sides, NULL if either is NULL; REAL and BLOB refused | text of both sides (as `CAST AS VARCHAR`), NULL if either is NULL |
-| `SUM` | INTEGER while every value is an integer (overflow an error), else REAL by Kahan-Babuska-Neumaier summation; text by its leading number | integers as HUGEINT, DECIMAL at its scale, DOUBLE by plain addition in row order |
+| `SUM` | INTEGER while every value is an integer (overflow an error), else REAL by Kahan-Babuska-Neumaier summation; a text that is a whole number throughout is an integer, another by its leading number, as REAL | integers as HUGEINT, DECIMAL at the largest scale of its values, DOUBLE by plain addition in row order |
 | `AVG` | REAL: the sum above over the count | DOUBLE: the integer or decimal sum over the count, doubles summed in row order |
 | `MIN`, `MAX` | by the order above, mixing classes | within one type |
 | CASE, COALESCE, UNION ALL | values keep their classes | one type: numbers widened to the widest (integer < DECIMAL < DOUBLE), a DECIMAL result at the largest scale of its parts (`coalesce(int, DECIMAL(9,2))` gives `36.00`); text with a number refused |
@@ -324,3 +389,8 @@ one `DECIMAL(38,s)`.
 `localsql-queries4.sql` (2026-12-21) adds `INTERVAL` arithmetic, with its names without `AS`, and
 `GREATEST`/`LEAST` over integer columns where they are NULL; DuckDB v1.5.6's answers, recorded the
 same way, are in `localsql-answers4.json`, which the answer test reads too.
+
+`localsql-queries6.sql` and `localsql-queries7.sql` (2026-12-23) add the set operators, `USING`,
+`QUALIFY`, `EXCLUDE`, `ORDER BY ALL`, what an aggregate takes, INTERVAL values and typed literals,
+their answers recorded the same way. The SQLite statements with set operators, collations and the
+rest run in SQLite 3.55.0 at test time as the others do.

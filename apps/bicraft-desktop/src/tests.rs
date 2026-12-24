@@ -18,25 +18,7 @@ use crate::App;
 use bicraft_ui::app::Tab;
 
 /// A temporary folder removed at the end of the test.
-pub struct Temp(PathBuf);
-
-impl Temp {
-    pub fn new(name: &str) -> Temp {
-        let p = std::env::temp_dir().join(format!("bicraft-desktop-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        Temp(p)
-    }
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+pub use crate::tempdir::TempDir as Temp;
 
 /// The names of the fixture's visuals.
 pub struct Shop {
@@ -770,7 +752,11 @@ mod get_data_shots;
 mod groups_shots;
 mod headless_tests;
 #[cfg(feature = "gpu-tests")]
+mod hover_shots;
+#[cfg(feature = "gpu-tests")]
 mod icon_shots;
+#[cfg(feature = "gpu-tests")]
+mod import_notes_shots;
 #[cfg(feature = "gpu-tests")]
 mod keyboard_shots;
 #[cfg(feature = "gpu-tests")]

@@ -10,10 +10,12 @@
 //! [`test_days`] gives the days a test keeps, from the same periods, for a source that filters
 //! dates itself (Google Analytics' report dates).
 
-use super::datetime::{clock, local_ms};
+use super::datetime::{clock, local_ticks};
 use super::{Builtin, arg, b, conv_err, number};
 use crate::m::convert::{weekday, ymd};
-use crate::m::eval::{Interp, MAX_DAY, MIN_DAY, MS_PER_DAY, in_range};
+use crate::m::eval::{
+    Interp, MAX_DAY, MIN_DAY, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND, in_range,
+};
 use crate::m::value::{Res, Value, expr_err};
 
 #[derive(Clone, Copy)]
@@ -103,28 +105,28 @@ tests! {
 }
 
 /// The local offset from UTC in minutes, when the caller gave a clock.
-fn local_offset(interp: &Interp) -> Option<i32> {
+pub(crate) fn local_offset(interp: &Interp) -> Option<i32> {
     interp.clock_utc_ms()?;
     interp.clock_local_offset_minutes()
 }
 
-/// A date, datetime or datetimezone as local milliseconds since 1899-12-30; `None` for null.
+/// A date, datetime or datetimezone as local ticks since 1899-12-30; `None` for null.
 fn local_value(v: &Value, offset: i32) -> Res<Option<i64>> {
     Ok(Some(match v {
         Value::Null => return Ok(None),
-        Value::Date(d) => d.saturating_mul(MS_PER_DAY),
-        Value::DateTime(ms) => *ms,
-        Value::DateTimeZone(ms, zone) => ms
-            .saturating_sub(i64::from(*zone).saturating_mul(60_000))
-            .saturating_add(i64::from(offset).saturating_mul(60_000)),
+        Value::Date(d) => d.saturating_mul(TICKS_PER_DAY),
+        Value::DateTime(t) => *t,
+        Value::DateTimeZone(t, zone) => t
+            .saturating_sub(i64::from(*zone).saturating_mul(TICKS_PER_MINUTE))
+            .saturating_add(i64::from(offset).saturating_mul(TICKS_PER_MINUTE)),
         other => return conv_err(other, "DateTime"),
     }))
 }
 
-/// The number of the period of `unit` that holds `ms`; consecutive periods have consecutive
+/// The number of the period of `unit` that holds `t`; consecutive periods have consecutive
 /// numbers.
-fn period(ms: i64, unit: Unit, first_day: i64) -> i64 {
-    let day = ms.div_euclid(MS_PER_DAY);
+fn period(t: i64, unit: Unit, first_day: i64) -> i64 {
+    let day = t.div_euclid(TICKS_PER_DAY);
     match unit {
         Unit::Day => day,
         Unit::Week => (day - (weekday(day) - first_day).rem_euclid(7)).div_euclid(7),
@@ -136,9 +138,9 @@ fn period(ms: i64, unit: Unit, first_day: i64) -> i64 {
                 _ => y,
             }
         }
-        Unit::Hour => ms.div_euclid(3_600_000),
-        Unit::Minute => ms.div_euclid(60_000),
-        Unit::Second => ms.div_euclid(1000),
+        Unit::Hour => t.div_euclid(TICKS_PER_HOUR),
+        Unit::Minute => t.div_euclid(TICKS_PER_MINUTE),
+        Unit::Second => t.div_euclid(TICKS_PER_SECOND),
     }
 }
 
@@ -159,7 +161,7 @@ fn count(span: Span, v: &Value) -> Res<i64> {
 
 fn is_in(interp: &mut Interp, a: &[Value], unit: Unit, span: Span) -> Res<Value> {
     let n = count(span, arg(a, 1))?;
-    let (Some(now), Some(offset)) = (local_ms(interp), local_offset(interp)) else {
+    let (Some(now), Some(offset)) = (local_ticks(interp), local_offset(interp)) else {
         return clock(interp, a);
     };
     let Some(v) = local_value(arg(a, 0), offset)? else {
@@ -193,9 +195,9 @@ pub(crate) fn test_days(interp: &Interp, name: &str, count_arg: Option<&Value>) 
         (Span::NextN | Span::PreviousN, None) | (_, Some(_)) => return None,
         (_, None) => 0,
     };
-    let (now, _) = (local_ms(interp)?, local_offset(interp)?);
+    let (now, _) = (local_ticks(interp)?, local_offset(interp)?);
     let fd = i64::from(interp.culture.first_day);
-    let of = |unit: Unit| move |day: i64| period(day.saturating_mul(MS_PER_DAY), unit, fd);
+    let of = |unit: Unit| move |day: i64| period(day.saturating_mul(TICKS_PER_DAY), unit, fd);
     let c = period(now, unit, fd);
     let today = period(now, Unit::Day, fd);
     // the periods kept, first and last, as `is_in` compares them
@@ -245,11 +247,11 @@ fn to_local(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(offset) = local_offset(interp) else {
         return clock(interp, a);
     };
-    let shift = i64::from(offset).saturating_mul(60_000);
+    let shift = i64::from(offset).saturating_mul(TICKS_PER_MINUTE);
     match arg(a, 0) {
         Value::Null => Ok(Value::Null),
-        Value::DateTimeZone(ms, zone) => {
-            let utc = ms.saturating_sub(i64::from(*zone).saturating_mul(60_000));
+        Value::DateTimeZone(t, zone) => {
+            let utc = t.saturating_sub(i64::from(*zone).saturating_mul(TICKS_PER_MINUTE));
             in_range(Value::DateTimeZone(utc.saturating_add(shift), offset))
         }
         other => conv_err(other, "DateTimeZone"),
@@ -260,6 +262,7 @@ fn to_local(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 mod tests {
     use super::*;
     use crate::SourceOptions;
+    use crate::value::MS_PER_DAY;
 
     /// The clock tests, with the counts a next or previous N test is given (none for the others).
     fn date_tests() -> Vec<(&'static str, Option<f64>)> {
@@ -295,7 +298,7 @@ mod tests {
             let mut interp = Interp::new(&opts, Vec::new());
             for first_day in [0, 1, 6] {
                 interp.culture.first_day = first_day;
-                let today = local_ms(&interp).unwrap().div_euclid(MS_PER_DAY);
+                let today = local_ticks(&interp).unwrap().div_euclid(TICKS_PER_DAY);
                 for (name, n) in date_tests() {
                     let count = n.map(|n| Value::Number(n.into()));
                     let (first, last) = test_days(&interp, name, count.as_ref()).unwrap();

@@ -375,8 +375,7 @@ pub(super) fn run(rows: usize, b: &Budget, r: &mut Report) {
     r.latency("page of 20 visuals: click to drawn", t.elapsed(), b.latency);
     r.frames("page of 20 visuals: frames", &f, b);
     idle(&mut h, 3);
-    let out = std::env::temp_dir().join(format!("bicraft-ui-speed-{}-{rows}.pdf", std::process::id()));
-    let _ = std::fs::remove_file(&out);
+    let out = crate::tempdir::TempPath::new("ui-speed", "page.pdf");
     let page = h.state().page_names()[5].0.clone();
     let call = crate::actions::report_export_pdf(&out.to_string_lossy(), json!([page]), false, false, false);
     let t = Instant::now();
@@ -385,6 +384,5 @@ pub(super) fn run(rows: usize, b: &Budget, r: &mut Report) {
     r.latency("page of 20 visuals: export to PDF", t.elapsed(), b.latency);
     r.frames("page of 20 visuals: export frames", &f, b);
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-    let _ = std::fs::remove_file(&out);
     assert!(size > 1000, "no PDF written ({:?})", h.state().error);
 }

@@ -1,6 +1,7 @@
 //! Data-role checks for visual bindings (G14): the role names, kinds and field counts each
 //! built-in visual type accepts, from the capability table of `bicraft_visuals`
-//! (`docs/formats/visual-roles-bb.md`).
+//! (`docs/formats/visual-roles-bb.md`), and those an embedded custom visual declares in its
+//! package (`custom_visual_roles.rs`).
 //!
 //! - unknown role → error, with a "did you mean";
 //! - a measure in a role that takes columns only → error;
@@ -9,7 +10,8 @@
 //! - nothing in the roles a visual needs to draw → warning (Desktop shows an empty visual); a
 //!   visual with no field at all is a placeholder and is not reported.
 //!
-//! Custom visuals and the built-in types whose roles are not known are not checked.
+//! Custom visuals whose package is not in the report or declares no role, and the built-in types
+//! whose roles are not known, are not checked.
 
 use std::collections::BTreeMap;
 
@@ -53,9 +55,31 @@ fn known_type(visual_type: Option<&str>) -> Option<&'static VisualType> {
     visuals::visual(visual_type?).filter(|v| v.roles_known)
 }
 
-/// Desktop's spelling of `role` for `visual_type` when it differs only by case.
-pub(crate) fn canonical_role(visual_type: Option<&str>, role: &str) -> Option<&'static str> {
-    known_type(visual_type)?
+/// The type of a visual as the checks see it: its name, and the roles its package declares when it
+/// is a custom visual of the report (`custom_visual_roles::of_type`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Typed<'a> {
+    pub name: Option<&'a str>,
+    pub custom: Option<&'a VisualType>,
+}
+
+impl<'a> From<Option<&'a str>> for Typed<'a> {
+    fn from(name: Option<&'a str>) -> Self {
+        Self { name, custom: None }
+    }
+}
+
+impl<'a> Typed<'a> {
+    fn known(self) -> Option<&'a VisualType> {
+        known_type(self.name).or(self.custom)
+    }
+}
+
+/// The type's own spelling of `role` when it differs only by case.
+pub(crate) fn canonical_role<'a>(visual_type: impl Into<Typed<'a>>, role: &str) -> Option<&'a str> {
+    visual_type
+        .into()
+        .known()?
         .data_roles
         .iter()
         .find(|r| r.name.eq_ignore_ascii_case(role))
@@ -132,12 +156,13 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "field" } else { "fields" }
 }
 
-/// Checks `fields` against the data roles of `visual_type`. Empty for custom visuals, groups and
-/// types whose roles are not known.
-pub(crate) fn check_roles(visual_type: Option<&str>, fields: &[FieldBinding]) -> Vec<RoleIssue> {
+/// Checks `fields` against the data roles of `visual_type`. Empty for groups and types whose
+/// roles are not known.
+pub(crate) fn check_roles<'a>(visual_type: impl Into<Typed<'a>>, fields: &[FieldBinding]) -> Vec<RoleIssue> {
+    let visual_type = visual_type.into();
     let mut out = Vec::new();
     // Built-in visuals without data roles whose fields Desktop 2.158 ignores (no error).
-    if let Some(t @ ("qnaVisual" | "aiNarratives")) = visual_type {
+    if let Some(t @ ("qnaVisual" | "aiNarratives")) = visual_type.name {
         if t == "qnaVisual" {
             out.push(RoleIssue::warning(
                 None,
@@ -161,10 +186,26 @@ pub(crate) fn check_roles(visual_type: Option<&str>, fields: &[FieldBinding]) ->
         }
         return out;
     }
-    let Some(v) = known_type(visual_type) else {
+    let Some(v) = visual_type.known() else {
         return out;
     };
-    let t = v.name.as_str();
+    // a custom visual is called by its name, not its guid; what it does with fields its
+    // conditions refuse is documented (it gets no data), not seen in Desktop
+    let custom = visual_type.custom.is_some_and(|c| std::ptr::eq(c, v));
+    let t = v
+        .display_name
+        .as_deref()
+        .filter(|_| custom)
+        .unwrap_or(v.name.as_str());
+    let (speller, refused, empty) = if custom {
+        ("the visual", "it then gets no data", "it gets no data until then")
+    } else {
+        (
+            "Desktop",
+            "Desktop shows an error in the visual",
+            "Desktop shows it empty",
+        )
+    };
     if v.data_roles.is_empty() {
         if !fields.is_empty() {
             out.push(RoleIssue::error(
@@ -191,7 +232,10 @@ pub(crate) fn check_roles(visual_type: Option<&str>, fields: &[FieldBinding]) ->
         if role.name != b.role && !counts.contains_key(role.name.as_str()) {
             out.push(RoleIssue::warning(
                 Some(&b.role),
-                format!("role `{}` of `{t}` is spelled `{}` by Desktop", b.role, role.name),
+                format!(
+                    "role `{}` of `{t}` is spelled `{}` by {speller}",
+                    b.role, role.name
+                ),
             ));
         }
         let n = counts.entry(role.name.as_str()).or_default();
@@ -344,7 +388,7 @@ pub(crate) fn check_roles(visual_type: Option<&str>, fields: &[FieldBinding]) ->
                 .find(|b| !wrong_kind(b).is_empty())
                 .map(|b| b.role.as_str()),
             format!(
-                "the `{t}` cannot draw these fields: {}{when}; Desktop shows an error in the visual (accepted combinations: {accepted})",
+                "the `{t}` cannot draw these fields: {}{when}; {refused} (accepted combinations: {accepted})",
                 wrong.join(", ")
             ),
         ));
@@ -390,7 +434,7 @@ pub(crate) fn check_roles(visual_type: Option<&str>, fields: &[FieldBinding]) ->
                 .find(|b| effective(&b.role) < b.min as usize)
                 .map(|b| b.role.as_str()),
             format!(
-                "the `{t}` is missing fields: {}; Desktop shows it empty (accepted combinations: {accepted})",
+                "the `{t}` is missing fields: {}; {empty} (accepted combinations: {accepted})",
                 missing.join(", ")
             ),
         ));
@@ -495,14 +539,15 @@ fn accepted_list(conditions: &[RoleCondition]) -> String {
 
 /// Rewrites role names that differ from Desktop's only by case to Desktop's spelling, and
 /// aggregates columns as Desktop does where a role needs it ([`desktop_field`]).
-pub(crate) fn normalize_roles(visual_type: Option<&str>, fields: &mut [FieldBinding]) {
+pub(crate) fn normalize_roles<'a>(visual_type: impl Into<Typed<'a>>, fields: &mut [FieldBinding]) {
+    let visual_type = visual_type.into();
     for b in fields {
         if let Some(c) = canonical_role(visual_type, &b.role)
             && c != b.role
         {
             b.role = c.to_string();
         }
-        b.field = desktop_field(visual_type, &b.role, std::mem::take(&mut b.field));
+        b.field = desktop_field(visual_type.name, &b.role, std::mem::take(&mut b.field));
     }
 }
 
@@ -529,11 +574,12 @@ pub(crate) fn desktop_field(visual_type: Option<&str>, role: &str, field: FieldR
 
 /// [`check_roles`], plus the checks that need the model: the fields of a role that must be
 /// hierarchically related (multi-field slicers, list slicers).
-pub(crate) fn check_bindings(
+pub(crate) fn check_bindings<'a>(
     model: Option<&SemanticModel>,
-    visual_type: Option<&str>,
+    visual_type: impl Into<Typed<'a>>,
     fields: &[FieldBinding],
 ) -> Vec<RoleIssue> {
+    let visual_type = visual_type.into();
     let mut out = check_roles(visual_type, fields);
     if let Some(m) = model {
         out.extend(check_related(m, visual_type, fields));
@@ -548,13 +594,9 @@ const MAX_PATH_STEPS: usize = 100_000;
 /// condition): one table, or tables Desktop can walk along one chain of active relationships
 /// from the first field's table (`docs/formats/visual-roles-bb.md`, "Kinds and relationships").
 /// Desktop 2.158 shows "fields that don't have a supported set of relationships" otherwise.
-fn check_related(
-    model: &SemanticModel,
-    visual_type: Option<&str>,
-    fields: &[FieldBinding],
-) -> Vec<RoleIssue> {
+fn check_related(model: &SemanticModel, visual_type: Typed<'_>, fields: &[FieldBinding]) -> Vec<RoleIssue> {
     let mut out = Vec::new();
-    let Some(v) = known_type(visual_type) else {
+    let Some(v) = visual_type.known() else {
         return out;
     };
     let mut roles: Vec<&str> = v

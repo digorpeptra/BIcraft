@@ -342,6 +342,21 @@ fn expand(s: &mut Session, page: &str, visual: &str, extra: Value) -> Value {
     run(s, "visual.expand", p)
 }
 
+/// Two members of one parent, one of them named under another spelling of the parent, are saved under
+/// one node of it (G369).
+#[test]
+fn members_of_a_parent_spelled_twice_share_its_node() {
+    let mut s = shop();
+    let page = main_page(&s);
+    let m = matrix(&mut s, &["Region", "Category", "Product"], &[]);
+    expand(&mut s, &page, &m, json!({"path": ["North"]}));
+    expand(&mut s, &page, &m, json!({"path": ["NORTH", "Bikes"]}));
+    let v = stored(&s, &m);
+    let nodes = &v.visual_extra["expansionStates"][0]["root"]["children"];
+    assert_eq!(nodes.as_array().map(Vec::len), Some(1), "{nodes}");
+    assert_eq!(nodes[0]["children"].as_array().map(Vec::len), Some(1), "{nodes}");
+}
+
 #[test]
 fn plus_on_a_member_writes_desktops_expansion_state_and_undoes() {
     let mut s = shop();

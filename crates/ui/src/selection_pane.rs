@@ -367,7 +367,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     if editing {
                         let mut text = renaming.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
                         let edit = ui.add(
-                            egui::TextEdit::singleline(&mut text)
+                            crate::text_box::TextEdit::singleline(&mut text)
                                 .desired_width((ui.available_width() - 34.0).max(60.0)),
                         );
                         let edit_label =

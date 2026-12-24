@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use bicraft_locale::collation::TextOrder;
 use bicraft_vertipaq::CellValue;
+use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Value, json};
 
 use super::store::ColData;
@@ -56,7 +57,7 @@ fn cell(kind: u64, r: u64) -> Out {
 /// copied and given its key for every pair compared.
 fn by_comparisons(sorter: &Sorter, rows: &mut [Vec<Out>]) {
     let value = |i: usize, o: &Out| match sorter.keys.get(i).and_then(Option::as_ref) {
-        Some(map) => out_key(o)
+        Some(map) => out_key(o, &sorter.texts)
             .and_then(|k| map.get(&k).cloned())
             .unwrap_or_else(|| o.clone()),
         None => o.clone(),
@@ -96,13 +97,16 @@ fn a_visuals_rows_sort_as_the_stable_sort_of_their_comparisons() {
                 row
             })
             .collect();
+        // each language's own letters, and accents compared from the end (fr)
+        let culture = [None, Some("fr-FR"), Some("tr-TR"), Some("da-DK")][case as usize % 4];
+        let texts = TextStorage::for_culture(culture.unwrap_or("en-US"), false);
         // some columns order by another's values, a few of them without one
         let keys = (0..width as usize)
             .map(|c| {
                 splitmix(seed ^ 77 ^ c as u64).is_multiple_of(3).then(|| {
                     let mut map: HashMap<Key, Out> = HashMap::new();
                     for (r, row) in rows.iter().enumerate().filter(|(r, _)| r % 5 != 0) {
-                        if let Some(k) = out_key(&row[c]) {
+                        if let Some(k) = out_key(&row[c], &texts) {
                             map.entry(k)
                                 .or_insert_with(|| cell(splitmix(seed ^ 5) % 8, splitmix(r as u64)));
                         }
@@ -114,10 +118,9 @@ fn a_visuals_rows_sort_as_the_stable_sort_of_their_comparisons() {
         let spec = (0..width as usize)
             .map(|c| (c, splitmix(seed ^ 99 ^ c as u64).is_multiple_of(2)))
             .collect();
-        // each language's own letters, and accents compared from the end (fr)
-        let culture = [None, Some("fr-FR"), Some("tr-TR"), Some("da-DK")][case as usize % 4];
         let sorter = Sorter {
             lang: TextOrder::for_culture(culture),
+            texts,
             spec,
             keys,
         };
@@ -134,6 +137,7 @@ fn a_nan_leaves_the_order_to_the_comparisons() {
     let row = |x: f64, id: u64| vec![Out::Num(x), Out::Num(id as f64)];
     let sorter = Sorter {
         lang: TextOrder::default(),
+        texts: TextStorage::default(),
         spec: vec![(0, false)],
         keys: Vec::new(),
     };
@@ -180,7 +184,7 @@ fn a_keys_blocks_give_every_row_once() {
 }
 
 #[test]
-fn a_columns_distinct_values_come_sorted_without_case() {
+fn a_columns_distinct_values_come_in_a_stored_columns_order() {
     let values: Vec<CellValue> = (0..900u64)
         .map(|r| match cell(0, splitmix(r)) {
             Out::Cell(v) => v,
@@ -210,7 +214,7 @@ fn a_columns_distinct_values_come_sorted_without_case() {
             _ => None,
         })
         .collect();
-    texts.sort_by(|x, y| x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)));
+    texts.sort_by(|x, y| TextOrder::default().compare(x, y));
     texts.dedup();
     let want: Vec<Value> = std::iter::once(CellValue::Null)
         .chain(texts.into_iter().map(CellValue::Text))

@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use bicraft_engine::Session;
+use bicraft_locale::collation::TextIdentity;
 use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
@@ -955,6 +956,7 @@ fn the_data_colours_rows_follow_the_fields() {
         &snap,
         None,
         &["#111111".into(), "#222222".into()],
+        TextIdentity::default(),
         crate::i18n::Lang::En,
     );
     assert_eq!(rows.len(), 2);
@@ -970,8 +972,31 @@ fn the_data_colours_rows_follow_the_fields() {
         (rows[1].target.clone(), rows[1].color.as_deref()),
         (json!("Sales[Cost]"), Some("#FF0000"))
     );
+    // a colour the report sets for another spelling of a value is that value's (G369)
+    let snap = json!({"format": {"series_colors": [{"field": "Sales[Category]", "value": "TOYS", "color": "#FF0000"}]}});
+    let listed = [json!("Toys"), json!("Töys")];
+    let rows = series_rows(
+        &values,
+        &snap,
+        Some(&listed),
+        &[],
+        TextIdentity::default(),
+        crate::i18n::Lang::En,
+    );
+    let set: Vec<Option<&str>> = rows.iter().map(|r| r.color.as_deref()).collect();
+    assert_eq!(set, [Some("#FF0000"), None]);
     // a damaged snapshot or no values: no rows, no panic
-    assert!(series_rows(&values, &json!(null), None, &[], crate::i18n::Lang::En).is_empty());
+    assert!(
+        series_rows(
+            &values,
+            &json!(null),
+            None,
+            &[],
+            TextIdentity::default(),
+            crate::i18n::Lang::En
+        )
+        .is_empty()
+    );
 }
 
 // ----- the fx buttons and the conditional-formatting dialog -----
@@ -2257,4 +2282,115 @@ fn a_refused_size_leaves_the_visuals_and_says_why() {
         h.state().error.is_none(),
         "the refusal is the card's, not the error bar's"
     );
+}
+
+/// The reading direction (G256): the card sets the selected visuals', in one command.
+#[test]
+fn the_direction_card_turns_the_selected_visuals() {
+    let mut h = open(false);
+    let chart = visual_of(&h, "clusteredColumnChart");
+    let card = visual_of(&h, "card");
+    format_tab(&mut h, &chart, "General cards");
+    h.state_mut().cmd.more = vec![card.visual.clone()];
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "Reading direction")
+        .scroll_to_me();
+    steps(&mut h, 3);
+    open_card(&mut h, "Reading direction");
+    h.get_by_role_and_label(Role::ComboBox, "Reading direction Direction")
+        .scroll_to_me();
+    steps(&mut h, 3);
+    pick(&mut h, "Reading direction Direction", "Right to left");
+    settle(&mut h);
+    assert_eq!(
+        last_edit(&h),
+        (
+            "page.set_direction",
+            json!({"direction": "rtl", "visuals": [card.visual]})
+        )
+    );
+    for v in [&chart, &card] {
+        assert_eq!(snap_visual(&h, v)["rtl"], json!(true));
+        assert!(h.state().reads_rtl(&v.visual));
+    }
+    let slicer = visual_of(&h, "slicer");
+    assert!(!h.state().reads_rtl(&slicer.visual));
+    pick(&mut h, "Reading direction Direction", "Not set: as the page");
+    settle(&mut h);
+    for v in [&chart, &card] {
+        assert!(snap_visual(&h, v).get("direction").is_none());
+        assert!(!h.state().reads_rtl(&v.visual));
+    }
+}
+
+/// Saving a report with a visual read from right to left says that Power BI Desktop shows it from
+/// left to right, and only then (G256).
+#[test]
+fn a_save_says_what_desktop_shows_of_a_report_read_from_right_to_left() {
+    let mut h = open(false);
+    let card = visual_of(&h, "card");
+    let dir = crate::tempdir::TempDir::new("ui-direction");
+    let said = |h: &Harness<'_, App>| h.state().status.contains("from left to right");
+    run_now(&mut h, "file.save_as", json!({"path": dir.join("Shop.pbip")}));
+    run_now(&mut h, "file.save", json!({}));
+    assert!(!said(&h), "{}", h.state().status);
+    run_now(
+        &mut h,
+        "page.set_direction",
+        json!({"page": card.page, "visual": card.visual, "direction": "rtl"}),
+    );
+    run_now(&mut h, "file.save", json!({}));
+    assert!(h.state().error.is_none(), "{:?}", h.state().error);
+    assert!(said(&h), "{}", h.state().status);
+    // written turned for Desktop: what stays there is named
+    run_now(&mut h, "report.turn_for_desktop", json!({"on": true}));
+    run_now(&mut h, "file.save", json!({}));
+    let status = h.state().status.clone();
+    assert!(
+        status.contains("turned for Power BI Desktop") && said(&h),
+        "{status}"
+    );
+}
+
+/// Style presets on a table: one `visual.format` sets a look, another replaces it whole, Default
+/// takes it away and leaves the visual's other formatting; a chart has none.
+#[test]
+fn a_style_preset_replaces_the_last_one() {
+    use crate::style_presets::Preset;
+    let mut h = open_with(false, true);
+    let table = visual_of(&h, "tableEx");
+    format_tab(&mut h, &table, "Visual cards");
+    let part = |h: &Harness<'_, App>, p: &str| {
+        let v = crate::rich::snap_visual(h.state(), &table.page, &table.visual).unwrap();
+        v.pointer(&format!("/format/table/{p}"))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let choose = |h: &mut Harness<'_, App>, name: &str| {
+        h.get_by_label("Style presets").click();
+        steps(h, 3);
+        h.get_by_label(name).click();
+        settle(h);
+        assert!(h.state().error.is_none(), "{:?}", h.state().error);
+    };
+    let plain = (part(&h, "header"), part(&h, "values"));
+    choose(&mut h, "Strong header");
+    assert_eq!(
+        last_edit(&h),
+        (
+            "visual.format",
+            json!({"objects": Preset::StrongHeader.objects()})
+        )
+    );
+    assert_eq!(part(&h, "header/bold"), json!(true));
+    assert_ne!(part(&h, "header/background"), part(&h, "header/color"));
+    choose(&mut h, "Banded rows");
+    assert_eq!(part(&h, "header"), plain.0, "the first look is gone");
+    assert_ne!(part(&h, "values/background_secondary"), Value::Null);
+    choose(&mut h, "Default");
+    assert_eq!((part(&h, "header"), part(&h, "values")), plain);
+    let chart = visual_of(&h, "clusteredColumnChart");
+    h.state_mut().cmd.visual = Some(chart);
+    settle(&mut h);
+    assert!(h.query_by_label("Style presets").is_none());
 }

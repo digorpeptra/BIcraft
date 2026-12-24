@@ -54,11 +54,15 @@ fn mapped(type_name: &str) -> Option<(RemoteType, bool)> {
     })
 }
 
-/// The column `name` of Athena type `type_name`. A type BIcraft does not read is `any` here
-/// (the table still lists it, and a query that leaves it out runs); a query returning it fails
+/// The column `name` of Athena type `type_name`. A type BIcraft does not read is `any` here,
+/// `binary` for a binary one (the table still lists it, and a query that leaves it out runs); a query returning it fails
 /// ([`refused`]).
 pub fn column(name: &str, type_name: &str) -> RemoteColumn {
-    let (ty, comparable) = mapped(type_name).unwrap_or((RemoteType::Any, false));
+    let unread = match base(type_name).as_str() {
+        "varbinary" | "binary" => RemoteType::Binary,
+        _ => RemoteType::Any,
+    };
+    let (ty, comparable) = mapped(type_name).unwrap_or((unread, false));
     RemoteColumn {
         name: name.to_string(),
         ty,
@@ -209,7 +213,12 @@ mod tests {
             "json",
             "interval day to second",
         ] {
-            assert_eq!(ty(refused_type).0, RemoteType::Any, "{refused_type}");
+            // a model load leaves a binary column out by its type
+            let listed = match refused_type {
+                "varbinary" | "binary" => RemoteType::Binary,
+                _ => RemoteType::Any,
+            };
+            assert_eq!(ty(refused_type).0, listed, "{refused_type}");
             assert!(refused("c", refused_type).is_some_and(|m| m.contains(refused_type)));
         }
         assert!(refused("c", "bigint").is_none());

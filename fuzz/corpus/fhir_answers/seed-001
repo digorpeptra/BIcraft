@@ -1,0 +1,1 @@
+{"resourceType":"CapabilityStatement","fhirVersion":"4.0.1","rest":[{"mode":"server","resource":[{"type":"Patient","interaction":[{"code":"read"},{"code":"search-type"}]},{"type":"Observation"},{"type":"Binary","interaction":[{"code":"read"}]}]},{"mode":"client","resource":[{"type":"Device"}]}]}

@@ -21,11 +21,12 @@ use bicraft_report::{FieldBinding, FieldRef, Page, Position, Report, Visual};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
+use crate::direction;
 use crate::params::{allow, force as force_param, opt_bool, opt_str};
 use crate::refs::{check_field, field_text, same_field};
 use crate::report::{
-    DISPLAY_OPTIONS, KNOWN_VISUAL_TYPES, MAX_FIELDS, MAX_SIZE, MAX_VISUAL_TYPE, check_coordinate, check_role,
-    check_size, mentions, opt_num, page_index, parts, report_ref, resolve_for_binding,
+    DISPLAY_OPTIONS, KNOWN_VISUAL_TYPES, MAX_FIELDS, MAX_SIZE, MAX_VISUAL_TYPE, check_any_role,
+    check_coordinate, check_size, mentions, opt_num, page_index, parts, report_ref, resolve_for_binding,
 };
 
 /// Most pages one spec lists.
@@ -158,6 +159,8 @@ struct PageSpec<'a> {
     height: Option<f64>,
     display_option: Option<&'static str>,
     hidden: Option<bool>,
+    /// One of `direction::DIRECTIONS`.
+    direction: Option<&'static str>,
     layout: Option<&'a Value>,
     /// `None`: the page's visuals are not managed by this spec (never pruned either).
     visuals: Option<Vec<VisualSpec<'a>>>,
@@ -177,6 +180,7 @@ struct VisualSpec<'a> {
     fields: Option<Vec<FieldSpec<'a>>>,
     props: Option<&'a Value>,
     hidden: Option<bool>,
+    direction: Option<&'static str>,
 }
 
 impl VisualSpec<'_> {
@@ -295,6 +299,7 @@ fn parse_spec(spec: &Value) -> Result<Spec<'_>, String> {
                 "height",
                 "display_option",
                 "hidden",
+                "direction",
                 "layout",
                 "visuals",
             ],
@@ -345,6 +350,7 @@ fn parse_spec(spec: &Value) -> Result<Spec<'_>, String> {
             height: s_num(p, "height", &at, check_size)?,
             display_option,
             hidden: s_bool(p, "hidden", &at)?,
+            direction: s_direction(p, &at)?,
             layout: s_value(p, "layout"),
             visuals,
             at,
@@ -353,13 +359,31 @@ fn parse_spec(spec: &Value) -> Result<Spec<'_>, String> {
     Ok(Spec { pages, active_page })
 }
 
+fn s_direction(v: &Value, at: &str) -> Result<Option<&'static str>, String> {
+    s_str(v, "direction", at)?
+        .map(|d| direction::parse(d).map_err(|e| format!("{at}: {e}")))
+        .transpose()
+}
+
 fn parse_visual<'a>(v: &'a Value, at: &str) -> Result<VisualSpec<'a>, String> {
     let v = object_at(
         v,
         at,
         &[
-            "key", "name", "type", "group", "x", "y", "z", "width", "height", "place", "fields", "props",
+            "key",
+            "name",
+            "type",
+            "group",
+            "x",
+            "y",
+            "z",
+            "width",
+            "height",
+            "place",
+            "fields",
+            "props",
             "hidden",
+            "direction",
         ],
     )?;
     let group = s_bool(v, "group", at)?.unwrap_or(false);
@@ -399,6 +423,7 @@ fn parse_visual<'a>(v: &'a Value, at: &str) -> Result<VisualSpec<'a>, String> {
         fields,
         props,
         hidden: s_bool(v, "hidden", at)?,
+        direction: s_direction(v, at)?,
         at: at.to_string(),
     })
 }
@@ -453,6 +478,7 @@ struct PageAttrs {
     height: f64,
     display_option: Option<String>,
     visibility: Option<String>,
+    direction: &'static str,
 }
 
 enum PagePlan {
@@ -552,12 +578,16 @@ fn fits(width: f64, height: f64, pos: &Position) -> bool {
 
 struct Ctx<'a> {
     model: Option<&'a SemanticModel>,
+    /// The report is a legacy layout.
+    legacy: bool,
     force: bool,
     prune: Prune,
     /// The report's "Drilling filters other visuals", which new visuals take.
     drill_filters: bool,
     /// The report's own measures, which fields may name too.
     measures: Vec<crate::report_measures::ReportMeasure>,
+    /// The custom visuals of the report whose data roles are known.
+    customs: Vec<bicraft_visuals::VisualType>,
 }
 
 fn make_plan(report: &Report, spec: &Spec<'_>, ctx: &Ctx<'_>) -> Plan {
@@ -741,6 +771,13 @@ fn check_display_name(plan: &mut Plan, at: &str, name: &str, is_new: bool, displ
     }
 }
 
+/// A legacy report has no place for a direction (as `page.set_direction`).
+fn check_direction(plan: &mut Plan, ctx: &Ctx<'_>, at: &str) {
+    if ctx.legacy {
+        plan.error(at, direction::LEGACY);
+    }
+}
+
 fn plan_existing_page(
     plan: &mut Plan,
     ctx: &Ctx<'_>,
@@ -756,6 +793,7 @@ fn plan_existing_page(
         height: ps.height.unwrap_or(page.height),
         display_option: page.display_option.clone(),
         visibility: page.visibility.clone(),
+        direction: direction::of_page(page),
     };
     let mut changed: Vec<&str> = Vec::new();
     if attrs.display_name != page.display_name {
@@ -778,6 +816,13 @@ fn plan_existing_page(
     {
         attrs.visibility = h.then(|| HIDDEN.to_string());
         changed.push("hidden");
+    }
+    if let Some(d) = ps.direction
+        && d != attrs.direction
+    {
+        check_direction(plan, ctx, at);
+        attrs.direction = d;
+        changed.push("direction");
     }
     check_display_name(
         plan,
@@ -831,7 +876,7 @@ fn plan_new_page(plan: &mut Plan, ctx: &Ctx<'_>, ps: &PageSpec<'_>, name: String
     );
     plan.ids
         .push(json!({"key": ps.ident.key(), "page": name, "visuals": visuals.ids}));
-    plan.pages.push(PagePlan::New(Page {
+    let mut page = Page {
         name,
         display_name,
         display_option: Some(ps.display_option.unwrap_or("FitToPage").to_string()),
@@ -840,7 +885,12 @@ fn plan_new_page(plan: &mut Plan, ctx: &Ctx<'_>, ps: &PageSpec<'_>, name: String
         visibility: ps.hidden.unwrap_or(false).then(|| HIDDEN.to_string()),
         visuals: visuals.add,
         ..Default::default()
-    }));
+    };
+    if let Some(d) = ps.direction.filter(|d| *d != direction::NOT_SET) {
+        check_direction(plan, ctx, at);
+        direction::set_page(&mut page, d);
+    }
+    plan.pages.push(PagePlan::New(page));
 }
 
 #[derive(Default)]
@@ -1094,7 +1144,14 @@ fn build_visual(
         && let Some(mut new) = plan_fields(plan, ctx, at, &v.fields, fields)
     {
         // Data roles (G14): checked on a changed field list only.
-        crate::roles::normalize_roles(v.visual_type.as_deref(), &mut new);
+        let typed = crate::roles::Typed {
+            name: v.visual_type.as_deref(),
+            custom: v
+                .visual_type
+                .as_deref()
+                .and_then(|t| ctx.customs.iter().find(|c| c.name.eq_ignore_ascii_case(t))),
+        };
+        crate::roles::normalize_roles(typed, &mut new);
         // BIcraft's visuals: their own roles, spelled as they declare them (visual.add's check)
         if let Some(b) = v.visual_type.as_deref().and_then(crate::builtin_visuals::find) {
             for f in &mut new {
@@ -1119,7 +1176,7 @@ fn build_visual(
                 }
             }
         }
-        for i in crate::roles::check_bindings(ctx.model, v.visual_type.as_deref(), &new) {
+        for i in crate::roles::check_bindings(ctx.model, typed, &new) {
             let fat = i
                 .role
                 .as_ref()
@@ -1134,6 +1191,13 @@ fn build_visual(
             }
         }
         v.fields = new;
+    }
+
+    if let Some(d) = vs.direction
+        && d != direction::of_visual(&v)
+    {
+        check_direction(plan, ctx, at);
+        direction::set_visual(&mut v, d);
     }
 
     // Properties (title, sort, filters, formatting), applied by the visual_props module.
@@ -1190,6 +1254,9 @@ fn build_visual(
             }
             if b.is_hidden != v.is_hidden {
                 c.push("hidden");
+            }
+            if direction::of_visual(b) != direction::of_visual(&v) {
+                c.push("direction");
             }
             if b.fields != v.fields {
                 c.push("fields");
@@ -1258,7 +1325,7 @@ fn plan_fields(
     // Only a changed list is checked: an unchanged one is the report's business (report.validate).
     for (i, b) in out.iter().enumerate() {
         let fat = format!("{at}.fields[{i}]");
-        if let Err(e) = check_role(&b.role) {
+        if let Err(e) = check_any_role(&b.role) {
             plan.error(&fat, e);
         }
         if out
@@ -1310,6 +1377,7 @@ fn execute(report: &mut Report, plan: Plan) {
                     page.height = a.height;
                     page.display_option = a.display_option;
                     page.visibility = a.visibility;
+                    direction::set_page(page, a.direction);
                 }
                 for (i, v) in replace {
                     if let Some(slot) = page.visuals.get_mut(i) {
@@ -1384,13 +1452,16 @@ fn run_apply(s: &mut Session, p: &Value, dry_run: bool) -> Result<Value, String>
     let spec = parse_spec(spec_v)?;
     let ctx_force = force_param(p)?;
     let prune = parse_prune(p)?;
+    let legacy = crate::convert::source_is_legacy(s);
     let (model, r) = parts(s)?;
     let ctx = Ctx {
         model,
+        legacy,
         force: ctx_force,
         prune,
         drill_filters: crate::interact::drill_filters_default(r),
         measures: crate::report_measures::report_measures(r),
+        customs: crate::custom_visual_roles::all(r),
     };
     let plan = make_plan(r, &spec, &ctx);
     if dry_run {
@@ -1483,10 +1554,12 @@ pub(crate) fn report_check(s: &Session, p: &Value) -> Result<Value, String> {
     let r = crate::report::report_ref(s)?;
     let ctx = Ctx {
         model: s.model.as_ref(),
+        legacy: crate::convert::source_is_legacy(s),
         force: ctx_force,
         prune,
         drill_filters: crate::interact::drill_filters_default(r),
         measures: crate::report_measures::report_measures(r),
+        customs: crate::custom_visual_roles::all(r),
     };
     let plan = make_plan(r, &spec, &ctx);
     Ok(plan_result(&plan, false, true))
@@ -1526,6 +1599,12 @@ fn put_coordinate(o: &mut Map<String, Value>, key: &str, v: f64) {
     }
 }
 
+fn put_direction(o: &mut Map<String, Value>, d: &str) {
+    if d != direction::NOT_SET {
+        o.insert("direction".into(), json!(d));
+    }
+}
+
 fn extract_page(page: &Page) -> Value {
     let mut o = Map::new();
     o.insert("name".into(), json!(page.name));
@@ -1542,6 +1621,7 @@ fn extract_page(page: &Page) -> Value {
     if is_hidden(page.visibility.as_deref()) {
         o.insert("hidden".into(), json!(true));
     }
+    put_direction(&mut o, direction::of_page(page));
     let visuals: Vec<Value> = page.visuals.iter().map(extract_visual).collect();
     o.insert("visuals".into(), Value::Array(visuals));
     Value::Object(o)
@@ -1569,6 +1649,7 @@ fn extract_visual(v: &Visual) -> Value {
     if v.is_hidden {
         o.insert("hidden".into(), json!(true));
     }
+    put_direction(&mut o, direction::of_visual(v));
     if !v.fields.is_empty() && v.visual_type.is_some() {
         let fields: Vec<Value> = v
             .fields

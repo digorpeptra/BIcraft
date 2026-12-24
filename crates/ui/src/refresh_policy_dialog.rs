@@ -15,7 +15,7 @@ use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const COMMAND: &str = "table.set_refresh_policy";
 pub const REMOVE: &str = "table.remove_refresh_policy";
@@ -328,7 +328,7 @@ pub fn apply_call(d: &Dialog) -> Option<Call> {
 
 /// Draws the dialog when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.refresh_policy.clone() else {
+    let Some(mut d) = app.cmd.refresh_policy.take() else {
         return;
     };
     let l = app.lang;
@@ -372,7 +372,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         apply = footer.ok();
         close |= footer.cancel.clicked();
     });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     if apply {
@@ -389,7 +389,7 @@ fn heading(ui: &mut Ui, n: u8, text: &str) {
     ui.label(RichText::new(format!("{n}. {text}")).font(theme::bold(13.0)));
 }
 
-fn units(ui: &mut Ui, id: &str, label: &str, unit: &mut &'static str, enabled: bool, l: Lang) {
+fn units(ui: &mut Ui, id: &str, label: &str, unit: &mut &'static str, enabled: bool, why: &str, l: Lang) {
     ui.add_enabled_ui(enabled, |ui| {
         let r = egui::ComboBox::from_id_salt(("bicraft-ir-unit", id))
             .selected_text(unit_choice(unit, l))
@@ -403,15 +403,19 @@ fn units(ui: &mut Ui, id: &str, label: &str, unit: &mut &'static str, enabled: b
             });
         r.response
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label));
+        r.response.why(enabled, why);
     });
 }
 
-fn number(ui: &mut Ui, text: &mut String, label: &str, enabled: bool) {
+fn number(ui: &mut Ui, text: &mut String, label: &str, enabled: bool, why: &str) {
     let r = ui.add_enabled(
         enabled,
-        egui::TextEdit::singleline(text).char_limit(6).desired_width(56.0),
+        crate::text_box::TextEdit::singleline(text)
+            .char_limit(6)
+            .desired_width(56.0),
     );
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, enabled, label));
+    r.why(enabled, why);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,7 +444,8 @@ fn body(ui: &mut Ui, d: &mut Dialog, blocked: Option<&str>, date_columns: &[Stri
         "Actualiser cette table de manière incrémentielle",
     );
     ui.horizontal(|ui| {
-        if widgets::switch(ui, d.on && can, can, label).clicked() && can {
+        let r = widgets::switch(ui, d.on && can, can, label).why(can, blocked.unwrap_or_default());
+        if r.clicked() && can {
             d.on = !d.on;
         }
         ui.add_enabled(can, egui::Label::new(label));
@@ -453,6 +458,13 @@ fn body(ui: &mut Ui, d: &mut Dialog, blocked: Option<&str>, date_columns: &[Stri
         });
     }
     let on = d.on && can;
+    // the ranges and settings under the switch
+    let off = blocked.unwrap_or_else(|| {
+        l.t(
+            "Turn on the incremental refresh first.",
+            "Activez d'abord l'actualisation incrémentielle.",
+        )
+    });
     for (key, ([text, between], after), n, unit) in [
         (
             "store",
@@ -489,6 +501,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, blocked: Option<&str>, date_columns: &[Stri
                 n,
                 &crate::tr!(l, "{text} (number)", "{text} (nombre)", text),
                 on,
+                off,
             );
             words(ui, between);
             units(
@@ -497,6 +510,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, blocked: Option<&str>, date_columns: &[Stri
                 &crate::tr!(l, "{text} (unit)", "{text} (unité)", text),
                 unit,
                 on,
+                off,
                 l,
             );
             words(ui, after);
@@ -507,7 +521,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, blocked: Option<&str>, date_columns: &[Stri
         3,
         l.t("Choose optional settings", "Choisir les paramètres facultatifs"),
     );
-    ui.add_enabled_ui(on, |ui| {
+    let optional = ui.add_enabled_ui(on, |ui| {
         ui.checkbox(
             &mut d.realtime,
             l.t(
@@ -523,7 +537,15 @@ fn body(ui: &mut Ui, d: &mut Dialog, blocked: Option<&str>, date_columns: &[Stri
                     "Only refresh complete periods",
                     "Actualiser uniquement les périodes complètes",
                 ),
-            );
+            )
+            .why_disabled(if on {
+                l.t(
+                    "Always on with the latest data in real time.",
+                    "Toujours actif avec les dernières données en temps réel.",
+                )
+            } else {
+                off
+            });
         });
         if !d.realtime {
             d.complete = complete;
@@ -534,7 +556,15 @@ fn body(ui: &mut Ui, d: &mut Dialog, blocked: Option<&str>, date_columns: &[Stri
                 ui.checkbox(
                     &mut d.detect,
                     l.t("Detect data changes", "Détecter les modifications de données"),
-                );
+                )
+                .why_disabled(if on {
+                    l.t(
+                        "The table has no date/time column.",
+                        "La table n'a pas de colonne date/heure.",
+                    )
+                } else {
+                    off
+                });
             });
             if !enabled {
                 ui.label(
@@ -575,6 +605,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, blocked: Option<&str>, date_columns: &[Stri
             }
         });
     });
+    optional.response.why(on, off);
     heading(ui, 4, l.t("Review and apply", "Vérifier et appliquer"));
     if on {
         egui::Frame::new()

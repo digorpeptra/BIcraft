@@ -1,0 +1,1 @@
+Driver={Simba Spark ODBC Driver};Host=h.cloud.databricks.com;HTTPPath=/p;SSL=1;Catalog=c;Schema=s

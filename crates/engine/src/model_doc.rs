@@ -236,8 +236,8 @@ fn usage_key(kind: &str, table: &str, name: &str) -> UsageKey {
 /// Usage lines by object, and the warnings.
 type Usages = (HashMap<UsageKey, Vec<String>>, Vec<String>);
 
-fn usages(s: &Session) -> Result<Usages, String> {
-    let (all, warnings) = crate::usage::direct_usages(s)?;
+fn usages(s: &Session, p: &Value) -> Result<Usages, String> {
+    let (all, warnings) = crate::usage::direct_usages(s, p)?;
     let mut out = HashMap::new();
     for (object, list) in all {
         let kind = field(&object, "kind");
@@ -297,6 +297,8 @@ pub(crate) struct Options {
     pub usage: bool,
     pub hidden: bool,
     pub m_source: &'static str,
+    /// The other reports whose usage is listed (`{reports}`, as `model.usage` takes them).
+    pub reports: Value,
 }
 
 /// The document of the session's model.
@@ -311,7 +313,7 @@ pub(crate) fn build(s: &Session, o: &Options) -> Result<(Doc, Vec<String>), Stri
     };
     let full = crate::model_get::model_full(m);
     let (used, warnings) = if o.usage {
-        usages(s)?
+        usages(s, &o.reports)?
     } else {
         (HashMap::new(), Vec::new())
     };
@@ -622,7 +624,7 @@ fn counts(d: &Doc) -> Value {
     })
 }
 
-/// `model.document {format?, out?, split?, include_usage?, include_hidden?, m_source?}`.
+/// `model.document {format?, out?, split?, include_usage?, include_hidden?, m_source?, reports?}`.
 pub(crate) fn model_document(s: &Session, p: &Value) -> Result<Value, String> {
     match make(s, p)? {
         Made::Folder(result) => Ok(result),
@@ -654,6 +656,7 @@ fn make(s: &Session, p: &Value) -> Result<Made, String> {
             "include_usage",
             "include_hidden",
             "m_source",
+            "reports",
         ],
     )?;
     let out = out_param(p, "file or folder")?;
@@ -694,7 +697,11 @@ fn make(s: &Session, p: &Value) -> Result<Made, String> {
         usage: opt_bool(p, "include_usage")?.unwrap_or(true),
         hidden: opt_bool(p, "include_hidden")?.unwrap_or(true),
         m_source,
+        reports: json!({"reports": p.get("reports")}),
     };
+    if !o.usage && p.get("reports").is_some_and(|r| !r.is_null()) {
+        return Err("`reports` lists where objects are used: it needs `include_usage`".into());
+    }
     let (doc, warnings) = build(s, &o)?;
     let mut result = json!({
         "format": format,

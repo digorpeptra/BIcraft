@@ -20,11 +20,13 @@ pub mod info;
 mod lexer;
 mod parser;
 mod query;
+pub mod query_tables;
 pub mod rename;
 mod reserved;
 mod typecheck;
 pub mod types;
 pub mod udf;
+pub mod udf_names;
 pub mod visual_calc;
 
 pub use binder::format_string_ref;
@@ -143,13 +145,24 @@ pub(crate) fn validate_overlay(
     )
 }
 
+/// Text from which building a [`ModelIndex`] costs less than scanning the model for every name:
+/// a few dozen references. Both give the same answers.
+const INDEXED_FROM: usize = 2048;
+
 pub(crate) fn validate_with(
     text: &str,
     ctx: &Context<'_>,
     kind: ExprKind,
     sig: typecheck::SignatureFn,
 ) -> Validation {
-    let names = ctx.model.map(index::Names::Scan);
+    let index = ctx
+        .model
+        .filter(|_| text.len() >= INDEXED_FROM)
+        .map(ModelIndex::new);
+    let names = match &index {
+        Some(ix) => Some(index::Names::Index(ix)),
+        None => ctx.model.map(index::Names::Scan),
+    };
     run(text, names, ctx.table, kind, sig, None)
 }
 
@@ -223,7 +236,7 @@ fn run<'m>(
         binder::bind(expr, names, table, &mut raw);
         result_type = Some(typecheck::check(expr, names, table, kind, sig, cache, &mut raw));
     }
-    let diagnostics: Vec<Diagnostic> = raw.into_iter().map(|r| r.locate(text)).collect();
+    let diagnostics: Vec<Diagnostic> = locate_all(raw, text);
     let valid = expr.is_some() && diagnostics.iter().all(|d| d.severity != Severity::Error);
     Validation {
         valid,
@@ -238,7 +251,7 @@ pub fn parse_expression(text: &str) -> (Option<ast::Expr>, Vec<Diagnostic>) {
     let mut raw = Vec::new();
     let tokens = lexer::lex(text, &mut raw);
     let expr = parser::parse(&tokens, &mut raw);
-    (expr, raw.into_iter().map(|r| r.locate(text)).collect())
+    (expr, locate_all(raw, text))
 }
 
 /// The tokens of an expression, comments dropped, ending with [`TokenKind::Eof`]. Lexer errors
@@ -277,13 +290,11 @@ impl Raw {
     }
 
     fn locate(self, text: &str) -> Diagnostic {
-        let before = text.get(..self.span.start.min(text.len())).unwrap_or_default();
-        let line = before.matches('\n').count().saturating_add(1);
-        let line_start = before.rfind('\n').map_or(0, |i| i.saturating_add(1));
-        let column = before
-            .get(line_start..)
-            .map_or(0, |s| s.chars().count())
-            .saturating_add(1);
+        let (line, column) = Places::new(text).of(self.span.start);
+        self.at(line, column)
+    }
+
+    fn at(self, line: usize, column: usize) -> Diagnostic {
         Diagnostic {
             severity: self.severity,
             code: self.code,
@@ -293,6 +304,67 @@ impl Raw {
             column,
         }
     }
+}
+
+/// The diagnostics with their lines and columns in `text`.
+fn locate_all(raw: Vec<Raw>, text: &str) -> Vec<Diagnostic> {
+    let places = Places::new(text);
+    raw.into_iter()
+        .map(|r| {
+            let (line, column) = places.of(r.span.start);
+            r.at(line, column)
+        })
+        .collect()
+}
+
+/// Lines and columns of a text, found without reading it from its start for each diagnostic (a
+/// long expression may have one on every word).
+struct Places<'t> {
+    text: &'t str,
+    /// Where each line starts.
+    lines: Vec<usize>,
+    /// The characters before every [`Places::STEP`]th byte.
+    marks: Vec<usize>,
+}
+
+impl<'t> Places<'t> {
+    const STEP: usize = 1024;
+
+    fn new(text: &'t str) -> Self {
+        let lines = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i.saturating_add(1)))
+            .collect();
+        let mut marks = vec![0];
+        let mut n = 0usize;
+        for piece in text.as_bytes().chunks(Self::STEP) {
+            n = n.saturating_add(starts(piece));
+            marks.push(n);
+        }
+        Places { text, lines, marks }
+    }
+
+    /// Characters that start before byte `at`.
+    fn chars(&self, at: usize) -> usize {
+        let mark = at / Self::STEP;
+        let from = mark.saturating_mul(Self::STEP);
+        let rest = self.text.as_bytes().get(from..at).unwrap_or_default();
+        self.marks.get(mark).map_or(0, |n| n.saturating_add(starts(rest)))
+    }
+
+    /// The line and the column (from 1, in characters) of byte `at`.
+    fn of(&self, at: usize) -> (usize, usize) {
+        let at = at.min(self.text.len());
+        let at = if self.text.is_char_boundary(at) { at } else { 0 };
+        let line = self.lines.partition_point(|s| *s <= at);
+        let start = line.checked_sub(1).and_then(|i| self.lines.get(i)).copied();
+        let column = self.chars(at).saturating_sub(self.chars(start.unwrap_or(0)));
+        (line, column.saturating_add(1))
+    }
+}
+
+/// How many characters start in a piece of UTF-8 text.
+fn starts(piece: &[u8]) -> usize {
+    piece.iter().filter(|b| (**b & 0xC0) != 0x80).count()
 }
 
 #[cfg(test)]
@@ -355,6 +427,7 @@ pub fn query_only_info_calls(text: &str) -> Vec<Diagnostic> {
                 stack.push(lhs);
                 stack.push(rhs);
             }
+            ast::Expr::Chain { operands, .. } => stack.extend(operands.iter()),
             ast::Expr::Var { bindings, body, .. } => {
                 stack.extend(bindings.iter().map(|b| &b.value));
                 stack.push(body);

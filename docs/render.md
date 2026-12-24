@@ -57,7 +57,8 @@ lines, axis titles, log scales, explicit axis bounds, legends, data labels, smal
 decomposition trees (`decomp.rs`, below). Anything else (maps, Q&A…) is a labelled box with the
 type and title; the result lists it as `placeholder`. A custom visual whose package the report
 embeds (the snapshot's `custom_visual`, docs/formats/pbiviz.md) is the same box with the
-package's icon above its display name and the title: BIcraft never runs a custom visual's
+package's icon above its display name, the title and a line per data role that holds fields
+(`Split by: Region`; as many as fit, the last one `…` when some do not): BIcraft never runs a custom visual's
 JavaScript. The BIcraft Spec visual (the snapshot's `spec`) is drawn from its spec by `spec.rs`, the
 layout its own TypeScript computes in Power BI (docs/formats/spec-visual.md); the visuals of
 BIcraft's chart pack (the snapshot's `chart_pack`: organization chart, Venn, Marimekko, calendar
@@ -331,12 +332,31 @@ above 0.4, or lightness above 90 %) becomes black, a dark neutral white, and a c
 the bright colour of its hue band (yellow, cyan, green, light red, light magenta, amber, light
 blue, each at 7:1 or more on black). Text takes black where the pixels under it (sampled at three
 points of the run, or the layer's known backdrop) are light, else its mapped colour when that is
-light, else white. Images keep their pixels. Series of close hues share one bright colour (two
-blues draw the same); Power BI's own high-contrast rendering was not compared.
+light, else white. Images keep their pixels. Series of close hues share one bright colour
+(two blues draw the same), so since 2026-12-23 (G312) the charts also tell their data colours apart
+without colour, below; Power BI's own high-contrast rendering was not compared.
 In a PDF the vector operations record the colours as painted (fills, strokes and text runs
 mapped as on the raster; gradients drawn flat), so the PDF and the PNG of a page agree
 (`high_contrast_reaches_the_pdf`: the page filled black, every text run at 7:1 or more on it;
 `PageInfo::fills` and `text_fills` of the PDF reader).
+
+Each data colour of a chart takes the next drawing of [visual-look.md](formats/visual-look.md#high-contrast)'s
+table, in the order of its legend, and the legend shows the same one (`tell_apart`, `fill_mark`,
+`line_mark`, `point_mark` in `crates/render/src/inks.rs`, the one module BIcraft's visuals use too):
+
+| Marks | Drawn |
+|---|---|
+| columns, bars, ribbons, slices, tiles, funnel steps, waterfall steps, a map's areas | the first solid, the next hatched over the page inside an outline; 16 before they repeat |
+| areas | hatched, seen through, none solid; 14 before they repeat |
+| lines | a dash (12, the last six wider), and a shape at points at least 36 px apart when the report shows no markers |
+| scatter points, a map's bubbles | a shape: 8 before they repeat |
+
+A colour alone in its visual stays plain; so do colours that follow a gradient, and more than 16
+colours by value, which are a scale. A mark thinner than 4 px is solid. A line over columns keeps an
+edge of the page. A text on a hatching stands on a plate of the page's black. On a small picture the
+hatchings keep three quarters of their size (`scale` 0.5: 4.5 device pixels a step instead of 3). In a
+PDF they are paths, as sharp as the rest. Outside high contrast nothing is read: pictures and PDFs of
+36 charts were the same bytes before and after.
 
 **SVG images are sandboxed** (2026-11-06, M11.20). An SVG is parsed by usvg with its image
 resolvers replaced by ones that return nothing: an `<image>` naming a file (`C:…`, `/etc/…`,
@@ -533,8 +553,8 @@ on the pages, in the images and in the PDF: `shape_line` (`crates/render/src/fon
 one direction from left to right, cuts each by face and tells harfrust the direction, which turns
 the brackets. Any other line is shaped as before.
 
-- **Direction.** A text reads from right to left when its first letter does. A visual's alignment does
-  not change (G256).
+- **Direction.** A text reads from right to left when its first letter does. Whether the visual around
+  it is laid out from right to left is another setting ([right-to-left.md](right-to-left.md)).
 - **Lines.** Text is measured, wrapped and cut with an ellipsis as it is read. A line cut from a paragraph keeps
   the paragraph's direction: it starts with an invisible direction mark when it would read the
   other way alone (`line_of`).
@@ -656,12 +676,14 @@ Natural Earth" mark. Since 2026-11-24 (the open basemap, by the maintainers' dec
 under 90° of longitude takes Natural Earth's 1:50m countries and lakes
 (`crates/render/geo/ne_50m_basemap.bin`, 330 KB), and under 70° also the admin-1 boundaries and
 city names (golden pages `maps.png` and `maps-dark.png`). The view fits the data (15 % around
-bubbles at Latitude and Longitude or at cities, 5 % around the main land of the countries
-named). Locations that are country names (English, Natural Earth's French name, long and formal
-names) or ISO alpha-2 / alpha-3 codes are placed offline: bubbles at the country's label point,
-or, on a filled map, the country filled with its Legend colour (else the first data colour); the
-names of Natural Earth's 1,251 populated places put bubbles at the city. Other place names keep
-a placeholder saying geocoding needs the online map service (status `placeholder`). A shape map's
+bubbles at Latitude and Longitude or at cities, 5 % around the main land of the countries and
+regions named). Since 2026-12-23 locations are countries, regions or states
+(`crates/render/geo/ne_10m_regions.bin`, 1.2 MB, `regions.rs`) or major cities, chosen by the
+column's data category, the columns beside it and the column's other names
+(`places.rs`, [the rules](formats/maps.md#which-place-a-name-means)): bubbles, or on a filled map the
+country or region filled with its Legend colour (else the first data colour). The locations not
+found or to check are counted at the bottom left, named in the count's tooltip and in the render
+note; a map without any place found is a placeholder. A shape map's
 custom TopoJSON or GeoJSON map (the snapshot's `shape_map`; Zoom › Auto zoom fits the areas with
 data) is drawn as projected areas coloured by Legend with a legend, else in one colour (Color
 saturation alone does not shade them, as in Desktop 2.159.1231.0). Bubbles
@@ -763,9 +785,11 @@ with `oracles/render-oracle/ticks.mjs` and `highlight-ticks.mjs`). Desktop draws
 - **BIcraft.** `axes::secondary`, used by `line_chart`'s `right_ticks` (combo charts and lines on
   a secondary axis); before 2026-12-19 the secondary axis took the primary's `axes::scale`. It
   gives Desktop's ticks on 256 of the 261 recorded axes under 300 px and on every highlighted
-  one. Not changed: plots of 300 px and more (Desktop ticked 2–9 by 1 and −0,4–0,9 by 0,2 there,
-  where the primary's rule is kept), an axis with a set start, end or log scale.
-- **Left (G196).** Whole numbers 4 to 6 tick by 1 where the same decimals tick by 0,5; one value
+  one. Plots of 300 px and more take the primary's rule (Desktop ticked 2–9 by 1 and −0,4–0,9 by
+  0,2 there), over one value widened by a fifth as on the shorter ones since 2026-12-23: 15 of the
+  20 axes recorded at 525 px, 11 before. Not changed: an axis with a set start, end or log scale.
+- **Left (G196).** At 525 px, 95–140 and 120 alone tick by 20 in Desktop where BIcraft ticks by 10,
+  and −0,2–0,9 by 0,5 where it ticks by 0,2. Whole numbers 4 to 6 tick by 1 where the same decimals tick by 0,5; one value
   of −3 gave −3,01 / −3 / −2,99; −0,45–0,95 on a 267 px plot took the domain −1–1 by 0,5.
 - **Test.** `combo_secondary_axes_tick_as_desktop_drew_them`
   (`crates/engine/tests/report/combo_secondary_axis_tests.rs`) rebuilds the corpus' reports and
@@ -1037,6 +1061,100 @@ Not observed: other visual types, and whether a title or an axis counts in it.
 BIcraft draws such charts at any size. The report templates keep every line, bar and column
 chart above the limit ([templates.md](templates.md#opened-in-power-bi-desktop)).
 
+## When room or data run short (2026-12-23)
+
+Rules of BIcraft's own (Desktop's were not observed, G315), seen on the synthetic report
+`examples/renderer-cases.json` (`bicraft-cli run --file` writes it, `bicraft-cli render` draws it).
+
+- **Data labels** (`axes::draw_labels`) are drawn in the order of the series, columns before
+  lines; one whose digits would run into a label already drawn goes under its point (a line
+  without columns) or is left out. A centred one at the visual's side is moved in.
+- **Negative bars** whose label neither fits under them nor whole inside them take a line of room
+  past the lowest bar (columns) or the label's width (bars). Desktop keeps such labels outside too
+  ([formats/chart-labels.md](formats/chart-labels.md#negative-bars-keep-their-label-outside-2026-12-08)).
+- **100 % charts** with a negative share go down to -100 %.
+- **Waterfall labels** sit past the step's end: over a rise and a total, under a fall (over it when
+  the category names are there), each in its own unit.
+- **Legends** (`charts::place_legend`, `side_legend`) end with "+n" when n entries do not fit; its
+  tooltip lists up to 30 of them. The entries scroll (`legend_bar`): a 4 px bar in the row's or the
+  column's own margin, so the plot does not move, its region a `scroll_view` of unit `entries` under
+  `hits::legend_key` with `last`, the first entry shown at its end (names have their own widths).
+  A file or an export has no bar: it keeps the entries scrolled to and "+n". Maps scroll theirs
+  too, and so do the one-row legends of BIcraft's own visuals and of Spec visuals (`legends.rs`; in Power BI,
+  `visual_runtime/legend.ts`): a bar under the names, the same keys and wheel, from right to left too. A side legend whose names would have less than a character and
+  a half is not drawn. Small multiples draw one legend for all panels, and every panel is given the
+  whole visual's series, so their colours agree.
+- **Categories of a panel**: a small multiple's columns and bars take the width there is, however thin
+  (`charts::min_band`), and every one is drawn: a panel does not scroll, and kept a scroll bar no one could
+  use. Desktop's bars scroll in their panel (*Desktop capture of the render test report*).
+- **Ribbon charts**: in a narrow visual the plot moves right for its first turned name (`first_name_over`),
+  as a column chart's; a name that would still pass the left edge is cut there.
+- **Small plots** (`axes::lighter`): under 16 px high a chart gives up its lower axis' title, then
+  its labels, then the legend; under 16 px wide its side axis' title, then its labels; then the
+  data labels. Under 8 px it draws nothing, as before.
+- **Series**: a chart draws up to 60.
+- **Negative values** of a pie, donut, funnel or treemap (`parts::negatives_line`): a line under the
+  chart says how many are not drawn ("Negative values not drawn: 2", `negatives_not_drawn` in
+  `ui.strings`), and so does the visual's note; "< 0: 2" where the words do not fit, nothing where
+  the chart would keep less than 32 px. A funnel's negative stage keeps its name and its value,
+  without a bar (it had one as long as a positive value's). Zeros and blanks are not counted.
+- **Funnels** read up to 1,000 stages (60 before) and scroll when a stage would be too thin for its
+  value, about 11.5 px high; the rates over and under it stay those of the first and last stages.
+
+The HTML viewer (`crates/view/src/page.html`) follows the same rules since 2026-12-23, except what
+[G315](gaps-open.md#g315-charts-short-of-room-what-is-left-2026-12-23) lists.
+
+## Dynamic format strings (2026-12-23)
+
+A measure's dynamic format string, or a calculation item's, is evaluated in each value's filter
+context, as [Microsoft's page](https://learn.microsoft.com/en-us/power-bi/create-reports/desktop-dynamic-format-strings)
+defines it: the engine gives each value's in `data.formats` (`preview_eval_formats.rs`;
+[view-snapshot.md](view-snapshot.md)), and the renderer writes each value with its own: cards, tables
+and matrices with their totals, the labels of bars, columns, lines, pies, funnels, treemaps, ribbons
+and waterfalls, gauges, KPIs and their goal, tooltips (`Dataset::cf`, `Series::cf`).
+
+- An axis has one format for all its ticks: the one of the visual's own filter context when the
+  values' formats write the same text around the digits (`$#,0` and `$#,0.00`), else plain numbers.
+  BIcraft's choice: Desktop's was not observed. A value the renderer works out itself (a waterfall's
+  breakdown step) is written the same way; the total of a waterfall or a donut takes the visual's.
+- A format that writes the value out, without a digit placeholder (a length of time as text), takes no display unit.
+- BIcraft's own visuals write a value with its own format, on its mark and in its tooltip, the same in
+  Power BI ([community-visuals.md](community-visuals.md#dynamic-format-strings-2026-12-23)). So do the
+  labels that write numbers without the field's format (the organization chart, the calendar, Line / Area+,
+  the bullet chart, a Spec visual's labels without decimals or units): only a dynamic format shows
+  there. A value added up from several rows has none.
+- A decomposition tree writes its root and each member with the format of its own path.
+- The HTML viewer (`crates/view/src/page.html`) follows the same rules, the axis' included; it writes
+  scaling commas and literal text, which it left out of static formats too.
+- A field with its own format in the visual, or shown as a percentage, keeps that one.
+- A format that cannot be evaluated is said in the visual's note (`dynamic format strings: …`), and
+  the value is drawn with the static format. What is left: [G345](gaps-open.md#g345-dynamic-format-strings-on-the-page-2026-12-23).
+
+## Texts on a dark page background (2026-12-23, G73)
+
+A page made dark by its own background, under a light theme, leaves the colours of its visuals as they were:
+
+| Under the Fluent 2 base theme, page #14161F | Drawn | Contrast |
+|---|---|---|
+| A visual with its default container | white behind it, title #242424, axis labels #616161 | as on a light page |
+| Its background turned off: the title, a card's value | #242424 on the page | 1.16:1 |
+| Its background turned off: subtitle, axis labels | #616161 on the page | 2.91:1 |
+
+BIcraft keeps them so. Learn ties a text to the visual's own formatting, then to the theme's styles, text classes and
+colour classes (*Theme colour classes* above), never to the page behind it, and what Desktop was seen to draw goes the
+same way: a dark theme's titles in the theme's foreground, bar labels with no contrast rule. A visual without a
+background on a page of another colour than its theme's was not looked at in Desktop. `report.contrast`
+(G343) judges texts on the page as it is drawn, so it names these; what mends them is a dark theme, a colour
+set on the texts or the visual's background left on.
+
+## Labels that do not read on their bars (2026-12-23)
+
+`report.validate` and the report rules of `test` draw the bar, column and combo charts with labels
+and warn, once per series, when a label inside its bar has less than 4.5:1 of contrast
+(`label_contrast.rs`; the renderer notes them in `VisualNote::faint_labels`): Desktop applies no
+contrast rule, and BIcraft draws what it draws. A chart whose values cannot be evaluated within
+5 s counts in `labels_not_checked`.
+
 ## Scrolling while a page is drawn (2026-12-22, G246, #35)
 
 The page image on screen is older than the reader's position for as long as the next one takes to
@@ -1105,9 +1223,8 @@ pixels: Desktop drew the page at 103 %).
   where BIcraft fitted up to 400 categories without a bar (its own choice, 2026-12-18); BIcraft's
   lines and areas over a categorical axis now scroll past the least category width as columns
   do (`charts::line_chart`, `page.html` `lineChart`), and such a line keeps a column chart's
-  right margin (Desktop drew both plots 236 px wide). BIcraft's Fluent 2 plots are a few pixels
-  wider than Desktop's (6 to 9 px in 240 and 300 px charts), so it may show one category more
-  near a boundary (G227).
+  right margin (Desktop drew both plots 236 px wide). BIcraft's Fluent 2 plots were a few pixels
+  wider than Desktop's; they take its margins since 2026-12-23 ("The plot's margins under Fluent 2").
 - *The value axis.* Desktop's value axis spans every category it read, not those in view: a chart
   of 200 categories (values 1 to 200) showing the first 8 drew 0 to 200, and dragged to its last
   categories it kept 0 to 200. BIcraft does the same (the range of every category read).
@@ -1129,8 +1246,7 @@ pixels: Desktop drew the page at 103 %).
   categories); whether Desktop keeps a page's scroll positions once it is left is not observed.
 - *Not recorded.* The thumb's pixel place and the wheel's step (look, not files or results);
   the wheel over a chart did not scroll its categories in Desktop (only dragging did). The column
-  charts' 90° category labels where BIcraft draws 45° at 22 px categories are a label rule, left
-  in G227.
+  charts' 90° category labels are drawn so since 2026-12-23 (G227).
 
 ## Drilled visuals and matrix expansion (2026-11-06)
 
@@ -1513,9 +1629,26 @@ look keeps its own rules, which were not observed again.
 are `plot / (n + 0.8 − 0.5)` apart, each bar (a cluster's group) is `0.5 × plot / (n + 0.8)` wide,
 its left edge 0.4 step into the plot, the category label at the band's centre. Eight charts agreed
 within half a pixel (3 categories on 329 px: 43.24 px bars, 99.69 px apart; 6 on 329 px: 24.19 px;
-5 on 1,169 px: 100.76 px). Clustered series are parted by a tenth of a bar (two series in a
-43.24 px group: 20.5 px bars, 2.24 px apart). BIcraft lays them so (`axes::Bands::laid`,
+5 on 1,169 px: 100.76 px). Clustered series are parted by a tenth of the distance between two bars
+(two series in a 43.24 px group: 20.5 px bars, 2.24 px apart; 55.6 px bars 6.2 px apart on the page
+of G334; a tenth of a bar until 2026-12-23). BIcraft lays them so (`axes::Bands::laid`,
 `charts::cluster`). The ribbon chart's inner padding read 60 % (drawn since the *Third reading*).
+
+**The plot's margins under Fluent 2 (2026-12-23, G227).** From the recorded plots alone, no new
+Desktop session. A column, line, waterfall or ribbon chart with its value axis at the left loses
+44 px of its width and the width of its widest value label, rounded up to a whole pixel: 16 px of
+padding each side, 10 px between the labels and the plot, 2 px at the right (`axes::value_room`,
+`right_room`). It gives 13 of the 16 plots of `overflow_g165.json` within 0.1 px (183, 176 and
+236 px; before, 2.1 to 2.6 px too wide) and the three over 1,000 categories 3 px short, where
+BIcraft writes "1,000" and Desktop's plot fits four digits; the bars of the 18 waterfalls of
+`rendertest.json` (`first_turned`) whose plot starts 45 px in are within 0.1 px (before, 7.9 px too
+far right with the padding a report has: the plot box was counted from the visual's edge without
+it). Without a value axis the plot starts at the content's edge and still ends 2 px before the
+other one (G334). The categories shown before scrolling are `⌊plot / 20 − 0.6⌋` whatever the
+category gap: 16 of the 16 recorded counts (13 before). A chart that scrolls turns its labels by
+its least category width, so at 90° whatever the step it lays its bands out with. Not measured, and
+kept: the 13 px at the right of a date axis, the 7 px of a line chart that does not scroll, scatter
+charts, axis titles. `page.html` keeps its own margins.
 
 **Donut total and legends.** The donut's hole is 80 % of its radius (`slices.innerRadiusRatio`
 80), with the total of its values in the labels' units in the hole ("910K", 28 px Segoe UI
@@ -1541,7 +1674,8 @@ border.
 
 **Axes, legends and small multiples.** A log value axis set from 1,000 to 30,000 ends at 30,000,
 its ticks 1K and 10K (`charts::value_scale`, in every look). With the value axis off, Desktop draws
-no gridlines unless they are set on (`data::vis_format`, Fluent 2 only).
+no gridlines unless the visual itself sets them on (`data::vis_format`, Fluent 2 only); a theme's
+`gridlineShow` does not (`theme.rs`, `visual_format`, G334).
 
 Recorded then, measured in the *Third reading*: small multiples' rules between the panels and
 their category labels' rotation; the new card's tiles and the multi-row card's titles and values
@@ -2035,7 +2169,9 @@ number formats), funnel 0.958 (its label style is not read yet).
     axis label colour applied. A visual's own `fontSize` applies. The snapshot's axis
     `font_size` therefore comes from the visual only; tables keep the label class size. A custom
     theme without a base theme does set them: Desktop 2.160.1233.0 drew its `*` sizes
-    ([formats/chart-labels.md](formats/chart-labels.md#a-custom-theme-without-a-base-theme-sets-the-axis-label-sizes-2026-12-10)).
+    ([formats/chart-labels.md](formats/chart-labels.md#a-custom-theme-without-a-base-theme-sets-the-axis-label-sizes-2026-12-10)),
+    and Desktop 2.161 a custom theme's `*` category size over a Fluent 2 base theme
+    ([formats/chart-labels.md](formats/chart-labels.md#bars-without-a-value-axis-labels-their-room-and-the-themes-sizes-2026-12-23)).
   - *Category labels* (8 pt, #777): flat when every label fits its category with a gap of 0.4
     font sizes (4.8 px at 9 pt; 43.6 px "2025-01" labels: flat on 54 px categories, turned on 47 px ones);
     else word-wrapped when every word fits ("Public Sector / Organizations"); else turned 35°
@@ -2059,8 +2195,8 @@ number formats), funnel 0.958 (its label style is not read yet).
     overlap on at least a tenth of their union, whatever the format strings) or with the
     secondary axis turned off is drawn on the primary axis instead, which then covers both
     domains (a signed balance next to amounts goes below zero; Desktop labels no tick there).
-  - *Data labels.* Auto position: outside the end of clustered bars and columns, inside the
-    centre of stacked ones; `labels.position` / `series_labels` give inside end (12 px in),
+  - *Data labels.* Auto position: outside the end of clustered bars and columns (inside the end of
+    a bar too long for it, G334), inside the centre of stacked ones; `labels.position` / `series_labels` give inside end (12 px in),
     inside base, inside centre (outside end in a stacked chart reads as its centre, as in Desktop
     2.160: [formats/chart-labels.md](formats/chart-labels.md)). Auto display units use the value axis' unit with 2 decimals
     ("0.07M"; 100 % charts: two-decimal percentages), else the label's units and precision.
@@ -2274,3 +2410,56 @@ hierarchy, more than four values. Rows tied on the sort columns follow the other
 columns, ascending and case-insensitive (Desktop's query order). The text check counts rows and
 columns hidden by a grid's overflow (they stay in Desktop's DOM) against the visual whose
 rectangle they fall into, so `grids` text scores of stacked scrolling grids stay below 1.
+
+## Forecasts (2026-12-23)
+
+A line chart's forecast (`objects.forecast`) is BIcraft's own estimate, said so in the pane, the data
+(`data.forecast`) and the render note. Microsoft Learn ("Use the Analytics pane", *Forecast*) names the
+settings, not the algorithm, so the numbers can differ from Power BI's. The formulas are in
+`crates/render/src/forecast.rs`.
+
+- **Model.** Exponential smoothing with additive errors: a linear trend, and a season only when its
+  length is set (no season is looked for). The interval comes from the model's own variance.
+- **Axis.** One date or number field on a continuous axis, at even steps: a constant distance, or whole
+  months on one day or at the month's end. Up to 40 % of the points may be missing (weekends, say); they
+  are neither made up nor counted.
+- **Settings.** The length counts points from the one after the last point used, so the points left out
+  by "Ignore the last" are forecast over. At most 1,000 points. BIcraft's reading, not checked against
+  Desktop.
+- **Legend.** One forecast per legend value, in the series' colour, the first 12.
+- **Not forecast, and said** (`data.analytics_limits`): small multiples, an uneven or categorical axis,
+  too few values, more than 100,000 points, a result cut before its last rows, a unit other than points.
+
+## Analysis lines (2026-12-23)
+
+The average, minimum, maximum, median, percentile, trend and ratio lines are drawn at the values the
+engine works out from every row of the result (`data.lines`, `crates/render/src/lines.rs`), not from the
+points drawn: a long continuous axis draws each stretch's lowest and highest point, a snapshot gives a
+visual's first 1,000 rows.
+
+- **Points.** Those the chart would draw if it drew them all: a category's rows added up, one series per
+  legend value, a small multiple's rows on their own, the categories outside a continuous axis' start and
+  end left out.
+- **Legend.** A statistical line follows the first legend value, as before; a trend is drawn for each of
+  the first 12.
+- **Trend of a chart that scrolls.** Fitted on every category, so it no longer changes as the chart
+  scrolls. Not compared with Desktop.
+- **From the points held** when the data gives no value: made-up values, or axis ends that come from a
+  measure.
+- **"Show value as" and visual calculations.** The lines follow the values shown, once the whole result is
+  read; until then `data.analytics_limits` says they read the first rows only.
+
+## Error bar labels, shapes and tooltips (2026-12-23)
+
+- `labelShow` writes the bounds beyond their ends; `labelFormat` and `tooltipFormat` choose between the
+  bounds, their distance from the value, that distance in per cent and the range as one text (the theme
+  schema's four values, described by Learn, *Add error bars*). Unset, BIcraft writes the bounds and shows
+  them in the tooltip: its own choice. A label wider than the room between two points is left out.
+- `markerShape` and `markerSize` draw the ends; without them, flat caps.
+- In small multiples each panel draws its own rows' error bars on the one shared scale, except on stacked
+  bars and columns (said in `data.analytics_limits`).
+
+## Constant lines on the X axis (2026-12-23)
+
+Drawn on line, area and column charts whose X axis is a continuous number axis, widened to the line's
+value; on another axis the limit is said. How a file writes a date or a category there is not known.

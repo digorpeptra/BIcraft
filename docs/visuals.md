@@ -1,0 +1,368 @@
+# BIcraft's visuals for Power BI
+
+Seventeen free visuals you can add to your Power BI reports. You do not need BIcraft to use them:
+download a file, import it, and the visual joins the others in the Visualizations pane.
+
+[Download all of them (zip)](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-visuals.zip), or choose:
+
+| Visual | What it is for |
+|---|---|
+| [BIcraft Spec](#bicraft-spec) | Draws a chart you describe in a short JSON text: bars, lines, points, areas, rules and labels, combined as you like. |
+| [BIcraft Histogram](#bicraft-histogram) | Shows how the values of a numeric column are spread: how many fall in each range. |
+| [BIcraft Bullet](#bicraft-bullet) | Compares a value with its target, one bar per item, over shaded bands that say how good the value is. |
+| [BIcraft Box Plot](#bicraft-box-plot) | Compares how values are spread between groups: the middle half as a box, the usual range as whiskers, unusual values as dots. |
+| [BIcraft Dumbbell](#bicraft-dumbbell) | Shows the change between two values for each item, such as last year and this year. |
+| [BIcraft Org Chart](#bicraft-org-chart) | Draws a hierarchy, such as teams and their managers, as a tree whose branches open and close. |
+| [BIcraft Venn](#bicraft-venn) | Counts what groups have in common, such as customers who buy in the shop, on the website or both. |
+| [BIcraft Marimekko](#bicraft-marimekko) | Shows two shares at once: each column is as wide as its part of the total and is split by a second column. |
+| [BIcraft Calendar Heatmap](#bicraft-calendar-heatmap) | Colours each day of the year by its value, so busy days, quiet weeks and seasons stand out. |
+| [BIcraft Sankey](#bicraft-sankey) | Shows how amounts flow from one step to the next, with ribbons as wide as the amount. |
+| [BIcraft Scatter+](#bicraft-scatter) | Compares two measures for many items, up to 10,000 points, and shows density when the points are too many to tell apart. |
+| [BIcraft Line / Area+](#bicraft-line--area) | Draws values over time as lines or areas, with limits, a forecast part and the names at the end of the lines. |
+| [BIcraft Waterfall+](#bicraft-waterfall) | Explains how a total is reached, step by step, with subtotals and a target. |
+| [BIcraft Gauge / KPI+](#bicraft-gauge--kpi) | Shows one key figure against its target, as a dial, a bar or a card with its trend. |
+| [BIcraft Card](#bicraft-card) | Shows figures in large type, one card per figure or per item. Reads from the left or from the right. |
+| [BIcraft List slicer](#bicraft-list-slicer) | Filters the page by the values of a column, as a list or as buttons, with a search box. Reads from the left or from the right. |
+| [BIcraft Matrix](#bicraft-matrix) | Crosses rows and columns with their totals, with rows that expand and headers that stay in place. Reads from the left or from the right. |
+
+## Add one to a report
+
+1. Download the visual's `.pbiviz` file below. If you took the zip, extract it first.
+2. Open your report in Power BI Desktop, or open it for editing in the Power BI service.
+3. In the **Visualizations** pane, select **…**, then **Import a visual from a file**.
+4. Power BI warns about visuals that come from a file. Select **Import** if you trust the source,
+   then choose the file.
+5. The visual's icon appears at the bottom of the pane. Select it, then drag your fields into it.
+
+Microsoft's [steps][import] also turn on developer mode in Power BI Desktop before step 3. The
+visual is saved in the report, so the people who open the report have nothing to install. To get a
+newer version, import the new file the same way.
+
+**For a whole organization.** A Fabric administrator can add the file to the
+[organizational visuals][org] with **Add visual**, then **From a file**. Report authors then find it in
+Power BI without downloading anything. If your organization blocks visuals that come from a file,
+this is also the way to allow these.
+
+## Good to know
+
+- **Not certified.** Microsoft tests and certifies some visuals; these are not certified. Power BI can
+  export a [certified visual][cert] to PowerPoint and show it in the e-mails of a report subscription. It
+  does not do so for these. An organization can also allow certified visuals only; it can still
+  add these as organizational visuals.
+- **No network call.** The visuals draw the data Power BI gives them and send nothing anywhere. They
+  ask Power BI for no special permission, and their source code
+  ([Spec](../crates/engine/src/spec_visual), [first four charts](../crates/engine/src/bvis),
+  [the charts after them](../crates/engine/src/chart_pack), [the card, the slicer and the matrix](../crates/engine/src/table_pack), [what they share](../crates/engine/src/visual_runtime))
+  makes no web request. A test checks both.
+- **Free and open source.** The licence is [MIT](../LICENSE-MIT) or [Apache 2.0](../LICENSE-APACHE), as you
+  prefer. You can use the visuals at work and share them.
+- **Checked files.** `SHA256SUMS`, on the [release page](https://github.com/digorpeptra/BIcraft/releases/latest),
+  lists the fingerprint of each file.
+
+Every visual also has a **Style** card in the format pane: look, colours, rounded corners, shadow,
+background. The colours follow your report's theme until you change them.
+
+In the tables below, a *column* is a field that names or groups things, and a *measure* is a number
+to calculate. The pictures were drawn by BIcraft from invented data.
+
+## BIcraft Spec
+
+Draws a chart you describe in a short JSON text: bars, lines, points, areas, rules and labels, combined as you like.
+The description goes in the **Spec** card of the format pane. BIcraft can write it for you; its form is in [spec-visual.md](formats/spec-visual.md).
+
+![BIcraft Spec: twelve columns and a line for the plan](images/visuals/BIcraft-Spec.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Category | column | the items along the axis |
+| Values | measure | the numbers to draw, one or several |
+| Small multiples | column | one small chart per item (optional) |
+
+**Main options:** the spec itself, and the text of the labels, axes and legend.
+
+[Download BIcraft-Spec.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Spec.pbiviz)
+
+## BIcraft Histogram
+
+Shows how the values of a numeric column are spread: how many fall in each range.
+
+![BIcraft Histogram: bars of equal ranges with a curve over them](images/visuals/BIcraft-Histogram.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Values | column | the numeric column to spread |
+| Frequency | measure | how many times each value counts, usually a count of rows (without it, each distinct value counts once) |
+
+**Main options:** number or size of the ranges, cumulative bars, density curve, labels, axis start and end.
+
+[Download BIcraft-Histogram.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Histogram.pbiviz)
+
+## BIcraft Bullet
+
+Compares a value with its target, one bar per item, over shaded bands that say how good the value is.
+
+![BIcraft Bullet: five bars, each with a target mark over shaded bands](images/visuals/BIcraft-Bullet.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Category | column | one bar per item (optional) |
+| Value | measure | the value reached |
+| Target | measure | the value aimed at (optional) |
+| Bands | measure | up to four limits of the shaded bands (optional; by default 60, 80 and 100 % of the target) |
+| Maximum | measure | the end of the last band (optional) |
+| Tooltips | measure | more values in the tooltip (optional) |
+
+**Main options:** horizontal or vertical bars, the bands' limits, colour and opacity, the target mark's width and length, labels.
+
+[Download BIcraft-Bullet.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Bullet.pbiviz)
+
+## BIcraft Box Plot
+
+Compares how values are spread between groups: the middle half as a box, the usual range as whiskers, unusual values as dots.
+
+![BIcraft Box Plot: five boxes with whiskers and outlying dots](images/visuals/BIcraft-BoxPlot.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Category | column | one box per item (optional) |
+| Sample | column | what is measured, one value each: an order, a day, a person |
+| Value | measure | the value of each sample |
+
+**Main options:** vertical or horizontal boxes, mean, outliers, notches, a violin shape behind each box, axis start and end.
+
+[Download BIcraft-BoxPlot.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-BoxPlot.pbiviz)
+
+## BIcraft Dumbbell
+
+Shows the change between two values for each item, such as last year and this year.
+
+![BIcraft Dumbbell: six rows, each with two dots joined by a line](images/visuals/BIcraft-Dumbbell.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Category | column | one row per item |
+| Start | measure | the first value |
+| End | measure | the second value |
+| Tooltips | measure | more values in the tooltip (optional) |
+
+**Main options:** dumbbells or a slope chart, the colours of the two values and of the line, labels, axis start and end.
+
+[Download BIcraft-Dumbbell.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Dumbbell.pbiviz)
+
+## BIcraft Org Chart
+
+Draws a hierarchy, such as teams and their managers, as a tree whose branches open and close.
+
+![BIcraft Org Chart: a tree of departments on three levels](images/visuals/BIcraft-OrgChart.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Id | column | the identifier of each box |
+| Parent id | column | the identifier of the box above it, empty at the top |
+| Label | column | the text of the box (optional) |
+| Value | measure | a number under the text (optional) |
+| Image URL | column | a picture stored in the data as a `data:` address; a web address is not loaded (optional) |
+
+**Main options:** top to bottom or left to right, levels open at the start, show the values, colours of the boxes, lines and buttons.
+
+A tree too large for its visual is moved by dragging it, with the wheel, the bars or the keyboard; "Back to the
+start" takes it back. The report is not changed.
+
+[Download BIcraft-OrgChart.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-OrgChart.pbiviz)
+
+## BIcraft Venn
+
+Counts what groups have in common, such as customers who buy in the shop, on the website or both.
+
+![BIcraft Venn: three overlapping circles with a count in each region](images/visuals/BIcraft-Venn.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Item | column | what is counted, such as a customer |
+| Set | column | the group the item belongs to; one row per item and group |
+
+**Main options:** circles sized by their counts (two groups), what to draw with five groups or more, colours, counts, legend.
+
+[Download BIcraft-Venn.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Venn.pbiviz)
+
+## BIcraft Marimekko
+
+Shows two shares at once: each column is as wide as its part of the total and is split by a second column.
+
+![BIcraft Marimekko: four columns of different widths, each split in three](images/visuals/BIcraft-Marimekko.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Category | column | one column per item |
+| Series | column | the parts of each column (optional) |
+| Value | measure | the number to share out |
+| Tooltips | measure | more values in the tooltip (optional) |
+
+**Main options:** widest column first, an axis for the widths, colours, labels, legend, gridlines.
+
+[Download BIcraft-Marimekko.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Marimekko.pbiviz)
+
+## BIcraft Calendar Heatmap
+
+Colours each day of the year by its value, so busy days, quiet weeks and seasons stand out.
+
+![BIcraft Calendar Heatmap: a year of small squares, one per day, from light to dark](images/visuals/BIcraft-CalendarHeatmap.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Date | column | the day |
+| Value | measure | the number of the day |
+
+**Main options:** only the months or weeks with data, weeks that start on Sunday, first month of the year, colours, legend.
+
+[Download BIcraft-CalendarHeatmap.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-CalendarHeatmap.pbiviz)
+
+## BIcraft Sankey
+
+Shows how amounts flow from one step to the next, with ribbons as wide as the amount.
+
+![BIcraft Sankey: ribbons between the pages of a website](images/visuals/BIcraft-Sankey.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Source | column | where the flow starts |
+| Destination | column | where it goes |
+| Weight | measure | the amount |
+| Steps | column | up to four steps between the two (optional) |
+
+**Main options:** ribbon colour by source, by destination or fixed, ribbon opacity, width and spacing of the blocks, colours, labels.
+
+[Download BIcraft-Sankey.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Sankey.pbiviz)
+
+## BIcraft Scatter+
+
+Compares two measures for many items, up to 10,000 points, and shows density when the points are too many to tell apart.
+
+![BIcraft Scatter+: a cloud of points in three colours with a trend line and small histograms on two sides](images/visuals/BIcraft-ScatterPlus.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Details | column | one point per item |
+| Legend | column | the colour of the points (optional) |
+| X axis | measure | the horizontal value |
+| Y axis | measure | the vertical value |
+| Size | measure | the size of the points (optional) |
+| Tooltips | measure | more values in the tooltip (optional) |
+
+**Main options:** density view, histograms or boxes along the axes, trend line, four named quadrants, labels on the top points.
+
+[Download BIcraft-ScatterPlus.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-ScatterPlus.pbiviz)
+
+## BIcraft Line / Area+
+
+Draws values over time as lines or areas, with limits, a forecast part and the names at the end of the lines.
+
+![BIcraft Line / Area+: two lines over 24 months, each named at its end](images/visuals/BIcraft-LineAreaPlus.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Axis | column | the dates |
+| Series | column | one line per item (optional) |
+| Value | measure | the number to draw |
+| Second value | measure | a second number, to shade the gap between the two (optional) |
+| Tooltips | measure | more values in the tooltip (optional) |
+
+**Main options:** lines, areas, stacked or stacked to 100 %, up to three limits with shading, a dashed forecast, labels on the last or extreme points, colours by rule.
+
+[Download BIcraft-LineAreaPlus.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-LineAreaPlus.pbiviz)
+
+## BIcraft Waterfall+
+
+Explains how a total is reached, step by step, with subtotals and a target.
+
+![BIcraft Waterfall+: steps up and down from sales to a net result, with subtotals](images/visuals/BIcraft-WaterfallPlus.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Category | column | the steps (optional when there are several values) |
+| Group (subtotals) | column | adds a subtotal at the end of each group (optional) |
+| Subtotal flag | column | marks the steps after which a subtotal is drawn (optional) |
+| Target | measure | the total aimed at (optional) |
+| Values | measure | the amounts; several measures become the steps |
+| Tooltips | measure | more values in the tooltip (optional) |
+
+**Main options:** vertical or horizontal, subtotals every few steps, colours by rise and fall, by step or by rule, labels as values or percentages.
+
+[Download BIcraft-WaterfallPlus.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-WaterfallPlus.pbiviz)
+
+## BIcraft Gauge / KPI+
+
+Shows one key figure against its target, as a dial, a bar or a card with its trend.
+
+![BIcraft Gauge / KPI+: a half-circle dial with three colour bands and a target mark](images/visuals/BIcraft-GaugeKpi.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Trend | column | the dates of the small trend line (optional) |
+| Value | measure | the figure |
+| Target | measure | the figure aimed at (optional) |
+| Minimum | measure | the start of the scale (optional) |
+| Maximum | measure | the end of the scale (optional) |
+| First threshold | measure | where the second colour starts (optional) |
+| Second threshold | measure | where the third colour starts (optional) |
+| Third threshold | measure | where the fourth colour starts (optional) |
+| Previous value | measure | an earlier figure to compare with (optional) |
+| Small multiples | column | one gauge per item (optional) |
+| Tooltips | measure | more values in the tooltip (optional) |
+
+**Main options:** dial, bar or card, compare with the target or the previous value, lower is better, needle, colours of the bands.
+
+[Download BIcraft-GaugeKpi.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-GaugeKpi.pbiviz)
+
+## BIcraft Card
+
+Shows figures in large type, one card per figure or per item. Reads from the left or from the right.
+With a category, each of its items has a card with all its figures; when the cards are too many for the space, they scroll. Clicking a card filters the other visuals of the page.
+
+![BIcraft Card: six cards, one per branch, each with its orders and its revenue](images/visuals/BIcraft-Card.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Category | column | the items, one card each (optional) |
+| Values | measure | the figures, up to 12 |
+| Tooltips | measure | more values in the tooltip (optional) |
+
+**Main options:** cards per row, alignment, a title, the place of the labels, display units and decimals, fonts and colours, reading direction (**Style** card).
+
+[Download BIcraft-Card.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Card.pbiviz)
+
+## BIcraft List slicer
+
+Filters the page by the values of a column, as a list or as buttons, with a search box. Reads from the left or from the right.
+Click an item to choose it, Ctrl+click to add others; clicking the only chosen item clears the choice.
+
+![BIcraft List slicer: a search box over a list of branches with check boxes](images/visuals/BIcraft-ListSlicer.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Field | column | the values to choose from |
+
+**Main options:** list or buttons, buttons per row, one item only, Select all, search box, colour of the chosen items, reading direction (**Style** card).
+
+[Download BIcraft-ListSlicer.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-ListSlicer.pbiviz)
+
+## BIcraft Matrix
+
+Crosses rows and columns with their totals, with rows that expand and headers that stay in place. Reads from the left or from the right.
+Drag the edge of a header to change the widths. The picture shows it read from the right, with invented data in Arabic.
+
+![BIcraft Matrix: sales by region and city in Arabic, the row names at the right, by quarter with totals](images/visuals/BIcraft-Matrix.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Rows | column | what the rows stand for; with several, each opens on the next (optional) |
+| Columns | column | what the columns stand for (optional) |
+| Values | measure | the numbers, one or several |
+
+**Main options:** totals of rows and columns, widths, gridlines, shaded rows, fonts and colours of the headers and values, display units and decimals, reading direction (**Style** card).
+
+[Download BIcraft-Matrix.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Matrix.pbiviz)
+
+[import]: https://learn.microsoft.com/power-bi/developer/visuals/import-visual
+[org]: https://learn.microsoft.com/fabric/admin/organizational-visuals
+[cert]: https://learn.microsoft.com/power-bi/developer/visuals/power-bi-custom-visuals-certified

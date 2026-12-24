@@ -87,5 +87,6 @@ pub(crate) fn calc_rows(
             .map_err(|f| format!("row {}: {}", u64::from(row).saturating_add(1), fail_text(f)))?;
         out.push(v.to_cell());
     }
+    super::super::whole::one_kind(&mut out);
     Ok(out)
 }

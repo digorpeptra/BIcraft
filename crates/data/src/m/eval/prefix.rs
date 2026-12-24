@@ -172,7 +172,7 @@ impl Interp {
     /// it then).
     fn slot_prefix(&mut self, env: &super::Env, name: &str, n: usize, shape: Shape) -> Res<(Value, bool)> {
         let Some((frame, i)) = self.pending(env, name) else {
-            let v = self.lookup(env, name, false)?;
+            let v = self.lookup(env, name, false)?.bare();
             return self.cut(v, n, shape);
         };
         let mut carried = 0;
@@ -180,7 +180,8 @@ impl Interp {
             me.eval_prefix(expr, env, n, shape)
         })?;
         // its first rows are all its rows: the step's value, as if evaluated in full
-        if all && shape == Shape::Table && matches!(v, Value::Table(_)) {
+        // (these rows may be a step's whose metadata they no longer have)
+        if all && !self.describes && shape == Shape::Table && matches!(v, Value::Table(_)) {
             Self::settle(&frame, i, &v, carried);
         }
         Ok((v.check()?, all))
@@ -294,14 +295,14 @@ impl Interp {
 
     /// `e` evaluated in full, then cut to its first `n` rows or items.
     fn whole(&mut self, e: &Expr, env: &super::Env, n: usize, shape: Shape) -> Res<(Value, bool)> {
-        let v = self.eval(e, env)?;
+        let v = self.eval_whole(e, env)?;
         // the whole value of the binding being read for its first rows (`in_slot_carried`)
         if let Some((at, kept @ None)) = &mut self.whole_of
             && std::ptr::eq(*at, e)
         {
             *kept = Some(v.clone());
         }
-        self.cut(v, n, shape)
+        self.cut(v.bare(), n, shape)
     }
 
     /// [`cut`]; a remote table is cut by `Table.FirstN`, which folds the row limit into its query.

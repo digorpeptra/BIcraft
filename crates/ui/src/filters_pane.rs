@@ -30,8 +30,9 @@
 //! the page re-renders with the filters applied from the next snapshot; a reader, or a command
 //! the session cannot run, leaves the pane read-only with the reason as tooltip.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use bicraft_locale::collation::TextIdentity;
 use egui::{Align2, CornerRadius, DragAndDrop, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -43,7 +44,7 @@ use crate::icons::{self, Icon};
 use crate::panes::{Drag, Field, column_text, measure_text, reason};
 use crate::ribbon;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The commands the pane runs (the coverage test reads it).
 pub const COMMANDS: &[&str] = &[
@@ -853,6 +854,35 @@ pub fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Card `c` with the texts of its condition as the listed `values` spell them, when some are
+/// spelled otherwise: `NORD` in a report's filter is the value `Nord` (`same`: the model's
+/// language), which is then shown checked.
+fn spelled(c: &Card, values: &[Value], same: TextIdentity) -> Option<Card> {
+    let key = if c.condition.get("not_in").is_some() {
+        "not_in"
+    } else {
+        "in"
+    };
+    let named = arr(c.condition.get(key));
+    let listed: HashSet<&str> = values.iter().filter_map(Value::as_str).collect();
+    if named.iter().filter_map(Value::as_str).all(|x| listed.contains(x)) {
+        return None;
+    }
+    let by_key: HashMap<_, &str> = listed.iter().map(|t| (same.key(t), *t)).collect();
+    let out: Vec<Value> = named
+        .iter()
+        .map(|x| match x.as_str().and_then(|s| by_key.get(&same.key(s))) {
+            Some(t) => json!(t),
+            None => x.clone(),
+        })
+        .collect();
+    let mut card = c.clone();
+    card.condition
+        .as_object_mut()?
+        .insert(key.into(), Value::Array(out));
+    Some(card)
+}
+
 /// Whether value `v` is shown checked in a basic card.
 pub fn checked(c: &Card, v: &Value) -> bool {
     if c.ty != "basic" {
@@ -1259,7 +1289,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
     if !search {
         app.filters.find.clear();
     }
-    let mut find = egui::TextEdit::singleline(&mut app.filters.find)
+    let mut find = crate::text_box::TextEdit::singleline(&mut app.filters.find)
         .hint_text(
             egui::RichText::new(l.t("Search", "Rechercher")).color(
                 style
@@ -1351,6 +1381,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
             .map_or_else(|| Err("not available".to_string()), |(_, s)| s.clone())
     };
     let payload = DragAndDrop::payload::<Drag>(ui.ctx()).map(|d| (*d).clone());
+    let identity = TextIdentity::for_culture(snap.pointer("/model/culture").and_then(Value::as_str));
     // the snapshot's model says which columns are dates; a reader does not see hidden cards
     let reader = app.reads_only();
     let types = snap
@@ -1446,6 +1477,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
                     order: &order,
                     sort: &target.sort,
                     defer,
+                    identity,
                 };
                 section(ui, &cx, &shown, ui_state, &mut acts);
                 ui.add_space(10.0);
@@ -1502,6 +1534,8 @@ struct SectionCx<'a> {
     sort: &'a str,
     /// When a basic filter's change applies (query reduction).
     defer: Defer,
+    /// Which texts are one value in the model's language.
+    identity: TextIdentity,
 }
 
 fn section(
@@ -1823,6 +1857,11 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
                 icons::paint(ui.painter(), er.shrink(3.0), Icon::Undo, fg_dim, !can_clear);
                 err.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_clear, &clear_tip));
                 let err = err.on_hover_text(&clear_tip);
+                let err = if has_cond {
+                    reason(err, l, cx.clear)
+                } else {
+                    err.why(false, l.t("No filter is set.", "Aucun filtre n'est défini."))
+                };
                 if err.clicked() && can_clear {
                     let mut p = cx.target.params(&c.field);
                     p["keep_cards"] = json!(true);
@@ -2075,7 +2114,7 @@ fn points_body(ui: &mut Ui, c: &Card, l: Lang) {
     ui.add_space(2.0);
     for text in point_texts(c, l, 200) {
         let r = ui.label(egui::RichText::new(&text).size(11.0).color(t.text));
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, false, &text));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, true, &text));
     }
 }
 
@@ -2151,7 +2190,7 @@ fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filte
     } else {
         &cx.style.available
     };
-    let mut edit = egui::TextEdit::singleline(search)
+    let mut edit = crate::text_box::TextEdit::singleline(search)
         .hint_text(l.t("Search", "Rechercher"))
         .desired_width(ui.available_width());
     if let Some(bg) = cs.input_box {
@@ -2170,6 +2209,8 @@ fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filte
         ui.label(egui::RichText::new(l.t("Reading the values…", "Lecture des valeurs…")).color(t.text_faint));
         return;
     };
+    let respelled = spelled(c, values, cx.identity);
+    let c = respelled.as_ref().unwrap_or(c);
     let all_on = values.iter().all(|v| checked(c, v));
     let mut clicked: Option<Option<Value>> = None;
     let r = ui.add_enabled_ui(enabled, |ui| {
@@ -2336,7 +2377,9 @@ fn advanced_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &
             &crate::tr!(l, "Condition 1 {name}", "Condition 1 {name}", name),
         );
         if needs_value(&d.op1) {
-            let r = ui.add(egui::TextEdit::singleline(&mut d.value1).desired_width(ui.available_width()));
+            let r = ui.add(
+                crate::text_box::TextEdit::singleline(&mut d.value1).desired_width(ui.available_width()),
+            );
             let lbl = crate::tr!(l, "Value 1 {name}", "Valeur 1 {name}", name);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &lbl));
         }
@@ -2353,7 +2396,9 @@ fn advanced_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &
             &crate::tr!(l, "Condition 2 {name}", "Condition 2 {name}", name),
         );
         if needs_value(&d.op2) {
-            let r = ui.add(egui::TextEdit::singleline(&mut d.value2).desired_width(ui.available_width()));
+            let r = ui.add(
+                crate::text_box::TextEdit::singleline(&mut d.value2).desired_width(ui.available_width()),
+            );
             let lbl = crate::tr!(l, "Value 2 {name}", "Valeur 2 {name}", name);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &lbl));
         }
@@ -2376,7 +2421,7 @@ fn top_n_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &mut
         ui.horizontal(|ui| {
             ui.radio_value(&mut d.bottom, false, l.t("Top", "Haut"));
             ui.radio_value(&mut d.bottom, true, l.t("Bottom", "Bas"));
-            let r = ui.add(egui::TextEdit::singleline(&mut d.count).desired_width(48.0));
+            let r = ui.add(crate::text_box::TextEdit::singleline(&mut d.count).desired_width(48.0));
             let lbl = crate::tr!(
                 l,
                 "Number of items of {name}",
@@ -2391,7 +2436,7 @@ fn top_n_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &mut
                 .color(t.text_dim),
         );
         let r = ui.add(
-            egui::TextEdit::singleline(&mut d.by)
+            crate::text_box::TextEdit::singleline(&mut d.by)
                 .hint_text(l.t("Add data fields here", "Ajoutez des champs ici"))
                 .desired_width(ui.available_width()),
         );
@@ -2474,7 +2519,7 @@ fn relative_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &
         let [_, between, after] = range_words(&d.rel_range, l);
         ui.horizontal(|ui| {
             if d.rel_range != "this" {
-                let r = ui.add(egui::TextEdit::singleline(&mut d.rel_count).desired_width(48.0));
+                let r = ui.add(crate::text_box::TextEdit::singleline(&mut d.rel_count).desired_width(48.0));
                 let lbl = crate::tr!(
                     l,
                     "Number of periods of {name}",
@@ -2545,7 +2590,7 @@ fn apply_row(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &Draft, numeric: bool
     let b = ui.add_enabled(ready.is_ok(), button);
     b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready.is_ok(), &label));
     let b = match &ready {
-        Err(why) if !why.is_empty() => b.on_disabled_hover_text(why),
+        Err(why) if !why.is_empty() => b.why_disabled(why),
         _ => b,
     };
     if b.clicked()
@@ -2668,6 +2713,15 @@ mod tests {
         let one = card("basic", json!({"not_in": ["Toys"]}));
         assert_eq!(toggle_value(&one, &all, &json!("Toys")), Some(Err(())));
         assert!(checked(&one, &json!("Games")) && !checked(&one, &json!("Toys")));
+        // a value the report's filter spells otherwise is the one listed, by the model's language
+        let turkish = TextIdentity::for_culture(Some("tr-TR"));
+        let words = [json!("ILIK"), json!("ilik")];
+        let named = card("basic", json!({"in": ["ılık"]}));
+        let shown = spelled(&named, &words, turkish).unwrap();
+        assert!(checked(&shown, &words[0]) && !checked(&shown, &words[1]));
+        assert_eq!(toggle_value(&shown, &words, &words[0]), Some(Err(())));
+        let listed = card("basic", json!({"in": ["ILIK"]}));
+        assert_eq!(spelled(&listed, &words, turkish), None);
         // numbers and dates as the engine spells them
         assert!(same_value(&json!(100), &json!(100.0)));
         assert!(same_value(&json!("2024-01-31T00:00:00"), &json!("2024-01-31")));

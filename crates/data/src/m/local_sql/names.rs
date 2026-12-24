@@ -583,6 +583,9 @@ fn function(name: &str) -> Option<&'static str> {
         "min" => "min",
         "max" => "max",
         "count" => "count",
+        "string_agg" => "string_agg",
+        "group_concat" => "group_concat",
+        "listagg" => "listagg",
         "trim" => "main.\"trim\"",
         "ltrim" => "ltrim",
         "rtrim" => "rtrim",
@@ -617,6 +620,9 @@ fn type_name(t: &TypeName, out: &mut String) -> Result<(), String> {
         ("VARCHAR" | "TEXT" | "STRING" | "BPCHAR", []) => "VARCHAR",
         ("BOOLEAN" | "BOOL", []) => "BOOLEAN",
         ("DATE", []) => "\"DATE\"",
+        ("TIME", []) => "TIME",
+        ("TIMESTAMP" | "DATETIME", []) => "TIMESTAMP",
+        ("INTERVAL", []) => "INTERVAL",
         ("DECIMAL" | "NUMERIC", []) => "DECIMAL",
         ("DECIMAL" | "NUMERIC", [p]) => {
             out.push_str(&format!("DECIMAL({p})"));
@@ -795,16 +801,48 @@ fn print(e: &Expr, out: &mut String) -> Result<(), String> {
             out.push(')');
         }
         Expr::Func { over: Some(_), .. } => return Err("a window function".into()),
-        Expr::Func { name, star: true, .. } if name == "count" => out.push_str("count_star()"),
-        Expr::Func { name, args, star, .. } => {
-            let Some(f) = function(name).filter(|_| !star) else {
-                return Err(format!("the function {}()", name.to_ascii_uppercase()));
-            };
-            out.push_str(f);
-            out.push('(');
-            list(args, out)?;
-            out.push(')');
+        Expr::Func {
+            name,
+            args,
+            star,
+            mods,
+            ..
+        } => {
+            if *star && name == "count" {
+                out.push_str("count_star()");
+            } else {
+                let Some(f) = function(name).filter(|_| !star) else {
+                    return Err(format!("the function {}()", name.to_ascii_uppercase()));
+                };
+                out.push_str(f);
+                out.push('(');
+                if mods.as_ref().is_some_and(|m| m.distinct) {
+                    out.push_str("DISTINCT ");
+                }
+                list(args, out)?;
+                for (i, o) in mods.iter().flat_map(|m| &m.order).enumerate() {
+                    out.push_str(if i == 0 { " ORDER BY " } else { ", " });
+                    print(&o.expr, out)?;
+                    out.push_str(match (o.desc, o.asc) {
+                        (true, _) => " DESC",
+                        (_, true) => " ASC",
+                        _ => "",
+                    });
+                    out.push_str(match o.nulls_first {
+                        Some(true) => " NULLS FIRST",
+                        Some(false) => " NULLS LAST",
+                        None => "",
+                    });
+                }
+                out.push(')');
+            }
+            if let Some(keep) = mods.as_ref().and_then(|m| m.filter.as_ref()) {
+                out.push_str(" FILTER (WHERE ");
+                print(keep, out)?;
+                out.push(')');
+            }
         }
+        Expr::Collate(..) => return Err("COLLATE".into()),
         Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists(_) => return Err("a subquery".into()),
         // `INTERVAL n unit` as the function DuckDB makes of it; `INTERVAL 'text'` as a cast
         Expr::Interval { amount, unit: None } => {

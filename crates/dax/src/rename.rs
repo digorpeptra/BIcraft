@@ -409,7 +409,7 @@ fn key(o: &ObjectRef) -> (u8, String, String) {
 }
 
 /// `[name]` with `]` escaped.
-fn bracket(name: &str) -> String {
+pub(crate) fn bracket(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
 }
 
@@ -489,6 +489,7 @@ impl<'m> Walker<'_, 'm> {
                 self.visit(lhs, d);
                 self.visit(rhs, d);
             }
+            Expr::Chain { operands, .. } => operands.iter().for_each(|x| self.visit(x, d)),
             Expr::Tuple { items, .. } => items.iter().for_each(|x| self.visit(x, d)),
             Expr::TableCtor { rows, .. } => rows.iter().for_each(|x| self.visit(x, d)),
             Expr::Var { bindings, body, .. } => {

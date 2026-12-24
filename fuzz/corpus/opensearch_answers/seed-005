@@ -1,0 +1,1 @@
+{"error":{"root_cause":[{"type":"verification_exception","reason":"Unknown index [x]"}],"type":"verification_exception","reason":"Unknown index [x]"},"status":400}

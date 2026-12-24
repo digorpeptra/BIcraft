@@ -8,9 +8,11 @@
 // crates/render/src/timeaxis.rs (`stepsOf` here is the twin of `steps_of` there).
 "use strict";
 
-import { MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, Prim, cellLabel, dressed, legendExtra, shownOr, textIn, unitText, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, parseIso, poly, r2, rowsOf, text, dateText } from "./kit";
+import { MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, percentText, Prim, cellLabel, dressed, legendExtra, shownOr, textIn, unitText, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, parseIso, poly, r2, respelled, rowsOf, text, dateText, namesOf, titleAbove, titleBelow, titleRow, ownText } from "./kit";
 import { Domain, domain, inside, tickDecimals } from "./spec";
 import { color, dim, dot, lineWidth, mix, pushCard, textW, valueLabel } from "./runtime/style";
+import { inked } from "./runtime/contrast";
+import { cultureOf, word } from "./runtime/strings";
 import { dateLabel } from "./runtime/format";
 
 export const MAX_ROWS = 20000;
@@ -40,8 +42,11 @@ const STEPS: [string, number][] = [
     ["month", 1], ["month", 2], ["month", 3], ["month", 6],
     ["year", 1], ["year", 2], ["year", 5], ["year", 10], ["year", 20], ["year", 50], ["year", 100], ["year", 200], ["year", 500], ["year", 1000],
 ];
-const MONTHS_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const MONTHS_FR = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+/** Month `m` (1 to 12) with its year, or with its day, as the culture writes them (`Jan 2024`, `2024年1月`). */
+function monthWith(lang: string, m: number, n: number, year: boolean): string {
+    const c = cultureOf(lang);
+    return (year ? c.monthYear : c.monthDay).replace("{m}", c.shortMonths[m - 1] || "").replace(year ? "{y}" : "{d}", String(n));
+}
 
 function approxDays(u: string, k: number): number {
     const per = u === "minute" ? 1 / 1440 : u === "hour" ? 1 / 24 : u === "day" ? 1 : u === "week" ? 7 : u === "month" ? 30.44 : 365.25;
@@ -130,7 +135,7 @@ function dayText(x: number, fmt: string, lang: string, short: boolean): string {
     const day = Math.floor(x);
     if (short) {
         const c = civilOf(day);
-        return lang === "fr" ? `${c[2]} ${MONTHS_FR[c[1] - 1]}` : `${MONTHS_EN[c[1] - 1]} ${c[2]}`;
+        return monthWith(lang, c[1], c[2], false);
     }
     const ms = (day - EPOCH) * MS_PER_DAY;
     const l = fmt !== "" ? dateLabel(ms, fmt, lang) : null;
@@ -143,7 +148,7 @@ function tickLabel(u: string, x: number, fmt: string, lang: string, short: boole
         return String(c[0]);
     }
     if (u === "month") {
-        return `${(lang === "fr" ? MONTHS_FR : MONTHS_EN)[c[1] - 1]} ${c[0]}`;
+        return monthWith(lang, c[1], c[0], true);
     }
     if (u === "day" || u === "week") {
         return dayText(x, fmt, lang, short);
@@ -201,6 +206,8 @@ interface LP {
     v2: number | null;
     hl: number | null;
     row: number;
+    /** Its value written with its own dynamic format, when one row gives it. */
+    text: string | null;
     /** The point's own value (`v` is its top when stacked). */
     own: number | null;
     /** Stacked: the top of the series below at this point (0 for the first). */
@@ -227,10 +234,9 @@ function rulesOf(o: any, on: (s: string) => string | null, value: string, color:
     return out;
 }
 
-/** A share in percent with `d` decimals: `42%`, `42,5 %` in French. */
+/** A share in percent with `d` decimals: `42%`, `42,5 %` in French, with an ordinary space. */
 function pctText(v: number, d: number, lang: string): string {
-    const s = fmtFixed(v, d);
-    return lang === "fr" ? s.replace(".", ",") + " %" : s + "%";
+    return percentText(localNum(fmtFixed(v, d), lang), lang).replace("\u00a0%", " %");
 }
 
 /** A share's decimals: none when it is within 0.05 of a whole number, else one. */
@@ -247,14 +253,16 @@ function pathP(points: number[][], stroke: string, width: number): Prim {
  * `a - b` keeps its sign is one polygon, split where the two cross, in `colorOf(sign)` (null: not
  * shaded).
  */
-function shade(p: Prim[], xs: number[], a: (number | null)[], b: (number | null)[], sy: (v: number) => number, colorOf: (sign: number) => string | null, opacity: number): void {
+function shade(p: Prim[], xs: number[], a: (number | null)[], b: (number | null)[], sy: (v: number) => number, colorOf: (sign: number) => string | null, opacity: number, signed?: boolean): void {
     let top: number[][] = [];
     let bot: number[][] = [];
     let sign = 0;
     const flush = () => {
         const c = sign !== 0 && top.length >= 2 ? colorOf(sign) : null;
         if (c !== null) {
-            p.push(poly(top.concat(bot.slice().reverse()), c, opacity));
+            const m = poly(top.concat(bot.slice().reverse()), c, opacity);
+            // `signed`: the two signs keep apart without their colours
+            p.push(signed ? inked(m, "veil", sign > 0 ? 1 : 2) : m);
         }
         top = [];
         bot = [];
@@ -376,13 +384,15 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             }
             pi = pts[si].length;
             keyIx[si].set(key, pi);
-            pts[si].push({ key, v: null, v2: null, hl: null, row: i, own: null, base: 0 });
+            pts[si].push({ key, v: null, v2: null, hl: null, row: i, text: null, own: null, base: 0 });
         }
         const q = pts[si][pi];
         const v = cellNum(rows[i][2]);
         const v2 = cellNum(rows[i][3]);
         const hv = hlNum(input, i);
         if (v !== null) {
+            // a sum of several rows has no format of its own
+            q.text = q.v === null ? ownText(input, 2, i, v) : null;
             q.v = (q.v === null ? 0 : q.v) + v;
         }
         if (v2 !== null) {
@@ -481,6 +491,11 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const legendTop = optEnum(o, "legendPosition", ["Top", "Bottom"], "Top") === "Top";
     const tx = textIn(input, "x", k.tick, k.text);
     const ty = textIn(input, "y", k.tick, k.text);
+    // the axis titles, drawn when their card's Title switch is on: the fields' names
+    const txt = textIn(input, "xTitle", k.tick, k.text);
+    const tyt = textIn(input, "yTitle", k.tick, k.text);
+    const xTitle = shownOr(txt, false) ? namesOf(input, [0]) : "";
+    const yTitle = shownOr(tyt, false) ? namesOf(input, [2, 3]) : "";
     const showX = shownOr(tx, true);
     const showY = shownOr(ty, true);
     const band = optBool(o, "band", true);
@@ -513,11 +528,12 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     // the legend's row: at the top, or at the bottom under the x labels
     const legendRow = named && !endLabels && showLegend ? 20 + legendExtra(k, tg) : 0;
     if (legendRow > 0 && legendTop) {
-        legend(p, k, series, colors, PAD, PAD + 4, w - PAD, tg);
+        legend(out, input, k, series, colors, PAD, PAD + 4, w - PAD, tg, "dash");
         top = PAD + legendRow;
     }
+    top += titleAbove(p, k, yTitle, tyt, top, w);
     top += showLabels ? fontSize + 6 : 6;
-    const yLabels = yd.ticks.map((t) => (percent ? pctText(t, tickDecimals(yd.step), lang) : unitText(ty, t, maxAbs, lang, localNum(compact(t, tickDecimals(yd.step)), lang))));
+    const yLabels = yd.ticks.map((t) => (percent ? pctText(t, tickDecimals(yd.step), lang) : unitText(ty, t, maxAbs, lang, compact(t, tickDecimals(yd.step), lang))));
     let lw = 0;
     for (const l of showY ? yLabels : []) {
         lw = Math.max(lw, est(l, ty.set.size));
@@ -535,7 +551,8 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const x1 = w - PAD - (endW > 0 ? endW : 4);
     const y0 = top;
     const xRow = showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 4;
-    const y1 = h - PAD - xRow - (legendTop ? 0 : legendRow);
+    const foot = h - PAD - (legendTop ? 0 : legendRow);
+    const y1 = foot - xRow - titleRow(k, xTitle, txt);
     if (x1 - x0 < 20 || y1 - y0 < 20) {
         return out;
     }
@@ -604,7 +621,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         xt = timeTicks(lo, hi, gap, x0, x1, tx.set.size, fmt, lang);
     } else if (xd !== null) {
         const d = xd;
-        xt = d.ticks.map((t) => [sx(t), localNum(compact(t, tickDecimals(d.step)), lang)]);
+        xt = d.ticks.map((t) => [sx(t), compact(t, tickDecimals(d.step), lang)]);
     } else {
         xt = cats.map((c, i) => [sx(i), c]);
     }
@@ -626,8 +643,9 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         p.push(dressed(text(inside(xt[i][0], s, tx.set.size, w), y1 + 10 + (tx.set.size - k.tick) / 2, s, tx.set.size, k.text, "middle"), tx));
     }
     p.push(line(x0, y1, x1, y1, axis, 1));
+    titleBelow(p, k, xTitle, txt, x0, x1, foot);
     if (legendRow > 0 && !legendTop) {
-        legend(p, k, series, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg);
+        legend(out, input, k, series, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg, "dash");
     }
     // the forecast cutoff (dates only, inside the data's range)
     let cutoff: number | null = null;
@@ -643,7 +661,8 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     // emphasis: one series wider, the others muted
     let hot = -1;
     if (emphasize !== "") {
-        hot = series.indexOf(emphasize);
+        // a name typed in another case is the same series (a measure's name too)
+        hot = series.indexOf(respelled([emphasize], series)[0]);
     }
     const xs = pts.map((l) => l.map((q) => sx(q.key)));
     // shading beyond the threshold and between the two measures
@@ -654,7 +673,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     }
     if (hasV2 && band) {
         for (let si = 0; si < pts.length; si++) {
-            shade(p, xs[si], pts[si].map((q) => q.v), pts[si].map((q) => q.v2), sy, (s) => (s > 0 ? bandUp : bandDown), bandOpacity);
+            shade(p, xs[si], pts[si].map((q) => q.v), pts[si].map((q) => q.v2), sy, (s) => (s > 0 ? bandUp : bandDown), bandOpacity, true);
         }
     }
     // areas, under each run of the line
@@ -668,7 +687,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
                 if (run.length >= 2) {
                     const shape = stacked ? run.concat(low.slice().reverse()) : run.concat([[run[run.length - 1][0], base], [run[0][0], base]]);
                     const m = poly(shape, areaFill !== "" ? areaFill : colors[si], areaOpacity);
-                    p.push(lit ? dim(m) : m);
+                    p.push(inked(lit ? dim(m) : m, "veil", pts.length > 1 ? (si % 4) + 1 : 0));
                 }
                 run = [];
                 low = [];
@@ -691,7 +710,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             let run: number[][] = [];
             const flush = () => {
                 if (run.length >= 2) {
-                    p.push(pathP(run, mix(colors[si], k.surface, 0.45), Math.max(width * 0.6, 1)));
+                    p.push(inked(pathP(run, mix(colors[si], k.surface, 0.45), Math.max(width * 0.6, 1)), "dash", si));
                 }
                 run = [];
             };
@@ -723,7 +742,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             if (dashed) {
                 dashes(p, pp, stroke, wd, 6, 4);
             } else {
-                p.push(pathP(pp, stroke, wd));
+                p.push(inked(pathP(pp, stroke, wd), "dash", si));
             }
         };
         let run: number[] = [];
@@ -806,7 +825,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             let hr: number[][] = [];
             const hflush = () => {
                 if (hr.length >= 2) {
-                    p.push(pathP(hr, colors[si], wd));
+                    p.push(inked(pathP(hr, colors[si], wd), "dash", si));
                 } else if (hr.length === 1 && !markers) {
                     p.push(circle(hr[0][0], hr[0][1], wd / 2 + 1.5, colors[si], 1));
                 }
@@ -827,13 +846,13 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         if (t.v >= yd.lo && t.v <= yd.hi) {
             const ty = sy(t.v);
             dashes(p, [[x0, ty], [x1, ty]], t.color, 1.5, 6, 4);
-            const s = percent ? pctText(t.v, pctDecimals(t.v), lang) : localNum(compact(t.v, null), lang);
+            const s = percent ? pctText(t.v, pctDecimals(t.v), lang) : compact(t.v, null, lang);
             p.push(text(x1 - 2, Math.max(ty - 8, y0 + 4), s, k.tick, k.text, "end"));
         }
     }
     if (cutoff !== null) {
         dashes(p, [[cutoff, y0], [cutoff, y1]], optColor(o, "forecastColor", k.axis), 1, 4, 3);
-        const s = fit(lang === "fr" ? "Prévision" : "Forecast", k.tick, x1 - cutoff - 6);
+        const s = fit(word(lang, "Forecast"), k.tick, x1 - cutoff - 6);
         if (s !== "") {
             p.push(text(cutoff + 4, y0 + 6, s, k.tick, k.text, "start"));
         }
@@ -907,7 +926,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             }
             for (const [i, side] of at) {
                 const own = l[i].own as number;
-                const s = percent ? pctText(own, pctDecimals(own), lang) : unitText(tl, own, maxAbs, lang, localNum(compact(own, null), lang));
+                const s = percent ? pctText(own, pctDecimals(own), lang) : unitText(tl, own, maxAbs, lang, l[i].text !== null ? (l[i].text as string) : compact(own, null, lang));
                 const half = est(s, fontSize) / 2 + (k.pills ? 5 : 0);
                 const x = Math.max(Math.min(xs[si][i], w - half), half);
                 const at2 = valueLabel(p, k, x, sy(l[i].v as number), s, side, 6, fontSize);

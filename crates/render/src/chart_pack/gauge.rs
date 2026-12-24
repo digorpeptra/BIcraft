@@ -12,13 +12,15 @@ use serde_json::{Value, json};
 
 use super::waterfall::{fmt_num, format_at, pct_text, signed};
 use super::{
-    Out, PAD, axis_ink, cell_label, cell_num, circle, est, fit, highlighted, hl_num, is_fr, line, look_of,
+    Out, PAD, axis_ink, cell_label, cell_num, circle, est, fit, highlighted, hl_num, lang_of, line, look_of,
     opt_bool, opt_color, opt_num, options_of, poly, rows_of, text, text_in,
 };
 use crate::data::{Ctx, Dataset};
+use crate::direction::Kept;
 use crate::look::{Look, dim, mix, part, text_w};
 use crate::own_hits::{Target, num_text, role_col, tip_line, word};
 use crate::spec::{Prim, TextOpts, domain, dressed, inside, r2, unit_text};
+use crate::visual_words;
 
 /// Most rows (trend points) read.
 pub const MAX_ROWS: usize = 1000;
@@ -128,9 +130,9 @@ pub(crate) fn full_format(v: f64, f: &str, loc: &crate::fmt::Locale) -> Option<S
 
 /// A value of the gauge written with its field's format string ([`full_format`]); without one,
 /// or with one `FORMAT` refuses, as the pack writes numbers.
-fn fmt_value(v: f64, f: &str, fr: bool) -> String {
-    let loc = crate::fmt::Locale::new(if fr { "fr-FR" } else { "en-US" });
-    full_format(v, f, &loc).unwrap_or_else(|| fmt_num(v, f, fr))
+fn fmt_value(v: f64, f: &str, lang: &str) -> String {
+    let loc = crate::fmt::Locale::new(visual_words::culture_of(lang).name);
+    full_format(v, f, &loc).unwrap_or_else(|| fmt_num(v, f, lang))
 }
 
 /// sin and cos of `t` in [0, π] by their series (the same arithmetic as the TypeScript, so both
@@ -251,7 +253,7 @@ fn label_opts(o: &Value, prefix: &str, size: f64, ink: &str) -> TextOpts {
 
 fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
     let o = options_of(input);
-    let fr = is_fr(input);
+    let lang = lang_of(input);
     // the value's text: the Data labels card (its size -1 when not set)
     let tl = text_in(input, "labels", -1.0, k.label);
     let rows = rows_of(input, MAX_ROWS);
@@ -338,23 +340,25 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         (_, Some(p), None) => (Some(p), "previous"),
         _ => (None, ""),
     };
-    let f = format_at(input, 1);
+    // the value's own format, dynamic, else its field's; the scale keeps the field's
+    let scale_f = format_at(input, 1);
+    let f = super::own_format(input, 1, cur.row).map_or_else(|| scale_f.clone(), str::to_string);
     let (mut var_text, mut var_ink, mut ref_text) = (String::new(), k.label.to_string(), String::new());
     let mut var_texts = Vec::new();
     if let Some(rf) = reference {
         let diff = val - rf;
-        let diff_text = signed(diff, fmt_value(diff, &f, fr));
+        let diff_text = signed(diff, fmt_value(diff, &f, lang));
         var_text = diff_text.clone();
         if rf != 0.0 {
-            var_text.push_str(&format!(" ({})", pct_text(diff / rf.abs(), fr)));
+            var_text.push_str(&format!(" ({})", pct_text(diff / rf.abs(), lang)));
         }
         let bare = var_text.clone();
-        var_text.push_str(match (ref_kind == "target", fr) {
-            (true, true) => " vs cible",
-            (true, false) => " vs target",
-            (false, true) => " vs précédent",
-            (false, false) => " vs previous",
-        });
+        let versus = if ref_kind == "target" {
+            "{0} vs target"
+        } else {
+            "{0} vs previous"
+        };
+        var_text = visual_words::fill(lang, versus, &[&bare]);
         let good = if lower { diff <= 0.0 } else { diff >= 0.0 };
         let i = usize::from(k.night);
         // a colour from a measure on the gauge's row, else the option's
@@ -367,16 +371,12 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
                 (if good { GOOD } else { BAD })[i],
             ),
         };
-        ref_text = format!(
-            "{}{}",
-            match (ref_kind == "target", fr) {
-                (true, true) => "Cible : ",
-                (true, false) => "Target: ",
-                (false, true) => "Précédent : ",
-                (false, false) => "Previous: ",
-            },
-            fmt_value(rf, &f, fr)
-        );
+        let named = if ref_kind == "target" {
+            "Target: {0}"
+        } else {
+            "Previous: {0}"
+        };
+        ref_text = visual_words::fill(lang, named, &[&fmt_value(rf, &f, lang)]);
         var_texts = vec![var_text.clone(), bare, diff_text];
     }
     let lit = highlighted(input);
@@ -385,7 +385,7 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         .get(1..edges.len().saturating_sub(1))
         .unwrap_or(&[])
         .iter()
-        .map(|t| (*t, fmt_value(*t, &f, fr)))
+        .map(|t| (*t, fmt_value(*t, &scale_f, lang)))
         .collect();
     let lo = pts.iter().map(|p| p.v).fold(f64::INFINITY, f64::min);
     let hi = pts.iter().map(|p| p.v).fold(f64::NEG_INFINITY, f64::max);
@@ -393,8 +393,8 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
     let scale_ink = opt_color(o, "scaleColor", k.text);
     Some(G {
         ticks,
-        spark_lo: (lo, fmt_value(lo, &f, fr)),
-        spark_hi: (hi, fmt_value(hi, &f, fr)),
+        spark_lo: (lo, fmt_value(lo, &scale_f, lang)),
+        spark_hi: (hi, fmt_value(hi, &scale_f, lang)),
         row,
         val,
         target,
@@ -413,20 +413,14 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         trend_ink,
         axis_ink: axis_ink(o, k),
         val_text: if tl.shown(true) {
-            unit_text(
-                &tl,
-                val,
-                val.abs(),
-                if fr { "fr" } else { "en" },
-                fmt_value(val, &f, fr),
-            )
+            unit_text(&tl, val, val.abs(), lang, fmt_value(val, &f, lang))
         } else {
             String::new()
         },
         vs_own: (tl.set.size > 0.0).then_some(tl.set.size),
         tl,
-        min_text: fmt_value(min, &f, fr),
-        max_text: fmt_value(max, &f, fr),
+        min_text: fmt_value(min, &scale_f, lang),
+        max_text: fmt_value(max, &scale_f, lang),
         var_text,
         var_texts,
         var_ink,
@@ -572,6 +566,8 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         }
         return;
     }
+    // the dial is read clockwise in every language: from right to left it is not turned
+    let dial = out.prims.len();
     let cx = w / 2.0;
     let cy = PAD + 4.0 + if tick_texts { top } else { 0.0 } + big_r;
     let thick = big_r * 0.26;
@@ -727,6 +723,11 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
             600,
         ));
     }
+    out.kept.push(Kept {
+        from: dial,
+        to: out.prims.len(),
+        cx,
+    });
     if trend_h > 0.0 {
         spark(
             out,
@@ -967,7 +968,7 @@ fn multiples(input: &Value, rows: &[&[Value]]) -> Option<Vec<(String, Vec<usize>
     for (i, r) in rows.iter().enumerate() {
         let mut name = cell_label(input, MULTIPLES, r.get(MULTIPLES));
         if name.is_empty() {
-            name = if is_fr(input) { "(Vide)" } else { "(Blank)" }.to_string();
+            name = visual_words::word(lang_of(input), "(Blank)").to_string();
         }
         if let Some(g) = groups.iter_mut().find(|g| g.0 == name) {
             g.1.push(i);
@@ -1086,7 +1087,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         let mut one = Out::default();
         draw_one(&mut one, &k, g, input, cw, ch - band);
-        let base = out.prims.len() as u64;
+        let base = out.prims.len();
+        out.kept.extend(one.kept.iter().map(|x| Kept {
+            from: x.from + base,
+            to: x.to + base,
+            cx: x.cx + ox,
+        }));
+        let base = base as u64;
         out.prims
             .extend(one.prims.into_iter().map(|p| shifted(p, ox, oy + band)));
         for mut hit in one.hits {
@@ -1102,16 +1109,23 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
 /// What each hit selects and shows, as `gauge_visual.ts` `point` does: the value, its target
 /// and a sparkline point their row (the latest for the value).
 pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
-    let fr = ctx.ui_lang.to_ascii_lowercase().starts_with("fr");
+    let lang = visual_words::lang_of(&ctx.ui_lang);
     let vc = role_col(ds, "value");
-    let fmt = vc
-        .and_then(|c| ds.cols.get(c))
-        .map(|c| c.fmt.clone())
-        .unwrap_or_default();
-    let value = |x: f64| {
+    let write = |x: f64, row: Option<usize>| {
+        // the format of the row's own value, else the field's
+        let own = row.zip(vc).and_then(|(r, c)| ds.cf(r, c)).filter(|_| {
+            vc.and_then(|c| ds.cols.get(c))
+                .is_some_and(crate::data::Col::has_own_formats)
+        });
+        let fmt = match own {
+            Some(f) => f.fmt,
+            None => vc
+                .and_then(|c| ds.cols.get(c))
+                .map_or_else(String::new, |c| c.fmt.clone()),
+        };
         if fmt.trim().is_empty() && x.is_finite() {
             // without a format string, as the labels write numbers (`1 490` in French)
-            fmt_num(x, "", fr)
+            fmt_num(x, "", lang)
         } else {
             full_format(x, &fmt, &ctx.loc).unwrap_or_else(|| num_text(ds, vc, x, ctx))
         }
@@ -1120,7 +1134,7 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
         .and_then(|c| ds.cols.get(c))
         .map(|c| c.name.clone())
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| word(ctx, "Value", "Valeur"));
+        .unwrap_or_else(|| word(ctx, "Value"));
     let num = |h: &Value, k: &str| h.get(k).and_then(Value::as_f64);
     let mut list = Vec::new();
     for h in &out.hits {
@@ -1135,6 +1149,7 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
             .get("row")
             .and_then(Value::as_i64)
             .and_then(|r| usize::try_from(r).ok());
+        let value = |x: f64| write(x, row);
         let mut tip: Vec<(String, String)> = Vec::new();
         match h.get("part").and_then(Value::as_str) {
             Some("value") => {
@@ -1145,18 +1160,18 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
                 let v = num(h, "value").unwrap_or(f64::NAN);
                 tip.push((value_name.clone(), value(v)));
                 if let Some(t) = num(h, "target") {
-                    tip.push((word(ctx, "Target", "Cible"), value(t)));
+                    tip.push((word(ctx, "Target"), value(t)));
                 }
                 if let Some(rf) = num(h, "ref") {
                     let diff = v - rf;
                     let mut s = signed(diff, value(diff));
                     if rf != 0.0 {
-                        s.push_str(&format!(" ({})", pct_text(diff / rf.abs(), fr)));
+                        s.push_str(&format!(" ({})", pct_text(diff / rf.abs(), lang)));
                     }
                     let name = if h.get("refKind").and_then(Value::as_str) == Some("previous") {
-                        word(ctx, "Variance vs previous", "Écart au précédent")
+                        word(ctx, "Variance vs previous")
                     } else {
-                        word(ctx, "Variance vs target", "Écart à la cible")
+                        word(ctx, "Variance vs target")
                     };
                     tip.push((name, s));
                 }
@@ -1168,10 +1183,7 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
                 if let Some(r) = row {
                     tip.extend(tip_line(ds, role_col(ds, "multiples"), r, ctx));
                 }
-                tip.push((
-                    word(ctx, "Target", "Cible"),
-                    value(num(h, "value").unwrap_or(f64::NAN)),
-                ));
+                tip.push((word(ctx, "Target"), value(num(h, "value").unwrap_or(f64::NAN))));
             }
             Some("point") => {
                 if let Some(r) = row {
@@ -1192,6 +1204,7 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
             tip,
             faded: false,
             send: None,
+            stop: None,
         });
     }
     list

@@ -10,10 +10,12 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, cell_label, cell_text, circle, est, fit, is_fr, legend, legend_extra, line, look_of, opt_bool,
-    opt_color, opt_enum, opt_num, options_of, poly, rows_of, text, text_in,
+    Out, PAD, cell_label, cell_text, circle, est, fit, lang_of, legend, legend_extra, line, look_of,
+    opt_bool, opt_color, opt_enum, opt_num, options_of, poly, rows_of, text, text_in,
 };
+use crate::inks::Ink;
 use crate::spec::{Prim, dressed, fmt_fixed, local_num, r2, unit_text};
+use crate::visual_words;
 
 /// A polyline (a four-set ellipse's edge).
 fn path_p(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
@@ -21,6 +23,7 @@ fn path_p(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
         points: points.iter().map(|(x, y)| (r2(*x), r2(*y))).collect(),
         stroke: stroke.to_string(),
         width: r2(width),
+        ink: Ink::Plain,
     }
 }
 
@@ -35,23 +38,25 @@ pub const MATRIX_SETS: usize = 8;
 pub const MATRIX_COMBOS: usize = 40;
 
 /// The note of what is left out: `more` sets, `cut` combinations.
-fn left_out(more: usize, cut: usize, fr: bool) -> String {
+fn left_out(more: usize, cut: usize, lang: &str) -> String {
     let mut parts = Vec::new();
-    if more > 0 {
-        parts.push(match (fr, more) {
-            (true, 1) => "1 autre ensemble non dessiné".to_string(),
-            (true, n) => format!("{n} autres ensembles non dessinés"),
-            (false, 1) => "1 more set not drawn".to_string(),
-            (false, n) => format!("{n} more sets not drawn"),
-        });
+    match more {
+        0 => {}
+        1 => parts.push(visual_words::word(lang, "1 more set not drawn").to_string()),
+        n => parts.push(visual_words::fill(
+            lang,
+            "{0} more sets not drawn",
+            &[&n.to_string()],
+        )),
     }
-    if cut > 0 {
-        parts.push(match (fr, cut) {
-            (true, 1) => "1 autre combinaison non dessinée".to_string(),
-            (true, n) => format!("{n} autres combinaisons non dessinées"),
-            (false, 1) => "1 more combination not drawn".to_string(),
-            (false, n) => format!("{n} more combinations not drawn"),
-        });
+    match cut {
+        0 => {}
+        1 => parts.push(visual_words::word(lang, "1 more combination not drawn").to_string()),
+        n => parts.push(visual_words::fill(
+            lang,
+            "{0} more combinations not drawn",
+            &[&n.to_string()],
+        )),
     }
     parts.join("; ")
 }
@@ -68,7 +73,7 @@ fn matrix(
     tl: &crate::spec::TextOpts,
     tg: &crate::spec::TextOpts,
     show_counts: bool,
-    fr: bool,
+    lang: &'static str,
     w: f64,
     h: f64,
 ) -> Out {
@@ -131,7 +136,7 @@ fn matrix(
     };
     let shown = combos.len().min(fits).min(MATRIX_COMBOS);
     let cut = combos.len() - shown;
-    let note = left_out(more, cut, fr);
+    let note = left_out(more, cut, lang);
     if !note.is_empty() {
         out.prims
             .push(text(PAD, h - PAD - 6.0, note, lk.tick, lk.text, "start"));
@@ -150,7 +155,6 @@ fn matrix(
     }
     let cw = (avail / shown as f64).min(28.0);
     let most = combos.first().map_or(1, |c| c.1).max(1) as f64;
-    let lang = if fr { "fr" } else { "en" };
     let row_y = |j: usize| my + rh * (j as f64 + 0.5);
     let combo = opt_color(o, "comboColor", lk.text);
     let empty_dot = opt_color(o, "emptyDotColor", lk.grid);
@@ -321,7 +325,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Top") == "Top";
     let proportional = opt_bool(o, "proportional", false);
     let size = tl.set.size;
-    let fr = is_fr(input);
+    let lang = lang_of(input);
     let mut out = Out::default();
     let mut sets: Vec<VennSet> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
@@ -355,7 +359,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     // five sets or more: the combination matrix, unless the four largest are asked for
     if sets.len() >= 5 && opt_enum(o, "manySets", &["matrix", "largest"], "matrix") == "matrix" {
-        return matrix(&sets, &colors, &lk, o, &tl, &tg, show_counts, fr, w, h);
+        return matrix(&sets, &colors, &lk, o, &tl, &tg, show_counts, lang, w, h);
     }
     // the four largest sets (ties: the first seen), in the order they were seen
     let mut ranked: Vec<usize> = (0..sets.len()).collect();
@@ -399,15 +403,21 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         } else {
             h - PAD - legend_row + 4.0
         };
-        legend(&mut out.prims, &lk, &names, &colors, PAD, y, w - PAD, &tg);
+        legend(
+            &mut out,
+            input,
+            &lk,
+            &names,
+            &colors,
+            PAD,
+            y,
+            w - PAD,
+            &tg,
+            &|j| Ink::Veil(j + 1),
+        );
     }
     if more > 0 {
-        let note = match (fr, more) {
-            (true, 1) => "1 autre ensemble non dessiné".to_string(),
-            (true, n) => format!("{n} autres ensembles non dessinés"),
-            (false, 1) => "1 more set not drawn".to_string(),
-            (false, n) => format!("{n} more sets not drawn"),
-        };
+        let note = left_out(more, 0, lang);
         out.prims
             .push(text(PAD, h - PAD - 6.0 - bottom, note, lk.tick, lk.text, "start"));
     }
@@ -520,7 +530,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         };
         let Some(s) = sets.get(d) else { continue };
         out.hit(s.first as i64, json!({"set": j, "n": s.items.len()}));
-        out.prims.push(lk.blob(c.0, c.1, r, color, 0.35));
+        out.prims
+            .push(lk.blob(c.0, c.1, r, color, 0.35).inked(Ink::Veil(j + 1)));
     }
     for (j, pts) in ellipses.iter().enumerate() {
         let (Some(&d), Some(color)) = (drawn.get(j), colors.get(j)) else {
@@ -529,7 +540,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let Some(s) = sets.get(d) else { continue };
         out.hit(s.first as i64, json!({"set": j, "n": s.items.len()}));
         let m = lk.minimal();
-        out.prims.push(poly(pts, color, if m { 0.35 } else { 0.28 }));
+        out.prims
+            .push(poly(pts, color, if m { 0.35 } else { 0.28 }).inked(Ink::Veil(j + 1)));
         if !m {
             let mut edge = pts.clone();
             edge.extend(pts.first().copied());
@@ -539,7 +551,6 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     if show_counts {
         let most = counts.iter().skip(1).copied().max().unwrap_or(0) as f64;
-        let lang = if fr { "fr" } else { "en" };
         for (m, p) in at.iter().enumerate().skip(1) {
             if let Some((x, y)) = p {
                 let n = counts.get(m).copied().unwrap_or(0);

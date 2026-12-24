@@ -24,6 +24,8 @@ aws-lc-rs.workspace = true
 # The XML listings and errors of S3, read-only, no DTD (as crates/azstorage reads the Blob
 # service's).
 roxmltree = "0.21"
+# the size check before an XML text is parsed
+bicraft-opc.workspace = true
 # The same blocking HTTP(S) client as crates/azstorage and crates/cosmosdb (rustls with aws-lc-rs,
 # webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }

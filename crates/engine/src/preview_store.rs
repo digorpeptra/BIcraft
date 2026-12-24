@@ -22,6 +22,8 @@ use bicraft_vertipaq::{
 #[path = "preview_store_lazy.rs"]
 mod lazy;
 pub(crate) use lazy::LazyLimits;
+#[path = "preview_store_part.rs"]
+mod part;
 
 /// Why a column has no data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,8 +229,11 @@ impl Codes {
         }
         let range = units.as_ref().filter(|u| u.len() >= value_card).and_then(|u| {
             let (lo, hi) = (*u.iter().min()?, *u.iter().max()?);
+            let width = hi.checked_sub(lo)?;
             let step = u.iter().fold(0i64, |g, x| gcd(g, x - lo)).max(1);
-            ((hi - lo) / step < (1 << 22)).then_some((lo, step))
+            // (the value of id 0 is one too)
+            lo.checked_sub(step.checked_mul(3)?)?;
+            (width / step < (1 << 22)).then_some((lo, step))
         });
         let id_of_code: Vec<u32> = (0..col.values.len())
             .map(|c| match (c, &units, range) {
@@ -455,11 +460,16 @@ pub(crate) struct DerivedSet {
     /// Codes of the first and of the last value in the ranks' order (`preview_eval_ranks.rs`),
     /// under the order given first.
     pub ends: (OnceLock<End>, OnceLock<End>),
+    /// Values compared to find the first or last of some rows without the ranks
+    /// (`Engine::ends_by_comparing`).
+    pub compared: Arc<std::sync::atomic::AtomicUsize>,
     /// Currency value per code (`None`: not a Currency column, or a value does not convert).
     pub currency: OnceLock<Option<Arc<Vec<Option<i64>>>>>,
     /// Whole-number value per code when every number is whole and a sum over every row stays
     /// exact in a double.
     pub ints: OnceLock<Option<Arc<Vec<Option<i64>>>>>,
+    /// Whole number per code of a column of whole numbers, however large.
+    pub wholes: OnceLock<Arc<Vec<Option<i64>>>>,
     /// Rows per code over the whole column (what an aggregation without filter reads).
     pub counts: OnceLock<Option<Arc<Vec<u64>>>>,
     /// Values of the dictionary that are not blank.
@@ -718,17 +728,21 @@ fn stored_key(v: &CellValue) -> Option<Key> {
 }
 
 /// A hashable form of a non-blank value. Numbers of every kind compare by value (an `Int64` key
-/// matches a `Double` key holding the same number); text compares case-insensitively
-/// ([`Key::of`]), as the model's culture stores it ([`Key::related`]) or as DAX's `=` does.
+/// matches a `Double` key holding the same number, a whole number no double holds only itself);
+/// text compares case-insensitively ([`Key::of`]), as the model's culture stores it
+/// ([`Key::related`]) or as DAX's `=` does.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
     Num(u64),
+    /// A whole number no double holds (some past ±2^53): identifiers of 17 to 19 digits, two of
+    /// which can have the same nearest double.
+    Whole(i64),
     Text(String),
     Bool(bool),
     /// A relationship key: the stored-text identity of the model's culture.
     Related(bicraft_vertipaq::system::EquivalenceKey),
     /// A text as DAX's `=` compares it (`collation::equality_key`).
-    Equal(Vec<u32>),
+    Equal(Vec<u8>),
 }
 
 impl Key {
@@ -740,6 +754,7 @@ impl Key {
         };
         match v {
             CellValue::Null => None,
+            CellValue::Int(n) if (*n as f64) as i128 != i128::from(*n) => Some(Key::Whole(*n)),
             CellValue::Int(n) => num(*n as f64),
             CellValue::Real(x) | CellValue::DateTime(x) => num(*x),
             CellValue::Decimal(n) => num(*n as f64 / 10_000.0),
@@ -785,7 +800,11 @@ pub(crate) struct VertipaqStore {
 #[derive(Debug, Clone)]
 enum Backing {
     Memory(Vec<u8>),
-    Compressed(Arc<bicraft_xpress9::RangedDataModel>),
+    /// The part itself is in memory, or in the package file ([`part::FilePart`]).
+    Compressed(
+        Arc<bicraft_xpress9::RangedDataModel<'static>>,
+        Option<part::FilePart>,
+    ),
     File(Arc<SpillFile>),
 }
 
@@ -924,8 +943,9 @@ impl VertipaqStore {
             let whole;
             let bytes = match &*guard {
                 Backing::Memory(bytes) => bytes,
-                Backing::Compressed(r) => {
-                    whole = decompress_whole(r).map_err(|e| e.to_string())?;
+                Backing::Compressed(r, file) => {
+                    whole = r.whole().map_err(|e| e.to_string())?;
+                    file.as_ref().map_or(Ok(()), part::FilePart::settled)?;
                     &whole
                 }
                 Backing::File(_) => return Ok(()),
@@ -1008,13 +1028,20 @@ impl VertipaqStore {
         Self::from_ranges(Backing::File(Arc::new(file)), len)
     }
 
-    /// Indexes the columns of the compressed `DataModel` (or `cache.abf`) `part`, decompressing
-    /// only what the index and then each column read take; also returns the backup's
+    /// Indexes the columns of the compressed `DataModel` `part`, in memory or left in the package
+    /// file, decompressing only what the index and then each column read take; also returns the backup's
     /// `metadata.sqlitedb`. An error: the part is to be decompressed whole, which gives the store or
     /// says what is wrong with it.
-    pub fn open_ranged(part: Vec<u8>, max_bytes: usize) -> Result<(Self, Vec<u8>), String> {
-        let ranged = bicraft_xpress9::RangedDataModel::new(part)
-            .map_err(|_| "the data is not compressed in blocks".to_string())?;
+    pub fn open_ranged(part: &bicraft_opc::Part, max_bytes: usize) -> Result<(Self, Vec<u8>), String> {
+        let file = part::FilePart::open(part);
+        let ranged = match &file {
+            Some(file) => bicraft_xpress9::RangedDataModel::new(file.clone()),
+            None => {
+                let bytes = part.bytes().map_err(|e| e.to_string())?.into_owned();
+                bicraft_xpress9::RangedDataModel::new(bytes)
+            }
+        }
+        .map_err(|e| e.to_string())?;
         let len = ranged.len();
         if len > max_bytes {
             return Err(format!(
@@ -1023,7 +1050,17 @@ impl VertipaqStore {
         }
         // the header is first, the directory of the files last
         ranged.decode_ahead(&[0..1, len.saturating_sub(1)..len]);
-        Self::from_ranges(Backing::Compressed(Arc::new(ranged)), len)
+        Self::from_ranges(Backing::Compressed(Arc::new(ranged), file), len)
+    }
+
+    /// The package was saved: a `DataModel` left in its file is where `part`, of the same bytes,
+    /// says.
+    pub fn rebind(&self, part: &bicraft_opc::Part) {
+        if let Backing::Compressed(_, Some(file)) =
+            &*self.abf.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            file.rebind(part);
+        }
     }
 
     /// Indexes the columns of the backup of `len` bytes in `backing`.
@@ -1034,7 +1071,7 @@ impl VertipaqStore {
             let start = usize::try_from(at).map_err(|_| outside())?;
             let n = usize::try_from(n).map_err(|_| outside())?;
             let end = start.checked_add(n).ok_or_else(outside)?;
-            read_backing(&abf, &(start..end), |b| Ok(b.to_vec())).map_err(|_| outside())
+            read_unsettled(&abf, &(start..end), |b| Ok(b.to_vec())).map_err(|_| outside())
         })
         .map_err(|e| e.to_string())?;
         let (columns, tables) = {
@@ -1063,7 +1100,7 @@ impl VertipaqStore {
     pub fn backing(&self) -> (&'static str, usize) {
         match &*self.abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
             Backing::Memory(b) => ("memory", b.len()),
-            Backing::Compressed(r) => ("compressed", r.compressed().len()),
+            Backing::Compressed(r, _) => ("compressed", r.compressed_len()),
             Backing::File(f) => ("file", f.len),
         }
     }
@@ -1076,7 +1113,7 @@ impl VertipaqStore {
     /// Decompresses together what the files of a column take in a compressed backup.
     fn decode_ahead(&self, loc: &ColumnLoc) {
         let ranged = match &*self.abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            Backing::Compressed(r) => Arc::clone(r),
+            Backing::Compressed(r, _) => Arc::clone(r),
             Backing::Memory(_) | Backing::File(_) => return,
         };
         let files = loc.parts.iter().flat_map(|(idf, meta)| [idf, meta]);
@@ -1913,12 +1950,14 @@ pub(crate) fn literal_key(t: &Table) -> u64 {
 /// Loads a table from its partitions, all concatenated: M queries through bicraft's Power Query
 /// evaluator (the model's culture and shared queries; files only under `root`), DAX literal
 /// tables. Text comes out as Analysis Services stores it (`crate::datasrc::stored_values`).
+/// `trace` records what the queries read.
 pub(crate) fn load_literal(
     t: &Table,
     model: &SemanticModel,
     privacy: &crate::source_settings::UserPrivacy,
     root: Option<&Path>,
     max_rows: usize,
+    trace: Option<&bicraft_data::stamp::Trace>,
 ) -> Result<LiteralTable, Miss> {
     if t.partitions.is_empty() {
         return Err(Miss::Unavailable(format!(
@@ -1936,7 +1975,8 @@ pub(crate) fn load_literal(
     for p in &t.partitions {
         let expr = p.expression.as_deref().unwrap_or_default();
         imported |= p.source_type.eq_ignore_ascii_case("m");
-        let opts = crate::datasrc::source_options(Some(model), privacy, &t.name, expr, root, limits);
+        let mut opts = crate::datasrc::source_options(Some(model), privacy, &t.name, expr, root, limits);
+        opts.trace = trace.cloned();
         let data = bicraft_data::load_partition_opts(p, &t.columns, &opts).map_err(|e| {
             let text = crate::datasrc::describe(&e, root);
             match e {
@@ -1980,14 +2020,28 @@ pub(crate) fn model_table<'m>(model: &'m SemanticModel, name: &str) -> Option<&'
         .or_else(|| model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name)))
 }
 
-/// The whole backup, by the decoder that says what is wrong with the data.
-fn decompress_whole(r: &bicraft_xpress9::RangedDataModel) -> Result<Vec<u8>, bicraft_xpress9::Error> {
-    bicraft_xpress9::decompress_datamodel(r.compressed(), r.len())
+/// Runs `f` on the backup's bytes at `r`: in memory, decompressed from there, or read from the
+/// temporary file. Nothing is given before a part left in the package file was checked.
+fn read_backing<R>(
+    abf: &std::sync::RwLock<Backing>,
+    r: &Range<usize>,
+    f: impl FnOnce(&[u8]) -> Result<R, Miss>,
+) -> Result<R, Miss> {
+    let file = match &*abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        Backing::Compressed(_, file) => file.clone(),
+        Backing::Memory(_) | Backing::File(_) => None,
+    };
+    read_unsettled(abf, r, |b| {
+        if let Some(file) = &file {
+            file.settled().map_err(Miss::Error)?;
+        }
+        f(b)
+    })
 }
 
-/// Runs `f` on the backup's bytes at `r`: in memory, decompressed from there, or read from the
-/// temporary file.
-fn read_backing<R>(
+/// [`read_backing`] while a part left in the package file may still be read to check it: for what
+/// is shown before any value.
+fn read_unsettled<R>(
     abf: &std::sync::RwLock<Backing>,
     r: &Range<usize>,
     f: impl FnOnce(&[u8]) -> Result<R, Miss>,
@@ -1995,12 +2049,12 @@ fn read_backing<R>(
     let outside = || Miss::Error("column file outside the backup".into());
     let file = match &*abf.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
         Backing::Memory(b) => return f(b.get(r.clone()).ok_or_else(outside)?),
-        Backing::Compressed(ranged) => Err(Arc::clone(ranged)),
+        Backing::Compressed(ranged, file) => Err((Arc::clone(ranged), file.clone())),
         Backing::File(file) => Ok(Arc::clone(file)),
     };
     let file = match file {
         Ok(file) => file,
-        Err(ranged) => {
+        Err((ranged, file)) => {
             if r.start > r.end || r.end > ranged.len() {
                 return Err(outside());
             }
@@ -2008,7 +2062,8 @@ fn read_backing<R>(
                 return f(&bytes);
             }
             // blocks the fast decoder does not vouch for: the whole backup, by the reference one
-            let whole = decompress_whole(&ranged).map_err(|e| Miss::Error(e.to_string()))?;
+            let whole = ranged.whole().map_err(|e| Miss::Error(e.to_string()))?;
+            file.map_or(Ok(()), |f| f.settled()).map_err(Miss::Error)?;
             let answer = f(whole.get(r.clone()).ok_or_else(outside)?);
             *abf.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Backing::Memory(whole);
             return answer;

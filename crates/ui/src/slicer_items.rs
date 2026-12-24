@@ -292,10 +292,11 @@ fn keys(app: &mut App, ui: &Ui, all: &[Item], item: &Item, from: usize) {
     let last = item.check.count.saturating_sub(1);
     let k = item.check.index;
     let mut to = from.min(last);
+    let rtl = app.reads_rtl(&item.visual);
     for (key, back) in [
-        (Key::ArrowLeft, true),
+        (Key::ArrowLeft, !rtl),
         (Key::ArrowUp, true),
-        (Key::ArrowRight, false),
+        (Key::ArrowRight, rtl),
         (Key::ArrowDown, false),
     ] {
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {

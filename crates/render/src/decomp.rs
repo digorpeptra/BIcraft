@@ -457,11 +457,12 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
     let units = fin(opt(d, "dataLabels", "dataLabelDisplayUnits")).or(Some(1.0));
     let units = units.map(|u| if u == 0.0 { 0.0 } else { u });
     let precision = fin(opt(d, "dataLabels", "dataLabelPrecision")).map(|p| p.clamp(0.0, 10.0) as usize);
-    let value_text = |x: Option<f64>| -> String {
+    // a member's value, with its row's own format when the measure's is dynamic
+    let value_text = |x: Option<f64>, row: usize| -> String {
         match x {
             Some(x) => crate::fmt::fmt_label(
                 x,
-                mcol.map(|c| c.cf()).as_ref(),
+                analyze.and_then(|a| ds.cf(row, a)).as_ref(),
                 &ctx.loc,
                 units.filter(|u| *u > 0.0),
                 precision,
@@ -507,8 +508,10 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
         }
         // a node stays opaque when it is on the selected node's path (root included)
         let on = selected.iter().any(|sp| {
-            p.iter()
-                .all(|(c, x)| sp.iter().any(|(sc, sx)| sc == c && hits::same(sx, x)))
+            p.iter().all(|(c, x)| {
+                sp.iter()
+                    .any(|(sc, sx)| sc == c && hits::same(ctx.identity, sx, x))
+            })
         });
         if on { 1.0 } else { hits::DIM }
     };
@@ -607,7 +610,7 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
             let mut tl = Text::new(&t, lf, lab_c).anchor(Anchor::Start).base(Base::Central);
             tl.alpha = alpha;
             cv.text(ctx.fonts, &tl, x + 4.9, nb.y + 14.0);
-            let vt = value_text(value);
+            let vt = value_text(value, row);
             let mut tv = Text::new(&vt, val_f.clone(), val_c)
                 .anchor(Anchor::Start)
                 .base(Base::Central);
@@ -640,8 +643,9 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
                     let (Some(c), Some(x)) = (ds.cols.get(t), ds.rows.get(row).and_then(|r| r.get(t))) else {
                         continue;
                     };
+                    let f = ds.cf(row, t).unwrap_or_else(|| c.cf());
                     if !x.is_null() {
-                        tip.push((c.name.clone(), hits::cell(x, c, ctx)));
+                        tip.push((c.name.clone(), hits::cell_as(x, &f, ctx)));
                     }
                 }
                 cv.hit(ctx.ix.hit(

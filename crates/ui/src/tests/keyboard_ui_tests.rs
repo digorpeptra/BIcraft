@@ -300,6 +300,30 @@ fn arrows_unroll_and_roll_a_data_pane_table() {
     assert!(h.state().panes.open.contains("t:Sales"), "Enter unrolls");
 }
 
+/// The arrows move the focus along a tool bar and along the tabs, and back.
+#[test]
+fn the_arrows_move_along_the_ribbon_and_the_page_tabs() {
+    let mut h = app("en-US", Tab::Report, RTab::Home);
+    for s in [Section::Ribbon, Section::PageTabs] {
+        f6_to(&mut h, s);
+        // in the ribbon, from its buttons: the title row above has a field, which keeps the arrows
+        if s == Section::Ribbon {
+            let button = rect_of(&h, Role::Button, "Get data");
+            tab_to(&mut h, button);
+        }
+        let first = focused(&h).unwrap();
+        press(&mut h, Key::ArrowRight, Modifiers::NONE);
+        let next = focused(&h).unwrap();
+        assert!(next.center().x > first.center().x, "{s:?}: {first:?} to {next:?}");
+        assert_eq!(section_of_focus(&h), Some(s));
+        press(&mut h, Key::ArrowLeft, Modifiers::NONE);
+        assert!(
+            focused(&h).is_some_and(|r| r.center().x < next.center().x),
+            "{s:?}"
+        );
+    }
+}
+
 /// The focus is on a dialog (a `Middle` layer).
 fn in_dialog(h: &Harness<'_, App>) -> bool {
     keyboard::focused(&h.ctx).is_some_and(|(l, _)| l.order == Order::Middle)
@@ -898,6 +922,33 @@ fn the_menu_key_opens_the_focused_items_context_menu() {
     assert!(focused(&h).is_some_and(|r| same(r, sales)));
 }
 
+/// A press and its release between two frames, as a slow window (the browser's, drawn on the CPU)
+/// receives them: Shift is up again when the frame reads the keys.
+#[test]
+fn shift_f10_opens_the_menu_when_pressed_and_released_within_one_frame() {
+    let mut h = app_with("en-US", Tab::Report, RTab::Home, canvas_session);
+    f6_to(&mut h, Section::Main);
+    tab_to_visual(&mut h);
+    let remove = registry_text("visual.remove", crate::i18n::Lang::En);
+    assert!(h.query_by_label(remove).is_none());
+    for (pressed, modifiers) in [(true, Modifiers::SHIFT), (false, Modifiers::NONE)] {
+        h.input_mut().events.extend([
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::Key {
+                key: Key::F10,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            },
+        ]);
+    }
+    h.step();
+    steps(&mut h, 4);
+    h.get_by_label(remove);
+    assert!(menu_focused(&h), "{:?}", keyboard::focused(&h.ctx));
+}
+
 #[test]
 fn the_live_region_names_the_section_ctrl_f6_moves_to() {
     for (lang, data) in [("en-US", "Focus: Data pane"), ("fr-FR", "Focus : Volet Données")] {
@@ -1032,4 +1083,54 @@ fn alt_shift_1_and_9_collapse_and_expand_every_branch_of_a_model_tab() {
         assert!(shut < open, "{lang} {view:?}: rolled up ({open} -> {shut})");
         assert_eq!(live_text(&h), collapsed, "{lang} {view:?}");
     }
+}
+
+/// A group folded for want of room has a letter over its button: it opens the group, whose
+/// buttons show the letters they have in a wide window; Escape closes it, a letter runs its button.
+#[test]
+fn a_folded_groups_letter_opens_it_on_its_buttons_letters() {
+    use crate::key_tips::{Level, button_codes};
+    let mut h = super::ribbon_tests::rich_app_at("fr-FR", (1000.0, 860.0));
+    let l = h.state().lang;
+    h.state_mut().select_ribbon_tab(RTab::Model);
+    steps(&mut h, 6);
+    let roles = registry_text("role.set_permission", l);
+    assert!(h.query_by_label(roles).is_none(), "Security is folded");
+    let code = |id: &str| {
+        let codes = button_codes(RTab::Model, l);
+        codes.into_iter().find(|(x, _)| *x == id).unwrap().1
+    };
+    let show = |h: &mut Harness<'_, App>| {
+        h.state_mut().keyboard.tips.level = Level::Buttons(RTab::Model);
+        steps(h, 3);
+        let group = rect_of(h, Role::Button, crate::registry::group_text("Security", l));
+        assert_eq!(tip_over(h, group), Some(code("Security")));
+        type_code(h, &code("Security"));
+        steps(h, 4);
+        let inside = rect_of(h, Role::Button, roles);
+        assert_eq!(tip_over(h, inside), Some(code("role.set_permission")));
+        assert_eq!(h.state().keyboard.tips.drawn.len(), 1, "only the group's letters");
+    };
+    show(&mut h);
+    press(&mut h, Key::Escape, Modifiers::NONE);
+    steps(&mut h, 3);
+    assert_eq!(h.state().keyboard.tips.level, Level::Buttons(RTab::Model));
+    assert!(h.query_by_label(roles).is_none(), "Escape closes the group");
+    show(&mut h);
+    type_code(&mut h, &code("role.set_permission"));
+    steps(&mut h, 4);
+    assert!(h.state().cmd.roles.is_some(), "the button ran");
+    assert_eq!(h.state().keyboard.tips.level, Level::Off);
+    h.state_mut().cmd.roles = None;
+    steps(&mut h, 3);
+    assert!(h.query_by_label(roles).is_none(), "the group closed");
+    // with room, the group's own letter does nothing and the button's is the same
+    h.set_size(egui::vec2(1700.0, 860.0));
+    steps(&mut h, 6);
+    h.state_mut().keyboard.tips.level = Level::Buttons(RTab::Model);
+    steps(&mut h, 3);
+    let whole = rect_of(&h, Role::Button, roles);
+    assert_eq!(tip_over(&h, whole), Some(code("role.set_permission")));
+    type_code(&mut h, &code("Security"));
+    assert_eq!(h.state().keyboard.tips.level, Level::Buttons(RTab::Model));
 }

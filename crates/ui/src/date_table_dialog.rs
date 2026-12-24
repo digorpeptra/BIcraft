@@ -1,7 +1,7 @@
 //! Model › Calculations › New date table (G145): the dialog of `model.add_date_table`. Its
 //! fields are the command's params: the name, DAX or Power Query, the bounds (from the model's
 //! dates or typed), the fiscal year's first month, the week's first day or ISO weeks, the
-//! culture of the names, the column groups, the holidays (typed, one per line), the date-table
+//! culture of the names (the columns' own too, when asked), the column groups, the holidays (typed, one per line), the date-table
 //! mark, the fact date columns to relate, and auto date/time. Create runs the command; its
 //! answer is said through the status bar (the polite live region) and an error stays in the
 //! dialog. The palette's entry opens the same dialog.
@@ -83,6 +83,8 @@ pub struct Dialog {
     pub iso: bool,
     /// Empty: the model's culture.
     pub culture: String,
+    /// The columns named in the culture's language too.
+    pub localized: bool,
     /// One flag per [`GROUPS`] entry.
     pub groups: [bool; 8],
     /// One holiday per line: `YYYY-MM-DD Name`.
@@ -107,6 +109,7 @@ impl Default for Dialog {
             first_day: None,
             iso: false,
             culture: String::new(),
+            localized: false,
             groups: [true, true, true, true, true, true, false, false],
             holidays: String::new(),
             mark: true,
@@ -272,6 +275,9 @@ pub fn call(d: &Dialog, l: Lang) -> Result<Call, String> {
     if !d.culture.trim().is_empty() {
         p.insert("culture".into(), json!(d.culture.trim()));
     }
+    if d.localized {
+        p.insert("localized_names".into(), json!(true));
+    }
     p.insert("mark_as_date_table".into(), json!(d.mark));
     if !d.relate.is_empty() {
         p.insert("relate_to".into(), json!(d.relate));
@@ -320,7 +326,7 @@ pub fn answer(app: &mut App, r: Result<Value, String>) {
 
 /// Draws the open dialog.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.date_table.clone() else {
+    let Some(mut d) = app.cmd.date_table.take() else {
         return;
     };
     let l = app.lang;
@@ -337,13 +343,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             widgets::dialog_body(ui, "bicraft-date-table-body", |ui| body(app, ui, &mut d, l));
             footer(app, ui, &mut d, l, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
-    // a run may have closed the dialog (its answer) while this frame drew it
-    if app.cmd.date_table.is_some() {
-        app.cmd.date_table = (open && !close).then_some(d);
-    }
+    app.cmd.date_table = (open && !close).then_some(d);
 }
 
 fn labelled(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui, egui::Id)) {
@@ -356,7 +359,7 @@ fn labelled(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui, egui::Id)) {
 fn text_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
     labelled(ui, label, |ui, label_id| {
         ui.add(
-            egui::TextEdit::singleline(value)
+            crate::text_box::TextEdit::singleline(value)
                 .char_limit(256)
                 .hint_text(hint)
                 .desired_width(220.0),
@@ -407,8 +410,6 @@ fn footer(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool)
             Ok(c) => {
                 d.problem = None;
                 app.run(c, Then::DateTable);
-                // an answer given at once (a synchronous shell) is kept
-                d.problem = app.cmd.date_table.as_ref().and_then(|x| x.problem.clone());
             }
             Err(e) => d.problem = Some(e),
         }
@@ -495,6 +496,13 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
         &mut d.culture,
         l.t("the model's", "celle du modèle"),
     );
+    ui.checkbox(
+        &mut d.localized,
+        l.t(
+            "Name the columns in that culture's language",
+            "Nommer les colonnes dans la langue de cette culture",
+        ),
+    );
     heading(ui, l.t("Columns", "Colonnes"));
     for (i, g) in GROUPS.iter().enumerate().take(7) {
         if let Some(on) = d.groups.get_mut(i) {
@@ -508,7 +516,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
     );
     let r = ui.label(hint);
     ui.add(
-        egui::TextEdit::multiline(&mut d.holidays)
+        crate::text_box::TextEdit::multiline(&mut d.holidays)
             .char_limit(64 * 1024)
             .desired_rows(3)
             .desired_width(480.0),

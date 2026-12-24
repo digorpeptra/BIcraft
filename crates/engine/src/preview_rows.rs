@@ -22,8 +22,9 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bicraft_locale::collation::{ListedKey, TextOrder};
+use bicraft_locale::collation::TextOrder;
 use bicraft_vertipaq::CellValue;
+use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
 use super::store::{ColData, Miss, model_table};
@@ -347,26 +348,43 @@ fn num(v: &CellValue) -> Option<f64> {
     }
 }
 
-/// The Data view's order: blank first, then by value (texts by [`TextOrder::listed_key`]).
+/// The Data view's order: blank first, then by value (texts by [`TextOrder::sort_key`]).
 fn compare(lang: TextOrder, a: &CellValue, b: &CellValue) -> Ordering {
-    compare_keyed(&(a, text_key(lang, a)), &(b, text_key(lang, b)))
+    compare_by(a, b, |x, y| lang.compare(x, y))
 }
 
-/// A text's key (nothing for another value).
-fn text_key(lang: TextOrder, v: &CellValue) -> Option<ListedKey> {
+/// A value with its text's sort key (empty for another value).
+type Keyed<'a> = (&'a CellValue, Vec<u8>);
+
+fn keyed(lang: TextOrder, v: &CellValue) -> Keyed<'_> {
     match v {
-        CellValue::Text(s) => Some(lang.listed_key(s)),
-        _ => None,
+        CellValue::Text(s) => (v, lang.sort_key(s)),
+        _ => (v, Vec::new()),
     }
 }
 
-/// A value with its [`text_key`].
-type Keyed<'a> = (&'a CellValue, Option<ListedKey>);
-
 /// [`compare`] of values given with their keys.
-fn compare_keyed((a, la): &Keyed<'_>, (b, lb): &Keyed<'_>) -> Ordering {
+fn compare_keyed((a, ka): &Keyed<'_>, (b, kb): &Keyed<'_>) -> Ordering {
+    compare_by(a, b, |_, _| ka.cmp(kb))
+}
+
+/// Sorts `rows` in the Data view's order of the value each stands for.
+pub(super) fn sort_values<'v, T: Sync>(
+    lang: TextOrder,
+    rows: &mut [T],
+    value: impl Fn(&T) -> &'v CellValue + Sync,
+) {
+    super::sort::sort_by_keys(
+        rows,
+        |r| Some(keyed(lang, value(r))),
+        compare_keyed,
+        |a, b| compare(lang, value(a), value(b)),
+    );
+}
+
+fn compare_by(a: &CellValue, b: &CellValue, texts: impl Fn(&str, &str) -> Ordering) -> Ordering {
     type_rank(a).cmp(&type_rank(b)).then_with(|| match (a, b) {
-        (CellValue::Text(x), CellValue::Text(y)) => la.cmp(lb).then_with(|| x.cmp(y)),
+        (CellValue::Text(x), CellValue::Text(y)) => texts(x, y),
         (CellValue::Int(x), CellValue::Int(y)) => x.cmp(y),
         (CellValue::Decimal(x), CellValue::Decimal(y)) => x.cmp(y),
         _ => num(a).unwrap_or(0.0).total_cmp(&num(b).unwrap_or(0.0)),
@@ -382,6 +400,43 @@ fn text_of(v: &CellValue) -> String {
     }
 }
 
+/// How the texts of a table's columns compare with a filter's: `<` in the model's language, `=` as a
+/// column stores them (en-US: ASCII case only), as a visual's filters do.
+#[derive(Clone, Copy, Default)]
+struct Texts {
+    lang: TextOrder,
+    keys: TextStorage,
+}
+
+impl Texts {
+    fn of(model: &bicraft_model::SemanticModel) -> Texts {
+        Texts {
+            lang: TextOrder::for_culture(model.culture.as_deref()),
+            keys: crate::datasrc::relationship_keys(model),
+        }
+    }
+
+    fn equal(&self, a: &str, b: &str) -> bool {
+        // most values are told apart without their keys: one value has one length, and two
+        // printable ASCII texts are one only up to case, in every language
+        let printable = |t: &str| t.bytes().all(|b| matches!(b, b' '..=b'~'));
+        a == b
+            || (a.encode_utf16().count() == b.encode_utf16().count()
+                && !(printable(a) && printable(b) && !a.eq_ignore_ascii_case(b))
+                && self.keys.equivalent(a, b))
+    }
+}
+
+/// Whether a cell is an operand's value.
+fn equals(texts: &Texts, v: &CellValue, x: &Value) -> bool {
+    match (v, x) {
+        (CellValue::Text(_), Value::Null) => false,
+        (CellValue::Text(s), Value::String(t)) => texts.equal(s, t),
+        (CellValue::Text(s), other) => texts.equal(s, &other.to_string()),
+        _ => cmp_operand(texts.lang, v, x) == Some(Ordering::Equal),
+    }
+}
+
 /// How a cell compares with an operand (`None`: not comparable, a blank against a value).
 fn cmp_operand(lang: TextOrder, v: &CellValue, x: &Value) -> Option<Ordering> {
     match (v, x) {
@@ -392,12 +447,7 @@ fn cmp_operand(lang: TextOrder, v: &CellValue, x: &Value) -> Option<Ordering> {
                 Value::String(t) => t.clone(),
                 other => other.to_string(),
             };
-            let (s, t) = (s.to_lowercase(), t.to_lowercase());
-            Some(if s == t {
-                Ordering::Equal
-            } else {
-                lang.compare_listed(&s, &t)
-            })
+            Some(lang.compare_without_case(s, &t))
         }
         (CellValue::Bool(b), Value::Bool(c)) => Some(b.cmp(c)),
         (CellValue::Bool(b), Value::String(s)) => match s.to_ascii_lowercase().as_str() {
@@ -409,7 +459,11 @@ fn cmp_operand(lang: TextOrder, v: &CellValue, x: &Value) -> Option<Ordering> {
             let t = filters::parse_as_of(s).ok()?;
             Some(d.total_cmp(&t))
         }
+        (CellValue::Int(a), Value::Number(n)) if n.is_i64() => Some(a.cmp(&n.as_i64()?)),
         (v, Value::Number(n)) => Some(num(v)?.total_cmp(&n.as_f64()?)),
+        (CellValue::Int(a), Value::String(s)) if s.trim().parse::<i64>().is_ok() => {
+            Some(a.cmp(&s.trim().parse().ok()?))
+        }
         (v, Value::String(s)) => {
             let t: f64 = s.trim().parse().ok()?;
             Some(num(v)?.total_cmp(&t))
@@ -419,11 +473,11 @@ fn cmp_operand(lang: TextOrder, v: &CellValue, x: &Value) -> Option<Ordering> {
 }
 
 /// Whether a value passes one of a condition's tests.
-fn matches(lang: TextOrder, v: &CellValue, c: &Cond) -> bool {
-    c.alts.iter().any(|a| passes(lang, v, a))
+fn matches(texts: &Texts, v: &CellValue, c: &Cond) -> bool {
+    c.alts.iter().any(|a| passes(texts, v, a))
 }
 
-fn passes(lang: TextOrder, v: &CellValue, c: &Alt) -> bool {
+fn passes(texts: &Texts, v: &CellValue, c: &Alt) -> bool {
     let first = c.values.first();
     let lower = || {
         first.map(|x| match x {
@@ -431,8 +485,8 @@ fn passes(lang: TextOrder, v: &CellValue, c: &Alt) -> bool {
             other => other.to_string().to_lowercase(),
         })
     };
-    let eq = |x: &Value| cmp_operand(lang, v, x) == Some(Ordering::Equal);
-    let ord = || first.and_then(|x| cmp_operand(lang, v, x));
+    let eq = |x: &Value| equals(texts, v, x);
+    let ord = || first.and_then(|x| cmp_operand(texts.lang, v, x));
     let blank = matches!(v, CellValue::Null) || matches!(v, CellValue::Text(s) if s.is_empty());
     match c.op {
         Op::Blank => blank,
@@ -489,10 +543,10 @@ fn value_at(c: &ColData, row: u32) -> &CellValue {
 }
 
 /// Per dictionary code, whether the value passes every condition of `conds` (one column's).
-fn mask(lang: TextOrder, c: &ColData, conds: &[&Cond]) -> Vec<bool> {
+fn mask(texts: &Texts, c: &ColData, conds: &[&Cond]) -> Vec<bool> {
     c.values
         .iter()
-        .map(|v| conds.iter().all(|k| matches(lang, v, k)))
+        .map(|v| conds.iter().all(|k| matches(texts, v, k)))
         .collect()
 }
 
@@ -501,19 +555,15 @@ fn mask(lang: TextOrder, c: &ColData, conds: &[&Cond]) -> Vec<bool> {
 fn ranks(lang: TextOrder, c: &ColData) -> (Vec<u32>, usize) {
     let mut idx: Vec<u32> = (0..u32::try_from(c.values.len()).unwrap_or(u32::MAX)).collect();
     let get = |i: &u32| c.values.get(*i as usize).unwrap_or(&CellValue::Null);
-    super::sort::sort_by_keys(
-        &mut idx,
-        |i| Some((get(i), text_key(lang, get(i)))),
-        compare_keyed,
-        |a, b| compare(lang, get(a), get(b)),
-    );
+    sort_values(lang, &mut idx, get);
     let mut out = vec![0u32; c.values.len()];
     let mut rank = 0u32;
     let mut prev: Option<&CellValue> = None;
     for i in &idx {
         let v = get(i);
         if let Some(p) = prev
-            && compare(lang, p, v) != Ordering::Equal
+            // two different texts never tie
+            && compare_by(p, v, |x, y| x.cmp(y)) != Ordering::Equal
         {
             rank = rank.saturating_add(1);
         }
@@ -860,7 +910,7 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
                     .filter(|c| c.column.eq_ignore_ascii_case(&col.name))
                     .collect();
                 let data = full_data(&mut ctx, t, col, total, &stamp)?;
-                let m = mask(ctx.text_order(), &data, &here);
+                let m = mask(&Texts::of(model), &data, &here);
                 masks.push((data, m));
                 done.push(lower);
             }

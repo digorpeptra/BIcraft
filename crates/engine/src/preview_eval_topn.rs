@@ -23,6 +23,7 @@ use bicraft_locale::collation::TextOrder;
 
 use super::super::Fail;
 use super::super::store::ColData;
+use super::super::whole;
 use super::ranks::first_texts;
 use super::storage::{Quick, VecPlan};
 use super::tables::{pairs, sort_cmp};
@@ -50,30 +51,38 @@ impl TopKey {
         // (Currency, numbers, booleans) of each share, `None` for text or NaN
         let kinds = on_shares(shares, &|s| {
             let (mut cur, mut numeric, mut boolean) = (false, false, false);
+            // (some whole number a double may not hold, some value that is not whole)
+            let (mut big, mut other) = (false, false);
             for i in rows(s) {
                 match at(i) {
                     V::Blank => {}
                     V::Cur(_) => cur = true,
+                    V::Whole(_) => big = true,
                     V::Num(x) | V::Date(x) => {
                         if x.is_nan() {
                             return None;
                         }
+                        other |= whole::of_f64(*x).is_none();
                         numeric = true;
                     }
                     V::Bool(_) => boolean = true,
                     V::Text(_) => return None,
                 }
             }
-            Some((cur, numeric, boolean))
+            Some((cur, numeric, boolean, big, other))
         });
         let (mut cur, mut numeric, mut boolean) = (false, false, false);
+        let (mut big, mut other) = (false, false);
         for k in kinds {
-            let (c, n, b) = k?;
+            let (c, n, b, w, o) = k?;
             (cur, numeric, boolean) = (cur || c, numeric || n, boolean || b);
+            (big, other) = (big || w, other || o);
         }
-        if boolean && (cur || numeric) {
+        if boolean && (cur || numeric || big) || big && (cur || other) {
             return None;
         }
+        // whole numbers alone are compared as such
+        let numeric = numeric && !big;
         if numeric {
             let parts = on_shares(shares, &|s| {
                 rows(s)
@@ -92,7 +101,8 @@ impl TopKey {
         let parts = on_shares(shares, &|s| {
             rows(s)
                 .map(|i| match at(i) {
-                    V::Cur(n) => (1, *n),
+                    V::Cur(n) | V::Whole(n) => (1, *n),
+                    V::Num(x) | V::Date(x) => (1, whole::of_f64(*x).unwrap_or(0)),
                     V::Bool(b) => (3, i64::from(*b)),
                     _ => (0, 0),
                 })
@@ -276,10 +286,10 @@ fn quick_top(
         counted,
         key,
     };
-    // the key's kind: Currency units, else numbers (one kind per item: its scan's)
-    if plans.get(key)?.is_cur() {
+    // the key's kind: Currency units or whole numbers, else doubles (one kind per item: its scan's)
+    if plans.get(key)?.in_units() {
         let read = |v: Quick| match v {
-            Quick::Cur(x) => Some((1u8, x)),
+            Quick::Cur(x) | Quick::Whole(x) => Some((1u8, x)),
             Quick::Blank => Some((0, 0)),
             Quick::Num(_) => None,
         };
@@ -289,7 +299,7 @@ fn quick_top(
         let read = |v: Quick| match v {
             Quick::Num(x) => Some((1u8, x)),
             Quick::Blank => Some((0, 0.0)),
-            Quick::Cur(_) => None,
+            Quick::Cur(_) | Quick::Whole(_) => None,
         };
         let (len, cands, keys) = q.top(n, desc, &read, &cmp_f)?;
         Some((len, cands, TopKey::Float(keys)))
@@ -621,7 +631,9 @@ impl Engine<'_, '_> {
             .shadow
             .then(|| std::mem::replace(&mut self.outer, fc.child()));
         let computed = (|| -> Result<Option<Computed>, Fail> {
-            let combos = self.combos(&fc, &groups, true)?;
+            let combos = self.listing(!direct.is_empty(), |eng| {
+                eng.combos(&fc, &groups, super::Narrowed::Own)
+            })?;
             self.prefetch_sums(&direct, &fc, &groups)?;
             let nc = combos.len();
             // the values, the kept positions and the first key of every group
@@ -1100,6 +1112,11 @@ impl Engine<'_, '_> {
         if let Some(t) = l.cell.get() {
             return Ok(t.clone());
         }
+        if let Some(f) = &l.fact {
+            let t = self.fact_var_rows(f)?;
+            let _ = l.cell.set(t.clone());
+            return Ok(t);
+        }
         let fc = FCtx::default();
         let scope = Scope {
             fc: &fc,
@@ -1462,4 +1479,6 @@ pub(super) struct Lazy {
     /// The variables defined before it.
     pub(super) env: Env,
     pub(super) cell: OnceCell<Tab>,
+    /// A fact table's rows held as what selects them, already evaluated (`preview_eval_factrows.rs`).
+    pub(super) fact: Option<super::factrows::FactVar>,
 }

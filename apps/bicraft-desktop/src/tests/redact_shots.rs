@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{Temp, ready, wait};
 use crate::App;
 
-fn save(h: &mut Harness<'_, App>, dir: &Option<PathBuf>, name: &str) {
+pub(super) fn save(h: &mut Harness<'_, App>, dir: &Option<PathBuf>, name: &str) {
     let img = h.render().unwrap();
     assert!(img.width() > 0 && img.height() > 0);
     let Some(dir) = dir else { return };
@@ -24,7 +24,7 @@ fn save(h: &mut Harness<'_, App>, dir: &Option<PathBuf>, name: &str) {
 }
 
 /// A project whose queries name a server, a database and a URL with a token.
-fn hub(dir: &Path) -> PathBuf {
+pub(super) fn hub(dir: &Path) -> PathBuf {
     let mut s = Session::new();
     let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     run(&mut s, "model.new", json!({"name": "Hub"}));

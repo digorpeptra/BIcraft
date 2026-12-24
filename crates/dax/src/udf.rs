@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::ast::{Define, Expr};
 use crate::index::Names;
+use crate::udf_names::{Scoped, Site};
 use crate::{Context, Diagnostic, Raw, Severity, Span, Validation};
 
 /// Most rounds of inline expansion: a function calling a function … this deep is refused
@@ -364,8 +365,9 @@ pub fn call_cycle(model: &SemanticModel, name: &str, expression: &str) -> Option
 /// type hints rule out (a table for a scalar, a scalar for a table). A reference parameter
 /// (`ColumnRef`, `MeasureRef`, `TableRef`, `CalendarRef`, `AnyRef`) takes a reference of its kind
 /// written as such, never an expression: its argument is inlined into the body as written.
-/// Arguments of untyped (`AnyVal`) parameters, variables and names that do not resolve (reported
-/// by the binder) are not checked.
+/// Arguments of untyped (`AnyVal`) parameters and names that do not resolve (reported by the
+/// binder) are not checked; a variable is refused where a column, a measure, a table or a calendar
+/// is declared, since it holds a value.
 pub(crate) fn check_call(
     names: Names<'_>,
     name: &str,
@@ -381,6 +383,27 @@ pub(crate) fn check_call(
         // the function's own definition is reported where it is defined
         return;
     };
+    check_args(names, &stored, &sig, args, span, is_var, &|_| false, diags);
+}
+
+/// [`check_call`] against a signature at hand (a model function's, or a query's `DEFINE
+/// FUNCTION`).
+///
+/// The reference page says an `expr` argument is checked where the body names the parameter, and
+/// that one the body never names is not evaluated: such an argument gets a warning, not an error.
+/// A parameter whose argument is left out is checked on its default expression, which the page
+/// says is typed only when it is used. `skip` tells the arguments checked elsewhere.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_args(
+    names: Names<'_>,
+    stored: &str,
+    sig: &UdfSignature,
+    args: &[Option<Expr>],
+    span: Span,
+    is_var: &dyn Fn(&str) -> bool,
+    skip: &dyn Fn(&Expr) -> bool,
+    diags: &mut Vec<Raw>,
+) {
     let (min, max, argc) = (sig.min_args(), sig.params.len(), args.len());
     if argc < min || argc > max {
         let expected = if min == max {
@@ -395,20 +418,104 @@ pub(crate) fn check_call(
         ));
         return;
     }
-    for (p, a) in sig.params.iter().zip(args) {
-        let Some(a) = a else { continue };
-        if let Some(problem) = argument_problem(names, p, a, is_var) {
-            diags.push(Raw::error(
+    for (i, p) in sig.params.iter().enumerate() {
+        let (problem, at) = match (args.get(i).and_then(Option::as_ref), &p.default) {
+            (Some(a), _) if skip(a) => continue,
+            (Some(a), _) => (argument_problem(names, p, a, is_var), a.span()),
+            (None, Some(d)) => {
+                let (Some(d), _) = crate::parse_expression(d) else {
+                    continue;
+                };
+                let problem = argument_problem(names, p, &d, &|_| false)
+                    .map(|m| format!("{m}: its default expression is used here"));
+                (problem, span)
+            }
+            (None, None) if p.is_ref() => (
+                Some("needs an argument: it has no default expression".to_string()),
+                span,
+            ),
+            (None, None) => continue,
+        };
+        let Some(problem) = problem else { continue };
+        let message = format!("{stored}: parameter `{}` ({}) {problem}", p.name, p.hints_label());
+        diags.push(if p.is_lazy() && !names_param(&sig.body, &p.name) {
+            Raw::warning(
                 "argument-type",
-                a.span(),
-                format!("{stored}: parameter `{}` ({}) {problem}", p.name, p.hints_label()),
-            ));
-        }
+                at,
+                format!("{message} (not an error: the function never uses the parameter)"),
+            )
+        } else {
+            Raw::error("argument-type", at, message)
+        });
     }
 }
 
+/// Whether the DAX `body` names the parameter `name` (alone, quoted or qualifying a column) where no
+/// variable of the body hides it.
+fn names_param(body: &str, name: &str) -> bool {
+    let (Some(body), _) = crate::parse_expression(body) else {
+        // reported where the function is defined
+        return true;
+    };
+    let mut found = false;
+    Scoped::default().walk(&body, &mut |_, site| {
+        if let Site::Name {
+            name: n, var: None, ..
+        }
+        | Site::Qualifier {
+            name: n, var: None, ..
+        } = site
+        {
+            found |= n.eq_ignore_ascii_case(name);
+        }
+    });
+    found
+}
+
+/// The signature a query's `DEFINE FUNCTION` declares; `slice` gives the text of a span.
+pub(crate) fn defined_signature(
+    params: &[crate::ast::FunctionParam],
+    body: &str,
+    slice: &dyn Fn(Span) -> String,
+) -> UdfSignature {
+    UdfSignature {
+        params: params
+            .iter()
+            .map(|p| {
+                let hints = p.hints.iter().map(|h| h.word.to_ascii_uppercase()).collect();
+                effective(&p.name, hints, p.default_span.map(slice))
+            })
+            .collect(),
+        body: body.to_string(),
+    }
+}
+
+/// Why the parameter `from` of a function cannot be passed on, by its name, to the parameter `to`
+/// of another: a reference parameter takes a reference of its kind, which a parameter evaluated
+/// before the call (`val`) no longer is. A lazy value or `AnyRef` may be any reference: not
+/// checked.
+pub(crate) fn passing_problem(from: &UdfParam, to: &UdfParam) -> Option<String> {
+    if !to.is_ref() {
+        return None;
+    }
+    if !from.is_lazy() {
+        return Some(format!(
+            "takes a reference, not the value of parameter `{}` ({})",
+            from.name,
+            from.hints_label()
+        ));
+    }
+    (from.is_ref() && from.kind != to.kind && from.kind != "ANYREF" && to.kind != "ANYREF").then(|| {
+        format!(
+            "does not take the reference of parameter `{}` ({})",
+            from.name,
+            from.hints_label()
+        )
+    })
+}
+
 impl UdfParam {
-    fn hints_label(&self) -> String {
+    pub(crate) fn hints_label(&self) -> String {
         match &self.subtype {
             Some(s) => format!("{} {s} {}", self.kind, self.mode),
             None => format!("{} {}", self.kind, self.mode),
@@ -429,7 +536,8 @@ enum Arg {
     /// An expression (a call, `VAR … RETURN`, a row) whose shape the syntax does not tell: never
     /// a reference.
     Expression,
-    /// A variable or a name that does not resolve.
+    Variable,
+    /// A name that does not resolve.
     Unknown,
 }
 
@@ -444,6 +552,7 @@ impl Arg {
             Arg::Column => "a column",
             Arg::Measure => "a measure",
             Arg::Expression => "an expression",
+            Arg::Variable => "a variable, which holds a value",
             Arg::Unknown => "an unresolved name",
         }
     }
@@ -452,11 +561,11 @@ impl Arg {
 fn classify(names: Names<'_>, a: &Expr, is_var: &dyn Fn(&str) -> bool) -> Arg {
     match a {
         Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => Arg::Literal,
-        Expr::Unary { .. } | Expr::Binary { .. } => Arg::Scalar,
+        Expr::Unary { .. } | Expr::Binary { .. } | Expr::Chain { .. } => Arg::Scalar,
         Expr::TableCtor { .. } => Arg::Table,
         Expr::Name { name, .. } => {
             if is_var(name) {
-                Arg::Unknown
+                Arg::Variable
             } else if names.table(name).is_some() {
                 Arg::TableName
             } else if crate::binder::model_calendar(names.model(), name) {
@@ -524,8 +633,15 @@ fn argument_problem(
             &[Arg::Calendar],
             "a calendar reference: the name of a calendar of the model",
         ),
+        // what a variable names may be passed on as any reference: not settled, so not refused
         "ANYREF" => (
-            &[Arg::Column, Arg::Measure, Arg::TableName, Arg::Calendar],
+            &[
+                Arg::Column,
+                Arg::Measure,
+                Arg::TableName,
+                Arg::Calendar,
+                Arg::Variable,
+            ],
             "a reference to a column, a measure, a table or a calendar",
         ),
         _ => return None,
@@ -550,6 +666,9 @@ pub fn inline_calls(text: &str, model: &SemanticModel) -> Result<Option<String>,
     let mut cur = text.to_string();
     let mut counter = 0usize;
     for round in 0..MAX_ROUNDS {
+        if let Some(renamed) = free_captured(&cur, model, round) {
+            cur = renamed;
+        }
         let (Some(expr), _) = crate::parse_expression(&cur) else {
             return if round == 0 {
                 Ok(None)
@@ -621,72 +740,219 @@ fn expand(
     let (Some(body), _) = crate::parse_expression(&sig.body) else {
         return Err(format!("the body of function {stored} does not parse"));
     };
-    // what each parameter stands for in the body, and the variables of the `val` ones
+    // what each parameter stands for in the body, and the variables of the `val` ones; the
+    // defaults last, since one may read the parameters without a default
     let mut bindings = Vec::new();
-    let mut subst: Vec<(String, String, bool)> = Vec::new(); // (upper name, text, simple)
-    for (i, p) in sig.params.iter().enumerate() {
-        let given = args.get(i).and_then(Option::as_ref);
-        let (value, simple) = match given {
-            Some(a) => (
+    let mut stands: Vec<Stand> = Vec::new();
+    let given = |i: usize| args.get(i).and_then(Option::as_ref);
+    let defaulted = |i: usize, p: &UdfParam| given(i).is_none() && p.default.is_some();
+    let ordered = || sig.params.iter().enumerate();
+    let first = ordered().filter(|(i, p)| !defaulted(*i, p));
+    let last = ordered().filter(|(i, p)| defaulted(*i, p));
+    for (i, p) in first.chain(last) {
+        let (value, simple) = match (given(i), &p.default) {
+            (Some(a), _) => (
                 arg_text(a),
                 matches!(a, Expr::Column { .. } | Expr::Name { .. } | Expr::Call { .. }),
             ),
-            None => match &p.default {
-                Some(d) => (d.clone(), false),
-                None => ("BLANK()".to_string(), true),
-            },
+            (None, Some(d)) => {
+                let (Some(e), _) = crate::parse_expression(d) else {
+                    return Err(format!(
+                        "a default expression of function {stored} does not parse"
+                    ));
+                };
+                let required: Vec<&Stand> = stands.iter().filter(|s| s.required).collect();
+                (substitute(model, d, &e, &required, k), false)
+            }
+            (None, None) => ("BLANK()".to_string(), true),
         };
-        if p.is_lazy() {
-            subst.push((p.name.to_ascii_uppercase(), value, simple));
+        let required = p.default.is_none();
+        let name = p.name.clone();
+        stands.push(if p.is_lazy() {
+            Stand {
+                name,
+                text: value,
+                simple,
+                required,
+            }
         } else {
             let var = format!("__udf{k}_{i}");
             bindings.push(format!("VAR {var} = ({value})"));
-            subst.push((p.name.to_ascii_uppercase(), var, true));
-        }
-    }
-    // the body with its parameters replaced
-    let mut edits: Vec<(Span, String)> = Vec::new();
-    let find = |n: &str| subst.iter().find(|(u, _, _)| *u == n.to_ascii_uppercase());
-    let mut stack = vec![&body];
-    while let Some(e) = stack.pop() {
-        match e {
-            Expr::Name {
+            Stand {
                 name,
-                quoted: false,
-                span,
-            } => {
-                if let Some((_, t, simple)) = find(name) {
-                    let t = if *simple { t.clone() } else { format!("({t})") };
-                    edits.push((*span, t));
-                }
+                text: var,
+                simple: true,
+                required,
             }
-            Expr::Column {
-                table: Some(t),
-                table_span: Some(ts),
-                ..
-            } => {
-                if let Some((_, value, _)) = find(t) {
-                    edits.push((*ts, value.clone()));
-                }
-            }
-            _ => crate::query::push_children(e, &mut stack),
-        }
+        });
     }
-    edits.sort_by_key(|(s, _)| s.start);
-    let mut new_body = String::with_capacity(sig.body.len());
-    let mut at = 0usize;
-    for (s, t) in edits {
-        if s.start < at {
-            continue;
-        }
-        new_body.push_str(sig.body.get(at..s.start).unwrap_or_default());
-        new_body.push_str(&t);
-        at = s.end;
-    }
-    new_body.push_str(sig.body.get(at..).unwrap_or_default());
+    let new_body = substitute(model, &sig.body, &body, &stands.iter().collect::<Vec<_>>(), k);
     Ok(if bindings.is_empty() {
         format!("({new_body})")
     } else {
         format!("({}\nRETURN ({new_body}))", bindings.join("\n"))
     })
+}
+
+/// What a parameter stands for in the expansion of a call.
+struct Stand {
+    name: String,
+    /// The variable of a `val` parameter, or the text of an `expr` one.
+    text: String,
+    /// `text` needs no parentheses in an expression.
+    simple: bool,
+    /// The parameter has no default expression.
+    required: bool,
+}
+
+/// `text`, whose tree is `e`, with the parameters `stands` replaced where no variable of `e` hides
+/// them. A variable of `e` whose name one of the inserted texts reads is renamed `__udf{k}_v{n}`:
+/// that text means the caller's name.
+fn substitute(model: &SemanticModel, text: &str, e: &Expr, stands: &[&Stand], k: usize) -> String {
+    let find = |n: &str| stands.iter().find(|s| s.name.eq_ignore_ascii_case(n));
+    let mut names = Scoped::default();
+    let mut edits: Vec<(Span, String)> = Vec::new();
+    let mut reads: Vec<(Span, usize)> = Vec::new();
+    let mut inserted = std::collections::HashSet::new();
+    names.walk(e, &mut |_, site| match site {
+        Site::Name {
+            span, var: Some(v), ..
+        } => reads.push((span, v)),
+        Site::Name {
+            name,
+            span,
+            var: None,
+        } => {
+            if let Some(s) = find(name) {
+                inserted.insert(s.name.as_str());
+                edits.push((
+                    span,
+                    if s.simple {
+                        s.text.clone()
+                    } else {
+                        format!("({})", s.text)
+                    },
+                ));
+            }
+        }
+        Site::Qualifier {
+            name,
+            span,
+            var: None,
+        } if model.table(name).is_none() => {
+            if let Some(s) = find(name) {
+                inserted.insert(s.name.as_str());
+                edits.push((span, s.text.clone()));
+            }
+        }
+        Site::Qualifier { .. } | Site::Call { .. } => {}
+    });
+    let read: std::collections::HashSet<String> = stands
+        .iter()
+        .filter(|s| inserted.contains(s.name.as_str()))
+        .flat_map(|s| crate::tokenize(&s.text))
+        .filter_map(|t| match t.kind {
+            crate::TokenKind::Ident(n) | crate::TokenKind::QuotedTable(n) => Some(n.to_ascii_uppercase()),
+            _ => None,
+        })
+        .collect();
+    let clash = |i: usize| {
+        names
+            .bound
+            .get(i)
+            .is_some_and(|b| read.contains(&b.name.to_ascii_uppercase()))
+    };
+    for (i, b) in names.bound.iter().enumerate().filter(|(i, _)| clash(*i)) {
+        edits.push((b.name_span, format!("__udf{k}_v{i}")));
+    }
+    edits.extend(
+        reads
+            .into_iter()
+            .filter(|(_, v)| clash(*v))
+            .map(|(s, v)| (s, format!("__udf{k}_v{v}"))),
+    );
+    splice(text, edits)
+}
+
+/// `text` with each span of `edits` replaced.
+fn splice(text: &str, mut edits: Vec<(Span, String)>) -> String {
+    edits.sort_by_key(|(s, _)| s.start);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    for (s, t) in edits {
+        if s.start < at {
+            continue;
+        }
+        out.push_str(text.get(at..s.start).unwrap_or_default());
+        out.push_str(&t);
+        at = s.end;
+    }
+    out.push_str(text.get(at..).unwrap_or_default());
+    out
+}
+
+/// `text` with every variable renamed `__udfv{round}_{name}` that would hide, at the call of a
+/// model function, a table or calendar its definition names: a function's body means the model's
+/// objects, not the variables of its caller. `None`: no variable does.
+fn free_captured(text: &str, model: &SemanticModel, round: usize) -> Option<String> {
+    let (expr, _) = crate::parse_expression(text);
+    let expr = expr?;
+    let mut names = Scoped::default();
+    let mut reads: Vec<(Span, usize)> = Vec::new();
+    let mut captured = std::collections::HashSet::new();
+    let mut free: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    names.walk(&expr, &mut |scoped, site| match site {
+        Site::Name {
+            span, var: Some(v), ..
+        } => reads.push((span, v)),
+        Site::Call { name } if !scoped.scope.is_empty() && crate::lookup_function(name).is_none() => {
+            let own = free
+                .entry(name.to_ascii_uppercase())
+                .or_insert_with(|| free_names(model, name));
+            captured.extend(own.iter().filter_map(|n| scoped.var(n)));
+        }
+        _ => {}
+    });
+    if captured.is_empty() {
+        return None;
+    }
+    let new = |i: usize| {
+        let name = names.bound.get(i).map_or("", |b| b.name);
+        format!("__udfv{round}_{name}")
+    };
+    let mut edits: Vec<(Span, String)> = captured
+        .iter()
+        .filter_map(|i| Some((names.bound.get(*i)?.name_span, new(*i))))
+        .collect();
+    edits.extend(
+        reads
+            .into_iter()
+            .filter(|(_, v)| captured.contains(v))
+            .map(|(s, v)| (s, new(v))),
+    );
+    Some(splice(text, edits))
+}
+
+/// The names the definition of the model function `name` reads that are neither its parameters nor
+/// variables of its own.
+fn free_names(model: &SemanticModel, name: &str) -> Vec<String> {
+    let Some(sig) = model_function(model, name).and_then(|(_, def)| parse_function(&def).ok()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let texts = sig.params.iter().filter_map(|p| p.default.as_deref());
+    for text in texts.chain([sig.body.as_str()]) {
+        let (Some(e), _) = crate::parse_expression(text) else {
+            continue;
+        };
+        Scoped::default().walk(&e, &mut |_, site| {
+            if let Site::Name { name, var: None, .. } = site
+                && !sig.params.iter().any(|p| p.name.eq_ignore_ascii_case(name))
+                && !out.iter().any(|n| n.eq_ignore_ascii_case(name))
+            {
+                out.push(name.to_string());
+            }
+        });
+    }
+    out
 }

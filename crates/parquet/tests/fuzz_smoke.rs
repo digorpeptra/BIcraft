@@ -2,8 +2,12 @@
 //! BIcraft's own writer with bytes changed or cut, never panic, what reads stays within the caps,
 //! and the typed columns a load reads hold the same values.
 
+use std::sync::Arc;
+
+use bicraft_parquet::nested::Nested;
 use bicraft_parquet::write::{Codec, Column, Encoding, File, Logical, Unit};
-use bicraft_parquet::{Budget, Caps, ColumnValues, Reader};
+use bicraft_parquet::write_nested::{self, Field, Kind, Pages};
+use bicraft_parquet::{Budget, Caps, ColumnValues, Reader, Value};
 
 fn xorshift(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -66,6 +70,40 @@ fn seeds() -> Vec<Vec<u8>> {
             .to_bytes(),
     );
     out
+}
+
+/// A file of nested columns, plain and compressed.
+fn nested() -> Vec<Vec<u8>> {
+    let fields = [
+        Field::group(
+            "add",
+            vec![Field::value("path", Kind::Text), Field::map("values")],
+        ),
+        Field::list("names"),
+    ];
+    let group = |fields: Vec<(&str, Nested)>| {
+        Nested::Group(fields.into_iter().map(|(n, v)| (Arc::from(n), v)).collect())
+    };
+    let text = |s: String| Nested::Value(Value::Text(s));
+    let rows: Vec<Nested> = (0..30)
+        .map(|i| {
+            let pair = |k: usize| group(vec![("key", text(format!("k{k}"))), ("value", Nested::Null)]);
+            let values = group(vec![("key_value", Nested::List((0..i % 4).map(pair).collect()))]);
+            let item = |k: usize| group(vec![("element", text(format!("n{k}")))]);
+            let names = group(vec![("list", Nested::List((0..i % 3).map(item).collect()))]);
+            let add = group(vec![("path", text(format!("p{i}"))), ("values", values)]);
+            let add = if i % 5 == 0 { Nested::Null } else { add };
+            group(vec![("add", add), ("names", names)])
+        })
+        .collect();
+    let how = |snappy, v2, dictionary| Pages {
+        snappy,
+        v2,
+        dictionary,
+    };
+    [how(false, false, false), how(true, true, true)]
+        .map(|how| write_nested::to_bytes(&fields, &rows, how))
+        .into()
 }
 
 /// The row groups of a file read by `read`, `None` when one is refused.
@@ -144,4 +182,32 @@ fn mutated_files_never_panic() {
         }
     }
     assert!(read > 1000 && coded > 100, "{read} columns read, {coded} coded");
+}
+
+/// Changed or cut files of nested columns: never a panic, and what reads keeps the row count.
+#[test]
+fn mutated_nested_files_never_panic() {
+    let caps = Caps {
+        max_rows: 1000,
+        max_cells: 100_000,
+        max_value_total: 1 << 20,
+        ..Default::default()
+    };
+    let read = |bytes: &[u8]| bicraft_parquet::nested::read(bytes, &caps, &|_| true);
+    let mut state = 0x0DDB_1A5E_5BAD_5EEDu64;
+    let mut ok = 0;
+    for good in nested() {
+        assert_eq!(read(&good).map(|rows| rows.len()).ok(), Some(30));
+        for _ in 0..4000 {
+            let mut bytes = good.clone();
+            for _ in 0..1 + xorshift(&mut state) % 4 {
+                let at = (xorshift(&mut state) as usize) % bytes.len();
+                bytes[at] = (xorshift(&mut state) >> 40) as u8;
+            }
+            let cut = (xorshift(&mut state) as usize) % (bytes.len() + 1);
+            ok += usize::from(read(&bytes).is_ok_and(|rows| rows.len() <= 1000));
+            assert!(read(&bytes[..cut]).is_err() || cut == bytes.len());
+        }
+    }
+    assert!(ok > 100, "{ok} read");
 }

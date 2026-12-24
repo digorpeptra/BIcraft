@@ -319,7 +319,7 @@ const ATHENA_DSN_SECRET: &str = "wrong-athena-ui-dsn-secret";
 
 /// An Athena endpoint holding `AwsDataCatalog.sales.orders`, and a DSN `Shop` that reaches it with
 /// a wrong key of its own, written in an `odbc.ini` under the test's own folder.
-fn athena() -> (bicraft_athena::fake::FakeServer, std::path::PathBuf) {
+fn athena() -> (bicraft_athena::fake::FakeServer, crate::tempdir::TempPath) {
     use bicraft_athena::fake::{self, Column, Script, Table};
     let orders = Table {
         name: "orders".into(),
@@ -339,11 +339,7 @@ fn athena() -> (bicraft_athena::fake::FakeServer, std::path::PathBuf) {
         vec![("AwsDataCatalog".into(), vec![("sales".into(), vec![orders])])],
     ))
     .unwrap();
-    // one folder per fake endpoint (its port is in its address)
-    let port: String = srv.endpoint().chars().filter(char::is_ascii_digit).collect();
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-athena-{}-{port}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let ini = dir.join("odbc.ini");
+    let ini = crate::tempdir::TempPath::new("ui-athena", "odbc.ini");
     std::fs::write(
         &ini,
         format!(
@@ -420,7 +416,6 @@ fn the_athena_entry_signs_with_the_key_typed_and_loads() {
     until(&mut h, "the table is in the model", |a| has_table(a, "orders"));
     assert!(!secret_kept(&h, ATHENA_SECRET));
     assert!(srv.seen().requests.iter().all(|r| r.authorized));
-    let _ = std::fs::remove_dir_all(ini.parent().unwrap_or(&ini));
 }
 
 /// The fake sharing server's token only.

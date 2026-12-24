@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use bicraft_render::lines::{Cell, Rows};
 use bicraft_report::Visual;
 use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
@@ -98,6 +99,59 @@ fn cell_of(values: &[CellValue], c: usize) -> Out {
     match values.get(c) {
         None | Some(CellValue::Null) => Out::Blank,
         Some(v) => Out::Cell(v.clone()),
+    }
+}
+
+/// Every row of a chart as its codes give it: what its analysis lines read.
+struct Coded<'a> {
+    /// Each row's axis and legend codes, in the visual's order.
+    rows: Vec<(u32, u32)>,
+    /// The axis' and the legend's data columns and values.
+    axis: (usize, &'a [CellValue]),
+    legend: Option<(usize, &'a [CellValue])>,
+    /// The data column of each point, and every slot's points.
+    points: &'a [usize],
+    ys: &'a [Option<f64>],
+    /// How many codes the axis has.
+    cards: usize,
+}
+
+impl Coded<'_> {
+    /// The stored value of a grouping cell; `None` for a point's.
+    fn stored(&self, row: usize, column: usize) -> Option<&CellValue> {
+        let (c, s) = self.rows.get(row)?;
+        match self.legend {
+            _ if column == self.axis.0 => self.axis.1.get(*c as usize),
+            Some((l, values)) if column == l => values.get(*s as usize),
+            _ => None,
+        }
+    }
+
+    fn point(&self, row: usize, column: usize) -> Option<f64> {
+        let (c, s) = self.rows.get(row)?;
+        let j = self.points.iter().position(|p| *p == column)?;
+        let slot = (*s as usize).checked_mul(self.cards)?.checked_add(*c as usize)?;
+        self.ys
+            .get(slot.checked_mul(self.points.len())?.checked_add(j)?)
+            .copied()
+            .flatten()
+    }
+}
+
+impl Rows for Coded<'_> {
+    fn count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn cell(&self, row: usize, column: usize) -> Cell<'_> {
+        match self.stored(row, column) {
+            Some(v) => super::analytics::line_cell(v),
+            None => self.point(row, column).map_or(Cell::Blank, Cell::Num),
+        }
+    }
+
+    fn value(&self, row: usize, column: usize) -> Value {
+        self.stored(row, column).map_or(Value::Null, cell_json)
     }
 }
 
@@ -536,6 +590,36 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
         (cat_here, cats)
     };
 
+    // the analysis lines, from every row (once reduced, the caller sees the points kept only)
+    let asked = reduced
+        .then(|| super::analytics::asked(v, Some(ev.ctx.model)))
+        .flatten();
+    let lines = asked.and_then(|asked| {
+        let at = |c: usize, s: usize| Some((u32::try_from(c).ok()?, u32::try_from(s).ok()?));
+        let present = |(c, s): &(usize, usize)| is_present(*c, *s);
+        // in the visual's order
+        let rows: Vec<(u32, u32)> = if ser_first {
+            let all = series
+                .iter()
+                .flat_map(|s| order.iter().map(move |(_, c)| (*c, *s)));
+            all.filter(present).filter_map(|(c, s)| at(c, s)).collect()
+        } else {
+            let all = order
+                .iter()
+                .flat_map(|(_, c)| series.iter().map(move |s| (*c, *s)));
+            all.filter(present).filter_map(|(c, s)| at(c, s)).collect()
+        };
+        let coded = Coded {
+            rows,
+            axis: (ci, &cdata.values),
+            legend: li.map(|li| (li, svalues)),
+            points: &point_cols,
+            ys: &ys,
+            cards: ccard,
+        };
+        bicraft_render::lines::of_rows(&asked, &columns, &[], &coded)
+    });
+
     // the rows of the categories kept (the caller sorts them)
     let cvalues = &cdata.values;
     let mut rows: Vec<Vec<Out>> = Vec::new();
@@ -574,6 +658,9 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
                 .map(|s| svalues.get(*s).map_or(Value::Null, cell_json))
                 .collect();
             m.insert("series".into(), Value::Array(firsts));
+        }
+        if let Some(l) = lines {
+            m.insert(super::analytics::LINES.into(), l);
         }
         Value::Object(m)
     });

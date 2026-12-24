@@ -131,6 +131,14 @@ fn text(v: &Value, target: &str) {
     for w in list("warnings") {
         outln!("warning: {}", w.as_str().unwrap_or_default());
     }
+    // what the reader of a .vpax, a .pbids… remarked and left out
+    let read = |k: &str| v["source_read"][k].as_array().cloned().unwrap_or_default();
+    for n in read("notes") {
+        outln!("note: {}", n["text"].as_str().unwrap_or_default());
+    }
+    for u in read("unread") {
+        outln!("not used: {}", u["place"].as_str().unwrap_or_default());
+    }
     for e in list("errors") {
         outln!("error: {}", e.as_str().unwrap_or_default());
     }

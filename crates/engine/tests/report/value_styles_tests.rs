@@ -321,6 +321,29 @@ fn applies_to_legends_categories_pies_tables_and_matrices() {
     assert!(value_colors(&mut s, &line).is_empty());
 }
 
+/// The author's colour for `WEST` is that of the value `West` (G369): kept, then replaced in place.
+#[test]
+fn the_authors_colour_is_found_by_another_spelling() {
+    let mut s = session();
+    let fields = json!([{"role": "Category", "field": "Sales[Region]"}, {"role": "Y", "field": "[Total]"}]);
+    let chart = add(&mut s, "clusteredColumnChart", fields);
+    let p = page(&s);
+    run(
+        &mut s,
+        "visual.series",
+        json!({"page": p, "visual": chart, "colors": {"Sales[Region]=WEST": "#123456"}}),
+    );
+    set(&mut s, "Region", region_styles());
+    let c = value_colors(&mut s, &chart);
+    let of = |c: &HashMap<String, String>, v: &str| c.get(v).cloned();
+    assert_eq!(of(&c, "WEST").as_deref(), Some("#123456"), "{c:?}");
+    assert_eq!(of(&c, "West"), None, "{c:?}");
+    run(&mut s, "model.apply_value_styles", json!({"override": true}));
+    let c = value_colors(&mut s, &chart);
+    assert_eq!(of(&c, "WEST").as_deref(), Some("#AA0000"), "{c:?}");
+    assert_eq!(of(&c, "West"), None, "{c:?}");
+}
+
 #[test]
 fn keeps_the_authors_colour_unless_override_and_undoes_in_one_step() {
     let mut s = session();

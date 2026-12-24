@@ -298,9 +298,8 @@ The tool must build and pass its tests on all three.
   breakage; code shared by all platforms uses egui's `command` modifier (Cmd on macOS) and the
   platform's own folders. The macOS binaries are unsigned until there is an Apple developer
   account.
-- Test on Linux through WSL: `cargo xtask wsl ci` runs the gate inside an Ubuntu distro with a
-  Linux-side target dir (`~/target/bicraft`, or `$BICRAFT_WSL_TARGET_DIR`); on Linux it runs
-  locally.
+- Test on Linux on GitHub's runners (`.github/workflows/ci.yml`) or on any Linux machine
+  (`cargo xtask ci`).
 - Writers emit byte-identical output on every platform: watch path separators, case sensitivity
   (PBIP/PBIR folder names come from page and visual names) and CRLF/LF; `.gitattributes` pins
   fixture line endings.
@@ -311,12 +310,15 @@ The tool must build and pass its tests on all three.
 `cargo xtask layers`, `cargo xtask docs` (no Desktop performance figure in committed Markdown,
 `licenses/` up to date), `cargo xtask module-docs` (every non-test module starts with a `//!`
 line saying its role and a valid `Role:` line, except the modules on `xtask/map-undocumented.txt`),
+`cargo xtask temp-dirs` (temporary folders come from the guards that remove them:
+`testsupport/tempdir.rs` in tests, `bicraft_env::scratch` in shipped code),
 `cargo xtask assets`
 (every asset has an `ATTRIBUTION.md` row), the profile check
 (tests keep overflow checks and debug assertions), `cargo clippy --workspace --all-targets
 --all-features -- -D warnings`, the workspace tests (cargo-nextest when installed, else `cargo
 test`) and doctests, then the wasm32 check of the browser app. It stops at the first failure. A
-change is done only when it passes on **both** Windows and Linux locally; macOS is checked by
+change is done only when it passes on **both** Windows and Linux, locally or on GitHub's runners (a
+cancelled or timed-out job is not a pass); macOS is checked by
 `cargo check --target aarch64-apple-darwin` locally and on the runners at the next public build. Heavy tests and long fuzz loops
 run nightly (`cargo xtask heavy`, [docs/ci.md](docs/ci.md)).
 `cargo xtask plan-check` (planning docs: gaps rows and entries, links, ROADMAP counters, the progress
@@ -329,6 +331,9 @@ log) runs at each merge and in its own CI job, apart from the code gate.
 - Build output stays outside the repository: set `CARGO_TARGET_DIR` (a synced folder would sync
   gigabytes). Build and test only the crates you touch while iterating. Parallel agents edit
   only the crates they own.
+- A small machine (a cloud session, a few cores) builds and tests only the crates it changed, pushes its own
+  branch after each finished step, and reports which checks did not run; the maintainers run the full
+  gate on the merged branch.
 
 #### Cache and disk-space discipline
 
@@ -340,9 +345,8 @@ log) runs at each merge and in its own CI job, apart from the code gate.
 - At task completion, inventory temporary caches and remove obsolete ones within the authorized
   scope. Verify exact paths, regenerable contents and absence of active users before deletion.
   Preserve primary caches, sources, data and active work; never perform a blind global purge.
-- Include WSL caches and large working files in disk checks. Distinguish apparent size,
-  allocated space and measured net recovery. Linux deletion may require TRIM and an authorized
-  offline WSL disk compaction to return space to Windows.
+- Include the caches of virtual machines and large working files in disk checks. Distinguish
+  apparent size, allocated space and measured net recovery.
 - Report remaining large caches and pending cleanup at handoff. This is a working discipline,
   not an automatic cleanup service.
 

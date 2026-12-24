@@ -365,9 +365,39 @@ export function textW(x: number, y: number, s: string, size: number, fill: strin
     return p;
 }
 
+/** Code points East Asian fonts draw on a whole square (the Wide and Fullwidth ones of Unicode's East Asian Width, by block). The twin of crates/render/src/look.rs `WIDE`. */
+const WIDE = [[0x1100, 0x115f], [0x2e80, 0x303e], [0x3041, 0xa4cf], [0xa960, 0xa97f], [0xac00, 0xd7a3], [0xf900, 0xfaff], [0xfe30, 0xfe6f], [0xff01, 0xff60], [0xffe0, 0xffe6], [0x1f300, 0x1f64f], [0x1f900, 0x1f9ff], [0x20000, 0x3fffd]];
+
+function unitsOf(c: string): number {
+    const p = c.codePointAt(0) as number;
+    return p >= 0x1100 && WIDE.some((r) => p >= r[0] && p <= r[1]) ? 2 : 1;
+}
+
+/** A text's length in average letters (0.55 of its size each): a Japanese or Chinese character counts two. */
+export function widthUnits(s: string): number {
+    return Array.from(s).reduce((n, c) => n + unitsOf(c), 0);
+}
+
+/** `s` shortened with an ellipsis to `n` average letters ([`widthUnits`]). */
+export function clipTo(s: string, n: number): string {
+    if (widthUnits(s) <= n) {
+        return s;
+    }
+    let out = "";
+    let left = n - 1;
+    for (const c of Array.from(s)) {
+        left -= unitsOf(c);
+        if (left < 0) {
+            break;
+        }
+        out += c;
+    }
+    return out + "…";
+}
+
 /** A text's estimated width, as the layouts estimate it. */
 function estW(s: string, size: number): number {
-    return Array.from(s).length * size * 0.55;
+    return widthUnits(s) * size * 0.55;
 }
 
 /**

@@ -21,7 +21,7 @@ use crate::model_view::{Item, Sel};
 use crate::object_menus::Extra;
 use crate::panes::Pane;
 use crate::registry::{self, At, Cmd, Context, Effect, Kind, Obj, Tab};
-use crate::ribbon_layout::{self, Item as Button, MenuButton, Own};
+use crate::ribbon_layout::{self, Group, Item as Button, MenuButton, Own};
 use crate::widgets;
 
 /// The fixed tabs after File, in tab-row order.
@@ -80,6 +80,8 @@ pub struct DocUi {
     pub parameter: Option<crate::param_dialog::ParamDialog>,
     /// The New date table dialog, while it is open (`crate::date_table_dialog`).
     pub date_table: Option<crate::date_table_dialog::Dialog>,
+    /// The Mark as date table dialog, while it is open (`crate::mark_date_dialog`).
+    pub mark_date: Option<crate::mark_date_dialog::Dialog>,
     /// The Insert › Icons gallery, while it is open (`crate::icon_gallery`).
     pub icons: Option<crate::icon_gallery::Gallery>,
     /// The Groups dialog (New group, Edit groups), while it is open (`crate::group_dialog`).
@@ -102,6 +104,8 @@ pub struct DocUi {
     pub embed: Option<crate::embed_tokens::Dialog>,
     /// A frame's Export to PDF or Print is waiting for the server.
     pub frame_export: bool,
+    /// The pages a frame's Export to PDF and Print take.
+    pub frame_pages: crate::reading::FramePages,
     /// The Autodetect relationships dialog, while it is open ([`crate::autodetect`]).
     pub autodetect: Option<crate::autodetect::Dialog>,
     /// The Edit parameters dialog, while it is open ([`crate::param_edit`]).
@@ -116,6 +120,8 @@ pub struct DocUi {
     pub perspective: Option<crate::perspective_dialog::Dialog>,
     /// The Customize theme dialog, while it is open ([`crate::theme_dialog`]).
     pub theme: Option<crate::theme_dialog::Dialog>,
+    /// The Visualizations pane's Theme tab: the theme it was read from and its settings.
+    pub theme_tab: Option<(Value, crate::theme_dialog::Dialog)>,
     /// The custom visuals' upload, Remove window and gallery icons ([`crate::custom_visuals`]).
     pub custom_visuals: crate::custom_visuals::CvUi,
     /// The storage mode confirmation (switching to Import), while it is open ([`crate::storage_ui`]).
@@ -132,6 +138,8 @@ pub struct DocUi {
     pub follow: crate::follow::Follow,
     /// The Problems pane (`crate::problems_pane`).
     pub problems: crate::problems_pane::ProblemsUi,
+    /// The Import notes dialog and what it lists ([`crate::import_notes`]).
+    pub import_notes: crate::import_notes::ImportNotes,
     /// Get data's gallery and Navigator, while open (`crate::get_data`).
     pub get_data: Option<crate::get_data::GetData>,
     /// Data source settings, while open (`crate::source_settings`).
@@ -232,16 +240,65 @@ pub fn show(app: &mut App, ui: &mut Ui, tab: Tab) {
     if tab == Tab::Table && app.tab == View::Data {
         crate::data_view::column_tools(app, ui);
     }
-    for group in ribbon_layout::groups(tab).iter().filter(|g| !g.items.is_empty()) {
-        if !group.shows(app) {
-            continue;
-        }
-        widgets::group(ui, l, registry::group_text(group.name, l), |ui| {
-            for item in group.items {
-                draw(app, ui, item);
-            }
+    let groups: Vec<&Group> = ribbon_layout::groups(tab)
+        .iter()
+        .filter(|g| !g.items.is_empty() && g.shows(app))
+        .collect();
+    let width_id = |g: &Group, folded: bool| egui::Id::unique(("ribbon-group", tab, g.name, l.tag(), folded));
+    let folded = folded(ui, &groups, width_id);
+    for (group, folded) in groups.into_iter().zip(folded) {
+        let from = ui.cursor().min.x;
+        let name = registry::group_text(group.name, l);
+        widgets::group(ui, l, name, |ui| {
+            let Some(icon) = group.fold.filter(|_| folded) else {
+                for item in group.items {
+                    draw(app, ui, item);
+                }
+                return;
+            };
+            let r = widgets::menu_button(ui, icon, name, true);
+            crate::key_tips::group_menu(app, ui, tab, group.name, &r).show(|ui| {
+                ui.horizontal_top(|ui| {
+                    for item in group.items {
+                        draw(app, ui, item);
+                    }
+                });
+            });
         });
+        let (id, w) = (width_id(group, folded), ui.cursor().min.x - from);
+        if ui
+            .data(|d| d.get_temp::<f32>(id))
+            .is_none_or(|x| (x - w).abs() > 0.5)
+        {
+            ui.data_mut(|d| d.insert_temp(id, w));
+            ui.ctx().request_repaint();
+        }
     }
+}
+
+/// Which of `groups` fold for the tab to fit its card, the last first; none until each has been
+/// drawn whole once (`width_id`: where a group's width is kept, whole or folded).
+fn folded(ui: &Ui, groups: &[&Group], width_id: impl Fn(&Group, bool) -> egui::Id) -> Vec<bool> {
+    let mut out = vec![false; groups.len()];
+    let width = |g: &Group, folded| ui.data(|d| d.get_temp::<f32>(width_id(g, folded)));
+    let Some(whole) = groups
+        .iter()
+        .map(|g| width(g, false))
+        .collect::<Option<Vec<f32>>>()
+    else {
+        return out;
+    };
+    let mut total = ui.min_rect().width() + whole.iter().sum::<f32>();
+    for ((g, w), fold) in groups.iter().zip(&whole).zip(&mut out).rev() {
+        if total <= ui.clip_rect().width() {
+            break;
+        }
+        if g.fold.is_some() {
+            *fold = true;
+            total -= (w - width(g, true).unwrap_or(0.0)).max(0.0);
+        }
+    }
+    out
 }
 
 fn draw(app: &mut App, ui: &mut Ui, item: &Button) {
@@ -328,8 +385,7 @@ fn own(app: &mut App, ui: &mut Ui, own: Own) {
 /// The type of the visual New visual adds.
 const NEW_VISUAL: &str = "columnChart";
 
-/// Mark as date table: `table.set`'s form with the date category set and the selected table, the
-/// column to pick.
+/// Mark as date table: its dialog, on the selected table.
 fn mark_date_table(app: &mut App, ui: &mut Ui) {
     let Some(c) = registry::find("table.set") else {
         return;
@@ -348,11 +404,8 @@ fn mark_date_table(app: &mut App, ui: &mut Ui) {
         Err(why) => why.clone(),
     };
     if r.on_hover_text(tip).clicked() && st.is_ok() {
-        let mut p = prefill(app, c, None);
-        if let Some(o) = p.as_object_mut() {
-            o.insert("data_category".into(), json!("Time"));
-        }
-        crate::form::open(app, c.id, p);
+        let p = prefill(app, c, None);
+        crate::mark_date_dialog::open(app, p.get("name").and_then(Value::as_str));
     }
 }
 
@@ -1223,7 +1276,7 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
             }
             close |= footer.cancel.clicked();
         });
-    if !open || close || picked.is_some() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !open || close || picked.is_some() || crate::keyboard::escape(ctx) {
         app.cmd.view = None;
     } else {
         app.cmd.result = Some((id, answer));

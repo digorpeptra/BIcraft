@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::app::App;
 use crate::i18n::Lang;
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The two ways on from a model with no tables: command, English and French label.
 const WAYS: [(&str, &str, &str); 2] = [
@@ -45,7 +45,7 @@ pub fn model(ui: &mut Ui, l: Lang, ways: &Ways) -> Option<&'static str> {
                 widgets::primary(ui, label, way.is_ok(), why)
             } else {
                 let button = egui::Button::new(label).min_size(vec2(0.0, 26.0));
-                ui.add_enabled(way.is_ok(), button).on_disabled_hover_text(why)
+                ui.add_enabled(way.is_ok(), button).why_disabled(why)
             };
             if r.clicked() {
                 clicked = Some(*id);

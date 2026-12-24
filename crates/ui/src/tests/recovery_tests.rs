@@ -18,26 +18,7 @@ use crate::shell::Caps;
 use crate::source::{Loaded, Origin};
 
 /// A scratch folder removed when dropped.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let p = std::env::temp_dir().join(format!(
-            "bicraft-ui-recovery-{name}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        Scratch(p)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+type Scratch = crate::tempdir::TempDir;
 
 /// A saved PBIP project `Shop.pbip` in `dir`, and a crashed session's journal of one edit on it.
 fn crashed(dir: &Path) -> (PathBuf, RecoveryConfig) {
@@ -87,7 +68,7 @@ fn snap(h: &egui_kittest::Harness<'_, App>) -> Value {
 #[test]
 fn the_prompt_recovers_through_the_engine() {
     let dir = Scratch::new("prompt");
-    let (path, cfg) = crashed(&dir.0);
+    let (path, cfg) = crashed(&dir);
     let mut h = recovering_app(&path, &cfg);
     h.get_by_label("Recover unsaved changes");
     h.get_by_label("Later");
@@ -113,7 +94,7 @@ fn the_prompt_recovers_through_the_engine() {
 #[test]
 fn discard_and_later_answer_the_prompt() {
     let dir = Scratch::new("discard");
-    let (path, cfg) = crashed(&dir.0);
+    let (path, cfg) = crashed(&dir);
     let mut h = recovering_app(&path, &cfg);
     h.get_by_label("Later").click();
     steps(&mut h, 3);
@@ -138,7 +119,7 @@ fn discard_and_later_answer_the_prompt() {
 #[test]
 fn the_start_screen_lists_what_a_crash_left() {
     let dir = Scratch::new("start");
-    let (path, cfg) = crashed(&dir.0);
+    let (path, cfg) = crashed(&dir);
     let mut shell = fixed(Caps::DESKTOP, None);
     let c = cfg.clone();
     shell.recovery_list = Some(Box::new(move || bicraft_engine::recovery_offers(&c)));
@@ -213,11 +194,11 @@ fn autosave_is_offered_for_projects_and_explains_otherwise() {
 fn autosave_saves_a_project_after_the_idle_delay_only() {
     let dir = Scratch::new("autosave");
     let mut s = Session::new();
-    s.execute("project.new", &json!({"dir": dir.0, "name": "Auto"}))
+    s.execute("project.new", &json!({"dir": dir.path(), "name": "Auto"}))
         .unwrap();
     s.execute("table.add", &json!({"name": "Sales"})).unwrap();
     s.execute("file.save", &json!({})).unwrap();
-    let path = dir.0.join("Auto.pbip");
+    let path = dir.join("Auto.pbip");
     let p = path.clone();
     let shell = engine_shell(Caps::DESKTOP, move || {
         let mut s = Session::new();
@@ -244,7 +225,7 @@ fn autosave_saves_a_project_after_the_idle_delay_only() {
     assert_eq!(h.state().recovery.saves, 1);
     assert_eq!(snap(&h).pointer("/dirty/model"), Some(&json!(false)));
     assert_eq!(h.state().status, "Saved automatically");
-    let on_disk = std::fs::read_dir(dir.0.join("Auto.SemanticModel/definition/tables"))
+    let on_disk = std::fs::read_dir(dir.join("Auto.SemanticModel/definition/tables"))
         .unwrap()
         .flatten()
         .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
@@ -294,11 +275,11 @@ fn autosave_saves_every_open_project_not_only_the_active_one() {
     let mut paths = Vec::new();
     for name in ["One", "Two"] {
         let mut s = Session::new();
-        s.execute("project.new", &json!({"dir": dir.0, "name": name}))
+        s.execute("project.new", &json!({"dir": dir.path(), "name": name}))
             .unwrap();
         s.execute("table.add", &json!({"name": "Sales"})).unwrap();
         s.execute("file.save", &json!({})).unwrap();
-        paths.push(dir.0.join(format!("{name}.pbip")));
+        paths.push(dir.join(format!("{name}.pbip")));
     }
     let shell = engine_shell_for(Caps::DESKTOP, |o| {
         let mut s = Session::new();
@@ -331,7 +312,7 @@ fn autosave_saves_every_open_project_not_only_the_active_one() {
         h.state().doc_tabs()
     );
     for (i, name) in ["One", "Two"].iter().enumerate() {
-        let on_disk = std::fs::read_dir(dir.0.join(format!("{name}.SemanticModel/definition/tables")))
+        let on_disk = std::fs::read_dir(dir.join(format!("{name}.SemanticModel/definition/tables")))
             .unwrap()
             .flatten()
             .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
@@ -343,7 +324,7 @@ fn autosave_saves_every_open_project_not_only_the_active_one() {
 #[test]
 fn a_never_saved_model_is_recovered_from_the_file_view() {
     let dir = Scratch::new("untitled");
-    let (path, cfg) = crashed(&dir.0);
+    let (path, cfg) = crashed(&dir);
     // that journal is recovered first: only the new model's is left
     let mut r = Session::new();
     r.set_recovery(Some(cfg.clone()));

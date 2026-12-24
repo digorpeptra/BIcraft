@@ -26,7 +26,7 @@ use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::shell::{Picked, UploadSlot};
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const EXPORT: &str = "translations.export";
 pub const IMPORT: &str = "translations.import";
@@ -242,7 +242,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 }
 
 fn show_export(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.translations_export.clone() else {
+    let Some(mut d) = app.cmd.translations_export.take() else {
         return;
     };
     let l = app.lang;
@@ -261,7 +261,7 @@ fn show_export(app: &mut App, ctx: &egui::Context) {
             });
             export_footer(app, ui, &mut d, l, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     app.cmd.translations_export = (open && !close).then_some(d);
@@ -355,7 +355,7 @@ fn export_body(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang) {
     ui.horizontal(|ui| {
         let r = ui.label(l.t("New culture (e.g. de-DE)", "Nouvelle culture (ex. de-DE)"));
         ui.add(
-            egui::TextEdit::singleline(&mut d.extra)
+            crate::text_box::TextEdit::singleline(&mut d.extra)
                 .char_limit(64)
                 .desired_width(120.0),
         )
@@ -387,7 +387,7 @@ fn export_body(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang) {
         ui.horizontal(|ui| {
             let r = ui.label(l.t("File name", "Nom du fichier"));
             ui.add(
-                egui::TextEdit::singleline(&mut d.target)
+                crate::text_box::TextEdit::singleline(&mut d.target)
                     .char_limit(300)
                     .desired_width(220.0),
             )
@@ -425,7 +425,7 @@ fn export_body(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang) {
 }
 
 fn show_import(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.translations_import.clone() else {
+    let Some(mut d) = app.cmd.translations_import.take() else {
         return;
     };
     let l = app.lang;
@@ -447,7 +447,7 @@ fn show_import(app: &mut App, ctx: &egui::Context) {
             });
             import_footer(ui, &d, l, &mut calls, &mut close);
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     // one dialog at a time
@@ -522,6 +522,7 @@ fn import_body(
                     !busy,
                     egui::Button::new(l.t("Choose a file…", "Choisir un fichier…")),
                 )
+                .why(!busy, l.t("Running…", "Exécution…"))
                 .clicked()
             {
                 *choose = true;
@@ -534,13 +535,18 @@ fn import_body(
         ui.horizontal(|ui| {
             let r = ui.label(l.t("File", "Fichier"));
             ui.add(
-                egui::TextEdit::singleline(&mut d.name)
+                crate::text_box::TextEdit::singleline(&mut d.name)
                     .char_limit(1000)
                     .desired_width(460.0),
             )
             .labelled_by(r.id);
             let ok = !d.name.trim().is_empty();
-            let b = ui.add_enabled(ok, egui::Button::new(l.t("Preview", "Aperçu")));
+            let b = ui
+                .add_enabled(ok, egui::Button::new(l.t("Preview", "Aperçu")))
+                .why(
+                    ok,
+                    l.t("Type a file name first.", "Saisissez d'abord un nom de fichier."),
+                );
             if b.clicked() {
                 preview_now = true;
             }

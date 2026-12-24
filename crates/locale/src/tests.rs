@@ -444,3 +444,41 @@ fn serbian_is_found_by_its_script() {
         assert_eq!(lcid::lcid(name), Some(lcid), "{name}");
     }
 }
+
+/// A whole number of 19 digits is written with all of them (a double holds 15 to 17); a format that
+/// scales it, or shows it in scientific notation, goes by the double.
+#[test]
+fn a_whole_number_keeps_its_digits() {
+    use crate::vb::{Value, format, format_ungrouped};
+    let us = crate::Locale::en_us();
+    let n = 1_234_567_890_123_456_789;
+    let f = |n: i64, f: &str| format(Value::Whole(n), f, us).unwrap();
+    assert_eq!(f(n, ""), "1234567890123456789");
+    assert_eq!(f(-n, "General Number"), "-1234567890123456789");
+    assert_eq!(f(n, "0"), "1234567890123456789");
+    assert_eq!(f(-n, "#,0.00"), "-1,234,567,890,123,456,789.00");
+    assert_eq!(f(-n, "0;(0)"), "(1234567890123456789)");
+    assert_eq!(f(n, "Standard"), "1,234,567,890,123,456,789.00");
+    assert_eq!(f(n, "Currency"), "$1,234,567,890,123,456,789.00");
+    assert_eq!(f(i64::MIN, "0"), "-9223372036854775808");
+    let plain = format_ungrouped(Value::Whole(n), "#,0", us);
+    assert_eq!(plain.as_deref(), Some("1234567890123456789"));
+    // the same text as the number's otherwise
+    for (n, s) in [
+        (0, "#"),
+        (0, "0;(0);\"zero\""),
+        (-5, "0;(0)"),
+        (12, "0.00%"),
+        (1_234_567, "#,0,\"K\""),
+        (n, "0.00E+00"),
+        (n, "#,0,,\"M\""),
+        (45_000, "yyyy-mm-dd"),
+        (1, "Yes/No"),
+    ] {
+        assert_eq!(
+            format(Value::Whole(n), s, us),
+            format(Value::Number(n as f64), s, us),
+            "{n} {s}"
+        );
+    }
+}

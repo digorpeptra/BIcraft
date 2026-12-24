@@ -82,3 +82,38 @@ fn an_empty_page_says_how_to_add_a_visual_until_it_has_one() {
     steps(&mut h, 6);
     assert!(h.query_by_label(PICK).is_none());
 }
+
+/// A server workspace whose session has no file yet: nothing is said about a file or its model, and
+/// the workspace's files are one click away; a frame that only shows a report has no such button.
+#[test]
+fn a_workspace_without_an_open_file_leads_to_its_files() {
+    let open = || {
+        let mut shell = engine_shell(Caps::BROWSER, Session::new);
+        shell.workspace = Some("ws1".into());
+        shell.ws_tabs = true;
+        let mut app = App::new("en-US", shell);
+        app.open_server(crate::source::Server {
+            url: String::new(),
+            workspace: "ws1".into(),
+            token: String::new(),
+        });
+        let mut h = harness(app, (1280.0, 800.0));
+        steps(&mut h, 5);
+        h
+    };
+    let mut h = open();
+    h.get_by_label("Nothing open");
+    assert!(h.query_by_label("No report in this file").is_none());
+    h.get_by_label("Open a file…").click();
+    steps(&mut h, 4);
+    h.get_by_label("Sales.pbix");
+
+    let mut h = open();
+    h.state_mut().chrome = crate::reading::Chrome::Report {
+        tabs: true,
+        fixed: true,
+    };
+    steps(&mut h, 3);
+    h.get_by_label("Nothing open");
+    assert!(h.query_by_label("Open a file…").is_none());
+}

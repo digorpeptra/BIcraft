@@ -45,12 +45,25 @@ stroke-width="2" …>` and paths. `icon.add` changes only the root and the colou
   24-unit grid, so it scales with the icon);
 - the root's `width` and `height` become the visual's size in pixels (the `viewBox` is kept, so
   the drawing scales without blur);
-- a comment naming the icon and its licence goes inside the root element.
+- a comment naming the icon and its licence goes inside the root element; an icon in a theme
+  colour adds `; theme colour N` to it.
 
-The colour is written into the file: a theme colour (`theme_color`, a swatch number as Desktop's
-`ThemeDataColor` `ColorId` counts them: 1 the foreground, 2 and up the data colours, 0 the
-background) is resolved under the report's theme when the icon is inserted, and a later theme
-change does not recolour the icon. Insert it again to change it.
+The colour is written into the file, since an image has no theme reference of its own. A theme
+colour (`theme_color`, a swatch number as Desktop's `ThemeDataColor` `ColorId` counts them: 1 the
+foreground, 2 and up the data colours, 0 the background) is resolved under the report's theme when
+the icon is inserted. The number in the comment lets it follow the theme in BIcraft: each `theme.*`
+command that changes the theme writes the new colour over the old one in those SVGs, in the same
+undo step (`icons_recoloured` in its answer says how many). The file keeps its name, so every visual
+that shows it follows, and nothing else of the drawing changes. A theme changed in Power BI Desktop
+leaves the icons as they are until the next theme change in BIcraft.
+
+### Changing an inserted icon
+
+`icon.set` (Change icon in the icon's menu) reads the icon back from its SVG (the name and theme
+colour in the comment, the root's `stroke` and `stroke-width`), draws it again with what is given
+and registers the result; the old file is dropped when nothing shows it any more. The visual keeps
+its place, size, action and formatting. An alt text that was the old icon's name becomes the new
+one's; any other stays. An image without that comment is refused.
 
 ### Checks
 

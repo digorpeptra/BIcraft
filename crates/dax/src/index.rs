@@ -127,6 +127,64 @@ impl<'m> ModelIndex<'m> {
     }
 }
 
+/// The variables in scope, innermost last, found by name (ASCII case-insensitive) at once: a long
+/// measure has thousands, and every table name is first looked up among them.
+#[derive(Debug, Clone)]
+pub(crate) struct Variables<T> {
+    stack: Vec<(String, T)>,
+    /// Upper-case name → its positions in `stack`, innermost last.
+    at: HashMap<String, Vec<usize>>,
+}
+
+impl<T> Default for Variables<T> {
+    fn default() -> Self {
+        Variables {
+            stack: Vec::new(),
+            at: HashMap::new(),
+        }
+    }
+}
+
+impl<T> Variables<T> {
+    pub fn len(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn push(&mut self, name: &str, value: T) {
+        let up = name.to_ascii_uppercase();
+        self.at.entry(up.clone()).or_default().push(self.stack.len());
+        self.stack.push((up, value));
+    }
+
+    /// Leaves the scopes opened since there were `len` variables.
+    pub fn truncate(&mut self, len: usize) {
+        while self.stack.len() > len {
+            let Some((name, _)) = self.stack.pop() else {
+                return;
+            };
+            if let Some(at) = self.at.get_mut(&name) {
+                at.pop();
+                if at.is_empty() {
+                    self.at.remove(&name);
+                }
+            }
+        }
+    }
+
+    /// The position of the innermost variable `name`.
+    pub fn position(&self, name: &str) -> Option<usize> {
+        if self.stack.is_empty() {
+            return None;
+        }
+        get(&self.at, name)?.last().copied()
+    }
+
+    /// The innermost variable `name`.
+    pub fn get(&self, name: &str) -> Option<&T> {
+        self.stack.get(self.position(name)?).map(|(_, v)| v)
+    }
+}
+
 /// A table found by name, with its position in `model.tables`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TableAt<'m> {

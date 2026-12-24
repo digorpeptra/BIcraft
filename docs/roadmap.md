@@ -83,7 +83,7 @@ the open P2 gaps not in the plan, P3 items counted at their low end).
 |---|---|---|
 | M0–M10 | Foundations, PBIP models, PBIR reports, PBIT and PBIX writing, the `DataModel` reader, DAX validation v2, distribution, the live viewer, agent authoring, languages | ✅ ([history/roadmap-done.md](history/roadmap-done.md)) |
 | M11 | One UI: every command has its button | ✅ ([ROADMAP.md](../ROADMAP.md#m11-one-ui-every-command-has-its-button-)) |
-| M12 | Community visuals: fourteen BIcraft visuals built in | ✅ ([ROADMAP.md](../ROADMAP.md#m12-community-visuals-)) |
+| M12 | Community visuals: seventeen BIcraft visuals built in | ✅ ([ROADMAP.md](../ROADMAP.md#m12-community-visuals-)) |
 | v0.1.0 | First release (2026-11-28) | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |
 | v0.2.0 | Second release (2026-12-02) | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |
 | v0.3.0 | Third release, macOS archives (2026-12-02) | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |

@@ -32,5 +32,5 @@ The rules are in [AGENTS.md](../AGENTS.md); tick each box, or say why it does no
       (`cargo xtask deny`), and embedded material is in `THIRD_PARTY_NOTICES.md`.
 - [ ] **Docs and ROADMAP updated**: the item's status in `ROADMAP.md`, a line in `docs/history/roadmap-log.md`,
       its `docs/gaps.md` row and `docs/gaps-open.md` entry, and the docs of the area touched.
-- [ ] **CI green on Windows and Linux**: `cargo xtask ci` and `cargo xtask wsl ci` (or the
-      GitHub jobs on both).
+- [ ] **CI green on Windows and Linux**: `cargo xtask ci` on each, on your
+      machine or in the GitHub jobs.

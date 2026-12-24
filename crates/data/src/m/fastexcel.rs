@@ -16,10 +16,10 @@
 //! (a sheet or an Excel table, with or without the header and type steps, also as nested
 //! calls). Instead of a grid of M values, a table of them per step and the load's conversion
 //! of each, the item's worksheet is read once, cell by cell, and each cell is converted straight
-//! into its column with the conversions `Excel.Workbook`, `Table.TransformColumnTypes` and the
-//! load make (`source::cell_value`, then `fastload::Conv`), with exact fast forms for whole
-//! numbers, amounts and date serials. The header rows are promoted by the evaluator's own
-//! functions, and the workbook's other items are read for their header rows, for the errors
+//! into its packed column (`packed::Filled`) with the conversions `Excel.Workbook`,
+//! `Table.TransformColumnTypes` and the load make (`source::cell_value`, then `fastload::Conv`),
+//! with exact fast forms for whole numbers, amounts, doubles, date serials and texts. The header
+//! rows are promoted by the evaluator's own functions, and the workbook's other items are read for their header rows, for the errors
 //! `Excel.Workbook` would raise on them. The worksheet part stays in the file and is inflated on
 //! another thread while its cells are read; with a sink, the rows go to it [`CHUNK_ROWS`] at a
 //! time when every column has its type (G137).
@@ -36,13 +36,16 @@ use super::ast::Expr;
 use super::convert::CultureInfo;
 use super::eval::{Interp, values_equal};
 use super::fastcsv::{CountSink, Steps};
-use super::fastload::{Conv, Types, fail, table, types_step};
+use super::fastload::{Conv, Types, fail, types_step};
+use super::fastremote::number;
 use super::lib::source::{self, Book, BookFrom, CellRef, SheetEv, Walker, Wanted};
-use super::value::{Column, Facet, Kind, MType, Value};
+use super::packed::{Filled, Part, Parts};
+use super::value::{Column, Facet, Kind, MType, Value, plain_real};
+use crate::value as cv;
 use crate::{CellValue, Error, SourceOptions, TableData};
 
 /// Loads `main` by the fast path when it has the shape; `None` otherwise (the caller evaluates
-/// it). With a sink, the rows go to it in one chunk.
+/// it).
 pub(super) fn try_load_into(
     main: &Expr,
     interp: &mut Interp,
@@ -155,7 +158,11 @@ struct Item<'b> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fast {
     None,
+    /// No type: the value as it is.
+    Any,
+    Text,
     Int,
+    Real,
     Currency,
     Date,
 }
@@ -164,19 +171,8 @@ enum Fast {
 struct Out {
     conv: Conv,
     fast: Fast,
-    values: Vec<CellValue>,
-    /// What a cell without a value loads as.
-    blank: CellValue,
+    values: Filled,
     errors: usize,
-}
-
-impl Out {
-    /// Pads the column to `rows` values with blanks.
-    fn pad(&mut self, rows: usize) {
-        if self.values.len() < rows {
-            self.values.resize(rows, self.blank.clone());
-        }
-    }
 }
 
 /// The columns, once the header rows are read.
@@ -190,31 +186,37 @@ struct Body {
     culture: CultureInfo,
     /// Rows to the last data row seen.
     rows: usize,
-    /// The data row the columns' values start at: the rows before went to the sink.
+    /// The data row the columns' values start at: the rows before are among the parts.
     base: usize,
-    /// Rows went to the sink: the columns can no longer change.
-    sunk: bool,
+    /// Columns are packed (for a sink).
+    packed: bool,
 }
 
-/// Data rows a sink is handed at a time (G137).
-const CHUNK_ROWS: usize = 1 << 16;
+/// Data rows a sink is handed at a time (G137); few in tests, so that small sheets are cut.
+const CHUNK_ROWS: usize = if cfg!(test) { 40 } else { 1 << 16 };
 
 impl Body {
-    /// The rows from [`Body::base`] up to data row `to` (padded with blanks), as a chunk for the
-    /// sink with its columns' error counts; the columns then start at `to`.
-    fn take(&mut self, to: usize) -> Result<(TableData, Vec<usize>), Error> {
-        let n = to.saturating_sub(self.base);
-        let mut values = Vec::with_capacity(self.cols.len());
-        let mut errors = Vec::with_capacity(self.cols.len());
+    /// The rows from [`Body::base`] up to data row `to`, padded with blanks; the columns then start
+    /// at `to`.
+    fn take(&mut self, to: usize) -> Part {
+        let rows = to.saturating_sub(self.base);
+        let mut part = Part {
+            rows,
+            cols: Vec::with_capacity(self.cols.len()),
+            errors: Vec::with_capacity(self.cols.len()),
+        };
         for c in &mut self.cols {
-            c.pad(n);
-            let rest = c.values.split_off(n.min(c.values.len()));
-            values.push(std::mem::replace(&mut c.values, rest));
-            errors.push(std::mem::take(&mut c.errors));
+            c.values.pad(rows);
+            let next = Filled::new(c.conv.declared, self.packed);
+            part.cols.push(std::mem::replace(&mut c.values, next));
+            part.errors.push(std::mem::take(&mut c.errors));
         }
-        let convs: Vec<Conv> = self.cols.iter().map(|c| c.conv.clone()).collect();
         self.base = to;
-        Ok((table(&convs, values)?, errors))
+        part
+    }
+
+    fn convs(&self) -> Vec<Conv> {
+        self.cols.iter().map(|c| c.conv.clone()).collect()
     }
 }
 
@@ -237,7 +239,7 @@ fn load(
     let mut first: Vec<(usize, usize, Value)> = Vec::new();
     let mut body: Option<Body> = None;
     let mut last_row = 0usize;
-    let mut sink = sink;
+    let mut table = Parts::new(sink);
     while let Some(ev) = w.next() {
         let SheetEv::Cell(c) = ev else { continue };
         if !c.holds(shared.len()) {
@@ -264,29 +266,43 @@ fn load(
                 }
                 continue;
             }
-            None => match start(interp, item, types, std::mem::take(&mut first), r0, true, nulls) {
+            None => match start(
+                interp,
+                item,
+                &mut table,
+                types,
+                (std::mem::take(&mut first), r0, true),
+                nulls,
+            ) {
                 Ok(b) => body.insert(b),
                 Err(o) => return o,
             },
         };
-        // the rows before this one are whole: they go to the sink a chunk at a time, when every
-        // column has its type (an untyped column's type is inferred from all its values)
-        if let Some(sink) = sink.as_mut()
-            && let Some(d) = c.row.checked_sub(b.row0)
+        // the rows before this one are whole: they go to the load a chunk at a time
+        if let Some(d) = c.row.checked_sub(b.row0)
             && d >= b.base.saturating_add(CHUNK_ROWS)
-            && b.cols.iter().all(|c| c.conv.declared.is_some())
         {
-            let sent = b.take(d).and_then(|(t, errors)| sink(t.into(), &errors));
-            if let Err(e) = sent {
-                return Some(Err(e));
+            let part = b.take(d);
+            if let Err(e) = table.add(&b.convs(), part) {
+                // the column the rows lack may be one a later cell adds: the evaluator's
+                let ends = b.col0..b.col0.saturating_add(b.cols.len());
+                let mut wider = item.area.is_none() && !ends.contains(&c.col);
+                while !wider
+                    && item.area.is_none()
+                    && let Some(ev) = w.next()
+                {
+                    if let SheetEv::Cell(c) = ev {
+                        wider = c.holds(shared.len()) && (!ends.contains(&c.col) || c.row < last_row);
+                    }
+                }
+                return (!wider).then_some(Err(e));
             }
-            b.sunk = true;
         }
         let v = match fast(&c, b, parts) {
-            Some(v) => Ok(v),
-            None => Err(source::cell_value(&c, parts, &interp.culture)),
+            Some(v) => v,
+            None => Put::Value(source::cell_value(&c, parts, &interp.culture)),
         };
-        if let Err(o) = put(interp, b, (item, types, nulls), (c.row, c.col), v) {
+        if let Err(o) = put(interp, b, &mut table, (item, types, nulls), (c.row, c.col), v) {
             return o;
         }
     }
@@ -298,7 +314,7 @@ fn load(
     let mut b = match body {
         Some(b) => b,
         // no data cell after the first rows
-        None => match start(interp, item, types, first, row0?, false, nulls) {
+        None => match start(interp, item, &mut table, types, (first, row0?, false), nulls) {
             Ok(b) => b,
             Err(o) => return o,
         },
@@ -319,23 +335,13 @@ fn load(
     {
         return None;
     }
-    let (t, errors) = match b.take(rows.max(b.base)) {
-        Ok(t) => t,
-        Err(e) => return Some(Err(e)),
-    };
-    match sink {
-        None => Some(Ok((t, rows))),
-        Some(sink) => {
-            let columns = match super::without_rows(&t) {
-                Ok(c) => c,
-                Err(e) => return Some(Err(e)),
-            };
-            if let Err(e) = sink(t.into(), &errors) {
-                return Some(Err(e));
-            }
-            Some(Ok((columns, rows)))
-        }
+    // (an Excel table's rows after the last one read are blank)
+    let part = b.take(rows.max(b.base));
+    let convs = b.convs();
+    if let Err(e) = table.add(&convs, part) {
+        return Some(Err(e));
     }
+    Some(table.finish(&convs))
 }
 
 /// How the fast path stops: `None` (the evaluator runs the query) or its result.
@@ -366,30 +372,35 @@ fn header_names(
 }
 
 /// A column named `c`, converted as the type step says.
-fn column(c: &Column, types: Option<&Types>, culture: &CultureInfo, nulls: bool) -> Result<Out, Stop> {
+fn column(c: &Column, types: Option<&Types>, packed: bool) -> Result<Out, Stop> {
     let to = Types::of(types, &c.name);
-    let fast = match &to {
-        Some(MType {
-            kind: Kind::Number,
-            facet: Facet::Int64,
+    let fast = match to.as_ref().unwrap_or(&c.ty) {
+        MType {
+            kind: Kind::Any | Kind::AnyNonNull,
             ..
-        }) => Fast::Int,
-        Some(MType {
-            kind: Kind::Number,
-            facet: Facet::Currency,
+        } => Fast::Any,
+        MType { kind: Kind::Text, .. } => Fast::Text,
+        MType {
+            kind: Kind::Date | Kind::DateTime,
             ..
-        }) => Fast::Currency,
-        Some(MType { kind: Kind::Date, .. }) => Fast::Date,
+        } => Fast::Date,
+        MType {
+            kind: Kind::Number,
+            facet,
+            ..
+        } => match facet {
+            Facet::Int64 => Fast::Int,
+            Facet::Currency => Fast::Currency,
+            Facet::None | Facet::Double => Fast::Real,
+            _ => Fast::None,
+        },
         _ => Fast::None,
     };
     let conv = Conv::new(c.name.to_string(), &c.ty, to).ok_or(None)?;
-    let mut erred = false;
-    let blank = conv.load(Value::Null, culture, nulls, &mut erred).ok_or(None)?;
     Ok(Out {
+        values: Filled::new(conv.declared, packed),
         conv,
         fast,
-        values: Vec::new(),
-        blank,
         errors: 0,
     })
 }
@@ -399,10 +410,9 @@ fn column(c: &Column, types: Option<&Types>, culture: &CultureInfo, nulls: bool)
 fn start(
     interp: &mut Interp,
     item: &Item<'_>,
+    table: &mut Parts<'_>,
     types: Option<&Types>,
-    first: Vec<(usize, usize, Value)>,
-    r0: usize,
-    more: bool,
+    (first, r0, more): (Vec<(usize, usize, Value)>, usize, bool),
     nulls: bool,
 ) -> Result<Body, Stop> {
     // a sheet's columns: those of its first row, widened by the cells of later rows to the right
@@ -444,10 +454,11 @@ fn start(
         }
     }
     let names = header_names(interp, item, &header, width)?;
+    let packed = table.has_sink();
     let culture = types.map_or_else(|| interp.culture.clone(), |t| t.culture.clone());
     let cols = names
         .iter()
-        .map(|c| column(c, types, &culture, nulls))
+        .map(|c| column(c, types, packed))
         .collect::<Result<Vec<_>, _>>()?;
     let mut b = Body {
         row0: r0 + item.k,
@@ -457,10 +468,10 @@ fn start(
         culture,
         rows: 0,
         base: 0,
-        sunk: false,
+        packed,
     };
     for (r, c, v) in data {
-        put(interp, &mut b, (item, types, nulls), (r, c), Err(v))?;
+        put(interp, &mut b, table, (item, types, nulls), (r, c), Put::Value(v))?;
     }
     Ok(b)
 }
@@ -470,11 +481,12 @@ fn start(
 fn widen(
     interp: &mut Interp,
     b: &mut Body,
-    (item, types, nulls): (&Item<'_>, Option<&Types>, bool),
+    table: &mut Parts<'_>,
+    (item, types): (&Item<'_>, Option<&Types>),
     width: usize,
 ) -> Result<(), Stop> {
     // (rows the sink took had fewer columns)
-    if item.area.is_some() || b.sunk || width > interp.limits.max_columns {
+    if item.area.is_some() || table.is_sunk() || width > interp.limits.max_columns {
         return Err(None);
     }
     for row in &mut b.header {
@@ -485,24 +497,42 @@ fn widen(
         return Err(None);
     }
     for c in names.get(b.cols.len()..).unwrap_or_default() {
-        b.cols.push(column(c, types, &b.culture, nulls)?);
+        let out = column(c, types, b.packed)?;
+        // blank in the rows before
+        for part in table.held() {
+            let mut blank = Filled::new(out.conv.declared, b.packed);
+            blank.pad(part.rows);
+            part.cols.push(blank);
+            part.errors.push(0);
+        }
+        b.cols.push(out);
     }
     Ok(())
 }
 
-/// One data cell into its column: its loaded value, or the M value to convert.
+/// A data cell's value.
+enum Put<'a> {
+    /// As the column holds it.
+    Cell(CellValue),
+    Text(&'a str),
+    /// To convert.
+    Value(Value),
+}
+
+/// One data cell into its column.
 fn put(
     interp: &mut Interp,
     b: &mut Body,
-    ctx: (&Item<'_>, Option<&Types>, bool),
+    table: &mut Parts<'_>,
+    (item, types, nulls): (&Item<'_>, Option<&Types>, bool),
     (row, col): (usize, usize),
-    v: Result<CellValue, Value>,
+    v: Put<'_>,
 ) -> Result<(), Stop> {
     let (Some(d), Some(j)) = (row.checked_sub(b.row0), col.checked_sub(b.col0)) else {
         return Err(None);
     };
     if j >= b.cols.len() {
-        widen(interp, b, ctx, j + 1)?;
+        widen(interp, b, table, (item, types), j + 1)?;
     }
     if d >= b.rows {
         b.rows = d + 1;
@@ -516,40 +546,53 @@ fn put(
     if out.values.len() > i {
         return Err(None);
     }
-    out.pad(i);
-    let v = match v {
-        Ok(v) => v,
-        Err(m) => {
+    out.values.pad(i);
+    match v {
+        Put::Cell(v) => out.values.push(v),
+        Put::Text(t) => out.values.push_text(t),
+        Put::Value(m) => {
             let mut erred = false;
-            let v = out.conv.load(m, &b.culture, ctx.2, &mut erred).ok_or(None)?;
-            if erred {
-                out.errors += 1;
-            }
-            v
+            let v = out.conv.load(m, &b.culture, nulls, &mut erred).ok_or(None)?;
+            out.errors += usize::from(erred);
+            out.values.push(v);
         }
-    };
-    out.values.push(v);
+    }
     Ok(())
 }
 
-/// A number cell's value in a whole-number, currency or date column, when its text has the
-/// plain form that converts exactly so (`None`: the general conversion).
-fn fast(c: &CellRef<'_>, b: &Body, (_, dates, shift): (&[Rc<str>], &[bool], i64)) -> Option<CellValue> {
+/// A cell's value as its column holds it, when its text has a plain form that converts exactly so
+/// (`None`: the general conversion).
+fn fast<'c>(
+    c: &CellRef<'c>,
+    b: &Body,
+    (shared, dates, shift): (&'c [Rc<str>], &[bool], i64),
+) -> Option<Put<'c>> {
     let f = b.cols.get(c.col.checked_sub(b.col0)?)?.fast;
-    if f == Fast::None || matches!(c.ctype, "inlineStr" | "s" | "str" | "b" | "e" | "d") {
-        return None;
+    match (c.ctype, f) {
+        (_, Fast::None) | ("b" | "e" | "d", _) => return None,
+        ("s", Fast::Text | Fast::Any) => {
+            let i = c.val?.trim().parse::<usize>().ok()?;
+            return shared.get(i).map(|t| Put::Text(t));
+        }
+        ("str", Fast::Text | Fast::Any) => return c.val.map(Put::Text),
+        ("inlineStr", Fast::Text | Fast::Any) => return Some(Put::Text(c.inline)),
+        ("s" | "str" | "inlineStr", _) => return None,
+        _ => {}
     }
     let v = c.val?;
     let date = dates.get(c.style).copied().unwrap_or(false);
-    match f {
-        Fast::Int if !date => crate::value::fast_int(v).map(CellValue::Int),
-        Fast::Currency if !date => crate::value::fast_fixed(v, b'.').map(CellValue::Decimal),
+    let cell = match f {
+        Fast::Int if !date => cv::fast_int(v).map(CellValue::Int),
+        Fast::Currency if !date => cv::fast_fixed(v, b'.').map(CellValue::Decimal),
+        Fast::Real if !date => plain_real(v).map(CellValue::Real),
+        Fast::Any if !date => plain_real(v).map(|x| number(x, None)),
         // a whole serial past Excel's phantom 1900-02-29, up to 9999-12-31
-        Fast::Date if date => {
-            let n = crate::value::fast_int(v)?;
+        Fast::Date | Fast::Any if date => {
+            let n = cv::fast_int(v)?;
             let days = n.checked_add(shift)?;
             (n >= 61 && days <= 2_958_465).then_some(CellValue::DateTime(days as f64))
         }
         _ => None,
-    }
+    };
+    cell.map(Put::Cell)
 }

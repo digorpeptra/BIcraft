@@ -32,6 +32,7 @@ pub mod kube;
 pub mod reconcile;
 pub mod render;
 pub mod spec;
+mod waiting;
 
 pub use config::Config;
 pub use gateway::{Gateway, GatewayConfig, Upstream};

@@ -10,9 +10,14 @@ rust-version.workspace = true
 exclude.workspace = true
 
 [dependencies]
+bicraft-env.workspace = true
 bicraft-data.workspace = true
 # calendar arithmetic of the exchanged dates (exchange.rs)
 bicraft-locale.workspace = true
+
+[dev-dependencies]
+# the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
 
 [lints]
 workspace = true

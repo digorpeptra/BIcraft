@@ -13,7 +13,7 @@ use crate::app::Then;
 use crate::i18n::Lang;
 use crate::registry;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const WHAT_IF: &str = "parameter.what_if";
 pub const FIELDS: &str = "parameter.fields";
@@ -226,7 +226,7 @@ pub fn call(d: &ParamDialog, page: Option<&str>, l: Lang) -> Result<Call, String
 
 /// Draws the open dialog.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.parameter.clone() else {
+    let Some(mut d) = app.cmd.parameter.take() else {
         return;
     };
     let l = app.lang;
@@ -253,7 +253,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         widgets::dialog_body(ui, "bicraft-new-parameter-body", |ui| body(app, ui, &mut d, l));
         footer(app, ui, &mut d, l, &mut close);
     });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     app.cmd.parameter = (open && !close).then_some(d);
@@ -269,7 +269,7 @@ fn labelled(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui, egui::Id)) {
 fn text_field(ui: &mut Ui, label: &str, value: &mut String, width: f32) {
     labelled(ui, label, |ui, label_id| {
         ui.add(
-            egui::TextEdit::singleline(value)
+            crate::text_box::TextEdit::singleline(value)
                 .char_limit(1024)
                 .desired_width(width),
         )
@@ -332,6 +332,10 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut ParamDialog, l: Lang) {
             &mut d.add_slicer,
             l.t("Add a slicer to this page", "Ajouter un segment à cette page"),
         ),
+    )
+    .why(
+        report,
+        l.t("Open a report page first.", "Ouvrez d'abord une page de rapport."),
     );
 }
 
@@ -382,11 +386,14 @@ fn fields_lists(app: &App, ui: &mut Ui, d: &mut ParamDialog, l: Lang, t: &Tokens
                 ui.horizontal(|ui| {
                     ui.label(format!("{}. {f}", i + 1));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(l.t("Remove", "Retirer")).clicked() {
+                        let r = ui.small_button(l.t("Remove", "Retirer"));
+                        widgets::about(&r, f);
+                        if r.clicked() {
                             remove = Some(i);
                         }
-                        if ui
-                            .add_enabled(i > 0, egui::Button::new(l.t("Move up", "Monter")).small())
+                        let r = ui.add_enabled(i > 0, egui::Button::new(l.t("Move up", "Monter")).small());
+                        widgets::about(&r, f);
+                        if r.why(i > 0, l.t("Already the first field.", "Déjà le premier champ."))
                             .clicked()
                         {
                             up = Some(i);

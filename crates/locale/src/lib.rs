@@ -264,6 +264,27 @@ static INVARIANT: Locale = Locale {
     },
 };
 
+/// Whether the culture `name` (`ar-SA`, `he`, `pa-Arab-PK`) is written from right to left: by the
+/// script it names, else by its language's usual one (CLDR's likely scripts), known to the table of
+/// cultures or not.
+pub fn right_to_left(name: &str) -> bool {
+    let is = |s: &str, list: &[&str]| list.iter().any(|x| x.eq_ignore_ascii_case(s));
+    let mut parts = name.trim().split(['-', '_']);
+    let language = parts.next().unwrap_or("");
+    match parts
+        .next()
+        .filter(|s| s.len() == 4 && s.chars().all(|c| c.is_ascii_alphabetic()))
+    {
+        Some(script) => is(script, &["Arab", "Hebr", "Thaa", "Syrc", "Nkoo", "Adlm", "Rohg"]),
+        None => is(
+            language,
+            &[
+                "ar", "he", "iw", "fa", "prs", "ur", "ps", "sd", "ug", "ks", "ckb", "yi", "dv", "syr", "nqo",
+            ],
+        ),
+    }
+}
+
 /// Longest culture name looked up (longer names are not cultures).
 const MAX_NAME: usize = 85;
 

@@ -8,7 +8,9 @@
 //!   backwards). Each section is registered by the code that draws it ([`section`]) and the
 //!   focus lands on its first focusable control.
 //! - **Tab and Shift+Tab stay inside a section**: from the last control of a section Tab wraps
-//!   to its first, Shift+Tab from the first to its last.
+//!   to its first, Shift+Tab from the first to its last. In a frame of another page
+//!   (docs/embedding.md) they go through every section instead, and out of the frame at its ends
+//!   ([`leaves`]): a page's reader knows no other key, and must not be held in it.
 //! - **Dialogs** (every `egui::Window`, the only areas of the `Middle` order) are modal for the
 //!   keyboard and the pointer: the topmost one is egui's modal layer, so Tab cycles inside it.
 //!   Opened from the keyboard, the focus moves to its first control; closed (Escape, Cancel,
@@ -92,6 +94,8 @@ pub struct KeyboardUi {
     tab_from: Option<(Rect, LayerId, bool, u8)>,
     /// Dialogs just opened that have not taken the focus yet, with the frames left to wait.
     settle: Vec<(LayerId, u8)>,
+    /// The control the keyboard reached outside what its list shows: scrolled to in the next frame.
+    reveal: Option<Id>,
     /// The ribbon's key tips (Alt, F10; `crate::key_tips`).
     pub tips: crate::key_tips::Tips,
     /// The shortcuts list, while it is open (Shift+?; `crate::shortcuts_list`).
@@ -108,6 +112,10 @@ pub struct KeyboardUi {
     pub(crate) visuals: Vec<(Id, String)>,
     /// Those of the last frame.
     pub(crate) prev_visuals: Vec<(Id, String)>,
+    /// Tab goes through the whole window from where the focus is ([`tab_through`]), and Shift+Tab
+    /// and Tab leave it from there.
+    through: bool,
+    leaves: [bool; 2],
     /// The side panes drawn in this frame, by name (the live region says them).
     regions: Vec<(Region, LayerId, Rect)>,
 }
@@ -277,9 +285,18 @@ fn context_key(app: &mut App, ctx: &Context) {
     {
         m.open = None;
     }
-    let shift_f10 =
-        ctx.input(|i| i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::F10));
-    let menu_key = ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Menu));
+    // each press with the modifiers it came with: in a slow window (the browser's), Shift may be up
+    // again by the end of the frame that reads it, whose `modifiers` are the last ones
+    let pressed = |wanted: Key, shift: bool| {
+        ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, Event::Key { key, pressed: true, modifiers: m, .. }
+                    if *key == wanted && m.shift == shift && !m.ctrl && !m.command && !m.alt)
+            })
+        })
+    };
+    let shift_f10 = pressed(Key::F10, true);
+    let menu_key = pressed(Key::Menu, false);
     // in a dialog (the Power Query editor's window), only the focused control's own menu
     let in_dialog = !app.keyboard.dialogs.is_empty();
     if (shift_f10 || menu_key) && (!in_dialog || ctx.memory(|mem| mem.focused()).is_some()) {
@@ -408,13 +425,29 @@ pub fn section(app: &mut App, ui: &egui::Ui, s: Section, rect: Rect) {
 /// The start of a frame: forgets the sections drawn, notes whether the focus moves by the
 /// keyboard (a navigation key) or the pointer (a button press).
 pub fn begin(app: &mut App, ctx: &Context) {
+    let popup = egui::Popup::is_any_open(ctx);
+    ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
     app.keyboard.sections.clear();
     app.keyboard.regions.clear();
     app.keyboard.prev_visuals = std::mem::take(&mut app.keyboard.visuals);
+    if let Some(id) = app.keyboard.reveal.take() {
+        // egui scrolls to a widget for a screen reader's request alone: the same one
+        let ask = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::ScrollIntoView,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: id.accesskit_id(),
+            data: None,
+        };
+        ctx.input_mut(|i| i.events.push(Event::AccessKitActionRequest(ask)));
+    }
     crate::key_tips::input(app, ctx);
     crate::shortcuts_list::keys(app, ctx);
     // the page of the last frame: this frame's registers itself again
     context_key(app, ctx);
+    if app.keyboard.through && tab_pressed(ctx).is_some() {
+        // [`tab_through`] moves the focus, not egui, whose order is the drawing's
+        ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+    }
     app.keyboard.page_prev = app.keyboard.page.take();
     ctx.input(|i| {
         for e in &i.events {
@@ -442,12 +475,30 @@ pub fn finish(app: &mut App, ctx: &Context) {
     if app.keyboard.dialogs.is_empty() {
         tables_keys(app, ctx);
         sections_keys(app, ctx);
-        tab_wrap(app, ctx);
+        if in_a_frame(app) {
+            tab_through(app, ctx);
+        } else {
+            tab_wrap(app, ctx);
+        }
     } else {
         app.keyboard.tab_from = None;
+        (app.keyboard.through, app.keyboard.leaves) = (false, [false; 2]);
     }
+    in_sight(app, ctx);
     ring(app, ctx);
     app.keyboard.last_focus = ctx.memory(|m| m.focused());
+}
+
+fn popup_id() -> Id {
+    Id::unique("bicraft-popup-was-open")
+}
+
+/// Whether Escape closes the dialog asking: pressed, with no list or menu open over the dialog
+/// when the frame began (Escape closes that one alone, and egui has already done it by the time
+/// the dialog looks).
+pub fn escape(ctx: &Context) -> bool {
+    ctx.input(|i| i.key_pressed(Key::Escape))
+        && !ctx.data(|d| d.get_temp::<bool>(popup_id()).unwrap_or(false))
 }
 
 /// Whether a text box had the focus at the end of the previous frame (egui drops it on Escape
@@ -537,6 +588,50 @@ fn cycle(app: &App) -> Vec<usize> {
             .then(ra.min.y.total_cmp(&rb.min.y))
     });
     order
+}
+
+/// The parts of the window drawn in this frame, by name, in the order they are read, and the part
+/// each of its widgets is in: the topmost dialog alone (its name left to its title), else the
+/// sections of the Ctrl+F6 cycle; an open menu before them.
+pub(crate) fn places(
+    app: &App,
+    ctx: &Context,
+) -> (
+    Vec<String>,
+    std::collections::HashMap<egui::accesskit::NodeId, usize>,
+) {
+    let l = app.lang;
+    let dialog = app.keyboard.dialogs.last().map(|(d, _)| *d);
+    let order = cycle(app);
+    let mut names = vec![l.t("Menu", "Menu").to_string()];
+    match dialog {
+        Some(_) => names.push(String::new()),
+        None => {
+            names.extend(order.iter().map(|&i| section_name(app, i).to_string()));
+            names.push(l.t("Other controls", "Autres commandes").to_string());
+        }
+    }
+    let part = |layer: LayerId, r: Rect| {
+        if Some(layer) == dialog {
+            return Some(1);
+        }
+        if layer.order == Order::Foreground {
+            return Some(0);
+        }
+        if dialog.is_some() || layer.order == Order::Tooltip {
+            return None;
+        }
+        let at = section_at(app, layer, r.center()).and_then(|s| order.iter().position(|&i| i == s));
+        Some(at.map_or(names.len() - 1, |p| p + 1))
+    };
+    let place = ctx.viewport(|v| {
+        let layers = v.this_pass.widgets.layers();
+        layers
+            .flat_map(|(layer, w)| w.iter().map(move |w| (*layer, w)))
+            .filter_map(|(layer, w)| Some((w.id.accesskit_id(), part(layer, w.rect)?)))
+            .collect()
+    });
+    (names, place)
 }
 
 /// The section of the focused control, if any.
@@ -660,6 +755,11 @@ fn tables_keys(app: &mut App, ctx: &Context) {
             branches = e.tab == Pane::Model;
             e.set_all(open, &model);
         }
+        crate::app::Tab::Tmdl if !app.cmd.tmdl.tree_hidden => {
+            let e = &mut app.cmd.tmdl.tree.explorer;
+            branches = e.tab == Pane::Model;
+            e.set_all(open, &model);
+        }
         // the DAX query view's Data pane: its own tree, or its Model tab
         crate::app::Tab::Query if !app.cmd.dax_query.data.hidden => {
             let d = &mut app.cmd.dax_query.data;
@@ -701,10 +801,9 @@ fn tables_keys(app: &mut App, ctx: &Context) {
     .to_string();
 }
 
-/// Tab and Shift+Tab stay in the section: when the focus leaves the section Tab was pressed
-/// in, it wraps to the section's first (Shift+Tab: last) control.
-fn tab_wrap(app: &mut App, ctx: &Context) {
-    let tab = ctx.input(|i| {
+/// Tab (`false`) or Shift+Tab (`true`), pressed in this frame.
+fn tab_pressed(ctx: &Context) -> Option<bool> {
+    ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
             Event::Key {
                 key: Key::Tab,
@@ -714,7 +813,66 @@ fn tab_wrap(app: &mut App, ctx: &Context) {
             } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => Some(modifiers.shift),
             _ => None,
         })
-    });
+    })
+}
+
+/// The window is the report alone, as a page's address asked for it: the frame of another site.
+fn in_a_frame(app: &App) -> bool {
+    matches!(app.chrome, crate::reading::Chrome::Report { fixed: true, .. })
+}
+
+/// Whether Tab (Shift+Tab: `back`) leaves the window from where the focus is: the page's shell then
+/// lets the browser have the key, and says so with [`left`]. Never but in a frame.
+pub fn leaves(app: &App, back: bool) -> bool {
+    in_a_frame(app) && app.keyboard.leaves[usize::from(!back)]
+}
+
+/// The keyboard's focus left the window: coming back, it starts again.
+pub fn left(app: &mut App, ctx: &Context) {
+    if let Some(f) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(f));
+    }
+    app.keyboard.last_focus = None;
+    app.keyboard.leaves = [true, false];
+}
+
+/// Tab and Shift+Tab in a frame: to the next control of the window, section after section, without
+/// going round. With the focus nowhere (the keyboard just entered the frame), Tab goes to the
+/// first. A control outside the sections (an open menu's) keeps egui's order.
+fn tab_through(app: &mut App, ctx: &Context) {
+    let stops: Vec<Id> = cycle(app)
+        .into_iter()
+        .flat_map(|i| controls(app, ctx, i))
+        .collect();
+    let place = |id: Option<Id>| id.and_then(|id| stops.iter().position(|s| *s == id));
+    let was = app.keyboard.last_focus;
+    if app.keyboard.through
+        && let Some(back) = tab_pressed(ctx)
+    {
+        let to = match (place(was), back) {
+            (Some(i), true) => i.checked_sub(1),
+            (Some(i), false) => i.checked_add(1),
+            (None, true) => None,
+            (None, false) => Some(0),
+        };
+        if let Some(&to) = to.and_then(|i| stops.get(i)) {
+            ctx.memory_mut(|m| m.request_focus(to));
+        }
+    }
+    let now = ctx.memory(|m| m.focused());
+    let at = place(now);
+    app.keyboard.through = !egui::Popup::is_any_open(ctx) && (now.is_none() || at.is_some());
+    app.keyboard.leaves = match at {
+        _ if !app.keyboard.through => [false; 2],
+        Some(i) => [i == 0, i.checked_add(1) == Some(stops.len())],
+        None => [true, stops.is_empty()],
+    };
+}
+
+/// Tab and Shift+Tab stay in the section: when the focus leaves the section Tab was pressed
+/// in, it wraps to the section's first (Shift+Tab: last) control.
+fn tab_wrap(app: &mut App, ctx: &Context) {
+    let tab = tab_pressed(ctx);
     if let Some(back) = tab
         && let Some(last) = app.keyboard.last_focus
         && let Some((layer, r)) = widget(ctx, last)
@@ -838,6 +996,22 @@ pub fn tree_toggle(ui: &egui::Ui, resp: &egui::Response, open: bool) -> bool {
         ui.ctx().memory_mut(|m| m.move_focus(FocusDirection::None));
     }
     hit
+}
+
+/// The focus moved by the keyboard to a control its list or its dialog has scrolled past: the next
+/// frame scrolls to it, so that the ring is in sight.
+fn in_sight(app: &mut App, ctx: &Context) {
+    let now = ctx.memory(|m| m.focused());
+    if !app.keyboard.keyboard || now == app.keyboard.last_focus {
+        return;
+    }
+    let cut = now
+        .and_then(|id| ctx.viewport(|v| v.this_pass.widgets.get(id).map(|w| (w.rect, w.interact_rect))))
+        .is_some_and(|(all, shown)| shown.height() < all.height() - 1.0 || shown.width() < all.width() - 1.0);
+    if cut {
+        app.keyboard.reveal = now;
+        ctx.request_repaint();
+    }
 }
 
 /// The focus ring: 2 px in the `focus` token around the control focused from the keyboard.

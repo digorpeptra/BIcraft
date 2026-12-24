@@ -29,7 +29,7 @@ use bicraft_data::connect::{
 };
 use serde_json::Value;
 
-use crate::http::{self, Client, Request, source, unsupported};
+use crate::http::{self, Client, Handling, Request, source, unsupported};
 
 const ACCEPT: &str = "application/json;odata=nometadata";
 /// Deepest folder nesting `SharePoint.Files` follows.
@@ -255,7 +255,7 @@ impl Site {
             headers: vec![("Accept".into(), ACCEPT.into())],
             ..Request::default()
         };
-        let resp = self.client.send(&r, usize::MAX, false)?;
+        let resp = self.client.send_with(&r, usize::MAX, Handling::default())?;
         self.check(&resp, url)?;
         let body = resp.body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&resp.body);
         serde_json::from_slice(body).map_err(|e| {
@@ -802,6 +802,19 @@ impl Source for Call {
         )))
     }
 
+    /// A listing's `Attributes` records and nested contents, which a model load leaves out.
+    fn structured(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        if matches!(self.opts.function, Function::Tables) {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .columns(path)?
+            .into_iter()
+            .filter(|c| matches!(c.ty, RemoteType::Record | RemoteType::Any))
+            .map(|c| c.name)
+            .collect())
+    }
+
     fn columns(&mut self, _: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         Ok(match self.opts.function {
             Function::Files => file_columns(RemoteType::Binary),
@@ -810,12 +823,12 @@ impl Source for Call {
         })
     }
 
-    fn fetch(&mut self, _: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+    fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         let r = self.read(max_rows)?;
         if r.rows.len() > max_rows {
             return Err(limit_rows(max_rows));
         }
-        Ok(r)
+        Ok(r.of_query(q))
     }
 
     fn root_is_table(&self) -> bool {

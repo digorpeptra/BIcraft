@@ -118,6 +118,11 @@ fn minimal_hashes() -> BTreeMap<String, String> {
     for (name, kind, mut input, w, h) in crate::chart_pack_tests::cases() {
         let mut o = input.get("options").cloned().unwrap_or(Value::Null);
         put(&mut o, "stylePreset", json!("minimal"));
+        if kind == "org" {
+            // since 1.4.9.0 a tree too large to be read is moved under every preset (G109,
+            // 2026-12-23); drawn whole, it is what it was
+            put(&mut o, "whole", json!(true));
+        }
         put(&mut input, "options", o);
         let got = chart_pack::layout(kind, &input, w, h).json();
         out.insert(format!("chart_pack/{name}"), fnv(&got.to_string()));

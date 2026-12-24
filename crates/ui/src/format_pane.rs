@@ -29,6 +29,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use bicraft_locale::collation::TextIdentity;
 use bicraft_visuals as visuals;
 use egui::{Align2, Color32, CornerRadius, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::{Map, Value, json};
@@ -40,7 +41,7 @@ use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::ribbon::{self, VisualSel};
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The commands the Format tab runs (the coverage test reads it).
 pub const COMMANDS: &[&str] = &[
@@ -54,6 +55,7 @@ pub const COMMANDS: &[&str] = &[
     "column.values",
     "visual.conditional",
     "visual.set_data_format",
+    "page.set_direction",
 ];
 
 /// Most per-series or per-value colour rows the Data colours card lists.
@@ -70,6 +72,8 @@ pub enum Tab {
     Format,
     /// The Analytics tab ([`crate::analytics_pane`]).
     Analytics,
+    /// The report's theme ([`crate::theme_dialog::pane`]).
+    Theme,
 }
 
 /// The Format tab's group of cards.
@@ -140,6 +144,7 @@ pub(crate) const MANY: &[&str] = &[
     "visual.set_title",
     "visual.axis",
     "visual.tooltip_page",
+    "page.set_direction",
 ];
 
 /// Whether `card` can format several visuals at once: every edit it sends takes `visuals`, and
@@ -149,7 +154,13 @@ pub fn shared(card: &Card) -> bool {
     let to_ok = |to: To| {
         matches!(
             to,
-            To::Title(_) | To::Format(..) | To::Whole(_) | To::Object(..) | To::Axis(..) | To::TooltipPage
+            To::Title(_)
+                | To::Format(..)
+                | To::Whole(_)
+                | To::Object(..)
+                | To::Axis(..)
+                | To::TooltipPage
+                | To::Direction
         )
     };
     !matches!(
@@ -248,6 +259,8 @@ pub enum To {
     TooltipPage,
     /// `image.set {scaling}`.
     Scaling,
+    /// `page.set_direction {direction}`, for the visual.
+    Direction,
 }
 
 /// A property's control.
@@ -579,7 +592,48 @@ const PROPERTIES: Card = Card {
     }]),
 };
 
-/// The General group, in Desktop's order.
+/// The reading directions of a page (value, EN, FR): G256, docs/right-to-left.md. The first, no
+/// direction set, says what the page is then drawn as.
+pub(crate) const PAGE_DIRECTIONS: &[(&str, &str, &str)] = &[
+    (
+        "none",
+        "Not set: left to right",
+        "Non défini : de gauche à droite",
+    ),
+    ("ltr", "Left to right", "De gauche à droite"),
+    ("rtl", "Right to left", "De droite à gauche"),
+    ("auto", "Follow the language", "Suivre la langue"),
+];
+
+/// Those of a visual, which follows its page when none is set.
+const DIRECTIONS: &[(&str, &str, &str)] = &[
+    ("none", "Not set: as the page", "Non défini : sa page"),
+    ("ltr", "Left to right", "De gauche à droite"),
+    ("rtl", "Right to left", "De droite à gauche"),
+    ("auto", "Follow the language", "Suivre la langue"),
+];
+
+const DIRECTION: Card = Card {
+    key: "direction",
+    en: "Reading direction",
+    fr: "Sens de lecture",
+    group: Group::General,
+    switch: None,
+    sections: Cow::Borrowed(&[Section {
+        title: None,
+        switch: None,
+        props: Cow::Borrowed(&[p(
+            "direction",
+            "Direction",
+            "Sens",
+            Ctl::Choice(DIRECTIONS),
+            To::Direction,
+            Def::Str("none"),
+        )]),
+    }]),
+};
+
+/// The General group, in Desktop's order, then BIcraft's own card.
 pub const GENERAL: &[Card] = &[
     TITLE,
     SUBTITLE,
@@ -588,6 +642,7 @@ pub const GENERAL: &[Card] = &[
     HEADER,
     TOOLTIPS,
     PROPERTIES,
+    DIRECTION,
 ];
 
 /// General › Data format (Desktop 2.159): a field's format for this visual only, drawn by
@@ -3569,6 +3624,10 @@ pub fn edit(to: To, ctl: Ctl, v: Value) -> (&'static str, Value) {
             o.insert("scaling".into(), v);
             "image.set"
         }
+        To::Direction => {
+            o.insert("direction".into(), v);
+            "page.set_direction"
+        }
     };
     (id, Value::Object(o))
 }
@@ -3626,6 +3685,10 @@ pub fn reset(card: &Card) -> Option<(&'static str, Value)> {
         To::Scaling => {
             o.insert("scaling".into(), json!("normal"));
             "image.set"
+        }
+        To::Direction => {
+            o.insert("direction".into(), json!("none"));
+            "page.set_direction"
         }
         // a per-level entry stays (its rows are not the card's static ones)
         To::Format(..) | To::Whole(_) | To::Object(..) | To::Level(..) => {
@@ -3750,6 +3813,7 @@ pub fn current(own: Option<&Value>, snap: &Value, to: To) -> Option<Value> {
         }
         To::TooltipPage => own.get("tooltip_page").cloned(),
         To::Scaling => snap.pointer("/image/scaling").cloned(),
+        To::Direction => snap.get("direction").cloned(),
     }
     .filter(|v| !v.is_null())
 }
@@ -3908,21 +3972,27 @@ fn value_label(v: &Value, l: Lang) -> String {
     }
 }
 
-/// Whether two column values are the same (numbers by value: `3` and `3.0`).
-fn same_value(a: &Value, b: &Value) -> bool {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => (x - y).abs() < 1e-9,
+/// Whether two column values are the same: numbers by value (`3` and `3.0`), texts as the model
+/// stores them (`same`).
+fn same_value(a: &Value, b: &Value, same: TextIdentity) -> bool {
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => match (a.as_f64(), b.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() < 1e-9,
+            _ => a == b,
+        },
+        (Value::String(x), Value::String(y)) => same.same(x, y),
         _ => a == b,
     }
 }
 
 /// The rows of `c` for the visual's snapshot entry `snap`, the column's `values` when they are
-/// needed and known, and the theme's data colours `palette`.
+/// needed and known, and the theme's data colours `palette`; `same`: which texts are one value.
 pub fn series_rows(
     c: &Colouring,
     snap: &Value,
     values: Option<&[Value]>,
     palette: &[String],
+    same: TextIdentity,
     l: Lang,
 ) -> Vec<SeriesRow> {
     let set: &[Value] = snap
@@ -3967,13 +4037,15 @@ pub fn series_rows(
             .map(|(n, v)| SeriesRow {
                 label: value_label(v, l),
                 target: json!({"field": field, "value": v}),
-                color: set
-                    .iter()
-                    .find(|s| {
-                        s.get("field").and_then(Value::as_str) == Some(field.as_str())
-                            && s.get("value").is_some_and(|x| same_value(x, v))
-                    })
-                    .and_then(hex),
+                color: {
+                    let find = |by: TextIdentity| {
+                        set.iter().find(|s| {
+                            s.get("field").and_then(Value::as_str) == Some(field.as_str())
+                                && s.get("value").is_some_and(|x| same_value(x, v, by))
+                        })
+                    };
+                    find(TextIdentity::Exact).or_else(|| find(same)).and_then(hex)
+                },
                 def: def(n),
             })
             .collect(),
@@ -4116,7 +4188,7 @@ impl Cx<'_> {
             // colours are compared without their letter case
             !match (theirs.as_str(), mine.as_str()) {
                 (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                _ => same_value(&theirs, &mine),
+                _ => same_value(&theirs, &mine, TextIdentity::Exact),
             }
         })
     }
@@ -4301,6 +4373,7 @@ pub fn tabs(app: &mut App, ui: &mut Ui) -> Tab {
         Tab::Build => l.t("Build a visual", "Générer un visuel"),
         Tab::Format => l.t("Format a visual", "Mettre en forme le visuel"),
         Tab::Analytics => l.t("Add further analyses", "Ajouter des analyses"),
+        Tab::Theme => l.t("Customize the theme", "Personnaliser le thème"),
     };
     let mut pick = None;
     // the icons are laid out first, from the right, so the name takes only the width left and
@@ -4309,8 +4382,9 @@ pub fn tabs(app: &mut App, ui: &mut Ui) -> Tab {
         vec2(ui.available_width(), 26.0),
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
-            // right to left: Build visual, Format visual, Analytics as read from the left
+            // right to left: Build visual, Format visual, Analytics, Theme as read from the left
             for (tab, icon, en, fr) in [
+                (Tab::Theme, Icon::Palette, "Theme", "Thème"),
                 (Tab::Analytics, Icon::Analytics, "Analytics", "Analyse"),
                 (
                     Tab::Format,
@@ -4490,12 +4564,12 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
             (
                 Group::Visual,
                 l.t("Visual", "Visuel"),
-                l.t("Visual cards", "Cartes du visuel"),
+                l.t("Visual cards", "Visuel, cartes"),
             ),
             (
                 Group::General,
                 l.t("General", "Général"),
-                l.t("General cards", "Cartes générales"),
+                l.t("General cards", "Général, cartes"),
             ),
         ] {
             if group_tab(ui, name, a11y, f.group == g).clicked() {
@@ -4507,7 +4581,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
     // the search box
     let label = l.t("Search the format cards", "Rechercher dans la mise en forme");
     let r = ui.add(
-        egui::TextEdit::singleline(&mut app.panes.format.search)
+        crate::text_box::TextEdit::singleline(&mut app.panes.format.search)
             .hint_text(l.t("Search", "Rechercher"))
             .char_limit(200)
             .desired_width(ui.available_width()),
@@ -4627,7 +4701,14 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
         }
         _ => None,
     };
-    let series = series_rows(&colouring, v, values.as_deref(), &palette, l);
+    let series = series_rows(
+        &colouring,
+        v,
+        values.as_deref(),
+        &palette,
+        crate::data_view::text_identity(app),
+        l,
+    );
     let pending = std::mem::take(&mut app.panes.format.pending);
     let mut drafts = std::mem::take(&mut app.panes.format.drafts);
     // Apply settings to › State (buttons, navigators, shapes)
@@ -4641,11 +4722,8 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
         };
         let mut pick = cur.clone();
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(l.t("Apply settings to: State", "Appliquer les paramètres à : État"))
-                    .small()
-                    .color(t.text_dim),
-            );
+            let text = l.t("Apply settings to: State", "Appliquer les paramètres à : État");
+            let name = ui.label(egui::RichText::new(text).small().color(t.text_dim)).id;
             let shown = offered
                 .iter()
                 .find(|(k, ..)| *k == pick)
@@ -4656,7 +4734,9 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                     for (k, en, fr) in offered {
                         ui.selectable_value(&mut pick, (*k).to_string(), l.t(en, fr));
                     }
-                });
+                })
+                .response
+                .labelled_by(name);
         });
         ui.add_space(4.0);
         app.panes.format.state = pick;
@@ -4718,7 +4798,12 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                     .color(t.text_dim),
                 );
             } else if let (true, Some(cards)) = (list.is_empty(), pack) {
-                let enabled = cx.state("visual.format").is_ok();
+                let state = cx.state("visual.format");
+                let why = state
+                    .as_ref()
+                    .err()
+                    .map(|why| crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why))
+                    .unwrap_or_default();
                 let rules = crate::pack_cards::rules_of(v);
                 let mut pcx = crate::pack_cards::Ctx {
                     l,
@@ -4727,11 +4812,12 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                     drafts: &mut *cx.drafts,
                     swatches: cx.swatches,
                     visual: &sel.visual,
-                    enabled,
+                    enabled: state.is_ok(),
+                    why: &why,
                     measures: &measures,
                     rules,
                 };
-                for e in crate::pack_cards::ui(ui, &mut pcx, cards, &mut open, &query) {
+                for e in crate::pack_cards::ui(ui, &mut pcx, &cards, &mut open, &query) {
                     cx.acts.push(Act::Edit {
                         key: e.key,
                         shown: e.shown,
@@ -4761,6 +4847,13 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                 {
                     cx.acts.push(Act::Invoke("visual.format"));
                 }
+            }
+            if group == Group::Visual
+                && query.is_empty()
+                && crate::style_presets::takes(&vtype)
+                && types.iter().all(|t| crate::style_presets::takes(t))
+            {
+                presets(ui, &mut cx);
             }
             let mut shown = 0;
             if !rects.is_empty() && (query.is_empty() || crate::size_card::matches(&query, l)) {
@@ -4856,6 +4949,30 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
     }
     crate::conditional_dialog::open_wanted(app, sel, v);
     crate::conditional_dialog::show(app, ui.ctx(), sel, v, &swatches);
+}
+
+/// The Style presets menu, over a table's or a matrix's cards.
+fn presets(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let l = cx.l;
+    let state = cx.state("visual.format");
+    let r = ui.add_enabled_ui(state.is_ok(), |ui| {
+        ui.menu_button(l.t("Style presets", "Styles prédéfinis"), |ui| {
+            for p in crate::style_presets::ALL {
+                if ui.button(p.label(l)).clicked() {
+                    cx.acts.push(Act::Edit {
+                        key: None,
+                        shown: Value::Null,
+                        id: "visual.format",
+                        params: json!({"objects": p.objects()}),
+                    });
+                    ui.close();
+                }
+            }
+        })
+        .response
+    });
+    r.inner.why_state(l, &state);
+    ui.add_space(4.0);
 }
 
 /// The edit `(id, params)` as it is sent: while the mobile layout is edited, the phone's
@@ -5000,7 +5117,7 @@ fn card_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, open: bool) -> bool {
                         egui::Button::new(
                             egui::RichText::new(l.t("Reset to default", "Rétablir les valeurs par défaut"))
                                 .small()
-                                .color(t.accent),
+                                .color(t.contextual),
                         )
                         .frame(false),
                     );
@@ -5206,7 +5323,7 @@ fn levels_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card) {
         }
         let resp = ui.add_enabled(
             enabled,
-            egui::TextEdit::singleline(&mut entry.1)
+            crate::text_box::TextEdit::singleline(&mut entry.1)
                 .char_limit(MAX_TEXT)
                 .desired_width(ui.available_width()),
         );
@@ -5370,7 +5487,7 @@ fn prop_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, s: &Section, prop: &Prop) 
             .then(|| fx_target(cx.vtype, prop.to, prop.ctl))
             .flatten()
     };
-    ui.add_enabled_ui(enabled, |ui| match prop.ctl {
+    let r = ui.add_enabled_ui(enabled, |ui| match prop.ctl {
         Ctl::Text => {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&label).small().color(t.text_dim));
@@ -5395,7 +5512,7 @@ fn prop_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, s: &Section, prop: &Prop) 
             if entry.0 != visual {
                 *entry = (visual, now.clone());
             }
-            let mut edit = egui::TextEdit::singleline(&mut entry.1)
+            let mut edit = crate::text_box::TextEdit::singleline(&mut entry.1)
                 .char_limit(MAX_TEXT)
                 .desired_width(ui.available_width());
             if mixed {
@@ -5449,6 +5566,7 @@ fn prop_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, s: &Section, prop: &Prop) 
             });
         }
     });
+    crate::panes::reason(r.response, l, &st);
     if let Err(why) = &st {
         ui.label(
             egui::RichText::new(crate::tr!(
@@ -5644,7 +5762,7 @@ fn fx_ui(ui: &mut Ui, cx: &mut Cx<'_>, target: &'static str, name: &str) {
         Align2::CENTER_CENTER,
         "fx",
         theme::font(12.0),
-        if st.is_ok() { t.text } else { t.text_faint },
+        if st.is_ok() { t.text } else { t.disabled },
     );
     let a = crate::tr!(
         l,
@@ -5760,7 +5878,7 @@ pub(crate) fn pick_color(
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(l.t("Hex", "Hex")).small());
             let er = ui.add(
-                egui::TextEdit::singleline(&mut entry.1)
+                crate::text_box::TextEdit::singleline(&mut entry.1)
                     .char_limit(9)
                     .desired_width(80.0)
                     .hint_text("#118DFF"),

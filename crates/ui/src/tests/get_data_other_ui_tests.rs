@@ -271,9 +271,7 @@ fn pdf_file(dir: &Path) -> PathBuf {
 /// loads.
 #[test]
 fn the_pdf_entry_lists_pages_and_tables_and_loads_one() {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-get-data-pdf-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("ui-get-data-pdf");
     let file = pdf_file(&dir).display().to_string();
     let mut h = app("en-US");
     click(&mut h, "Get data");
@@ -295,7 +293,6 @@ fn the_pdf_entry_lists_pages_and_tables_and_loads_one() {
     steps(&mut h, 3);
     click(&mut h, "Load");
     until(&mut h, "the table is in the model", |a| has_table(a, "Table001"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The new entries' names and fields in French.

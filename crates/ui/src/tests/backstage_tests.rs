@@ -11,7 +11,7 @@ use std::sync::Arc;
 use bicraft_engine::Session;
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
 
 use super::{fixed, frame, harness, loaded, shell_app, shop_snapshot};
@@ -222,9 +222,7 @@ fn the_file_view_pages() {
 /// Export runs its command with the Save dialog's path and shows the output.
 #[test]
 fn export_runs_the_commands_and_shows_their_output() {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-export-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("ui-export");
     let project = dir.join("src");
     std::fs::create_dir_all(&project).unwrap();
     let saved = {
@@ -274,7 +272,6 @@ fn export_runs_the_commands_and_shows_their_output() {
     steps(&mut h, 4);
     assert_eq!(last_ids(&h).last(), Some(&"file.convert"));
     assert!(dir.join("Shop.pbit").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The start screen says why portable mode is off, and nothing about a portable copy that works.
@@ -826,8 +823,8 @@ pub(super) fn right_click(h: &mut Harness<'_, App>, pos: Pos2) {
 }
 
 /// A shell whose source opens the origin's path with `file.open`, as the desktop's local source
-/// does.
-fn opening_shell() -> Shell {
+/// does: the snapshot, then the status bar cleared.
+pub(super) fn opening_shell() -> Shell {
     Shell::new(Caps::DESKTOP, move |o, link| {
         let mut s = Session::new();
         if let Origin::Local { path, .. } = &o {
@@ -842,6 +839,7 @@ fn opening_shell() -> Shell {
             seq: Cell::new(0),
         };
         d.publish();
+        d.link.send(Update::Status(String::new()));
         Running::Driven(Box::new(d))
     })
 }
@@ -850,8 +848,7 @@ fn opening_shell() -> Shell {
 /// source's table.
 #[test]
 fn open_a_pbids_file_gives_a_new_model() {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-pbids-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("ui-pbids");
     let pbids = dir.join("Warehouse.pbids");
     std::fs::write(
         &pbids,
@@ -893,16 +890,13 @@ fn open_a_pbids_file_gives_a_new_model() {
     assert_eq!(d.sql.server, "sql.example");
     assert_eq!(d.sql.database, "Stock");
     assert!(d.nav.is_none() && !d.busy && d.problem.is_none(), "{d:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// G103: a `.pbids` file naming a local CSV file opens into Get data's Navigator, its one item
 /// listed, checked and previewed, as Desktop leads from a data source file into the Navigator.
 #[test]
 fn open_a_pbids_file_shows_the_navigator_of_its_file() {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-pbids-nav-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("ui-pbids-nav");
     std::fs::write(dir.join("sales.csv"), "Product,Amount\nBike,100\nCar,1000\n").unwrap();
     let pbids = dir.join("Sales.pbids");
     std::fs::write(
@@ -930,15 +924,14 @@ fn open_a_pbids_file_shows_the_navigator_of_its_file() {
     assert_eq!(nav.items.len(), 1, "{:?}", nav.items);
     assert!(nav.items[0].m.contains("sales.csv"), "{:?}", nav.items);
     assert!(nav.checked.contains(&0), "a file's one item comes checked");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// File › Export › Redact a copy for sharing (M11.37): the button runs `file.redact` with the
-/// Save dialog's path and the data option, and shows what was replaced.
+/// Save dialog's path and the data option, and shows what was replaced; its dry run lists the
+/// places first (G104).
 #[test]
 fn redact_a_copy_runs_file_redact() {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-redact-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::tempdir::TempDir::new("ui-redact");
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
     {
@@ -973,9 +966,23 @@ fn redact_a_copy_runs_file_redact() {
     bs.task = Task::Redact;
     h.state_mut().backstage = Some(bs);
     steps(&mut h, 3);
+    // the dry run: each value by its kind and place, never the value, and nothing written
+    h.get_by_label("Show what would be replaced").click();
+    steps(&mut h, 4);
+    let sent = h.state().sent.last().unwrap();
+    assert_eq!(sent.id, "file.redact");
+    assert_eq!(sent.params["dry_run"], true);
+    let said = h.get_by_label_contains("1 value would be replaced");
+    assert_eq!(said.accesskit_node().live(), egui::accesskit::Live::Polite);
+    h.get_by_label_contains("File paths (1)");
+    h.get_by_label_contains("model: query Files");
+    assert!(h.query_by_label_contains("filer-secret").is_none());
+    assert!(!out.exists());
+    // with another choice, the list shown is no longer the answer
     h.get_by_label("Replace the stored text values too (PBIX)")
         .click();
     steps(&mut h, 2);
+    assert!(h.query_by_label_contains("model: query Files").is_none());
     assert!(h.state().backstage.as_ref().unwrap().redact_data);
     h.get_by_label("Choose where…").click();
     steps(&mut h, 4);
@@ -984,7 +991,6 @@ fn redact_a_copy_runs_file_redact() {
     assert_eq!(sent.params["data"], true);
     assert!(out.exists(), "the redacted project was written");
     h.get_by_label_contains("value replaced");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// File › Export › Document the model (G148): the ribbon command opens the task, its choices
@@ -992,9 +998,7 @@ fn redact_a_copy_runs_file_redact() {
 /// the button runs `model.document` with them, then says what the document holds.
 #[test]
 fn document_the_model_runs_model_document() {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-modeldoc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("ui-modeldoc");
     let mut shell = engine_shell(Caps::DESKTOP, || {
         let mut s = report_session(1);
         s.execute("table.add", &json!({"name": "Sales"})).unwrap();
@@ -1010,6 +1014,15 @@ fn document_the_model_runs_model_document() {
     shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(o2.clone()))
     }));
+    // the other report bound to the model
+    let thin = dir.join("Thin.pbix");
+    report_session(1)
+        .execute("file.save_as", &json!({"path": thin}))
+        .unwrap();
+    let t2 = thin.clone();
+    shell.pick_file = Some(Box::new(move |_, slot| {
+        *slot.borrow_mut() = Some(Some(t2.clone()))
+    }));
     let mut app = App::new("en-US", shell);
     app.open_path(Path::new("r.pbip"));
     let mut h = harness(app, (1280.0, 900.0));
@@ -1021,7 +1034,9 @@ fn document_the_model_runs_model_document() {
         .click();
     h.get_by_label("Include hidden objects").click();
     h.get_by_label("Left out").click();
-    steps(&mut h, 2);
+    h.get_by_label("Add another report…").click();
+    steps(&mut h, 4);
+    h.get_by_label("Remove Thin.pbix");
     {
         let bs = h.state().backstage.as_ref().unwrap();
         assert_eq!((bs.doc_format, bs.doc_hidden, bs.doc_m), ("xlsx", false, "omit"));
@@ -1034,9 +1049,9 @@ fn document_the_model_runs_model_document() {
     assert_eq!(sent.params["include_hidden"], false);
     assert_eq!(sent.params["m_source"], "omit");
     assert_eq!(sent.params["include_usage"], true);
+    assert_eq!(sent.params["reports"], json!([thin.display().to_string()]));
     assert!(out.exists(), "the workbook was written");
     h.get_by_label_contains("1 measure · 0 relationships");
-    let _ = std::fs::remove_dir_all(&dir);
 
     // the same task in French
     let mut app = App::new("fr-FR", engine_shell(Caps::DESKTOP, || report_session(1)));

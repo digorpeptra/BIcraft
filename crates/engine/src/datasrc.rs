@@ -254,7 +254,7 @@ pub(crate) fn relationship_keys(model: &SemanticModel) -> TextStorage {
 /// How values a view names (a selected point, a slicer's items) match the ones it shows: as the
 /// model stores texts (en-US: ASCII case only, so `Ωmega` and `ωmega` are two items).
 pub(crate) fn member_keys(model: Option<&SemanticModel>) -> TextStorage {
-    model.map_or_else(|| TextStorage::for_culture("en-US", false), relationship_keys)
+    model.map_or_else(TextStorage::default, relationship_keys)
 }
 
 #[cfg(test)]
@@ -359,8 +359,8 @@ mod tests {
             Some(None)
         );
         assert!(data_root_param(&serde_json::json!({"data_root": 3})).is_err());
-        let dir = std::env::temp_dir();
-        let got = data_root_param(&serde_json::json!({"data_root": dir})).unwrap();
+        let dir = crate::tempdir::TempDir::new("data-root");
+        let got = data_root_param(&serde_json::json!({"data_root": dir.path()})).unwrap();
         assert!(matches!(got, Some(Some(p)) if p.is_dir()));
         let missing = dir.join("bicraft-no-such-folder-for-data-root");
         assert!(data_root_param(&serde_json::json!({"data_root": missing})).is_err());

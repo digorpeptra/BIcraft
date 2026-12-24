@@ -36,68 +36,9 @@ const ARITY_DEVIATIONS: &[(&str, &str)] = &[
 /// now. An exact id must disagree, and a pattern (`FUNCTION/*`) must cover at least one
 /// disagreement; otherwise the test fails, so the list stays exact.
 const PROBE_DEVIATIONS: &[(&str, &str)] = &[
-    // Not modelled yet (docs/gaps.md G19).
-    (
-        "ADDMISSINGITEMS/*",
-        "its show-all, group-by and filter sections are not bound by shape",
-    ),
-    (
-        "SAMPLEAXISWITHLOCALMINMAX/*",
-        "the probes' axis is a constant where the engine needs a numeric column; its second section is not modelled",
-    ),
-    (
-        "TOPNSKIP/3-table",
-        "its trailing `ties` keeps the order-by section from being bound by shape",
-    ),
-    (
-        "TOPNSKIP/4-text",
-        "its trailing `ties` keeps the order-by section from being bound by shape",
-    ),
-    ("ISAFTER/many", "an unpaired trailing value is not reported"),
-    ("ISONORAFTER/many", "an unpaired trailing value is not reported"),
-    (
-        "RANKX/min",
-        "the omitted value evaluates the expression outside the row context; not reported",
-    ),
-    (
-        "ISSUBTOTAL/min",
-        "a column read outside SUMMARIZE's row context is not reported",
-    ),
-    (
-        "TEXTCONTAINS/min",
-        "the text column is read as a value, which needs a row context; not reported",
-    ),
-    (
-        "TEXTCONTAINS/max",
-        "the text column is read as a value, which needs a row context; not reported",
-    ),
-    (
-        "TEXTSIMILARITY/min",
-        "the text column is read as a value, which needs a row context; not reported",
-    ),
-    (
-        "TEXTSIMILARITY/max",
-        "the text column is read as a value, which needs a row context; not reported",
-    ),
-    (
-        "PATH/min",
-        "the engine refuses the same column as child and parent; not modelled",
-    ),
-    (
-        "TOCSV/1-text",
-        "the engine fails on a text max_rows when the measure is defined; BIcraft warns (runtime-conversion)",
-    ),
-    (
-        "TOJSON/1-text",
-        "the engine fails on a text max_rows when the measure is defined; BIcraft warns (runtime-conversion)",
-    ),
     // The engine ignores USERNAME's extra arguments (see ARITY_DEVIATIONS).
     ("USERNAME/many", "documented with no argument"),
     // The probe environment, not the function.
-    (
-        "EXTERNALMEASURE/*",
-        "the engine resolves EXTERNALMEASURE only in a composite model over a remote model",
-    ),
     (
         "INFO.CALENDARCOLUMNGROUPS/*",
         "the probing engine instance refuses this rowset as unavailable in its edition",
@@ -122,8 +63,10 @@ const PROBE_DEVIATIONS: &[(&str, &str)] = &[
         "INFO.USERDEFINEDFUNCTIONS/*",
         "the probing engine instance refuses this rowset as unavailable in its edition",
     ),
-    // Each rowset has its own restriction names, which the catalogue does not list; the probes'
-    // "ID" is not one of these rowsets'.
+    // Each rowset has its own restriction names; the probes' "ID" is not one of these rowsets'.
+    // Their public pages (e.g. learn.microsoft.com/dax/info-model-function-dax, "Restrictions")
+    // say that the result's columns "typically" are restrictions, and that others may be: INFO.MODEL
+    // refuses its own [ID]. Refusing a name on that ground would flag valid queries.
     (
         "INFO.CALCDEPENDENCY/max",
         "restriction names are not in the catalogue",

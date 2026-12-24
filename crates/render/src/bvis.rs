@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use crate::canvas::Canvas;
 use crate::charts::Bx;
 use crate::data::{Ctx, Dataset};
+use crate::inks::Ink;
+use crate::legends::{Place, SWATCH};
 use crate::look::Look;
 use crate::own_hits;
 use crate::spec::{
@@ -67,13 +69,15 @@ pub struct Column {
     pub name: String,
     /// The column's format string (its labels of dates are written with it).
     pub format: String,
-    /// The language its labels are written in (`en`, `fr`: the UI's, as Power BI's `host.locale`).
+    /// The language its labels are written in (`en`, `fr`…: the UI's, as Power BI's `host.locale`).
     pub lang: String,
     pub cells: Vec<Cell>,
     /// The highlighted part of each row (the data view's `highlights` of a value column, another
     /// visual's selection highlighting this one: docs/formats/bicraft-visuals.md "Highlights");
     /// `None` when nothing is highlighted.
     pub hl: Option<Vec<Cell>>,
+    /// Each row's own format string, when its measure's is dynamic (else empty).
+    pub own: Vec<Option<String>>,
 }
 
 impl Column {
@@ -91,6 +95,12 @@ impl Column {
             Some(Cell::Num(n)) if n.is_finite() => Some(*n),
             _ => None,
         }
+    }
+
+    /// Row `i`'s number `v` written with its own format string; `None` without one.
+    pub(crate) fn own_text(&self, i: usize, v: f64, lang: &str) -> Option<String> {
+        let f = self.own.get(i)?.as_deref().filter(|f| !f.trim().is_empty())?;
+        number_text(v, f, lang)
     }
 
     /// Row `i` as text (numbers as `fmt_auto` writes them, blanks empty).
@@ -128,6 +138,8 @@ pub struct Data {
     /// conditional format's results (the engine's `data.row_colors`, the data view's
     /// `categories[0].objects` in Power BI).
     pub fills: std::collections::BTreeMap<String, Vec<Option<String>>>,
+    /// The reader's language tag, which `style.direction: auto` follows.
+    pub locale: String,
 }
 
 /// Most row-by-row colour properties read.
@@ -167,7 +179,7 @@ fn cell_of(v: &Value) -> Cell {
 
 impl Data {
     /// The golden tests' form: `{locale?, columns: [{role, name?, format?, values: [number |
-    /// text | null]}]}`.
+    /// text | null], formats?: [text | null]}]}`.
     pub fn from_json(v: &Value) -> Data {
         let lang = v.get("locale").and_then(Value::as_str).unwrap_or("");
         let cols = v
@@ -196,6 +208,16 @@ impl Data {
                             .get("highlights")
                             .and_then(Value::as_array)
                             .map(|r| r.iter().take(MAX_ROWS).map(cell_of).collect()),
+                        own: c
+                            .get("formats")
+                            .and_then(Value::as_array)
+                            .map(|r| {
+                                r.iter()
+                                    .take(MAX_ROWS)
+                                    .map(|f| f.as_str().map(format_of))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
                     })
                     .collect()
             })
@@ -203,6 +225,7 @@ impl Data {
         Data {
             cols,
             fills: fills_of(v.get("fills").unwrap_or(&Value::Null)),
+            locale: lang.chars().take(MAX_CELL).collect(),
         }
     }
 
@@ -273,7 +296,9 @@ pub(crate) fn number_text(v: f64, f: &str, lang: &str) -> Option<String> {
         return None;
     }
     let loc = crate::fmt::Locale::new(lang);
-    bicraft_locale::vb::format(bicraft_locale::vb::Value::Number(v), f, loc.culture).filter(|s| !s.is_empty())
+    let f = crate::scale_commas(f);
+    bicraft_locale::vb::format(bicraft_locale::vb::Value::Number(v), &f, loc.culture)
+        .filter(|s| !s.is_empty())
 }
 
 /// A column's format string as the layouts read it (its first 200 characters).
@@ -281,9 +306,9 @@ fn format_of(f: &str) -> String {
     f.chars().take(MAX_CELL).collect()
 }
 
-/// The labels' language: `fr` for a French tag, else `en`.
+/// The labels' language ([`crate::visual_words::lang_of`]).
 fn lang_of(lang: &str) -> String {
-    if crate::fmt::is_fr(lang) { "fr" } else { "en" }.to_string()
+    crate::visual_words::lang_of(lang).to_string()
 }
 
 /// The data of a visual's snapshot dataset: one column per bound field, with its role, labels
@@ -324,11 +349,19 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> Data {
                             .map(|r| h.get(r).and_then(|x| x.get(k)).map_or(Cell::Null, cell_of))
                             .collect()
                     }),
+                own: if c.has_own_formats() {
+                    (0..ds.rows.len().min(MAX_ROWS))
+                        .map(|r| ds.cf(r, k).map(|f| format_of(&f.fmt)))
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             }
         })
         .collect();
     Data {
         cols,
+        locale: String::new(),
         fills: ds.row_colors.clone(),
     }
 }
@@ -377,8 +410,9 @@ impl Opts<'_> {
         }
     }
 
-    /// The value axis's card (`axis`).
-    pub fn axis(&self) -> Axis {
+    /// The value axis's card (`axis`); `grid`: whether the visual draws gridlines when the option
+    /// is not set.
+    pub fn axis(&self, grid: bool) -> Axis {
         let bound = |p: &str| {
             self.get("axis", p)
                 .and_then(Value::as_f64)
@@ -387,10 +421,149 @@ impl Opts<'_> {
         Axis {
             start: bound("start"),
             end: bound("end"),
-            gridlines: self.flag("axis", "gridlines", true),
+            gridlines: self.flag("axis", "gridlines", grid),
             title: self.flag("axis", "title", false),
         }
     }
+
+    /// The lines and plot area around the data (`axis`, `colors.grid`, `plotArea`), by default
+    /// the look's.
+    pub fn lines(&self, k: &Look) -> Lines {
+        let style = self.get("axis", "gridStyle").and_then(Value::as_str);
+        Lines {
+            grid: self.color("colors", "grid", k.grid),
+            grid_width: self.num("axis", "gridWidth", 1.0, 0.5, 10.0),
+            grid_style: crate::chart_pack::GRID_STYLES
+                .iter()
+                .copied()
+                .find(|s| Some(*s) == style)
+                .unwrap_or("solid"),
+            axis: self.color("axis", "color", k.axis),
+            plot: self.color("plotArea", "color", ""),
+            plot_opacity: r2(1.0 - self.num("plotArea", "transparency", 0.0, 0.0, 100.0) / 100.0),
+        }
+    }
+
+    /// Bar `p` with the border the options set (`outline`).
+    pub(crate) fn outlined(&self, mut p: Prim, k: &Look) -> Prim {
+        if self.flag("outline", "show", false)
+            && let Prim::Rect { deco, .. } = &mut p
+        {
+            deco.stroke = self.color("outline", "color", k.label);
+            deco.sw = r2(self.num("outline", "width", 1.0, 0.5, 10.0));
+        }
+        p
+    }
+
+    /// The title `name` of the axis whose labels are text element `axis`: the settings of its own
+    /// element (`xTitle`, `yTitle`), else the labels' font. Drawn when its show switch, else
+    /// `show`, says so.
+    pub(crate) fn title(&self, part: &str, axis: &str, k: &Look, name: String, show: bool) -> Title {
+        let of = |p: &str| {
+            self.0
+                .get("$text")
+                .and_then(|t| t.get(p))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let own = of(part);
+        let mut all = of(axis);
+        all.remove("show");
+        all.extend(own.clone());
+        let t = text_opts(&json!({"t": all}), "t", k.tick, k.text);
+        let s = if t.shown(show) { name } else { String::new() };
+        // a size of its own takes the room it needs, the labels' keeps the row
+        let sized = text_opts(&json!({"t": own}), "t", 0.0, k.text).set.size;
+        Title {
+            h: if s.is_empty() {
+                0.0
+            } else {
+                TITLE_H.max(sized + 5.0)
+            },
+            s,
+            t,
+        }
+    }
+}
+
+/// The lines and plot area around the data ([`Opts::lines`]).
+#[derive(Clone, Debug)]
+pub struct Lines {
+    pub grid: String,
+    pub grid_width: f64,
+    pub grid_style: &'static str,
+    pub axis: String,
+    /// The plot area's background (empty: none) and its opacity.
+    pub plot: String,
+    pub plot_opacity: f64,
+}
+
+/// An axis title: its text (empty: none), its settings and the height it takes.
+#[derive(Clone, Debug)]
+pub(crate) struct Title {
+    pub s: String,
+    pub t: TextOpts,
+    pub h: f64,
+}
+
+impl Title {
+    /// Draws the title along the bottom, its row ending at `foot`.
+    pub(crate) fn below(&self, out: &mut Vec<Prim>, k: &Look, left: f64, right: f64, foot: f64) {
+        if !self.s.is_empty() {
+            let (x, y) = ((left + right) / 2.0, foot - self.h / 2.0);
+            axis_title(out, k, &self.s, x, y, right - left, 0.0, &self.t);
+        }
+    }
+
+    /// Draws the title at the left, read bottom to top.
+    pub(crate) fn beside(&self, out: &mut Vec<Prim>, k: &Look, top: f64, bottom: f64) {
+        if !self.s.is_empty() {
+            let (x, y) = (PAD + self.h / 2.0, (top + bottom) / 2.0);
+            axis_title(out, k, &self.s, x, y, bottom - top, -90.0, &self.t);
+        }
+    }
+}
+
+/// The plot area's background, when one is set (`role: plot`: left out in high contrast).
+pub(crate) fn plot_back(out: &mut Vec<Prim>, l: &Lines, left: f64, right: f64, top: f64, bottom: f64) {
+    if !l.plot.is_empty() {
+        out.push(crate::chart_pack::plot_rect(
+            left,
+            top,
+            right - left,
+            bottom - top,
+            &l.plot,
+            l.plot_opacity,
+        ));
+    }
+}
+
+/// The names of the fields of `roles`, joined by commas (a value axis's title).
+pub(crate) fn names_of(d: &Data, roles: &[&str]) -> String {
+    let names: Vec<&str> = roles
+        .iter()
+        .filter_map(|r| d.col(r, 0))
+        .map(|c| c.name.as_str())
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.join(", ")
+}
+
+/// A value's label: with the format string of the first of `roles` that has one (`0.0` writes
+/// 39.8), else with up to two decimals.
+pub(crate) fn value_text(d: &Data, roles: &[&str], v: f64, lang: &str) -> String {
+    let f = roles
+        .iter()
+        .filter_map(|r| d.col(r, 0))
+        .map(|c| c.format.as_str())
+        .find(|f| !f.trim().is_empty());
+    if let Some(f) = f
+        && let Some(s) = number_text(v, f, lang)
+    {
+        return s;
+    }
+    local_num(&fmt_auto(v), lang)
 }
 
 /// The value axis's card (`axis`): its start and end (unset: from the data), gridlines and title.
@@ -467,6 +640,7 @@ pub(crate) fn path(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
         points: points.iter().map(|(x, y)| (r2(*x), r2(*y))).collect(),
         stroke: stroke.to_string(),
         width: r2(width),
+        ink: Ink::Plain,
     }
 }
 
@@ -476,6 +650,7 @@ pub(crate) fn poly(points: &[(f64, f64)], fill: &str, opacity: f64) -> Prim {
         points: points.iter().map(|(x, y)| (r2(*x), r2(*y))).collect(),
         fill: fill.to_string(),
         opacity,
+        ink: Ink::Plain,
     }
 }
 
@@ -592,11 +767,10 @@ pub(crate) fn y_labels(
     }
 }
 
-/// Horizontal gridlines at the ticks of `d`, in colour `grid`.
-#[allow(clippy::too_many_arguments)]
+/// Horizontal gridlines at the ticks of `d`.
 pub(crate) fn y_grid(
     out: &mut Vec<Prim>,
-    grid: &str,
+    l: &Lines,
     d: &Domain,
     left: f64,
     right: f64,
@@ -605,17 +779,34 @@ pub(crate) fn y_grid(
 ) {
     for t in &d.ticks {
         let y = scale(d, bottom, top, *t);
-        out.push(crate::spec::line(left, y, right, y, grid, 1.0));
+        crate::chart_pack::styled_line(out, (left, y), (right, y), &l.grid, l.grid_width, l.grid_style);
     }
 }
 
-/// A horizontal axis at `bottom`: its line, and tick labels centred on their ticks in the text
+/// Vertical gridlines at the ticks of `d`.
+pub(crate) fn x_grid(
+    out: &mut Vec<Prim>,
+    l: &Lines,
+    d: &Domain,
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
+) {
+    for t in &d.ticks {
+        let x = scale(d, left, right, *t);
+        crate::chart_pack::styled_line(out, (x, top), (x, bottom), &l.grid, l.grid_width, l.grid_style);
+    }
+}
+
+/// A horizontal axis at `bottom`: its line in colour `ink`, and tick labels centred on their ticks in the text
 /// of `t` (none when it is hidden), kept inside the visual's width `w`, a label that would come
 /// within 4 px of the previous one skipped.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn x_axis(
     out: &mut Vec<Prim>,
     k: &Look,
+    ink: &str,
     d: &Domain,
     left: f64,
     right: f64,
@@ -625,7 +816,7 @@ pub(crate) fn x_axis(
     lang: &str,
     sfx: &str,
 ) {
-    out.push(crate::spec::line(left, bottom, right, bottom, k.axis, 1.0));
+    out.push(crate::spec::line(left, bottom, right, bottom, ink, 1.0));
     if !t.shown(true) {
         return;
     }
@@ -663,22 +854,52 @@ pub(crate) fn row_extra(k: &Look, t: &TextOpts) -> f64 {
     }
 }
 
-/// A legend row at the top: a 10 px swatch and the name of each item in the text of `t`, as the
-/// Spec visual draws it; items that do not fit are left out.
-pub(crate) fn legend(out: &mut Vec<Prim>, k: &Look, items: &[(String, String)], w: f64, t: &TextOpts) {
+/// The height of a legend row of text `t`.
+pub(crate) fn legend_row(k: &Look, t: &TextOpts) -> f64 {
+    18.0 + (t.set.size - k.name).max(0.0)
+}
+
+/// A legend row from `top`: a 10 px swatch and the name of each item in the text of `t`, as the
+/// Spec visual draws it, from item `first` with how many are out of view when they do not all
+/// fit; item `hollow` is a ring in high contrast. Returns the view of a row that overflows.
+pub(crate) fn legend(
+    out: &mut Vec<Prim>,
+    k: &Look,
+    items: &[(String, String)],
+    top: f64,
+    w: f64,
+    t: &TextOpts,
+    hollow: Option<usize>,
+    first: usize,
+) -> Option<crate::legends::LegendView> {
     let size = t.set.size;
-    let cy = PAD + 9.0 + (size - k.name).max(0.0) / 2.0;
-    let mut x = PAD;
-    for (j, (name, c)) in items.iter().enumerate() {
-        let name = crate::spec::clip(name, 30);
-        let wd = 14.0 + est(&name, size) + 12.0;
-        if j > 0 && x + wd - 12.0 > w - PAD {
-            break;
-        }
-        out.push(k.swatch(x, cy - 5.0, 10.0, c));
-        out.push(dressed(text(x + 14.0, cy, name, size, k.text, "start", 0.0), t));
-        x += wd;
+    let cy = top + 9.0 + (size - k.name).max(0.0) / 2.0;
+    let names: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
+    let height = legend_row(k, t);
+    let at = Place {
+        x0: PAD,
+        right: w - PAD,
+        top,
+        height,
+        bar: top + height - 4.0,
+        gap: 12.0,
+        size,
+    };
+    let row = crate::legends::row(&names, &|s| crate::look::clip_to(s, 30), at, first, k.text);
+    for (j, x, name) in row.entries {
+        let c = items.get(j).map_or("", |(_, c)| c.as_str());
+        let s = k.swatch(x, cy - 5.0, 10.0, c);
+        out.push(if hollow == Some(j) {
+            s.inked(Ink::Hollow)
+        } else {
+            s
+        });
+        out.push(dressed(text(x + SWATCH, cy, name, size, k.text, "start", 0.0), t));
     }
+    if let Some((x, s)) = row.mark {
+        out.push(dressed(text(x, cy, s, size, k.text, "start", 0.0), t));
+    }
+    row.view
 }
 
 /// The centre of a tick label moved so it stays 1 px within `[0, w]`, a percent sign counted at
@@ -697,7 +918,7 @@ pub(crate) fn label_width(labels: &[String], size: f64, max: f64) -> f64 {
 /// `s` clipped to the characters that fit in `width` at `size` (at least one).
 pub(crate) fn fit(s: &str, width: f64, size: f64) -> String {
     let n = (width / (size * 0.55)).floor().clamp(1.0, 60.0) as usize;
-    crate::spec::clip(s, n)
+    crate::look::clip_to(s, n)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -721,6 +942,8 @@ pub struct Units {
     /// The units drawn dimmed because another visual's selection highlights none of their rows
     /// ([`Data::fade`]), ascending.
     pub faded: Vec<usize>,
+    /// The legend whose entries overflow its row.
+    pub legend: Option<crate::legends::LegendView>,
 }
 
 impl Units {
@@ -775,6 +998,17 @@ pub fn layout_units(
             ));
         }
     }
+    // from right to left when the Style card says so (`crate::direction`)
+    let direction = opts
+        .get("style")
+        .and_then(|s| s.get("direction"))
+        .and_then(Value::as_str);
+    if crate::direction::turned(direction, &data.locale) {
+        crate::direction::mirror(&mut out, w, &[]);
+        if let Some(l) = &mut u.legend {
+            l.mirror(w);
+        }
+    }
     Ok((out, u))
 }
 
@@ -791,22 +1025,28 @@ pub fn layout_json(kind: &str, data: &Data, opts: &Value, w: f64, h: f64) -> Val
 pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) -> Result<(), String> {
     let bv = crate::data::get(v, "bicraft_visual");
     let kind = bv.get("kind").and_then(Value::as_str).unwrap_or("");
-    let data = if ds.empty {
+    let mut data = if ds.empty {
         Data::default()
     } else {
         data_of(ds, &ctx.ui_lang)
     };
+    data.locale.clone_from(&ctx.locale);
     let mut opts = bv.get("options").cloned().unwrap_or(Value::Null);
     if !opts.is_object() {
         opts = json!({});
     }
     if let Some(o) = opts.as_object_mut() {
         o.insert("$theme".into(), crate::spec::theme_value(ctx));
+        o.insert("$legendFirst".into(), json!(ctx.scrolled_legend()));
         if let Some(t) = bv.get("text").filter(|t| t.is_object()) {
             o.insert("$text".into(), t.clone());
         }
     }
-    let (prims, units) = layout_units(kind, &data, &opts, f64::from(b.w), f64::from(b.h))?;
+    if crate::reads_rtl(v) {
+        crate::direction::set(&mut opts["style"], "direction");
+    }
+    let (mut prims, units) = layout_units(kind, &data, &opts, f64::from(b.w), f64::from(b.h))?;
+    crate::legends::push_bar(&mut prims, units.legend.as_ref(), ctx);
     let mut targets: Vec<own_hits::Target> = units
         .units
         .iter()
@@ -827,12 +1067,13 @@ pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
     let id_role = if kind == "histogram" { "values" } else { "category" };
     let ids = own_hits::id_cols(ds, &[id_role]);
     own_hits::draw(cv, &prims, &targets, v, ds, &ids, ctx);
+    crate::legends::regions(cv, units.legend.as_ref(), ctx);
     Ok(())
 }
 
 /// A unit's tooltip, as each visual's TypeScript writes it.
 fn tooltip(kind: &str, ds: &Dataset, u: &Unit, ctx: &Ctx<'_>) -> Vec<(String, String)> {
-    let w = |en, fr| own_hits::word(ctx, en, fr);
+    let w = |en| own_hits::word(ctx, en);
     let stat = |k: usize| u.stats.get(k).copied().unwrap_or(f64::NAN);
     match kind {
         "histogram" => {
@@ -843,13 +1084,13 @@ fn tooltip(kind: &str, ds: &Dataset, u: &Unit, ctx: &Ctx<'_>) -> Vec<(String, St
                     .map(|c| crate::data::clip(&c.name, 120))
                     .unwrap_or(def)
             };
-            let mut count = name(fc, w("Count", "Nombre"));
+            let mut count = name(fc, w("Count"));
             if stat(3) == 1.0 {
-                count.push_str(&w(" (cumulative)", " (cumulé)"));
+                count = crate::visual_words::fill(&ctx.ui_lang, "{0} (cumulative)", &[&count]);
             }
             let mut out = vec![
                 (
-                    name(vc, w("Bin", "Intervalle")),
+                    name(vc, w("Bin")),
                     format!(
                         "{} – {}",
                         own_hits::num_text(ds, vc, stat(0), ctx),
@@ -861,9 +1102,9 @@ fn tooltip(kind: &str, ds: &Dataset, u: &Unit, ctx: &Ctx<'_>) -> Vec<(String, St
             if u.stats.len() > 4 {
                 // the bar's height under bins.density: a density, or a share of the total
                 let name = if stat(3) == 1.0 {
-                    w("Share of the total", "Part du total")
+                    w("Share of the total")
                 } else {
-                    w("Density", "Densité")
+                    w("Density")
                 };
                 out.push((name, own_hits::num_text(ds, None, stat(4), ctx)));
             }
@@ -875,21 +1116,18 @@ fn tooltip(kind: &str, ds: &Dataset, u: &Unit, ctx: &Ctx<'_>) -> Vec<(String, St
                 Some(r) => own_hits::tip_line(ds, own_hits::role_col(ds, "category"), *r, ctx),
                 None => Vec::new(),
             };
-            out.push((w("Count", "Nombre"), own_hits::num_text(ds, None, stat(0), ctx)));
-            for (en, fr, k) in [
-                ("Maximum", "Maximum", 5),
-                ("Third quartile", "Troisième quartile", 4),
-                ("Median", "Médiane", 3),
-                ("First quartile", "Premier quartile", 2),
-                ("Minimum", "Minimum", 1),
-                ("Mean", "Moyenne", 6),
+            out.push((w("Count"), own_hits::num_text(ds, None, stat(0), ctx)));
+            for (en, k) in [
+                ("Maximum", 5),
+                ("Third quartile", 4),
+                ("Median", 3),
+                ("First quartile", 2),
+                ("Minimum", 1),
+                ("Mean", 6),
             ] {
-                out.push((w(en, fr), own_hits::num_text(ds, vc, stat(k), ctx)));
+                out.push((w(en), own_hits::num_text(ds, vc, stat(k), ctx)));
             }
-            out.push((
-                w("Outliers", "Valeurs aberrantes"),
-                own_hits::num_text(ds, None, stat(7), ctx),
-            ));
+            out.push((w("Outliers"), own_hits::num_text(ds, None, stat(7), ctx)));
             out
         }
         _ => u

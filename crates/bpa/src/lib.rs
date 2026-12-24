@@ -22,7 +22,9 @@
 
 mod eval;
 mod linq;
+mod names;
 mod objects;
+mod pairs;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -30,6 +32,8 @@ mod tests_constructs;
 #[cfg(test)]
 mod tests_default;
 mod tokens;
+
+use std::collections::HashSet;
 
 use bicraft_model::SemanticModel;
 use serde::Serialize;
@@ -41,6 +45,10 @@ pub const DEFAULT_RULES_JSON: &str = include_str!("../rules/BPARules.json");
 
 /// The source name of [`default_rules`].
 pub const DEFAULT_SOURCE: &str = "default";
+
+/// The rule on hidden measures no DAX expression references: it asks to delete them, so it is held
+/// back for the measures a report uses ([`Options::report_measures`]).
+pub const UNNECESSARY_MEASURES: &str = "UNNECESSARY_MEASURES";
 
 /// Most rules read from one rule file.
 pub const MAX_RULES: usize = 10_000;
@@ -200,6 +208,21 @@ pub struct Options {
     pub severity_min: u8,
     /// Most findings returned; the rest are counted in [`Analysis::findings_omitted`].
     pub max_findings: usize,
+    /// The measures the open report uses, as lower-cased (table, measure) names: a visual, a title
+    /// or any other formatting taken from a field, a filter, a report-level measure. A model alone
+    /// does not show these uses, so [`UNNECESSARY_MEASURES`] finds none of these measures.
+    pub report_measures: HashSet<(String, String)>,
+}
+
+impl Options {
+    /// Whether `rule` leaves the measure `table`[`name`] alone because the report uses it.
+    fn kept_for_report(&self, rule: &str, table: &str, name: &str) -> bool {
+        !self.report_measures.is_empty()
+            && rule.eq_ignore_ascii_case(UNNECESSARY_MEASURES)
+            && self
+                .report_measures
+                .contains(&(table.to_lowercase(), name.to_lowercase()))
+    }
 }
 
 impl Default for Options {
@@ -208,6 +231,7 @@ impl Default for Options {
             rule_ids: None,
             severity_min: 1,
             max_findings: DEFAULT_MAX_FINDINGS,
+            report_measures: HashSet::new(),
         }
     }
 }
@@ -285,7 +309,7 @@ pub fn analyze(model: &SemanticModel, rules: &[Rule], opts: &Options) -> Analysi
         if rule.severity < min || !wanted {
             continue;
         }
-        eval::run_rule(&mut interp, rule, opts.max_findings, &mut out);
+        eval::run_rule(&mut interp, rule, opts, &mut out);
     }
     out
 }

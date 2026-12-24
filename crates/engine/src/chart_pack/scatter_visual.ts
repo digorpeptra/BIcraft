@@ -17,13 +17,13 @@ import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { card, color, colorRule, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
 import { fillsOfView } from "./runtime/fills";
-import { pick } from "./runtime/strings";
+import { word } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
-const DETAILS = { en: "Details", fr: "Détails" };
-const X = { en: "X axis", fr: "Axe X" };
-const Y = { en: "Y axis", fr: "Axe Y" };
-const POINTS = { en: "Points", fr: "Points" };
+const DETAILS = "Details";
+const X = "X axis";
+const Y = "Y axis";
+const POINTS = "Points";
 
 function choice(dv: any, object: string, prop: string, items: string[], def: string): string {
     const v = objectValue(dv, object, prop, def);
@@ -36,8 +36,8 @@ function numberOrNull(dv: any, object: string, prop: string): number | null {
     return isFinite(v) ? v : null;
 }
 
-function items(list: [string, string, string][], fr: boolean): { value: string; displayName: string }[] {
-    return list.map(([value, en, f]) => ({ value, displayName: fr ? f : en }));
+function items(list: [string, string][], locale: string): { value: string; displayName: string }[] {
+    return list.map(([value, name]) => ({ value, displayName: word(locale, name) }));
 }
 
 export class Visual extends PackVisual implements IVisual {
@@ -93,9 +93,9 @@ export class Visual extends PackVisual implements IVisual {
 
     protected required() {
         return [
-            { role: "details", en: DETAILS.en, fr: DETAILS.fr },
-            { role: "x", en: X.en, fr: X.fr },
-            { role: "y", en: Y.en, fr: Y.fr },
+            { role: "details", label: DETAILS },
+            { role: "x", label: X },
+            { role: "y", label: Y },
         ];
     }
 
@@ -164,7 +164,7 @@ export class Visual extends PackVisual implements IVisual {
         let rows: number[];
         if (Array.isArray(hit.rows)) {
             rows = hit.rows.filter((r: any) => typeof r === "number" && r >= 0 && r < MAX_POINTS);
-            tip = [{ displayName: pick(this.locale, POINTS), value: formatValue(hit.n, "", this.locale) }];
+            tip = [{ displayName: word(this.locale, POINTS), value: formatValue(hit.n, "", this.locale) }];
         } else {
             rows = [hit.row];
             tip = [];
@@ -194,66 +194,66 @@ export class Visual extends PackVisual implements IVisual {
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
-        const fr = this.locale.toLowerCase().startsWith("fr");
+        const L = (text: string) => word(this.locale, text);
         const k = this.look();
-        const markers = card("markers", fr ? "Marqueurs" : "Markers", [
-            group("markers_group", fr ? "Marqueurs" : "Markers", [
-                number("markers", "size", fr ? "Taille" : "Size", objectValue(dv, "markers", "size", 5), 2, 20),
-                toggle("markers", "fill", fr ? "Remplissage" : "Fill", objectValue(dv, "markers", "fill", true)),
-                toggle("markers", "border", fr ? "Bordure" : "Border", objectValue(dv, "markers", "border", true)),
-                number("markers", "opacity", fr ? "Opacité du remplissage (%)" : "Fill opacity (%)", objectValue(dv, "markers", "opacity", 70), 10, 100),
-                colorRule("markers", "color", fr ? "Couleur des marqueurs" : "Marker color", objectValue(dv, "markers", "color", colorOf(k, 0))),
-                color("markers", "borderColor", fr ? "Couleur de la bordure" : "Border color", objectValue(dv, "markers", "borderColor", mix(colorOf(k, 0), "#000000", 0.3))),
+        const markers = card("markers", L("Markers"), [
+            group("markers_group", L("Markers"), [
+                number("markers", "size", L("Size"), objectValue(dv, "markers", "size", 5), 2, 20),
+                toggle("markers", "fill", L("Fill"), objectValue(dv, "markers", "fill", true)),
+                toggle("markers", "border", L("Border"), objectValue(dv, "markers", "border", true)),
+                number("markers", "opacity", L("Fill opacity (%)"), objectValue(dv, "markers", "opacity", 70), 10, 100),
+                colorRule("markers", "color", L("Marker color"), objectValue(dv, "markers", "color", colorOf(k, 0))),
+                color("markers", "borderColor", L("Border color"), objectValue(dv, "markers", "borderColor", mix(colorOf(k, 0), "#000000", 0.3))),
             ]),
         ]);
-        const density = card("density", fr ? "Densité" : "Density", [
-            group("density_group", fr ? "Densité" : "Density", [
-                dropdown("density", "mode", "Mode", choice(dv, "density", "mode", ["auto", "on", "off"], "auto"), items([["auto", "Automatic", "Automatique"], ["on", "On", "Activé"], ["off", "Off", "Désactivé"]], fr)),
-                number("density", "threshold", fr ? "Points avant la densité" : "Points before density", objectValue(dv, "density", "threshold", 2000), 100, MAX_POINTS),
-                number("density", "cellSize", fr ? "Taille des cellules" : "Cell size", objectValue(dv, "density", "cellSize", 10), 4, 40),
-                color("density", "color", fr ? "Couleur" : "Color", objectValue(dv, "density", "color", colorOf(k, 0))),
+        const density = card("density", L("Density"), [
+            group("density_group", L("Density"), [
+                dropdown("density", "mode", L("Mode"), choice(dv, "density", "mode", ["auto", "on", "off"], "auto"), items([["auto", "Automatic"], ["on", "On"], ["off", "Off"]], this.locale)),
+                number("density", "threshold", L("Points before density"), objectValue(dv, "density", "threshold", 2000), 100, MAX_POINTS),
+                number("density", "cellSize", L("Cell size"), objectValue(dv, "density", "cellSize", 10), 4, 40),
+                color("density", "color", L("Color"), objectValue(dv, "density", "color", colorOf(k, 0))),
             ]),
         ]);
-        const marginals = card("marginals", fr ? "Distributions marginales" : "Marginal distributions", [
-            group("marginals_group", fr ? "Distributions marginales" : "Marginal distributions", [
-                dropdown("marginals", "kind", fr ? "Type" : "Kind", choice(dv, "marginals", "kind", ["none", "histogram", "box"], "none"), items([["none", "None", "Aucun"], ["histogram", "Histograms", "Histogrammes"], ["box", "Box strips", "Bandes à boîtes"]], fr)),
-                color("marginals", "color", fr ? "Couleur" : "Color", objectValue(dv, "marginals", "color", colorOf(k, 0))),
+        const marginals = card("marginals", L("Marginal distributions"), [
+            group("marginals_group", L("Marginal distributions"), [
+                dropdown("marginals", "kind", L("Kind"), choice(dv, "marginals", "kind", ["none", "histogram", "box"], "none"), items([["none", "None"], ["histogram", "Histograms"], ["box", "Box strips"]], this.locale)),
+                color("marginals", "color", L("Color"), objectValue(dv, "marginals", "color", colorOf(k, 0))),
             ]),
         ]);
-        const trend = card("trend", fr ? "Courbe de tendance" : "Trend line", [
-            group("trend_group", fr ? "Courbe de tendance" : "Trend line", [
-                toggle("trend", "show", fr ? "Afficher" : "Show", objectValue(dv, "trend", "show", false)),
-                color("trend", "color", fr ? "Couleur" : "Color", objectValue(dv, "trend", "color", k.label)),
+        const trend = card("trend", L("Trend line"), [
+            group("trend_group", L("Trend line"), [
+                toggle("trend", "show", L("Show"), objectValue(dv, "trend", "show", false)),
+                color("trend", "color", L("Color"), objectValue(dv, "trend", "color", k.label)),
             ]),
         ]);
-        const quadrants = card("quadrants", "Quadrants", [
-            group("quadrants_group", "Quadrants", [
-                toggle("quadrants", "show", fr ? "Afficher" : "Show", objectValue(dv, "quadrants", "show", false)),
-                dropdown("quadrants", "at", fr ? "Lignes à" : "Lines at", choice(dv, "quadrants", "at", ["average", "value"], "average"), items([["average", "Averages", "Moyennes"], ["value", "Given values", "Valeurs données"]], fr)),
-                number("quadrants", "x", fr ? "Valeur X" : "X value", objectValue(dv, "quadrants", "x", 0)),
-                number("quadrants", "y", fr ? "Valeur Y" : "Y value", objectValue(dv, "quadrants", "y", 0)),
-                color("quadrants", "lineColor", fr ? "Couleur des lignes" : "Line color", objectValue(dv, "quadrants", "lineColor", k.axis)),
-                textInput("quadrants", "topRight", fr ? "Étiquette en haut à droite" : "Top right label", objectValue(dv, "quadrants", "topRight", "")),
-                textInput("quadrants", "topLeft", fr ? "Étiquette en haut à gauche" : "Top left label", objectValue(dv, "quadrants", "topLeft", "")),
-                textInput("quadrants", "bottomLeft", fr ? "Étiquette en bas à gauche" : "Bottom left label", objectValue(dv, "quadrants", "bottomLeft", "")),
-                textInput("quadrants", "bottomRight", fr ? "Étiquette en bas à droite" : "Bottom right label", objectValue(dv, "quadrants", "bottomRight", "")),
+        const quadrants = card("quadrants", L("Quadrants"), [
+            group("quadrants_group", L("Quadrants"), [
+                toggle("quadrants", "show", L("Show"), objectValue(dv, "quadrants", "show", false)),
+                dropdown("quadrants", "at", L("Lines at"), choice(dv, "quadrants", "at", ["average", "value"], "average"), items([["average", "Averages"], ["value", "Given values"]], this.locale)),
+                number("quadrants", "x", L("X value"), objectValue(dv, "quadrants", "x", 0)),
+                number("quadrants", "y", L("Y value"), objectValue(dv, "quadrants", "y", 0)),
+                color("quadrants", "lineColor", L("Line color"), objectValue(dv, "quadrants", "lineColor", k.axis)),
+                textInput("quadrants", "topRight", L("Top right label"), objectValue(dv, "quadrants", "topRight", "")),
+                textInput("quadrants", "topLeft", L("Top left label"), objectValue(dv, "quadrants", "topLeft", "")),
+                textInput("quadrants", "bottomLeft", L("Bottom left label"), objectValue(dv, "quadrants", "bottomLeft", "")),
+                textInput("quadrants", "bottomRight", L("Bottom right label"), objectValue(dv, "quadrants", "bottomRight", "")),
             ]),
         ]);
-        const labels = card("labels", fr ? "Étiquettes" : "Labels", [
-            group("labels_group", fr ? "Étiquettes" : "Labels", [
-                dropdown("labels", "mode", fr ? "Points étiquetés" : "Points labelled", choice(dv, "labels", "mode", ["none", "top", "selected"], "none"), items([["none", "None", "Aucun"], ["top", "Top points", "Points les plus hauts"], ["selected", "Selected points", "Points sélectionnés"]], fr)),
-                number("labels", "count", fr ? "Combien" : "How many", objectValue(dv, "labels", "count", 5), 1, MAX_LABELS),
-                number("labels", "fontSize", fr ? "Taille du texte" : "Text size", objectValue(dv, "labels", "fontSize", 11), 8, 20),
+        const labels = card("labels", L("Labels"), [
+            group("labels_group", L("Labels"), [
+                dropdown("labels", "mode", L("Points labelled"), choice(dv, "labels", "mode", ["none", "top", "selected"], "none"), items([["none", "None"], ["top", "Top points"], ["selected", "Selected points"]], this.locale)),
+                number("labels", "count", L("How many"), objectValue(dv, "labels", "count", 5), 1, MAX_LABELS),
+                number("labels", "fontSize", L("Text size"), objectValue(dv, "labels", "fontSize", 11), 8, 20),
             ]),
         ]);
-        const legend = card("legend", fr ? "Légende" : "Legend", [
-            group("legend_group", fr ? "Légende" : "Legend", [toggle("legend", "show", fr ? "Afficher" : "Show", objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
+        const legend = card("legend", L("Legend"), [
+            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
         ]);
-        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [
-            group("valueAxis_range", fr ? "Plage" : "Range", this.rangeRows("valueAxis")),
-            group("valueAxis_grid", fr ? "Quadrillage" : "Gridlines", this.gridRows()),
+        const valueAxis = card("valueAxis", L("Y axis"), [
+            group("valueAxis_range", L("Range|axis"), this.rangeRows("valueAxis")),
+            group("valueAxis_grid", L("Gridlines"), this.gridRows()),
         ]);
-        const categoryAxis = card("categoryAxis", fr ? "Axe X" : "X axis", [group("categoryAxis_range", fr ? "Plage" : "Range", this.rangeRows("categoryAxis"))]);
+        const categoryAxis = card("categoryAxis", L("X axis"), [group("categoryAxis_range", L("Range|axis"), this.rangeRows("categoryAxis"))]);
         return this.pane([markers, density, marginals, trend, quadrants, labels, legend, valueAxis, categoryAxis], [this.plotAreaCard()]) as any;
     }
 }

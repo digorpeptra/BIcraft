@@ -135,7 +135,8 @@ impl Interp {
     pub(crate) fn read(&mut self, v: Value) -> Res<Value> {
         match v {
             Value::Deferred(d) => d.force(self),
-            v => self.resolve(v),
+            v @ Value::QueryRef(_) => self.resolve(v).map(Value::bare),
+            v => Ok(v),
         }
     }
 
@@ -190,6 +191,6 @@ impl Interp {
             sealed: true,
             hides: None,
         });
-        self.eval(&expr, &Some(frame))
+        self.eval_whole(&expr, &Some(frame))
     }
 }

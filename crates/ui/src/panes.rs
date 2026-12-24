@@ -38,7 +38,7 @@ use crate::keyboard;
 use crate::prefs::{FILTERS_FROM_WIDTH, PANE_WIDTHS};
 use crate::ribbon::{self, VisualSel};
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// Height of a row of the field list and of a well's field.
 const ROW_H: f32 = 22.0;
@@ -334,6 +334,10 @@ pub struct Role {
     pub name: String,
     pub kind: RoleKind,
     pub max: Option<usize>,
+    /// What a custom visual's package calls it, in the window's language.
+    pub label: Option<String>,
+    /// What the package says of it.
+    pub description: Option<String>,
 }
 
 /// One field of a well, as the snapshot lists it.
@@ -393,8 +397,8 @@ pub fn measure_text(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
 }
 
-/// The roles of a snapshot visual: the type's (`roles`), then those its fields use that the type
-/// does not list (custom visuals: only those).
+/// The roles of a snapshot visual: the type's (`roles`: a custom visual's are those its package
+/// declares), then those its fields use that the type does not list.
 pub fn roles_of(v: &Value) -> Vec<Role> {
     let mut out: Vec<Role> = arr(v.get("roles"))
         .iter()
@@ -411,6 +415,8 @@ pub fn roles_of(v: &Value) -> Vec<Role> {
                     .get("max")
                     .and_then(Value::as_u64)
                     .and_then(|m| usize::try_from(m).ok()),
+                label: s(r, "display_name").filter(|d| !d.trim().is_empty()),
+                description: s(r, "description"),
             })
         })
         .collect();
@@ -420,6 +426,8 @@ pub fn roles_of(v: &Value) -> Vec<Role> {
                 name: it.role.clone(),
                 kind: RoleKind::Either,
                 max: None,
+                label: None,
+                description: None,
             });
         }
     }
@@ -602,6 +610,37 @@ pub fn caption(visual_type: &str, role: &str, l: Lang) -> String {
         _ => return role.to_string(),
     };
     t.to_string()
+}
+
+/// What pointing at a well's caption says: the role's name; for a custom visual's, what its package
+/// says of it, what it takes and how many.
+fn well_tip(role: &Role, l: Lang) -> String {
+    if role.label.is_none() {
+        return role.name.clone();
+    }
+    let mut lines = Vec::new();
+    lines.extend(role.description.clone());
+    lines.push(
+        match role.kind {
+            RoleKind::Grouping => l.t("Takes columns", "Prend des colonnes"),
+            RoleKind::Measure => l.t(
+                "Takes measures and summarized columns",
+                "Prend des mesures et des colonnes agrégées",
+            ),
+            RoleKind::Either => l.t("Takes columns and measures", "Prend des colonnes et des mesures"),
+        }
+        .to_string(),
+    );
+    if let Some(n) = role.max {
+        lines.push(crate::trn!(
+            l,
+            n,
+            ["{n} field at most", "{n} fields at most"],
+            ["{n} champ au plus", "{n} champs au plus"]
+        ));
+    }
+    lines.push(role.name.clone());
+    lines.join("\n")
 }
 
 /// "Show value as" choices: (code for `visual.show_value_as`, EN, FR, matrix only).
@@ -1185,8 +1224,16 @@ pub(crate) fn toggles(app: &mut App, ui: &mut Ui) {
         widgets::rows(ui, |ui| {
             for (pane, icon, label) in column {
                 let on = report && shown(app, *pane);
-                let r = widgets::small_button(ui, *icon, label, offered(app, *pane), on)
-                    .on_hover_text(l.t("Show or hide the pane", "Afficher ou masquer le volet"));
+                let can = offered(app, *pane);
+                let r = widgets::small_button(ui, *icon, label, can, on)
+                    .on_hover_text(l.t("Show or hide the pane", "Afficher ou masquer le volet"))
+                    .why(
+                        can,
+                        l.t(
+                            "The report hides this pane from its readers.",
+                            "Le rapport masque ce volet à ses lecteurs.",
+                        ),
+                    );
                 if r.clicked() {
                     toggle(app, *pane);
                 }
@@ -1559,7 +1606,7 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
         let w = (ui.available_width() - 30.0).max(40.0);
         let name = l.t("Search the fields", "Rechercher dans les champs");
         let r = ui.add(
-            egui::TextEdit::singleline(&mut app.panes.search)
+            crate::text_box::TextEdit::singleline(&mut app.panes.search)
                 .hint_text(l.t("Search", "Rechercher"))
                 .desired_width(w),
         );
@@ -1985,7 +2032,7 @@ fn folder_field(
         ui.add_space(depth as f32 * INDENT + 16.0);
         let name = l.t("Folder name", "Nom du dossier");
         let r = ui.add(
-            egui::TextEdit::singleline(&mut fe.text)
+            crate::text_box::TextEdit::singleline(&mut fe.text)
                 .char_limit(256)
                 .desired_width((ui.available_width() - 8.0).max(60.0)),
         );
@@ -2070,7 +2117,7 @@ fn field_row(
     let p = ui.painter();
     // the box
     let bx = Rect::from_center_size(pos2(x + 8.0, rect.center().y), vec2(13.0, 13.0));
-    let box_ink = if can { t.text_dim } else { t.text_faint };
+    let box_ink = if can { t.text_dim } else { t.disabled };
     p.rect_stroke(
         bx,
         CornerRadius::same(2),
@@ -2268,7 +2315,7 @@ fn table_menu(
                 json!({"name": table, "hidden": !hidden}),
                 Some(hide_text(hidden, l)),
             ),
-            // the form asks for the date column, as Modeling › Calendars does
+            // its dialog asks for the date column, as Modeling › Calendars does
             (
                 "table.set",
                 json!({"name": table, "data_category": "Time"}),
@@ -2485,8 +2532,8 @@ fn menu_act(app: &mut App, id: &'static str, params: Value) {
     } else if id == UNHIDE || params.get("hidden").is_some() || params.get("display_folder").is_some() {
         exec(app, id, params);
     } else if params.get("data_category").is_some() {
-        // Mark as date table: the form, for the date column
-        crate::form::open(app, id, params);
+        // Mark as date table: its dialog, for the date column
+        crate::mark_date_dialog::open(app, params.get("name").and_then(Value::as_str));
     } else if matches!(
         id,
         "visual.filter" | "page.filter" | "report.filter" | "page.set_type"
@@ -2587,6 +2634,11 @@ fn build_pane(app: &mut App, ui: &mut Ui) {
     }
     // Desktop's Build visual and Format visual sub-tabs, under the active view's name
     let tab = crate::format_pane::tabs(app, ui);
+    // the theme is the report's, whatever is selected
+    if tab == crate::format_pane::Tab::Theme {
+        crate::theme_dialog::pane(app, ui);
+        return;
+    }
     let Some((sel, v)) = selected(app) else {
         let (en, fr) = match tab {
             crate::format_pane::Tab::Build => (
@@ -2601,6 +2653,7 @@ fn build_pane(app: &mut App, ui: &mut Ui) {
                 "Select a chart on the page to add analytics to it.",
                 "Sélectionnez un graphique de la page pour lui ajouter des analyses.",
             ),
+            crate::format_pane::Tab::Theme => return,
         };
         // nothing selected: Desktop's Format pane formats the page (its Filters pane cards)
         if tab == crate::format_pane::Tab::Format && app.loaded.is_some() {
@@ -2674,7 +2727,10 @@ fn build_pane(app: &mut App, ui: &mut Ui) {
                     .iter()
                     .filter(|i| i.role.eq_ignore_ascii_case(&role.name))
                     .collect();
-                let cap = caption(&vtype, &role.name, l);
+                let cap = role
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| caption(&vtype, &role.name, l));
                 let well = Well {
                     sel: &sel,
                     role,
@@ -2835,17 +2891,7 @@ pub fn visual_label(app: &App, v: &Value) -> String {
 /// `r` with why its control is greyed as tooltip, when `st` says so (a control drawn greyed or
 /// disabled).
 pub(crate) fn reason(r: egui::Response, l: Lang, st: &Result<(), String>) -> egui::Response {
-    match st {
-        Ok(()) => r,
-        Err(why) => {
-            let tip = crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why);
-            if r.enabled() {
-                r.on_hover_text(tip)
-            } else {
-                r.on_disabled_hover_text(tip)
-            }
-        }
-    }
+    r.why_state(l, st)
 }
 
 /// `st`, or `why` when the command can run but `ok` does not hold.
@@ -2971,7 +3017,7 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
                                 picked = Some(n.clone());
                             }
                         } else if let Err(why) = &state {
-                            resp.on_disabled_hover_text(crate::tr!(
+                            resp.why_disabled(crate::tr!(
                                 l,
                                 "Unavailable: {why}",
                                 "Indisponible : {why}",
@@ -3047,7 +3093,7 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
                                 picked = Some(c.name.clone());
                             }
                         } else if let Err(why) = &state {
-                            resp.on_disabled_hover_text(crate::tr!(
+                            resp.why_disabled(crate::tr!(
                                 l,
                                 "Unavailable: {why}",
                                 "Indisponible : {why}",
@@ -3192,7 +3238,7 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
         t.text_dim,
     );
     cap_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, w.cap));
-    let _ = cap_resp.on_hover_text(&w.role.name);
+    let _ = cap_resp.on_hover_text(well_tip(w.role, l));
     let mut rows: Vec<Rect> = Vec::new();
     for (i, it) in w.items.iter().enumerate() {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H + 2.0), Sense::hover());
@@ -3271,7 +3317,7 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
             let te_id = id.with("rename");
             let te = ui.put(
                 label_rect,
-                egui::TextEdit::singleline(&mut r.text)
+                crate::text_box::TextEdit::singleline(&mut r.text)
                     .id(te_id)
                     .font(theme::font(12.0))
                     .margin(egui::Margin::symmetric(2, 2)),
@@ -3320,6 +3366,7 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
             cap = w.cap
         );
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, w.edit.is_ok(), &full));
+        let resp = reason(resp, l, w.edit);
         let resp = if cut { resp.on_hover_text(&it.label) } else { resp };
         let start_rename = |rename: &mut Option<Rename>| {
             *rename = Some(Rename {
@@ -3931,6 +3978,8 @@ mod tests {
 
     fn role(name: &str, kind: RoleKind, max: Option<usize>) -> Role {
         Role {
+            label: None,
+            description: None,
             name: name.into(),
             kind,
             max,

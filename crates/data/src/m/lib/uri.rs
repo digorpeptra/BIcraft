@@ -198,7 +198,17 @@ fn default_port(scheme: &str) -> f64 {
 /// `Uri.Parts(uri)`: `Scheme`, `Host`, `Port`, `Path`, `Query` (a record of the decoded query
 /// fields; a name given more than once holds a list), `Fragment`, `UserName`, `Password`.
 fn parts(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let r = split(text(arg(a, 0))?);
+    let uri = text(arg(a, 0))?;
+    let mut r = split(uri);
+    // a host written without a scheme is a web address, as the reference page's example shows
+    if r.scheme.is_none()
+        && r.authority.is_none()
+        && !r.path.is_empty()
+        && !r.path.starts_with('/')
+        && !uri.contains(char::is_whitespace)
+    {
+        r = split(&format!("http://{uri}"));
+    }
     let (Some(scheme), Some(authority)) = (&r.scheme, &r.authority) else {
         return expr_err("The URI must be absolute, with a scheme and a host.");
     };

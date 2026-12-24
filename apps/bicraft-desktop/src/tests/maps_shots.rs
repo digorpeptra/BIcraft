@@ -160,7 +160,7 @@ fn maps_screenshots() {
             "fr",
             false,
             "Mettre en forme le visuel",
-            "Cartes du visuel",
+            "Visuel, cartes",
             "Paramètres de la carte",
         ),
         (

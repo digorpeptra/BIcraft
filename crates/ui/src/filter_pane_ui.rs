@@ -26,10 +26,10 @@ use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::ribbon;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The command the cards run (the coverage test reads it).
-pub const COMMANDS: &[&str] = &["page.format_filter_pane"];
+pub const COMMANDS: &[&str] = &["page.format_filter_pane", "report.turn_for_desktop"];
 /// The command id.
 const CMD: &str = "page.format_filter_pane";
 
@@ -277,7 +277,135 @@ fn send(app: &mut App, page: &str, card: &str, params: Map<String, Value>) {
     );
 }
 
-/// The Format tab with nothing selected: the page's Filter pane and Filter cards cards.
+/// The page's reading direction (`page.set_direction`), which its visuals follow.
+fn direction_row(app: &mut App, ui: &mut Ui, page: &Value, page_name: &str) {
+    const ID: &str = "page.set_direction";
+    let l = app.lang;
+    let name = l.t("Reading direction", "Sens de lecture");
+    let state = ribbon::state(app, ID);
+    let cur = page.get("direction").and_then(Value::as_str).unwrap_or("none");
+    let mut pick = cur;
+    // the label above: beside it, the longest choice would run over it in several languages
+    ui.label(egui::RichText::new(name).small());
+    ui.add_enabled_ui(state.is_ok(), |ui| {
+        let shown = crate::format_pane::PAGE_DIRECTIONS
+            .iter()
+            .find(|(k, ..)| *k == cur)
+            .map_or(cur, |(_, en, fr)| l.t(en, fr));
+        let r = egui::ComboBox::from_id_salt("bicraft-page-direction")
+            .selected_text(shown)
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (k, en, fr) in crate::format_pane::PAGE_DIRECTIONS {
+                    ui.selectable_value(&mut pick, *k, l.t(en, fr));
+                }
+            });
+        r.response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, state.is_ok(), format!("{name} {shown}"))
+        });
+        r.response.why_state(l, &state);
+    });
+    ui.add_space(4.0);
+    if pick != cur {
+        let params = json!({"page": page_name, "direction": pick});
+        app.run(Call { id: ID, params }, Then::Nothing);
+    }
+}
+
+/// "Turn for Power BI Desktop" (`report.turn_for_desktop`), an option of the whole report: its
+/// switch, and the page's visuals Desktop still shows from left to right.
+fn turn_row(app: &mut App, ui: &mut Ui, page: &Value, page_name: &str) {
+    const ID: &str = "report.turn_for_desktop";
+    let l = app.lang;
+    let t = Tokens::of(app.prefs.theme);
+    let name = l.t("Turn for Power BI Desktop", "Retourner pour Power BI Desktop");
+    let state = ribbon::state(app, ID);
+    let on = app
+        .loaded
+        .as_ref()
+        .and_then(|x| x.snap.pointer("/report/settings/turn_for_desktop"))
+        == Some(&Value::Bool(true));
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let r = widgets::switch(ui, on, state.is_ok(), name);
+        clicked = r.clicked();
+        match &state {
+            Ok(()) => r.on_hover_text(l.t(
+                "The file is written so that Power BI Desktop shows the report from right to left too. BIcraft keeps your own order.",
+                "Le fichier est écrit pour que Power BI Desktop affiche aussi le rapport de droite à gauche. BIcraft garde votre ordre.",
+            )),
+            Err(_) => r.why_state(l, &state),
+        };
+        ui.add(egui::Label::new(egui::RichText::new(name).small()).wrap());
+    });
+    if on {
+        let left: Vec<String> = page
+            .get("visuals")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|v| v.get("desktop_ltr") == Some(&Value::Bool(true)))
+            .filter_map(|v| v.get("name")?.as_str())
+            .map(|v| crate::problems_pane::visual_name(app, page_name, v).unwrap_or_else(|| v.to_string()))
+            .collect();
+        if !left.is_empty() {
+            let names = clip(&left.join(", "), 300);
+            let text = crate::tr!(
+                l,
+                "Power BI Desktop still shows from left to right: {names}",
+                "Power BI Desktop affiche encore de gauche à droite : {names}",
+                names
+            );
+            ui.add(egui::Label::new(egui::RichText::new(text).small().color(t.text_dim)).wrap());
+        }
+    }
+    ui.add_space(4.0);
+    if clicked {
+        let params = json!({"on": !on});
+        app.run(Call { id: ID, params }, Then::Nothing);
+    }
+}
+
+/// What the status bar says of a save written turned: the visuals `file.save`'s `not_turned` names
+/// as staying whole, then that small parts stay in the others.
+pub fn saved_turned(l: Lang, saved: &Value) -> String {
+    let list = saved.get("not_turned").and_then(Value::as_array);
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let whole: Vec<String> = list
+        .into_iter()
+        .flatten()
+        .filter(|v| v.get("whole") == Some(&Value::Bool(true)))
+        .filter_map(|v| {
+            let name = text(v, "title").or_else(|| text(v, "type"))?;
+            Some(format!("{name} ({})", text(v, "page")?))
+        })
+        .collect();
+    if !whole.is_empty() {
+        let names = clip(&whole.join(", "), 300);
+        return crate::tr!(
+            l,
+            "Saved, turned for Power BI Desktop, which still shows from left to right: {names}",
+            "Enregistré, retourné pour Power BI Desktop, qui affiche encore de gauche à droite : {names}",
+            names
+        );
+    }
+    if list.is_some_and(|x| !x.is_empty()) {
+        return l
+            .t(
+                "Saved, turned for Power BI Desktop. Small parts, such as the marks of legends and the scroll bars, keep their side there.",
+                "Enregistré, retourné pour Power BI Desktop. De petites parties, comme les marques des légendes et les barres de défilement, y gardent leur côté.",
+            )
+            .to_string();
+    }
+    l.t(
+        "Saved, turned for Power BI Desktop.",
+        "Enregistré, retourné pour Power BI Desktop.",
+    )
+    .to_string()
+}
+
+/// The Format tab with nothing selected: the page's reading direction, its Filter pane and Filter
+/// cards cards.
 pub fn page_cards(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
@@ -312,6 +440,8 @@ pub fn page_cards(app: &mut App, ui: &mut Ui) {
             swatches.push(n.to_string());
         }
     }
+    direction_row(app, ui, &page, &page_name);
+    turn_row(app, ui, &page, &page_name);
     let mut edits: Vec<(&'static str, Map<String, Value>)> = Vec::new();
     let st = &mut app.panes.format.page;
     egui::ScrollArea::vertical()
@@ -377,17 +507,8 @@ pub fn page_cards(app: &mut App, ui: &mut Ui) {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let a11y = format!("{title} {name}");
                                     if let Some(v) = control(
-                                        ui,
-                                        l,
-                                        st,
-                                        &swatches,
-                                        &page_name,
-                                        card,
-                                        param,
-                                        *ctl,
-                                        &cur,
-                                        &a11y,
-                                        state.is_ok(),
+                                        ui, l, st, &swatches, &page_name, card, param, *ctl, &cur, &a11y,
+                                        &state,
                                     ) {
                                         let mut m = Map::new();
                                         m.insert((*param).to_string(), v);
@@ -400,12 +521,12 @@ pub fn page_cards(app: &mut App, ui: &mut Ui) {
                         let reset = l.t("Reset to default", "Rétablir les valeurs par défaut");
                         let r = ui.add_enabled(
                             state.is_ok(),
-                            egui::Button::new(egui::RichText::new(reset).small().color(t.accent))
+                            egui::Button::new(egui::RichText::new(reset).small().color(t.contextual))
                                 .frame(false),
                         );
                         let a11y = format!("{reset} {title}");
                         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, state.is_ok(), &a11y));
-                        if r.clicked() {
+                        if crate::panes::reason(r, l, &state).clicked() {
                             let mut m = Map::new();
                             m.insert("reset".into(), json!(true));
                             edits.push((card, m));
@@ -446,13 +567,11 @@ fn control(
     ctl: Ctl,
     cur: &Value,
     name: &str,
-    enabled: bool,
+    state: &Result<(), String>,
 ) -> Option<Value> {
     let key = format!("{card}.{param}");
-    if !enabled {
-        ui.disable();
-    }
-    match ctl {
+    let enabled = state.is_ok();
+    let r = ui.add_enabled_ui(enabled, |ui| match ctl {
         Ctl::Color => {
             crate::format_pane::pick_color(ui, l, swatches, &mut st.drafts, page, &key, name, cur, name)
                 .map(Value::String)
@@ -526,7 +645,9 @@ fn control(
                 None
             }
         }
-    }
+    });
+    crate::panes::reason(r.response, l, state);
+    r.inner
 }
 
 #[cfg(test)]

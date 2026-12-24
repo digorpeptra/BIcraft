@@ -6,9 +6,12 @@
 // are formatted by our own code, so both agree to the hundredth of a pixel.
 "use strict";
 
-import { dateLabel } from "./runtime/format";
-import { langOf } from "./runtime/strings";
-import { Look, PALETTES, PRESETS, bar, dim, dot, lookOf, minimal, part, pushCard, radius, swatch, tile, valueLabel } from "./runtime/style";
+import { DIRECTIONS, mirror, turned } from "./runtime/direction";
+import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
+import { cultureOf, langOf, word } from "./runtime/strings";
+import { Ink, inked } from "./runtime/contrast";
+import { LegendView, SWATCH, legendFirst, legendRowOf, mirrorLegend } from "./runtime/legend";
+import { Look, PALETTES, PRESETS, bar, clipTo, dim, dot, lookOf, minimal, part, pushCard, radius, swatch, tile, valueLabel, widthUnits } from "./runtime/style";
 
 export const SPEC_VERSION = 1;
 export const MAX_SPEC_BYTES = 32 * 1024;
@@ -60,14 +63,14 @@ export interface Mark {
     label: Ref | null;
     opacity: number;
     decimals: number | null;
-    /** A bar stacked on the stacked bars before it (positive values above, negative below). */
+    /** A bar, area or line stacked on the stacked marks of its kind before it (positive values above, negative below). */
     stack: boolean;
-    /** A stacked bar of a 100 % stack: segments are shares of the row's stacked values. */
+    /** A stacked mark of a 100 % stack: segments are shares of the row's stacked values. */
     percent: boolean;
     /** `y` (and `y2`) read on the right axis (`spec.y2`). */
     right: boolean;
 }
-/** A band scale's row order: by a field (null: by the stacked bars' total), ascending or descending. */
+/** A band scale's row order: by a field (null: by the first stacked kind's total), ascending or descending. */
 export interface Sort { by: Ref | null; descending: boolean; }
 /** Small multiples (docs/formats/spec-visual.md "Small multiples"): the grid's columns (null: about a square grid) and whether each panel has scales of its own. */
 export interface Facet { columns: number | null; independent: boolean; }
@@ -97,18 +100,22 @@ export interface Spec {
     /** The right axis of the marks whose `y` says `"axis": "right"`. */
     y2: Axis;
     legend: boolean | null;
+    /** The legend is under the plot (`legendPosition` bottom). */
+    legendBelow: boolean;
     marks: Mark[];
     /** The small multiples' options (panels are drawn when the `facet` role has a field). */
     facet: Facet;
 }
 /** A category value: text, number or date (milliseconds, the value's own clock). */
 export interface Cat { kind: "text" | "num" | "date"; s: string; n: number; }
-/** The rows, the category column's format string (its dates are labelled with it) and the labels' language (`en`, `fr`). */
+/** The rows, the category column's format string (its dates are labelled with it) and the labels' language (one of the catalogue's). */
 export interface SpecData {
     cats: Cat[];
     values: (number | null)[][];
     catFormat: string;
     lang: string;
+    /** The host's locale tag itself, which `style.direction: auto` follows. */
+    locale?: string;
     /** The highlighted part of each value, by value column then row (the data view's `highlights`: docs/formats/bicraft-visuals.md "Highlights"); absent or empty when nothing is highlighted. */
     highlights?: (number | null)[][];
     /** The category field's name and each value field's name (series names and default axis titles). */
@@ -118,7 +125,13 @@ export interface SpecData {
     facets?: Cat[];
     /** The text of each value cell that is not a number (a measure returning text), by value column then row; absent or empty when every value is a number or blank. A text mark's label shows it (G146). */
     texts?: (string | null)[][];
+    /** The legend's first entry, as the reader scrolled it. */
+    legendFirst?: number;
+    /** Each value's own format string, when its measure's is dynamic, by value column then row; absent or empty without one. */
+    formats?: (string | null)[][];
 }
+/** What a layout says besides its primitives and points: the legend whose entries overflow its row. */
+export interface Extra { legend?: LegendView | null; }
 export type Prim = { [key: string]: any };
 /**
  * A data point the layout drew, for the visual's interactions only (not part of the layout the
@@ -131,6 +144,15 @@ export interface Hit { row: number; prim: number; x?: number; y?: number; label?
 // Parsing
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * A fault of the spec at the place `at` ("" for the whole of it): an Error whose message is in English, with what
+ * `faultText` writes it from in another language (`key`, a phrase of the catalogue, and its `args`).
+ */
+function fault(key: string, at: string, ...args: (string | number)[]): Error {
+    const said = word("en", key, ...args);
+    return Object.assign(new Error(at === "" ? said : `${at}: ${said}`), { key, at, args });
+}
+
 function isObj(v: any): boolean {
     return v !== null && typeof v === "object" && !Array.isArray(v);
 }
@@ -142,31 +164,31 @@ function chars(s: string): number {
 function keys(o: any, allowed: string[], at: string): void {
     for (const k of Object.keys(o)) {
         if (allowed.indexOf(k) < 0) {
-            throw new Error(`${at}: unknown key \`${clip(k, 40)}\` (allowed: ${allowed.join(", ")})`);
+            throw fault("unknown key `{0}` (allowed: {1})", at, clip(k, 40), allowed.join(", "));
         }
     }
 }
 
 function textOf(v: any, at: string): string {
     if (typeof v !== "string") {
-        throw new Error(`${at}: a string is needed`);
+        throw fault("a string is needed", at);
     }
     if (chars(v) > MAX_TEXT || /[\u0000-\u001f\u007f-\u009f]/.test(v)) {
-        throw new Error(`${at}: at most ${MAX_TEXT} characters, without control characters`);
+        throw fault("at most {0} characters, without control characters", at, MAX_TEXT);
     }
     return v;
 }
 
 function numOf(v: any, at: string, lo: number, hi: number): number {
     if (typeof v !== "number" || !isFinite(v) || v < lo || v > hi) {
-        throw new Error(`${at}: a number from ${lo} to ${hi} is needed`);
+        throw fault("a number from {0} to {1} is needed", at, lo, hi);
     }
     return v;
 }
 
 function boolOf(v: any, at: string): boolean {
     if (typeof v !== "boolean") {
-        throw new Error(`${at}: true or false is needed`);
+        throw fault("true or false is needed", at);
     }
     return v;
 }
@@ -175,7 +197,7 @@ function colorOf(v: any, at: string): string {
     if (typeof v === "string" && /^#[0-9A-Fa-f]{6}$/.test(v)) {
         return v.toUpperCase();
     }
-    throw new Error(`${at}: a colour as #RRGGBB is needed`);
+    throw fault("a colour as #RRGGBB is needed", at);
 }
 
 export function parseRef(s: string): Ref | null {
@@ -196,7 +218,7 @@ export function parseRef(s: string): Ref | null {
 function refOf(v: any, at: string): Ref {
     const r = typeof v === "string" ? parseRef(v) : null;
     if (!r) {
-        throw new Error(`${at}: a field is \`category\`, \`value\` (the first measure) or \`value.N\` (N from 0 to ${MAX_VALUES - 1})`);
+        throw fault("a field is `category`, `value` (the first measure) or `value.N` (N from 0 to {0})", at, MAX_VALUES - 1);
     }
     return r;
 }
@@ -219,20 +241,20 @@ function encOf(v: any, at: string, axis: boolean): Enc {
             }
             return { n: numOf(v.value, `${at}.value`, -1e15, 1e15) };
         }
-        throw new Error(`${at}: give \`field\` or \`value\``);
+        throw fault("give `field` or `value`", at);
     }
-    throw new Error(`${at}: a field name or {field} / {value} is needed`);
+    throw fault("a field name or {field} / {value} is needed", at);
 }
 
 function markOf(v: any, i: number): Mark {
     const at = `marks[${i}]`;
     if (!isObj(v)) {
-        throw new Error(`${at}: an object is needed`);
+        throw fault("an object is needed", at);
     }
     keys(v, ["type", "name", "x", "y", "x2", "y2", "color", "size", "label", "opacity", "decimals", "stack"], at);
     const kind = v.type;
     if (typeof kind !== "string" || MARK_TYPES.indexOf(kind) < 0) {
-        throw new Error(`${at}.type: one of ${MARK_TYPES.join(", ")}`);
+        throw fault("one of {0}", `${at}.type`, MARK_TYPES.join(", "));
     }
     const enc = (k: string): Enc | null => (v[k] === undefined ? null : encOf(v[k], `${at}.${k}`, k === "y"));
     const rule = kind === "rule";
@@ -245,7 +267,7 @@ function markOf(v: any, i: number): Mark {
         y = { f: { k: "v", i: 0 } };
     }
     if (rule && (x !== null) === (y !== null)) {
-        throw new Error(`${at}: a rule takes \`x\` (a vertical line) or \`y\` (a horizontal one)`);
+        throw fault("a rule takes `x` (a vertical line) or `y` (a horizontal one)", at);
     }
     let color: Color | null = null;
     if (v.color !== undefined) {
@@ -257,7 +279,7 @@ function markOf(v: any, i: number): Mark {
             const f = refOf(v.color.field === undefined ? null : v.color.field, `${cat}.field`);
             if (f.k === "c") {
                 if (v.color.range !== undefined) {
-                    throw new Error(`${cat}: colours by category come from the palette (no range)`);
+                    throw fault("colours by category come from the palette (no range)", cat);
                 }
                 color = { byCategory: true };
             } else {
@@ -265,14 +287,14 @@ function markOf(v: any, i: number): Mark {
                 if (v.color.range !== undefined) {
                     const l = v.color.range;
                     if (!Array.isArray(l) || l.length !== 2) {
-                        throw new Error(`${cat}.range: two colours are needed`);
+                        throw fault("two colours are needed", `${cat}.range`);
                     }
                     range = [colorOf(l[0], `${cat}.range[0]`), colorOf(l[1], `${cat}.range[1]`)];
                 }
                 color = { byValue: f, range };
             }
         } else {
-            throw new Error(`${at}.color: #RRGGBB or {field, range?} is needed`);
+            throw fault("#RRGGBB or {field, range?} is needed", `${at}.color`);
         }
     }
     let size: Size | null = null;
@@ -282,13 +304,13 @@ function markOf(v: any, i: number): Mark {
             keys(v.size, ["field", "range"], sat);
             const r = refOf(v.size.field === undefined ? null : v.size.field, `${sat}.field`);
             if (r.k === "c") {
-                throw new Error(`${sat}.field: a size comes from a measure`);
+                throw fault("a size comes from a measure", `${sat}.field`);
             }
             let range = [3, 12];
             if (v.size.range !== undefined) {
                 const l = v.size.range;
                 if (!Array.isArray(l) || l.length !== 2) {
-                    throw new Error(`${sat}.range: two numbers are needed`);
+                    throw fault("two numbers are needed", `${sat}.range`);
                 }
                 range = [numOf(l[0], `${sat}.range[0]`, 0, 200), numOf(l[1], `${sat}.range[1]`, 0, 200)];
             }
@@ -299,7 +321,7 @@ function markOf(v: any, i: number): Mark {
     }
     const label = v.label === undefined ? null : refOf(v.label, `${at}.label`);
     if (kind === "text" && label === null) {
-        throw new Error(`${at}: a text mark needs \`label\` (the field it writes)`);
+        throw fault("a text mark needs `label` (the field it writes)", at);
     }
     let opacity = kind === "area" ? 0.35 : 1;
     if (v.opacity !== undefined) {
@@ -318,7 +340,7 @@ function markOf(v: any, i: number): Mark {
     } else if (typeof v.stack === "boolean") {
         stack = v.stack;
     } else if (v.stack !== undefined) {
-        throw new Error(`${at}.stack: true, false or "percent" (a 100 % stack)`);
+        throw fault("true, false or \"percent\" (a 100 % stack)", `${at}.stack`);
     }
     let right = false;
     const ax = isObj(v.y) ? v.y.axis : undefined;
@@ -326,17 +348,20 @@ function markOf(v: any, i: number): Mark {
         if (ax === "right") {
             right = true;
         } else if (ax !== "left") {
-            throw new Error(`${at}.y.axis: left or right`);
+            throw fault("left or right", `${at}.y.axis`);
         }
     }
-    if (right && stack) {
-        throw new Error(`${at}.y.axis: stacked bars use the left axis`);
+    if (stack && kind !== "bar" && kind !== "area" && kind !== "line") {
+        throw fault("only bars, areas and lines stack", `${at}.stack`);
     }
-    if (stack && kind !== "bar") {
-        throw new Error(`${at}.stack: only bars stack`);
+    if (right && stack) {
+        throw fault("stacked marks use the left axis", `${at}.y.axis`);
     }
     if (stack && (!y || !y.f || y.f.k !== "v" || v.y2 !== undefined)) {
-        throw new Error(`${at}: a stacked bar takes \`y\` as a measure and no \`y2\``);
+        throw fault("a stacked mark takes `y` as a measure and no `y2`", at);
+    }
+    if (stack && kind !== "bar" && (!x || !x.f || x.f.k !== "c")) {
+        throw fault("a stacked area or line takes `x` as the category", `${at}.x`);
     }
     return { kind, name, x, y, x2: enc("x2"), y2: enc("y2"), color, size, label, opacity, decimals, stack, percent, right };
 }
@@ -357,7 +382,7 @@ function axisOf(v: any, at: string, isX: boolean): Axis {
         return a;
     }
     if (!isObj(v)) {
-        throw new Error(`${at}: an object is needed`);
+        throw fault("an object is needed", at);
     }
     keys(v, ["scale", "axis", "title", "grid", "min", "max", "zero", "padding", "sort"], at);
     if (v.scale !== undefined) {
@@ -367,9 +392,9 @@ function axisOf(v: any, at: string, isX: boolean): Axis {
         } else if (!isX && s === "linear") {
             a.scale = s;
         } else if (isX) {
-            throw new Error(`${at}.scale: band, linear or time`);
+            throw fault("band, linear or time", `${at}.scale`);
         } else {
-            throw new Error(`${at}.scale: the y scale is linear`);
+            throw fault("the y scale is linear", `${at}.scale`);
         }
     }
     if (v.axis !== undefined) {
@@ -397,22 +422,22 @@ function axisOf(v: any, at: string, isX: boolean): Axis {
     if (v.sort !== undefined) {
         const sat = `${at}.sort`;
         if (!isX) {
-            throw new Error(`${sat}: only the x axis sorts its categories`);
+            throw fault("only the x axis sorts its categories", sat);
         }
         if (!isObj(v.sort)) {
-            throw new Error(`${sat}: {field, order?} is needed`);
+            throw fault("{field, order?} is needed", sat);
         }
         keys(v.sort, ["field", "order"], sat);
         let by: Ref | null = null;
         if (v.sort.field !== "stack") {
             by = typeof v.sort.field === "string" ? parseRef(v.sort.field) : null;
             if (by === null) {
-                throw new Error(`${sat}.field: \`category\`, \`value\`, \`value.N\` (N from 0 to ${MAX_VALUES - 1}) or \`stack\` (the stacked bars' total)`);
+                throw fault("`category`, `value`, `value.N` (N from 0 to {0}) or `stack` (the stacked bars' total)", `${sat}.field`, MAX_VALUES - 1);
             }
         }
         const o = v.sort.order;
         if (o !== undefined && o !== "ascending" && o !== "descending") {
-            throw new Error(`${sat}.order: ascending or descending`);
+            throw fault("ascending or descending", `${sat}.order`);
         }
         a.sort = { by, descending: o === "descending" };
     }
@@ -425,20 +450,20 @@ function facetOf(v: any): Facet {
         return { columns: null, independent: false };
     }
     if (!isObj(v)) {
-        throw new Error("spec.facet: an object is needed");
+        throw fault("an object is needed", "spec.facet");
     }
     keys(v, ["columns", "scales"], "spec.facet");
     let columns: number | null = null;
     if (v.columns !== undefined) {
         const c = v.columns;
         if (typeof c !== "number" || !isFinite(c) || Math.floor(c) !== c || c < 1 || c > MAX_FACET_COLUMNS) {
-            throw new Error(`spec.facet.columns: a whole number from 1 to ${MAX_FACET_COLUMNS}`);
+            throw fault("a whole number from 1 to {0}", "spec.facet.columns", MAX_FACET_COLUMNS);
         }
         columns = c;
     }
     const s = v.scales;
     if (s !== undefined && s !== "shared" && s !== "independent") {
-        throw new Error("spec.facet.scales: shared or independent");
+        throw fault("shared or independent", "spec.facet.scales");
     }
     return { columns, independent: s === "independent" };
 }
@@ -446,17 +471,17 @@ function facetOf(v: any): Facet {
 /** Parses and checks a spec; throws an Error naming the faulty place. */
 export function parse(v: any): Spec {
     if (!isObj(v)) {
-        throw new Error("the spec must be a JSON object");
+        throw fault("the spec must be a JSON object", "");
     }
-    keys(v, ["$schema", "version", "padding", "palette", "style", "text", "x", "y", "y2", "legend", "marks", "facet"], "spec");
+    keys(v, ["$schema", "version", "padding", "palette", "style", "text", "x", "y", "y2", "legend", "legendPosition", "marks", "facet"], "spec");
     if (v.version !== undefined && v.version !== SPEC_VERSION) {
-        throw new Error(`spec.version: ${SPEC_VERSION} is the version BIcraft reads`);
+        throw fault("{0} is the version BIcraft reads", "spec.version", SPEC_VERSION);
     }
     const padding = v.padding === undefined ? 8 : numOf(v.padding, "spec.padding", 0, 64);
     let palette = DEFAULT_PALETTE.slice();
     if (v.palette !== undefined) {
         if (!Array.isArray(v.palette) || v.palette.length === 0 || v.palette.length > MAX_PALETTE) {
-            throw new Error(`spec.palette: 1 to ${MAX_PALETTE} colours as #RRGGBB`);
+            throw fault("1 to {0} colours as #RRGGBB", "spec.palette", MAX_PALETTE);
         }
         palette = v.palette.map((c: any, i: number) => colorOf(c, `spec.palette[${i}]`));
     }
@@ -472,11 +497,15 @@ export function parse(v: any): Spec {
     }
     const facet = facetOf(v.facet);
     if (x.sort !== null && x.scale !== "band") {
-        throw new Error("spec.x.sort: only a band scale sorts (a linear or time scale places rows by their value)");
+        throw fault("only a band scale sorts (a linear or time scale places rows by their value)", "spec.x.sort");
     }
     const legend = v.legend === undefined ? null : boolOf(v.legend, "spec.legend");
+    if (v.legendPosition !== undefined && v.legendPosition !== "top" && v.legendPosition !== "bottom") {
+        throw fault("top or bottom", "spec.legendPosition");
+    }
+    const legendBelow = v.legendPosition === "bottom";
     if (!Array.isArray(v.marks) || v.marks.length === 0 || v.marks.length > MAX_MARKS) {
-        throw new Error(`spec.marks: a list of 1 to ${MAX_MARKS} marks is needed`);
+        throw fault("a list of 1 to {0} marks is needed", "spec.marks", MAX_MARKS);
     }
     const marks: Mark[] = v.marks.map((m: any, i: number) => markOf(m, i));
     marks.forEach((m, i) => {
@@ -487,53 +516,53 @@ export function parse(v: any): Spec {
                 continue;
             }
             if (x.scale === "band" && e.n !== undefined) {
-                throw new Error(`${at}.${k}: the x scale is a band (categories): give \`category\` or a category's text, or make spec.x.scale linear or time`);
+                throw fault("the x scale is a band (categories): give `category` or a category's text, or make spec.x.scale linear or time", `${at}.${k}`);
             }
             if (x.scale === "band" && e.f && e.f.k === "v") {
-                throw new Error(`${at}.${k}: a measure on x needs spec.x.scale linear (a band scale places categories)`);
+                throw fault("a measure on x needs spec.x.scale linear (a band scale places categories)", `${at}.${k}`);
             }
             if (x.scale === "linear" && e.s !== undefined) {
-                throw new Error(`${at}.${k}: the linear x scale takes numbers`);
+                throw fault("the linear x scale takes numbers", `${at}.${k}`);
             }
             if (x.scale === "time" && e.s !== undefined && parseIso(e.s) === null) {
-                throw new Error(`${at}.${k}: the time scale takes ISO dates (2024-01-31)`);
+                throw fault("the time scale takes ISO dates (2024-01-31)", `${at}.${k}`);
             }
         }
         const ys: [string, Enc | null][] = [["y", m.y], ["y2", m.y2]];
         for (const [k, e] of ys) {
             if (e !== null && e.f && e.f.k === "c") {
-                throw new Error(`${at}.${k}: y is a measure (\`value\`, \`value.N\`) or a number`);
+                throw fault("y is a measure (`value`, `value.N`) or a number", `${at}.${k}`);
             }
             if (e !== null && e.s !== undefined) {
-                throw new Error(`${at}.${k}: y takes numbers`);
+                throw fault("y takes numbers", `${at}.${k}`);
             }
         }
         if (m.kind === "bar" && x.scale !== "band") {
-            throw new Error(`${at}: bars need the band x scale (use rect on a linear scale)`);
+            throw fault("bars need the band x scale (use rect on a linear scale)", at);
         }
         if (m.kind === "rect" && x.scale !== "band" && m.x2 === null) {
-            throw new Error(`${at}: a rect on a linear or time x scale needs \`x2\``);
+            throw fault("a rect on a linear or time x scale needs `x2`", at);
         }
     });
-    // a 100 % stack: every stacked bar stacks the same way, and the left axis is in percent
+    // a 100 % stack: every stacked mark stacks the same way, and the left axis is in percent
     const first = marks.find((m) => m.stack);
     const percent = first !== undefined && first.percent;
     const measure = (e: Enc | null) => e !== null && !!e.f && e.f.k === "v";
     marks.forEach((m, i) => {
         if (m.stack && m.percent !== percent) {
-            throw new Error(`marks[${i}].stack: every stacked bar of a spec stacks the same way (true or "percent")`);
+            throw fault("every stacked mark of a spec stacks the same way (true or \"percent\")", `marks[${i}].stack`);
         }
         if (percent && !m.stack && !m.right && (measure(m.y) || measure(m.y2))) {
-            throw new Error(`marks[${i}]: the left axis of a 100 % stack is in percent: put this mark on the right axis ("y": {"field": …, "axis": "right"})`);
+            throw fault("the left axis of a 100 % stack is in percent: put this mark on the right axis (\"y\": {\"field\": …, \"axis\": \"right\"})", `marks[${i}]`);
         }
     });
     if (v.y2 !== undefined && !marks.some((m) => m.right)) {
-        throw new Error(`spec.y2: no mark reads the right axis (give a mark "y": {"field": …, "axis": "right"})`);
+        throw fault("no mark reads the right axis (give a mark \"y\": {\"field\": …, \"axis\": \"right\"})", "spec.y2");
     }
     if (x.sort !== null && x.sort.by === null && !marks.some((m) => m.stack)) {
-        throw new Error("spec.x.sort.field: `stack` sorts by the stacked bars' total, and no mark has `stack`");
+        throw fault("`stack` sorts by the stacked bars' total, and no mark has `stack`", "spec.x.sort.field");
     }
-    return { padding, palette, ownPalette, style, text, x, y, y2, legend, marks, facet };
+    return { padding, palette, ownPalette, style, text, x, y, y2, legend, legendBelow, marks, facet };
 }
 
 /** The spec's `text` (font and number settings of its text elements), checked; colours upper case, decimals whole. */
@@ -542,7 +571,7 @@ function textSetOf(v: any): any {
         return {};
     }
     if (!isObj(v)) {
-        throw new Error("spec.text: an object is needed");
+        throw fault("an object is needed", "spec.text");
     }
     keys(v, TEXT_PARTS, "spec.text");
     const out: any = {};
@@ -553,7 +582,7 @@ function textSetOf(v: any): any {
         }
         const at = `spec.text.${part}`;
         if (!isObj(o)) {
-            throw new Error(`${at}: an object is needed`);
+            throw fault("an object is needed", at);
         }
         const numeric = part === "labels" || part === "y";
         keys(o, numeric ? TEXT_KEYS.concat(["units", "decimals"]) : TEXT_KEYS, at);
@@ -574,7 +603,7 @@ function textSetOf(v: any): any {
         }
         if (o.units !== undefined) {
             if (!(typeof o.units === "number" && UNITS.indexOf(o.units) >= 0)) {
-                throw new Error(`${at}.units: one of 0 (automatic), 1 (none), 1000, 1000000, 1000000000, 1000000000000`);
+                throw fault("one of 0 (automatic), 1 (none), {0}", `${at}.units`, UNITS.slice(2).join(", "));
             }
             s.units = o.units;
         }
@@ -617,13 +646,13 @@ function styleOf(v: any): any {
         return {};
     }
     if (!isObj(v)) {
-        throw new Error("spec.style: an object is needed");
+        throw fault("an object is needed", "spec.style");
     }
-    keys(v, ["preset", "palette", "rounded", "gradient", "shadow", "animation", "card", "pills"], "spec.style");
-    const lists: [string, string[]][] = [["preset", PRESETS], ["palette", PALETTES]];
+    keys(v, ["preset", "palette", "rounded", "gradient", "shadow", "animation", "card", "pills", "direction"], "spec.style");
+    const lists: [string, string[]][] = [["preset", PRESETS], ["palette", PALETTES], ["direction", DIRECTIONS]];
     for (const [k, list] of lists) {
         if (v[k] !== undefined && !(typeof v[k] === "string" && list.indexOf(v[k]) >= 0)) {
-            throw new Error(`spec.style.${k}: one of ${list.join(", ")}`);
+            throw fault("one of {0}", `spec.style.${k}`, list.join(", "));
         }
     }
     for (const k of ["rounded", "gradient", "shadow", "animation", "card", "pills"]) {
@@ -637,13 +666,13 @@ function styleOf(v: any): any {
 /** Parses spec text. */
 export function parseText(text: string): Spec {
     if (text.length > MAX_SPEC_BYTES) {
-        throw new Error(`the spec is ${text.length} characters; at most ${MAX_SPEC_BYTES}`);
+        throw fault("the spec is {0} characters; at most {1}", "", text.length, MAX_SPEC_BYTES);
     }
     let v: any;
     try {
         v = JSON.parse(text);
     } catch (e) {
-        throw new Error(`the spec is not valid JSON: ${e && (e as any).message ? (e as any).message : e}`);
+        throw fault("the spec is not valid JSON: {0}", "", e && (e as any).message ? (e as any).message : e);
     }
     return parse(v);
 }
@@ -698,7 +727,10 @@ export function dataFromJson(v: any): SpecData {
     const texts = someTexts(v && Array.isArray(v.values)
         ? v.values.slice(0, MAX_VALUES).map((c: any) => (Array.isArray(c) ? c.slice(0, MAX_ROWS).map(textCell) : []))
         : []);
-    return { cats, values, highlights, catFormat: formatOf(v ? v.categoryFormat : ""), lang: langOf(v && typeof v.locale === "string" ? v.locale : ""), catName: name(v ? v.categoryName : ""), names, facets, texts };
+    const formats = someTexts(v && Array.isArray(v.formats)
+        ? v.formats.slice(0, MAX_VALUES).map((c: any) => (Array.isArray(c) ? c.slice(0, MAX_ROWS).map(textCell) : []))
+        : []);
+    return { cats, values, highlights, catFormat: formatOf(v ? v.categoryFormat : ""), lang: langOf(v && typeof v.locale === "string" ? v.locale : ""), locale: v && typeof v.locale === "string" ? v.locale : "", catName: name(v ? v.categoryName : ""), names, facets, texts, formats, legendFirst: legendFirst(v ? v.legendFirst : 0) };
 }
 
 /** A format string as the layout reads it (its first 200 characters). */
@@ -735,6 +767,17 @@ function valueText(d: SpecData, k: number, i: number): string | null {
     const c = d.texts ? d.texts[k] : undefined;
     const t = c ? c[i] : undefined;
     return typeof t === "string" ? t : null;
+}
+
+/** Value `v`, `k` at row `i`, written with its own format string (as `SpecData::own_text`), null without one. */
+function ownText(d: SpecData, k: number, i: number, v: number): string | null {
+    const c = d.formats ? d.formats[k] : undefined;
+    const f = c ? c[i] : undefined;
+    if (typeof f !== "string" || isDateFormat(f)) {
+        return null;
+    }
+    const s = formatNumber(v, f, d.lang);
+    return s !== "" ? s : null;
 }
 
 function value(d: SpecData, k: number, i: number): number | null {
@@ -820,7 +863,10 @@ export function fmtAuto(v: number): string {
 
 /** `s` (written by fmtFixed) with the culture's marks: `1 000,5` in French (a no-break space), unchanged in English. */
 export function localNum(s: string, lang: string): string {
-    return lang === "fr" ? s.replace(/[,.]/g, (c) => (c === "," ? " " : ",")) : s;
+    const c = cultureOf(lang);
+    // a whole part of four digits has no separator where the culture leaves it out (es: `1234`, `12.345`)
+    const t = c.minGrouping > 1 ? s.replace(/^(\D*\d),(\d{3})(?![\d,])/, "$1$2") : s;
+    return t.replace(/[,.]/g, (x) => (x === "," ? c.group : c.decimal));
 }
 
 /** The display unit an automatic setting takes for values up to `maxAbs`. */
@@ -837,8 +883,8 @@ export function unitOf(units: number | null, maxAbs: number): number {
 export function numText(v: number, d: number | null, u: number, lang: string): string {
     const x = u > 1 ? v / u : v;
     const s = localNum(d !== null ? fmtFixed(x, d) : fmtAuto(x), lang);
-    const fr = lang === "fr";
-    const suffix = u === 1e3 ? (fr ? " k" : "K") : u === 1e6 ? (fr ? " M" : "M") : u === 1e9 ? (fr ? " Md" : "bn") : u === 1e12 ? (fr ? " Bn" : "T") : "";
+    const at = [1e3, 1e6, 1e9, 1e12].indexOf(u);
+    const suffix = at >= 0 ? cultureOf(lang).units[at] : "";
     return s + suffix;
 }
 
@@ -972,7 +1018,7 @@ export function clip(s: string, n: number): string {
 }
 
 export function est(s: string, size: number): number {
-    return chars(s) * size * 0.55;
+    return widthUnits(s) * size * 0.55;
 }
 
 // The centre of a centred text moved so its estimated width stays within [0, w] (the first and
@@ -1110,11 +1156,11 @@ class Frame {
         public look: Look,
         /** The palette drawn with: the spec's, else the look's. */
         public pal: string[],
-        /** By mark, a stacked bar's segment at each row: where it starts, its length and whether it is the outermost of its side (empty for a mark that is not a stacked bar). */
+        /** By mark, a stacked mark's segment at each row: where it starts, its length and whether it is the outermost of its side (empty for a mark that is not stacked). */
         public stack: Seg[][],
     ) {}
 
-    /** Stacked bar `mi`'s segment at row `i`. */
+    /** Stacked mark `mi`'s segment at row `i`. */
     stackAt(mi: number, i: number): Seg | null {
         const c = this.stack[mi];
         return c && c[i] ? c[i] : null;
@@ -1122,6 +1168,23 @@ class Frame {
 
     ys(v: number): number {
         return this.ysIn(this.y, v);
+    }
+
+    /** `v`'s position, kept inside the axis. */
+    ysKept(v: number): number {
+        return this.ys(Math.min(Math.max(v, this.y.lo), this.y.hi));
+    }
+
+    /** Where the stack of `mi`'s kind has come to at row `i` before mark `mi`, on the rises or (`below`) under the falls. */
+    sideTotal(mi: number, i: number, below: boolean): number {
+        let sum = 0;
+        for (let j = 0; j < mi; j++) {
+            const s = this.spec.marks[j].kind === this.spec.marks[mi].kind ? this.stackAt(j, i) : null;
+            if (s !== null && s[1] < 0 === below) {
+                sum += s[1];
+            }
+        }
+        return sum;
     }
 
     /** `v`'s position on domain `d` (the right axis's ticks). */
@@ -1279,6 +1342,10 @@ class Frame {
             }
         }
         const d = typeof t.decimals === "number" ? t.decimals : m.decimals;
+        const own = typeof t.units !== "number" && typeof d !== "number" ? ownText(this.data, r.i, i, v) : null;
+        if (own !== null) {
+            return own;
+        }
         return numText(v, d, unitOf(typeof t.units === "number" ? t.units : null, maxAbs), this.data.lang);
     }
 }
@@ -1293,6 +1360,62 @@ export function line(x1: number, y1: number, x2: number, y2: number, stroke: str
 
 export function rect(x: number, y: number, w: number, h: number, fill: string, opacity: number): Prim {
     return { t: "rect", x: r2(x), y: r2(y), w: r2(w), h: r2(h), fill, opacity };
+}
+
+/** Most dashes one call draws. */
+export const MAX_DASHES = 4000;
+
+/**
+ * A dashed polyline as line primitives (`on` pixels drawn, `off` skipped, the pattern carried
+ * across corners), at most MAX_DASHES; pushed onto `out`.
+ */
+export function dashes(out: Prim[], points: number[][], stroke: string, width: number, on: number, off: number): void {
+    let phase = 0;
+    let n = 0;
+    const period = on + off;
+    if (!(on > 0) || !(off >= 0)) {
+        return;
+    }
+    for (let i = 1; i < points.length && n < MAX_DASHES; i++) {
+        const a = points[i - 1];
+        const b = points[i];
+        const dx = b[0] - a[0];
+        const dy = b[1] - a[1];
+        const len = Math.sqrt(dx * dx + dy * dy);
+        if (!(len > 0) || !isFinite(len)) {
+            continue;
+        }
+        let s = 0;
+        while (s < len && n < MAX_DASHES) {
+            const inOn = phase < on;
+            const step = Math.min(inOn ? on - phase : period - phase, len - s);
+            if (inOn) {
+                const t0 = s / len;
+                const t1 = (s + step) / len;
+                out.push(line(a[0] + dx * t0, a[1] + dy * t0, a[0] + dx * t1, a[1] + dy * t1, stroke, width));
+                n++;
+            }
+            s += step;
+            phase += step;
+            if (phase >= period - 1e-9) {
+                phase = 0;
+            }
+        }
+    }
+}
+
+/** The gridline styles (`gridStyle`). */
+export const GRID_STYLES = ["solid", "dashed", "dotted"];
+
+/** A line in style `s` (GRID_STYLES): one line, or dashes 4 by 3 widths, or dots 1 by 2. */
+export function styledLine(out: Prim[], a: number[], b: number[], c: string, w: number, s: string): void {
+    if (s === "dashed") {
+        dashes(out, [a, b], c, w, 4 * w, 3 * w);
+    } else if (s === "dotted") {
+        dashes(out, [a, b], c, w, w, 2 * w);
+    } else {
+        out.push(line(a[0], a[1], b[0], b[1], c, w));
+    }
 }
 
 /** A text element's drawing settings: the spec's `text` over the look's defaults. */
@@ -1495,9 +1618,7 @@ export function resolve(spec: Spec, data: SpecData, pal: string[]): { spec: Spec
 
 /** The line saying how many bound measures the spec leaves undrawn. */
 function noticeText(hidden: number, cols: number, lang: string): string {
-    return lang === "fr"
-        ? `${hidden} mesure(s) sur ${cols} non dessinée(s) : la spécification ne les lit pas`
-        : `${hidden} of ${cols} measures not drawn: the spec does not read them`;
+    return word(lang, "{0} of {1} measures not drawn: the spec does not read them", hidden, cols);
 }
 
 /**
@@ -1506,11 +1627,28 @@ function noticeText(hidden: number, cols: number, lang: string): string {
  * `theme` is the report theme's colours, or `{colors, background}`. With a field in the `facet`
  * role (`data.facets`), a grid of small multiples.
  */
-export function layout(given: Spec, data: SpecData, w: number, h: number, hits?: Hit[], theme?: any): Prim[] {
-    if (data.facets && data.facets.length > 0) {
-        return layoutFacets(given, data, w, h, hits, theme);
+export function layout(given: Spec, data: SpecData, w: number, h: number, hits?: Hit[], theme?: any, extra?: Extra): Prim[] {
+    const more: Extra = extra || {};
+    const out = laidOut(given, data, w, h, hits, theme, more);
+    if (!turned(given.style && given.style.direction, data.locale)) {
+        return out;
     }
-    return layoutSorted(given, data, w, h, hits, theme, noPanel());
+    for (const hit of hits || []) {
+        if (typeof hit.x === "number") {
+            hit.x = r2(w - hit.x);
+        }
+    }
+    if (more.legend) {
+        more.legend = mirrorLegend(more.legend, w);
+    }
+    return mirror(out, w);
+}
+
+function laidOut(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any, extra: Extra): Prim[] {
+    if (data.facets && data.facets.length > 0) {
+        return layoutFacets(given, data, w, h, hits, theme, extra);
+    }
+    return layoutSorted(given, data, w, h, hits, theme, noPanel(), extra);
 }
 
 /** What a layout draws besides its spec: a small multiple's title (in place of the notice and the legend) and the grid's shared scales. */
@@ -1521,15 +1659,15 @@ function noPanel(): Panel {
 }
 
 /** One chart (or panel) with its rows sorted; the hits keep the data's row numbers. */
-function layoutSorted(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any, panel: Panel): Prim[] {
+function layoutSorted(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any, panel: Panel, extra: Extra): Prim[] {
     const sort = given.x.scale === "band" ? given.x.sort : null;
     if (sort === null) {
-        return layoutRows(given, data, w, h, hits, theme, panel);
+        return layoutRows(given, data, w, h, hits, theme, panel, extra);
     }
     // a sorted band scale lays out the rows in its order; the hits keep the data's row numbers
     const order = sortOrder(given, data, sort);
     const mine: Hit[] = [];
-    const out = layoutRows(given, reordered(data, order), w, h, hits ? mine : undefined, theme, panel);
+    const out = layoutRows(given, reordered(data, order), w, h, hits ? mine : undefined, theme, panel, extra);
     if (hits) {
         for (const hit of mine) {
             hit.row = order[hit.row] !== undefined ? order[hit.row] : hit.row;
@@ -1552,7 +1690,7 @@ function cmpText(a: string, b: string): number {
     return x.length === y.length ? 0 : x.length < y.length ? -1 : 1;
 }
 
-/** The rows of `data` in the order `sort` gives (stable; a row without the value last). A sort by the stack reads the stacked bars of `spec` as drawn over `data` (resolve). */
+/** The rows of `data` in the order `sort` gives (stable; a row without the value last). A sort by the stack reads the stacked marks of `spec` as drawn over `data` (resolve): those of the first stacked mark's kind, so an area and the line on its edge count once. */
 function sortOrder(spec: Spec, data: SpecData, sort: Sort): number[] {
     const n = rows(data);
     const order: number[] = [];
@@ -1571,10 +1709,12 @@ function sortOrder(spec: Spec, data: SpecData, sort: Sort): number[] {
         });
     };
     if (sort.by === null) {
-        // the sum of the stacked bars' values at each row (null: no stacked value)
+        // the sum of the stack's values at each row (null: no stacked value)
         const ks: number[] = [];
-        for (const m of resolve(spec, data, []).spec.marks) {
-            if (m.stack && m.y && m.y.f && m.y.f.k === "v") {
+        const marks = resolve(spec, data, []).spec.marks;
+        const lead = marks.find((m) => m.stack);
+        for (const m of marks) {
+            if (m.stack && lead && m.kind === lead.kind && m.y && m.y.f && m.y.f.k === "v") {
                 ks.push(m.y.f.i);
             }
         }
@@ -1615,8 +1755,8 @@ function sortOrder(spec: Spec, data: SpecData, sort: Sort): number[] {
 /** `data`'s rows `rowsOf` (null: a row without values) under categories `cats`. */
 function subset(data: SpecData, cats: Cat[], rowsOf: (number | null)[]): SpecData {
     const cols = (c: (number | null)[][]) => c.map((col) => rowsOf.map((i) => (i !== null && typeof col[i] === "number" && isFinite(col[i] as number) ? col[i] : null)));
-    const texts = (data.texts || []).map((col) => rowsOf.map((i) => (i !== null && typeof col[i] === "string" ? col[i] : null)));
-    return Object.assign({}, data, { cats, values: cols(data.values), highlights: cols(data.highlights || []), facets: [], texts });
+    const kept = (c: (string | null)[][] | undefined) => (c || []).map((col) => rowsOf.map((i) => (i !== null && typeof col[i] === "string" ? col[i] : null)));
+    return Object.assign({}, data, { cats, values: cols(data.values), highlights: cols(data.highlights || []), facets: [], texts: kept(data.texts), formats: kept(data.formats) });
 }
 
 /** `data` with its rows in `order`. */
@@ -1625,13 +1765,23 @@ function reordered(data: SpecData, order: number[]): SpecData {
     return subset(data, cats, order.slice());
 }
 
-/** A stacked bar's segment at a row: where it starts, its length (the value, or its share of the row's stacked sizes in a 100 % stack) and whether it is the outermost of its side. */
+/** A stacked mark's segment at a row: where it starts, its length (the value, or its share of the row's stacked sizes in a 100 % stack) and whether it is the outermost of its side. */
 type Seg = [number, number, boolean];
 
-/** Where each stacked bar's segment starts at each row, its length and whether it is the outermost of its side: positive values pile up from 0, negative ones down, in the marks' order. */
+/** Where each stacked mark's segment starts at each row, its length and whether it is the outermost of its side: positive values pile up from 0, negative ones down, in the marks' order. Bars stack on bars, areas on areas and lines on lines, so a stacked line over the same measures runs along the stacked areas' edges. A missing value adds nothing. */
 function stackBases(spec: Spec, data: SpecData, n: number): Seg[][] {
     const out: Seg[][] = spec.marks.map(() => []);
-    const stacked = (m: Mark): number => (m.stack && m.kind === "bar" && m.y && m.y.f && m.y.f.k === "v" ? m.y.f.i : -1);
+    for (const kind of ["bar", "area", "line"]) {
+        if (spec.marks.some((m) => m.stack && m.kind === kind)) {
+            stackKind(spec, data, n, kind, out);
+        }
+    }
+    return out;
+}
+
+/** The segments of the stacked marks of `kind` (stackBases). */
+function stackKind(spec: Spec, data: SpecData, n: number, kind: string, out: Seg[][]): void {
+    const stacked = (m: Mark): number => (m.stack && m.kind === kind && m.y && m.y.f && m.y.f.k === "v" ? m.y.f.i : -1);
     // a 100 % stack: the sizes of each row's stacked values make 100
     const sizes: number[] = [];
     const pos: number[] = [];
@@ -1683,10 +1833,9 @@ function stackBases(spec: Spec, data: SpecData, n: number): Seg[][] {
             }
         });
     }
-    return out;
 }
 
-/** The values a y domain holds: every y and y2 of the marks on the left (or right) axis, a stacked bar's end. */
+/** The values a y domain holds: every y and y2 of the marks on the left (or right) axis, a stacked mark's end. */
 function yValues(spec: Spec, data: SpecData, stack: Seg[][], right: boolean): number[] {
     const n = rows(data);
     const yv: number[] = [];
@@ -1756,51 +1905,64 @@ function xValues(spec: Spec, data: SpecData): number[] {
     return xv;
 }
 
+/** What tells series `n` drawn by `m` from another without colour (high contrast). */
+function inkOf(m: Mark, n: number): Ink {
+    // stacked areas lie side by side: nothing to see through
+    const kind = m.kind === "line" ? "dash" : m.kind === "area" && !m.stack ? "veil" : m.kind === "point" ? "shape" : "hatch";
+    return { kind, n };
+}
+
+/** A legend item: its name, its colour and its ink. */
+type Item = [string, string, Ink];
+
 /** The legend's items: the named marks, else the categories of a mark coloured by category. */
-function legendItems(spec: Spec, data: SpecData, palette: string[]): string[][] {
+function legendItems(spec: Spec, data: SpecData, palette: string[]): Item[] {
     const pal = (i: number) => palette[i % Math.max(palette.length, 1)] || "";
-    const items: string[][] = [];
+    const items: Item[] = [];
     spec.marks.forEach((m, mi) => {
         if (m.name !== null) {
-            items.push([m.name, m.color && m.color.fixed ? m.color.fixed : pal(mi)]);
+            items.push([m.name, m.color && m.color.fixed ? m.color.fixed : pal(mi), inkOf(m, mi)]);
         }
     });
-    if (items.length === 0 && spec.marks.some((m) => !!(m.color && m.color.byCategory))) {
+    const by = spec.marks.filter((m) => !!(m.color && m.color.byCategory))[0];
+    if (items.length === 0 && by) {
         for (let i = 0; i < Math.min(rows(data), 20); i++) {
-            items.push([catLabel(data, i), pal(i)]);
+            items.push([catLabel(data, i), pal(i), inkOf(by, i)]);
         }
     }
     return items;
 }
 
-/** The legend row at `head`: a swatch and a name per item, as many as fit in the width. */
-function pushLegend(out: Prim[], look: Look, items: string[][], pad: number, head: number, w: number, TL: TextSet, name: number): void {
-    let x = pad;
+/** The legend row at `head`: a swatch and a name per item, from item `first` with how many are out of view when they do not all fit. Returns the view of a row that overflows. */
+function pushLegend(out: Prim[], look: Look, items: Item[], pad: number, head: number, w: number, TL: TextSet, name: number, first: number): LegendView | null {
     const ly = head + (TL.size - name) / 2;
-    for (let j = 0; j < items.length; j++) {
-        const label = clip(items[j][0], 30);
-        const wd = 14 + est(label, TL.size) + 12;
-        if (j > 0 && x + wd - 12 > w - pad) {
-            break;
-        }
-        out.push(swatch(look, x, ly + 4, 10, items[j][1]));
-        out.push(styled(text(x + 14, ly + 9, label, TL.size, TL.color, "start", 0), TL));
-        x += wd;
+    const height = 18 + (TL.size - name);
+    const at = { x0: pad, right: w - pad, top: head, height, bar: head + height - 4, gap: 12, size: TL.size };
+    const row = legendRowOf(items.map((i) => i[0]), (s) => clipTo(s, 30), at, first, look.text);
+    const written = (x: number, s: string) => styled(text(x, ly + 9, s, TL.size, TL.color, "start", 0), TL);
+    for (const e of row.entries) {
+        const it = items[e.i];
+        out.push(inked(swatch(look, e.x, ly + 4, 10, it[1]), it[2].kind, it[2].n));
+        out.push(written(e.x + SWATCH, e.name));
     }
+    if (row.mark) {
+        out.push(written(row.mark.x, row.mark.name));
+    }
+    return row.view;
 }
 
 /** The notice line (which measures or small multiples are not drawn). */
 function pushNotice(out: Prim[], look: Look, s: string, pad: number, w: number): void {
-    out.push(text(pad, pad + 6, clip(s, Math.max(Math.floor((w - 2 * pad) / (look.tick * 0.55)), 1)), look.tick, look.text, "start", 0));
+    out.push(text(pad, pad + 6, clipTo(s, Math.max(Math.floor((w - 2 * pad) / (look.tick * 0.55)), 1)), look.tick, look.text, "start", 0));
 }
 
 /** A tick label of a 100 % stack's axis: the share with a percent sign. */
-function percentText(s: string, lang: string): string {
-    return lang === "fr" ? s + " %" : s + "%";
+export function percentText(s: string, lang: string): string {
+    return s + cultureOf(lang).percent;
 }
 
 /** `layout` over the rows in the data's order. */
-function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any, panel: Panel): Prim[] {
+function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any, panel: Panel, extra: Extra): Prim[] {
     const out: Prim[] = [];
     if (!isFinite(w) || !isFinite(h)) {
         return out;
@@ -1825,16 +1987,21 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
     const raxis = rightMarks && spec.y2.axis;
     const rtitle = rightMarks ? spec.y2.title : null;
     const percent = spec.marks.some((m) => m.stack && m.percent);
+    const below = spec.legendBelow;
+    const legendH = 18 + (TL.size - name);
     // a line saying which measures are not drawn (a small multiple: its title), then the legend
     // row, then half the top y tick label (10 px text centred on its tick) and 1 px; larger text
     // takes more room
     let notice = panel.title !== null ? panel.title : hidden > 0 ? noticeText(hidden, Math.min(data.values.length, MAX_VALUES), data.lang) : null;
     const headOf = (n: boolean) => pad + (n ? 14 : 0);
-    const topOf = (n: boolean) => headOf(n) + (legend ? 18 + (TL.size - name) : 0) + ((legend || n) && (spec.y.axis || raxis) ? 6 + (TY.size - tick) / 2 : 0);
+    const topOf = (n: boolean) => headOf(n) + (legend && !below ? legendH : 0) + (((legend && !below) || n) && (spec.y.axis || raxis) ? 6 + (TY.size - tick) / 2 : 0);
+    // the plot, its axes and titles end here: over the legend when it is below
+    const footOf = () => h - (legend && below ? legendH : 0);
     let head = headOf(notice !== null);
     let top = topOf(notice !== null);
     const left = pad + (spec.y.axis ? 36 * TY.size / tick : 0) + (spec.y.title !== null ? 14 + (TYT.size - name) : 0);
-    const bottom = h - pad - (spec.x.axis ? 18 + (TX.size - tick) : 0) - (spec.x.title !== null ? 14 + (TXT.size - name) : 0);
+    const bottomOf = () => footOf() - pad - (spec.x.axis ? 18 + (TX.size - tick) : 0) - (spec.x.title !== null ? 14 + (TXT.size - name) : 0);
+    let bottom = bottomOf();
     const right = w - pad - (raxis ? 36 * TY.size / tick : 0) - (rtitle !== null ? 14 + (TYT.size - name) : 0);
     if (notice !== null && (right - left < 8 || bottom - top < 8)) {
         // a visual too small for the notice still draws its plot
@@ -1846,12 +2013,13 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
         // nor for the legend
         legend = false;
         top = topOf(false);
+        bottom = bottomOf();
     }
     if (right - left < 8 || bottom - top < 8) {
         return out;
     }
     pushCard(out, look, w, h);
-    // the y domains: every y and y2 (a stacked bar's end) of the marks on each axis, unless the
+    // the y domains: every y and y2 (a stacked mark's end) of the marks on each axis, unless the
     // grid of small multiples shares them
     const stack = stackBases(spec, data, n);
     const ydom = panel.y !== null ? panel.y : domain(yValues(spec, data, stack, false), spec.y.zero, spec.y.min, spec.y.max, 5);
@@ -1898,7 +2066,18 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
         }
         slots[mi] = slot;
     });
+    const stackedAreas = spec.marks.map((m, i) => (m.stack && m.kind === "area" ? i : -1)).filter((i) => i >= 0);
     spec.marks.forEach((m, mi) => {
+        // the stacked areas are drawn together where the first one comes, so that none covers a
+        // line or a label of another
+        if (stackedAreas[0] === mi) {
+            for (const ai of stackedAreas) {
+                const a = spec.marks[ai];
+                for (const r of runsOf(f, a, ai)) {
+                    stackedArea(f, a, ai, r, f.markColor(a, ai), out);
+                }
+            }
+        }
         if (m.right && y2dom !== null) {
             // a mark on the right axis is drawn on its scale
             const left = f.y;
@@ -1936,7 +2115,7 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
         if (dx === null) {
             const labels: string[] = [];
             for (let i = 0; i < n; i++) {
-                labels.push(clip(catLabel(data, i), 20));
+                labels.push(clipTo(catLabel(data, i), 20));
             }
             let maxw = 0;
             for (const l of labels) {
@@ -1961,22 +2140,22 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
         }
     }
     if (spec.y.title !== null) {
-        out.push(styled(text(pad + 7 + (TYT.size - name) / 2, (top + bottom) / 2, clip(spec.y.title, 60), TYT.size, TYT.color, "middle", -90), TYT));
+        out.push(styled(text(pad + 7 + (TYT.size - name) / 2, (top + bottom) / 2, clipTo(spec.y.title, 60), TYT.size, TYT.color, "middle", -90), TYT));
     }
     if (rtitle !== null) {
-        out.push(styled(text(w - pad - 7 - (TYT.size - name) / 2, (top + bottom) / 2, clip(rtitle, 60), TYT.size, TYT.color, "middle", 90), TYT));
+        out.push(styled(text(w - pad - 7 - (TYT.size - name) / 2, (top + bottom) / 2, clipTo(rtitle, 60), TYT.size, TYT.color, "middle", 90), TYT));
     }
     if (spec.x.title !== null) {
-        out.push(styled(text((left + right) / 2, h - pad - 7 - (TXT.size - name) / 2, clip(spec.x.title, 60), TXT.size, TXT.color, "middle", 0), TXT));
+        out.push(styled(text((left + right) / 2, footOf() - pad - 7 - (TXT.size - name) / 2, clipTo(spec.x.title, 60), TXT.size, TXT.color, "middle", 0), TXT));
     }
     if (notice !== null && panel.title !== null) {
         // a small multiple's title, centred above its plot
-        out.push(text(w / 2, pad + 7, clip(notice, Math.max(Math.floor((w - 2 * pad) / (name * 0.55)), 1)), name, look.text, "middle", 0));
+        out.push(text(w / 2, pad + 7, clipTo(notice, Math.max(Math.floor((w - 2 * pad) / (name * 0.55)), 1)), name, look.text, "middle", 0));
     } else if (notice !== null) {
         pushNotice(out, look, notice, pad, w);
     }
     if (legend) {
-        pushLegend(out, look, items, pad, head, w, TL, name);
+        extra.legend = pushLegend(out, look, items, pad, below ? footOf() - pad : head, w, TL, name, legendFirst(data.legendFirst));
     }
     return out;
 }
@@ -1988,9 +2167,7 @@ function facetLabel(c: Cat, lang: string): string {
 
 /** The line saying how many small multiples are left out. */
 function panelsNotice(hidden: number, total: number, lang: string): string {
-    return lang === "fr"
-        ? `${hidden} petit(s) multiple(s) sur ${total} non dessiné(s) : au plus ${MAX_PANELS}`
-        : `${hidden} of ${total} small multiples not drawn: at most ${MAX_PANELS}`;
+    return word(lang, "{0} of {1} small multiples not drawn: at most {2}", hidden, total, MAX_PANELS);
 }
 
 function sameCat(a: Cat, b: Cat): boolean {
@@ -2029,7 +2206,7 @@ function shifted(p: Prim, dx: number, dy: number): Prim {
  * grid. With shared scales every panel has every category (each once, in the data's order,
  * sorted by the totals over the panels) and the same y, right y and x domains.
  */
-function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any): Prim[] {
+function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any, extra: Extra): Prim[] {
     const out: Prim[] = [];
     if (!isFinite(w) || !isFinite(h)) {
         return out;
@@ -2080,7 +2257,7 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
             }
             return t;
         }));
-        const totals: SpecData = Object.assign({}, data, { cats: union.slice(), values: sums, highlights: [], facets: [] });
+        const totals: SpecData = Object.assign({}, data, { cats: union.slice(), values: sums, highlights: [], facets: [], formats: [] });
         const order = sortOrder(given, totals, sort);
         union = order.map((i) => union[i]).filter((c) => c !== undefined);
     }
@@ -2141,20 +2318,23 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
     const items = legendItems(spec, subset(data, union.slice(), union.map(() => null)), palette);
     let legend = (spec.legend === null ? true : spec.legend) && items.length > 0;
     const headOf = (n: boolean) => pad + (n ? 14 : 0);
-    const topOf = (n: boolean, lg: boolean) => headOf(n) + (lg ? 18 + (TL.size - name) : 0);
+    const below = spec.legendBelow;
+    const legendH = 18 + (TL.size - name);
+    const topOf = (n: boolean, lg: boolean) => headOf(n) + (lg ? legendH : 0);
     if (h - topOf(notice !== null, legend) < 8) {
         notice = null;
         legend = false;
     }
     const head = headOf(notice !== null);
-    const top = topOf(notice !== null, legend);
+    const top = topOf(notice !== null, legend && !below);
+    const foot = h - (legend && below ? legendH : 0);
     // the grid: about square unless the spec gives its columns; panels inset by half the padding
     const cols = Math.min(Math.max(given.facet.columns !== null ? given.facet.columns : Math.ceil(Math.sqrt(shown)), 1), Math.max(shown, 1));
     const gridRows = Math.max(Math.ceil(shown / cols), 1);
     const half = pad / 2;
     const gy = top - half;
     const cw = (w - pad) / cols;
-    const ch = (h - half - gy) / gridRows;
+    const ch = (foot - half - gy) / gridRows;
     const pspec: Spec = Object.assign({}, given, { padding: half });
     if (!independent) {
         // the shared categories are already in order
@@ -2165,7 +2345,7 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
         const py = gy + ch * Math.floor(p / cols);
         const panel: Panel = { title: keys[p] ? facetLabel(keys[p], data.lang) : "", y: shared.y, y2: shared.y2, x: shared.x };
         const mine: Hit[] = [];
-        const prims = layoutSorted(pspec, d, cw, ch, hits ? mine : undefined, theme, panel);
+        const prims = layoutSorted(pspec, d, cw, ch, hits ? mine : undefined, theme, panel, {});
         const base = out.length;
         if (hits) {
             for (const hit of mine) {
@@ -2189,9 +2369,72 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
         pushNotice(out, look, notice, pad, w);
     }
     if (legend) {
-        pushLegend(out, look, items, pad, head, w, TL, name);
+        extra.legend = pushLegend(out, look, items, pad, below ? foot - pad : head, w, TL, name, legendFirst(data.legendFirst));
     }
     return out;
+}
+
+/** The points of a line or an area by run: a missing value ends one. */
+function runsOf(f: Frame, m: Mark, mi: number): number[][][] {
+    const runs: number[][][] = [[]];
+    for (let i = 0; i < f.n; i++) {
+        let p: number[] | null = null;
+        if (m.x && m.y) {
+            const x = f.xPos(m.x, i);
+            const v = f.yValue(m.y, i);
+            if (x !== null && v !== null) {
+                // a stacked mark's point is its segment's end, kept inside the axis
+                const s = f.stackAt(mi, i);
+                p = [x, s !== null ? f.ysKept(s[0] + s[1]) : f.ys(v)];
+            }
+        }
+        const last = runs[runs.length - 1];
+        if (p !== null) {
+            last.push([r2(p[0]), r2(p[1]), i]);
+        } else if (last.length > 0) {
+            runs.push([]);
+        }
+    }
+    return runs.filter((r) => r.length > 0);
+}
+
+/** A stacked area's layer over one run of its points: a polygon for each stretch of its values of 0 or more on the rises and one for each stretch of its negative values under the falls, a stretch reaching the next point of the other side at no height, so the layers of a row never cover each other. A point alone between missing ones is an upright stroke of its height. */
+function stackedArea(f: Frame, m: Mark, mi: number, r: number[][], c: string, out: Prim[]): void {
+    if (r.length === 1) {
+        const s = f.stackAt(mi, r[0][2]);
+        if (s !== null) {
+            out.push(line(r[0][0], f.ysKept(s[0]), r[0][0], f.ysKept(s[0] + s[1]), c, 3));
+        }
+        return;
+    }
+    const ink = inkOf(m, mi);
+    for (const below of [false, true]) {
+        // the layer's ends on this side at each point of the run, and whether it has a height there
+        const side = r.map(([x, , i]): [number, number, number, boolean] => {
+            const s = f.stackAt(mi, i) || [0, 0, false];
+            if (s[1] < 0 === below) {
+                return [x, r2(f.ysKept(s[0] + s[1])), r2(f.ysKept(s[0])), s[1] !== 0];
+            }
+            // the other side's total of the marks before this one: this layer is flat there
+            const at = r2(f.ysKept(f.sideTotal(mi, i, below)));
+            return [x, at, at, false];
+        });
+        const there = (k: number) => k >= 0 && k < side.length && side[k][3];
+        let piece: number[][] = [];
+        for (let k = 0; k < side.length; k++) {
+            const near = there(k) || there(k - 1) || there(k + 1);
+            if (near) {
+                piece.push([side[k][0], side[k][1], side[k][2]]);
+            }
+            // a stretch ends where this side has no height before the next point
+            const ends = !near || k + 1 === side.length || !(there(k) || there(k + 1));
+            if (ends && piece.length > 0) {
+                const points = piece.map((q) => [q[0], q[1]]).concat(piece.slice().reverse().map((q) => [q[0], q[2]]));
+                out.push(inked({ t: "poly", points, fill: c, opacity: m.opacity }, ink.kind, ink.n));
+                piece = [];
+            }
+        }
+    }
 }
 
 /** `slot`: how many bar slots a band has, and this mark's. */
@@ -2212,6 +2455,16 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits?:
             styled(ps[t], tl);
             labels.push([ps, t, i]);
         }
+    };
+    // row i's primitive with what tells its series, category or value in high contrast
+    const told = (p: Prim, i: number): Prim => {
+        const c = m.color;
+        if (c && c.byValue) {
+            const t = f.tOf(c.byValue, i);
+            return m.kind === "rect" && t !== null ? inked(p, "size", t) : p;
+        }
+        const ink = inkOf(m, c && c.byCategory ? i : mi);
+        return inked(p, ink.kind, ink.n);
     };
     // the primitive just pushed is row i's (`fade`: dimmed when the row is not highlighted)
     const hitAs = (i: number, fade: boolean) => {
@@ -2276,16 +2529,16 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits?:
             // full value; other bars are dimmed with their row
             const k = m.y && m.y.f && m.y.f.k === "v" && !m.y2 && highlighted(f.data) ? m.y.f.i : -1;
             if (k >= 0) {
-                out.push(dim(draw(len)));
+                out.push(inked(dim(draw(len)), "empty"));
                 hitAs(i, false);
                 const p = part(v, highlightOf(f.data, k, i));
                 const pv = p !== null && m.percent ? p * len / v : p;
                 if (pv !== null) {
-                    out.push(draw(pv));
+                    out.push(told(draw(pv), i));
                     hitAs(i, false);
                 }
             } else {
-                out.push(draw(len));
+                out.push(told(draw(len), i));
                 hit(i);
             }
             const yv = f.ys(from + len);
@@ -2301,51 +2554,40 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits?:
             }
         }
     } else if (m.kind === "line" || m.kind === "area") {
-        const runs: number[][][] = [[]];
-        for (let i = 0; i < n; i++) {
-            let p: number[] | null = null;
-            if (m.x && m.y) {
-                const x = f.xPos(m.x, i);
-                const v = f.yValue(m.y, i);
-                if (x !== null && v !== null) {
-                    p = [x, f.ys(v)];
-                }
-            }
-            const last = runs[runs.length - 1];
-            if (p !== null) {
-                last.push([r2(p[0]), r2(p[1]), i]);
-            } else if (last.length > 0) {
-                runs.push([]);
-            }
-        }
+        const runs = runsOf(f, m, mi);
         const c = f.markColor(m, mi);
         for (const r of runs) {
-            if (r.length === 0) {
-                continue;
-            }
             if (m.kind === "line") {
                 const modern = !minimal(f.look);
                 if (r.length >= 2) {
-                    out.push({ t: "path", points: r.map((q) => [q[0], q[1]]), stroke: c, width: r2(f.sizeAt(m, 0, modern ? 2.5 : 2)) });
+                    out.push(inked({ t: "path", points: r.map((q) => [q[0], q[1]]), stroke: c, width: r2(f.sizeAt(m, 0, modern ? 2.5 : 2)) }, "dash", mi));
                 }
-                // Modern and Bold: a marker on each point of a short line, ringed in the surface
-                if (modern && r.length <= MAX_LINE_DOTS) {
+                // Modern and Bold: a marker on each point of a short line, ringed in the surface;
+                // a stacked line's lone point has one in every look
+                if ((modern && r.length <= MAX_LINE_DOTS) || (m.stack && r.length === 1)) {
                     for (const q of r) {
                         out.push(dot(f.look, q[0], q[1], 3.5, c, 1));
                     }
                 }
-            } else {
+            } else if (!m.stack) {
+                // (the stacked areas are drawn together: layoutRows)
                 const pts = r.map((q) => [q[0], q[1]]);
                 for (let k = r.length - 1; k >= 0; k--) {
                     pts.push([r[k][0], r2(f.base(m, r[k][2]))]);
                 }
-                out.push({ t: "poly", points: pts, fill: c, opacity: m.opacity });
+                out.push(inked({ t: "poly", points: pts, fill: c, opacity: m.opacity }, "veil", mi));
             }
             for (const q of r) {
                 if (hits) {
                     hits.push({ row: q[2], prim: -1, x: q[0], y: q[1], fade: faded(f.data, q[2]) });
                 }
-                label(q[2], q[0], q[1], "n", 8);
+                const s = m.kind === "area" ? f.stackAt(mi, q[2]) : null;
+                if (s !== null) {
+                    // a stacked area's label sits in the middle of its layer
+                    label(q[2], q[0], (q[1] + f.ysKept(s[0])) / 2, "c", 0);
+                } else {
+                    label(q[2], q[0], q[1], "n", 8);
+                }
             }
         }
     } else if (m.kind === "point" || m.kind === "text") {
@@ -2366,7 +2608,7 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits?:
             const y = v !== null ? f.ys(v) : (f.top + f.bottom) / 2;
             if (m.kind === "point") {
                 const r = f.sizeAt(m, i, 4);
-                out.push(dot(f.look, x, y, r, f.colorAt(m, mi, i), m.opacity));
+                out.push(told(dot(f.look, x, y, r, f.colorAt(m, mi, i), m.opacity), i));
                 hit(i);
                 label(i, x, y, "n", r + 6);
             } else {

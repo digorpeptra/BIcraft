@@ -523,6 +523,10 @@ impl Source for BqSource {
         Ok(out)
     }
 
+    fn may_hold_binary(&self) -> bool {
+        true
+    }
+
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.table_columns(path)
     }

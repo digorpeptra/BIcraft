@@ -1,8 +1,8 @@
 //! The app's own text with Hebrew or Arabic in it, in the order it is read: egui lays the parts of
 //! a line from left to right whatever they are, so once a pass is over the texts painted in it are
 //! laid out again, each line in its visual order ([`bicraft_render::bidi`]). Labels, buttons,
-//! lists, menus and tooltips need nothing for it. A text box is left as egui draws it: its caret
-//! and selection are placed on egui's own layout (docs/webui.md).
+//! lists, menus and tooltips need nothing for it. A text box ([`crate::text_box`]) asks for its
+//! layout itself ([`editable`]), with every character where it is drawn, and is left alone here.
 //!
 //! Role: sort text (egui)
 
@@ -11,9 +11,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bicraft_render::bidi;
-use egui::epaint::text::{ByteIndex, FontsView, LayoutJob, LayoutSection, TextWrapping};
+use egui::epaint::text::{ByteIndex, FontsView, Glyph, LayoutJob, LayoutSection, Row, TextWrapping};
 use egui::text_edit::TextEditState;
-use egui::{Galley, LayerId, Rect, Shape};
+use egui::{Galley, Id, LayerId, Rect, Shape};
+
+use crate::bidi_code::{self, Code};
 
 /// Added to egui with the fonts ([`crate::fonts::install`]).
 pub(crate) struct Bidi;
@@ -25,6 +27,7 @@ impl egui::Plugin for Bidi {
 
     fn on_end_pass(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx();
+        let ordered = ctx.data_mut(|d| d.remove_temp::<Ordered>(ordered_id()).unwrap_or_default());
         // each layer once: a text put in order twice would be in the wrong one again
         let mut layers: HashSet<LayerId> = ctx.memory(|m| m.layer_ids().collect());
         ctx.viewport(|v| layers.extend(v.this_pass.widgets.layer_ids()));
@@ -33,16 +36,16 @@ impl egui::Plugin for Bidi {
                 let shapes = g.get(layer).into_iter().flat_map(|l| l.all_entries());
                 shapes
                     .enumerate()
-                    .filter(|(_, s)| any_reorders(&s.shape))
+                    .filter(|(_, s)| any_reorders(&s.shape, &ordered))
                     .map(|(i, s)| (i, s.shape.clone()))
                     .collect()
             });
             if found.is_empty() {
                 continue;
             }
-            let boxes = text_boxes(ctx, layer);
+            let boxes = text_boxes(ctx, layer, &ordered);
             for (i, mut shape) in found {
-                ctx.fonts_mut(|f| reorder(f, &mut shape, &boxes));
+                ctx.fonts_mut(|f| reorder(f, &mut shape, &boxes, &ordered));
                 ctx.graphics_mut(|g| {
                     g.entry(layer)
                         .mutate_shape(egui::layers::ShapeIdx(i), |s| s.shape = shape);
@@ -52,34 +55,62 @@ impl egui::Plugin for Bidi {
     }
 }
 
-fn any_reorders(shape: &Shape) -> bool {
+/// The text boxes of a pass that order their text themselves, and the texts they painted.
+#[derive(Clone, Default)]
+struct Ordered {
+    boxes: Vec<Id>,
+    galleys: Vec<Arc<Galley>>,
+}
+
+impl Ordered {
+    fn has(&self, galley: &Arc<Galley>) -> bool {
+        self.galleys.iter().any(|g| Arc::ptr_eq(g, galley))
+    }
+}
+
+fn ordered_id() -> Id {
+    Id::unique("bicraft-bidi-ordered")
+}
+
+/// Text box `id` puts its own text in order: what it painted this pass, if it painted one, is
+/// `galley`.
+pub(crate) fn keep(ctx: &egui::Context, id: Id, galley: Option<Arc<Galley>>) {
+    ctx.data_mut(|d| {
+        let o = d.get_temp_mut_or_default::<Ordered>(ordered_id());
+        o.boxes.push(id);
+        o.galleys.extend(galley);
+    });
+}
+
+fn any_reorders(shape: &Shape, ordered: &Ordered) -> bool {
     match shape {
-        Shape::Text(t) => bidi::reorders(t.galley.text()),
-        Shape::Vec(v) => v.iter().any(any_reorders),
+        Shape::Text(t) => bidi::reorders(t.galley.text()) && !ordered.has(&t.galley),
+        Shape::Vec(v) => v.iter().any(|s| any_reorders(s, ordered)),
         _ => false,
     }
 }
 
-/// Where the text boxes of `layer` are.
-fn text_boxes(ctx: &egui::Context, layer: LayerId) -> Vec<Rect> {
+/// Where the text boxes of `layer` are that egui alone draws.
+fn text_boxes(ctx: &egui::Context, layer: LayerId, ordered: &Ordered) -> Vec<Rect> {
     let widgets: Vec<_> = ctx.viewport(|v| {
         let of_layer = v.this_pass.widgets.get_layer(layer);
         of_layer.map(|w| (w.id, w.rect)).collect()
     });
     widgets
         .into_iter()
-        .filter(|(id, _)| TextEditState::load(ctx, *id).is_some())
+        .filter(|(id, _)| !ordered.boxes.contains(id) && TextEditState::load(ctx, *id).is_some())
         .map(|(_, rect)| rect)
         .collect()
 }
 
-fn reorder(fonts: &mut FontsView<'_>, shape: &mut Shape, boxes: &[Rect]) {
+fn reorder(fonts: &mut FontsView<'_>, shape: &mut Shape, boxes: &[Rect], ordered: &Ordered) {
     match shape {
-        Shape::Vec(v) => v.iter_mut().for_each(|s| reorder(fonts, s, boxes)),
+        Shape::Vec(v) => v.iter_mut().for_each(|s| reorder(fonts, s, boxes, ordered)),
         Shape::Text(t) if !t.galley.rows.is_empty() && bidi::reorders(t.galley.text()) => {
             let at = t.visual_bounding_rect();
-            if !selected(&t.galley) && !boxes.iter().any(|b| b.intersects(at)) {
-                t.galley = visual(fonts, &t.galley);
+            if !ordered.has(&t.galley) && !selected(&t.galley) && !boxes.iter().any(|b| b.intersects(at)) {
+                let (job, _) = visual(fonts, &t.galley, None);
+                t.galley = fonts.layout_job(job);
             }
         }
         _ => {}
@@ -93,8 +124,28 @@ fn selected(galley: &Galley) -> bool {
     vertices != galley.num_vertices
 }
 
-/// `galley` with each of its lines in visual order, wrapped and cut as it is read.
-fn visual(fonts: &mut FontsView<'_>, galley: &Galley) -> Arc<Galley> {
+/// A line of a text laid out in visual order.
+struct Line {
+    /// Whether a line break of the text ends it.
+    ends_with_newline: bool,
+    /// Whether its paragraph is read from right to left.
+    right_to_left: bool,
+    /// Its pieces from left to right; none when it is drawn as it is read.
+    pieces: Vec<Piece>,
+}
+
+/// A part of a line shaped on its own.
+struct Piece {
+    /// Its bytes in the text.
+    range: Range<usize>,
+    /// Its bytes in the text put in visual order.
+    drawn: Range<usize>,
+    right_to_left: bool,
+}
+
+/// The text of `galley` with each of its lines in visual order, wrapped and cut as it is read, and
+/// its lines. In a text of `code` only the strings, the names and the comments are put in order.
+fn visual(fonts: &mut FontsView<'_>, galley: &Galley, code: Option<Code>) -> (LayoutJob, Vec<Line>) {
     let job = &*galley.job;
     let mut out = LayoutJob {
         wrap: TextWrapping::no_max_width(),
@@ -114,19 +165,24 @@ fn visual(fonts: &mut FontsView<'_>, galley: &Galley) -> Arc<Galley> {
     } else {
         paragraphs.push(0..job.text.len());
     }
+    let words = code.map(|c| bidi_code::isolates(&job.text, c));
     // every paragraph on a line of its own: nothing to measure
     let whole = !galley.elided && galley.rows.len() == paragraphs.len();
-    let mut rows = 0;
+    let mut lines: Vec<Line> = Vec::new();
     'text: for (i, p) in paragraphs.iter().enumerate() {
-        let direction = bidi::paragraph(job.text.get(p.clone()).unwrap_or(""));
+        let text = job.text.get(p.clone()).unwrap_or("");
+        let direction = match words {
+            Some(_) => Some(false),
+            None => bidi::paragraph(text),
+        };
+        let reorders = bidi::reorders(text);
         let mut at = p.start;
         loop {
-            if rows > 0 {
+            if !lines.is_empty() {
                 // the line's end takes the format of what it follows
                 append(&mut out, job, at.saturating_sub(1), "\n", 0.0);
             }
-            rows += 1;
-            let last_row = rows >= job.wrap.max_rows;
+            let last_row = lines.len() + 1 >= job.wrap.max_rows;
             let end = if whole {
                 p.end
             } else {
@@ -138,7 +194,22 @@ fn visual(fonts: &mut FontsView<'_>, galley: &Galley) -> Arc<Galley> {
             } else {
                 part(job, at..end, None)
             };
-            append_visual(&mut out, &line, direction);
+            let runs = match &words {
+                Some(w) => bidi_code::runs(&job.text, at..at + line.text.len(), w),
+                None => bidi::visual_runs(&line.text, direction),
+            };
+            let mut pieces = append_visual(&mut out, &line, runs);
+            for piece in &mut pieces {
+                piece.range = at + piece.range.start..at + piece.range.end;
+            }
+            if !reorders {
+                pieces.clear();
+            }
+            lines.push(Line {
+                ends_with_newline: end >= p.end && i + 1 < paragraphs.len(),
+                right_to_left: direction == Some(true),
+                pieces,
+            });
             if last_row {
                 break 'text;
             }
@@ -148,7 +219,168 @@ fn visual(fonts: &mut FontsView<'_>, galley: &Galley) -> Arc<Galley> {
             }
         }
     }
-    fonts.layout_job(out)
+    (out, lines)
+}
+
+/// The layout of a text box: the text drawn in visual order, with one glyph a character in the
+/// order they are read, each where its character is drawn. A character written from right to left
+/// has its position at its right edge and a negative width ([`crate::caret`] reads them).
+#[derive(Clone)]
+pub(crate) struct Editable {
+    code: Option<Code>,
+    /// The text in visual order, and what egui made of it: made again when its fonts change.
+    visual: LayoutJob,
+    drawn: Arc<Galley>,
+    pub(crate) galley: Arc<Galley>,
+}
+
+/// `galley` as a text box needs it; `last` is what this gave for the box before.
+pub(crate) fn editable(
+    fonts: &mut FontsView<'_>,
+    galley: &Galley,
+    code: Option<Code>,
+    last: Option<&Editable>,
+) -> Editable {
+    if let Some(e) = last
+        && e.code == code
+        && *e.galley.job == *galley.job
+        && Arc::ptr_eq(&fonts.layout_job(e.visual.clone()), &e.drawn)
+    {
+        return e.clone();
+    }
+    let (job, lines) = visual(fonts, galley, code);
+    let drawn = fonts.layout_job(job.clone());
+    let mut out = Galley::clone(&drawn);
+    out.job = Arc::clone(&galley.job);
+    for (placed, line) in out.rows.iter_mut().zip(&lines) {
+        placed.ends_with_newline = line.ends_with_newline;
+        if !line.pieces.is_empty() {
+            let row = Arc::make_mut(&mut placed.row);
+            place(fonts, row, &job, &galley.job.text, line);
+        }
+    }
+    Editable {
+        code,
+        visual: job,
+        drawn,
+        galley: Arc::new(out),
+    }
+}
+
+/// Gives `row` one glyph a character of `line`, in the order they are read. `job` is the text in
+/// visual order, `text` the one in the order it is read.
+fn place(fonts: &mut FontsView<'_>, row: &mut Row, job: &LayoutJob, text: &str, line: &Line) {
+    let Some(&model) = row.glyphs.first() else { return };
+    let mut found: Vec<(usize, Glyph)> = Vec::new();
+    let mut shaped = row.glyphs.iter().copied();
+    for piece in &line.pieces {
+        // egui shapes each piece apart, so alone it has the glyphs it has in the line
+        let alone = fonts.layout_job(part(job, piece.drawn.clone(), None));
+        let count = alone.rows.iter().map(|r| r.glyphs.len()).sum();
+        let glyphs: Vec<Glyph> = shaped.by_ref().take(count).collect();
+        let chars: Vec<(usize, char)> = text
+            .get(piece.range.clone())
+            .unwrap_or("")
+            .char_indices()
+            .map(|(i, c)| (piece.range.start + i, c))
+            .collect();
+        let only: Vec<char> = chars.iter().map(|c| c.1).collect();
+        for ((at, chr), (left, right)) in chars
+            .into_iter()
+            .zip(extents(&glyphs, &only, piece.right_to_left))
+        {
+            let mut g = glyphs.first().copied().unwrap_or(model);
+            g.chr = chr;
+            g.uv_rect = Default::default();
+            (g.pos.x, g.advance_width) = if piece.right_to_left {
+                (right, -(right - left).max(0.0))
+            } else {
+                (left, (right - left).max(0.0))
+            };
+            found.push((at, g));
+        }
+    }
+    found.sort_by_key(|f| f.0);
+    row.glyphs = found.into_iter().map(|f| f.1).collect();
+    // where egui puts the caret after the last character
+    if line.right_to_left {
+        row.size.x = 0.0;
+    }
+}
+
+/// Where each of `chars`, a piece egui shaped as `glyphs`, is drawn: its left and its right. A mark
+/// has no width, and the letters of a ligature share its own.
+fn extents(glyphs: &[Glyph], chars: &[char], right_to_left: bool) -> Vec<(f32, f32)> {
+    let sides = |g: &Glyph| (g.pos.x, g.max_x());
+    if !right_to_left && glyphs.len() == chars.len() {
+        return glyphs.iter().map(sides).collect();
+    }
+    // in the order they are read; the glyphs without a width are marks, or ones egui adds after a
+    // word written from right to left
+    let mut wide: Vec<&Glyph> = glyphs.iter().filter(|g| g.advance_width > 0.0).collect();
+    if right_to_left {
+        wide.reverse();
+    }
+    let mut wide = wide.into_iter().peekable();
+    let letters: Vec<char> = chars.iter().copied().filter(|&c| !bidi::follows(c)).collect();
+    let start = glyphs.iter().map(|g| g.pos.x).fold(f32::INFINITY, f32::min);
+    let end = glyphs.iter().map(Glyph::max_x).fold(f32::NEG_INFINITY, f32::max);
+    let start = if start.is_finite() { start } else { 0.0 };
+    let mut edge = if right_to_left { end.max(start) } else { start };
+    let mut of_letters: Vec<(f32, f32)> = Vec::new();
+    while of_letters.len() < letters.len() {
+        let at = of_letters.len();
+        let left_over = letters.len() - at;
+        let Some(first) = wide.next() else {
+            of_letters.resize(letters.len(), (edge, edge));
+            break;
+        };
+        let (mut a, mut b) = sides(first);
+        // a letter drawn with several glyphs
+        while wide.len() >= left_over
+            && let Some(g) = wide.next_if(|g| g.chr == first.chr)
+        {
+            a = a.min(g.pos.x);
+            b = b.max(g.max_x());
+        }
+        // several letters drawn with one
+        let missing = left_over.saturating_sub(1 + wide.len());
+        let count = match wide.peek() {
+            None => left_over,
+            Some(_) if missing == 0 => 1,
+            Some(next) => {
+                let rest = letters.get(at..).unwrap_or_default();
+                let lam_alef = matches!(rest, ['ل', 'آ' | 'أ' | 'إ' | 'ا', ..]);
+                let from = if lam_alef { 2 } else { 1 };
+                (from..=missing + 1)
+                    .find(|&n| rest.get(n) == Some(&next.chr))
+                    .unwrap_or(1)
+            }
+        };
+        let step = (b - a) / count as f32;
+        for i in 0..count {
+            let i = i as f32;
+            of_letters.push(if right_to_left {
+                (b - (i + 1.0) * step, b - i * step)
+            } else {
+                (a + i * step, a + (i + 1.0) * step)
+            });
+        }
+        edge = if right_to_left { a } else { b };
+    }
+    let mut next = of_letters.into_iter();
+    let mut last = if right_to_left { end.max(start) } else { start };
+    chars
+        .iter()
+        .map(|&c| {
+            if bidi::follows(c) {
+                return (last, last);
+            }
+            let (a, b) = next.next().unwrap_or((last, last));
+            last = if right_to_left { a } else { b };
+            (a, b)
+        })
+        .collect()
 }
 
 /// The section of `job` that byte `at` is in, else the last one.
@@ -268,9 +500,11 @@ fn elided(fonts: &mut FontsView<'_>, job: &LayoutJob, range: Range<usize>) -> La
     part(job, range.start..stop, end)
 }
 
-/// Adds `line` to `out` in visual order.
-fn append_visual(out: &mut LayoutJob, line: &LayoutJob, direction: Option<bool>) {
-    for run in bidi::visual_runs(&line.text, direction) {
+/// Adds `line`, whose `runs` are given from left to right, to `out`; its pieces have their bytes in
+/// `line`.
+fn append_visual(out: &mut LayoutJob, line: &LayoutJob, runs: Vec<bidi::Run>) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    for run in runs {
         // the pieces of the run, cut where the format changes
         let mut parts: Vec<Range<usize>> = Vec::new();
         for piece in bidi::pieces(&line.text, &run) {
@@ -292,6 +526,7 @@ fn append_visual(out: &mut LayoutJob, line: &LayoutJob, direction: Option<bool>)
                 .filter(|s| s.byte_range.start.0 == r.start)
                 .map_or(0.0, |s| s.leading_space);
             let alone = text.chars().count() == 1;
+            let start = out.text.len();
             match text.chars().next() {
                 Some(c) if alone && run.right_to_left => {
                     let c = bidi::mirrored(c);
@@ -299,8 +534,14 @@ fn append_visual(out: &mut LayoutJob, line: &LayoutJob, direction: Option<bool>)
                 }
                 _ => append(out, line, r.start, &text, space),
             }
+            pieces.push(Piece {
+                range: r,
+                drawn: start..out.text.len(),
+                right_to_left: run.right_to_left,
+            });
         }
     }
+    pieces
 }
 
 #[cfg(test)]
@@ -463,8 +704,8 @@ mod tests {
         assert_eq!(drawn, ["2026 ba", "ba 2026"]);
     }
 
-    /// What egui's own layout does to a caret in such a text, the reason text boxes are left
-    /// alone: when this fails, egui has changed and they can be looked at again.
+    /// What egui's own layout does to a caret in such a text, the reason for `text_box.rs`: when
+    /// this fails, egui has changed and that module can be looked at again.
     #[test]
     fn egui_counts_more_characters_than_a_right_to_left_word_has() {
         let h = window(|ui| {

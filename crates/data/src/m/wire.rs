@@ -66,6 +66,27 @@ pub struct ColumnChunk {
 }
 
 impl ColumnChunk {
+    /// Rows a connector handed over as values, by column, as [`ColumnChunks`] writes them into
+    /// columns of the types `declared`.
+    pub(super) fn of_rows(
+        rows: crate::connect::RemoteRows,
+        declared: &[Option<DataType>],
+        max_text: usize,
+    ) -> Self {
+        let count = rows.rows.len();
+        let mut cols: Vec<Col> = declared.iter().map(|d| Col::new(*d, count)).collect();
+        for row in rows.rows {
+            for (col, v) in cols.iter_mut().zip(row) {
+                col.value(v, max_text);
+            }
+        }
+        ColumnChunk {
+            columns: rows.columns,
+            values: cols.into_iter().map(|c| c.built).collect(),
+            rows: count,
+        }
+    }
+
     /// The answer's columns.
     pub fn columns(&self) -> &[RemoteColumn] {
         &self.columns
@@ -110,8 +131,8 @@ const STRICT: Coercion = Coercion {
 };
 
 impl Col {
-    fn new(declared: Option<DataType>) -> Self {
-        let rows = CHUNK_ROWS;
+    /// A column expecting `rows` rows.
+    fn new(declared: Option<DataType>, rows: usize) -> Self {
         let packed = match declared {
             Some(DataType::Int64) => Some(Values::Int {
                 values: Vec::with_capacity(rows),
@@ -182,6 +203,27 @@ impl Col {
             _ => c,
         };
         self.push_pending(Pending::Cell(c));
+    }
+
+    /// A source's value, a text of at most `max_text` bytes taken as it is.
+    fn value(&mut self, v: RemoteValue, max_text: usize) {
+        // a whole number of at most 15 digits into a whole-number column: the number its
+        // conversion (an M double) and the column's coercion give back, without them
+        if let RemoteValue::Int(i) = v
+            && (-fastremote::WHOLE..=fastremote::WHOLE).contains(&i)
+            && self.declared == Some(DataType::Int64)
+            && let Built::Packed(Values::Int { values, blank }) = &mut self.built
+        {
+            values.push(i);
+            if !blank.is_empty() {
+                blank.push(false);
+            }
+            return;
+        }
+        match fastremote::direct(v, self.declared, max_text) {
+            Ok(c) => self.cell(c),
+            Err(v) => self.raw(v),
+        }
     }
 
     fn raw(&mut self, v: RemoteValue) {
@@ -284,7 +326,7 @@ impl<'a> ColumnChunks<'a> {
             .iter()
             .map(|c| {
                 let declared = super::column_type(&remote::column_of(c).ty).ok().flatten();
-                Col::new(declared)
+                Col::new(declared, CHUNK_ROWS)
             })
             .collect()
     }
@@ -385,23 +427,7 @@ impl ValueWriter for ColumnChunks<'_> {
         let Some(col) = self.col() else {
             return;
         };
-        // a whole number of at most 15 digits into a whole-number column: the number its
-        // conversion (an M double) and the column's coercion give back, without them
-        if let RemoteValue::Int(i) = v
-            && (-fastremote::WHOLE..=fastremote::WHOLE).contains(&i)
-            && col.declared == Some(DataType::Int64)
-            && let Built::Packed(Values::Int { values, blank }) = &mut col.built
-        {
-            values.push(i);
-            if !blank.is_empty() {
-                blank.push(false);
-            }
-            return;
-        }
-        match fastremote::direct(v, col.declared, max_text) {
-            Ok(c) => col.cell(c),
-            Err(v) => col.raw(v),
-        }
+        col.value(v, max_text);
     }
 
     fn text(&mut self, t: &str) {
@@ -501,7 +527,7 @@ mod tests {
             chunks.finish(vec![column.clone()]).unwrap();
             drop(chunks);
             // what each value's conversion and coercion make of it
-            let mut expected = Col::new(Some(DataType::Int64));
+            let mut expected = Col::new(Some(DataType::Int64), 0);
             for v in values.clone() {
                 match fastremote::direct(v, expected.declared, 1 << 20) {
                     Ok(c) => expected.cell(c),

@@ -695,3 +695,243 @@ fn filters_by_rule_id_severity_and_cap() {
             .is_err()
     );
 }
+
+fn level(t: &str, h: &str, l: &str) -> Value {
+    json!({"HierarchyLevel": {"Expression": {"Hierarchy": {
+        "Expression": {"SourceRef": {"Entity": t}}, "Hierarchy": h}}, "Level": l}})
+}
+
+/// The findings of a rule, after its fixes were checked: each says what it changes, or nothing
+/// when nothing shown changes.
+fn of_rule(f: &[Value], id: &str) -> Vec<Value> {
+    f.iter().filter(|x| x["rule_id"] == id).cloned().collect()
+}
+
+/// Every offered fix, run alone on the session as it is: its finding goes, `report.validate` and
+/// `model.validate` find nothing new, and one undo brings the report back.
+fn check_each_fix(s: &mut Session) {
+    let errors = |s: &mut Session| {
+        run(s, "report.validate", json!({}))["error_count"]
+            .as_u64()
+            .unwrap()
+    };
+    let (found, broken) = (analyze(s), errors(s));
+    let before = s.report.clone();
+    for x in found.iter().filter(|x| x.get("fix").is_some()) {
+        run_fix(s, x);
+        let left = analyze(s);
+        assert!(!left.contains(x), "still there after its fix: {x:#}");
+        assert!(left.len() < found.len(), "{x:#}");
+        assert!(errors(s) <= broken, "{x:#}");
+        assert_eq!(run(s, "model.validate", json!({}))["valid"], true, "{x:#}");
+        run(s, "edit.undo", json!({}));
+        assert_eq!(s.report, before, "one undo step: {x:#}");
+    }
+}
+
+/// `session()` with the hierarchy Sales[Geo] (Country, Region), a matrix on both levels sorted by
+/// [Margin] with expanded rows, a filter card on a level at each scope, a drillthrough card.
+fn with_levels() -> Session {
+    let mut s = session();
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Sales", "name": "Country", "data_type": "string"}),
+    );
+    run(
+        &mut s,
+        "hierarchy.add",
+        json!({"table": "Sales", "name": "Geo", "levels": ["Country", "Region"]}),
+    );
+    let country = level("Sales", "Geo", "Country");
+    let region = level("Sales", "Geo", "Region");
+    let r = s.report.as_mut().unwrap();
+    let mut matrix = Visual {
+        name: "matrix".into(),
+        position: SIZE,
+        visual_type: Some("pivotTable".into()),
+        fields: vec![
+            binding("Rows", FieldRef::Other { raw: country.clone() }),
+            binding("Rows", FieldRef::Other { raw: region.clone() }),
+            binding("Values", measure("Sales", "Total")),
+        ],
+        filter_config: Some(json!({"filters": [filter("vl", region.clone())]})),
+        ..Default::default()
+    };
+    matrix.visual_extra.insert(
+        "query".into(),
+        json!({"queryState": {
+            "Rows": {"projections": [
+                {"field": country, "queryRef": "Sales.Geo.Country", "nativeQueryRef": "Geo Country"},
+                {"field": region, "queryRef": "Sales.Geo.Region", "nativeQueryRef": "Geo Region"}]},
+            "Values": {"projections": [
+                {"field": meas("Sales", "Total"), "queryRef": "Sales.Total", "nativeQueryRef": "Total"}]}},
+            "sortDefinition": {"sort": [{"field": meas("Sales", "Margin"), "direction": "Descending"}]}}),
+    );
+    matrix.visual_extra.insert(
+        "expansionStates".into(),
+        json!([{"roles": ["Rows"], "levels": [
+            {"queryRefs": ["Sales.Geo.Country"], "isCollapsed": true, "identityKeys": [level("Sales", "Geo", "Country")]},
+            {"queryRefs": ["Sales.Geo.Region"], "isCollapsed": true}],
+            "root": {"children": [{"identityValues": [{"Literal": {"Value": "'France'"}}], "isToggled": true}]}}]),
+    );
+    r.pages[0].visuals.push(matrix);
+    let push = |c: &mut Option<Value>, name: &str| {
+        c.as_mut().unwrap()["filters"]
+            .as_array_mut()
+            .unwrap()
+            .push(filter(name, level("Sales", "Geo", "Region")));
+    };
+    push(&mut r.pages[0].filter_config, "pl");
+    push(&mut r.filter_config, "rl");
+    s
+}
+
+fn set_hierarchy(s: &mut Session, levels: &[(&str, &str)]) {
+    let list: Vec<Value> = levels
+        .iter()
+        .enumerate()
+        .map(|(i, (name, column))| json!({"ordinal": i, "name": name, "column": column}))
+        .collect();
+    let t = s.model.as_mut().unwrap().table_mut("Sales").unwrap();
+    t.extra.get_mut("hierarchies").unwrap()[0]["levels"] = json!(list);
+}
+
+#[test]
+fn a_renamed_hierarchy_level_is_re_bound_everywhere() {
+    let mut s = with_levels();
+    assert!(analyze(&mut s).is_empty(), "{:#?}", analyze(&mut s));
+    set_hierarchy(&mut s, &[("Country", "Country"), ("Regions", "Region")]);
+    let f = analyze(&mut s);
+    assert!(f.len() >= 4, "{f:#?}");
+    let fix = json!({"command": "report.rebind", "params": {
+        "from": "'Sales'[Geo].[Region]", "to": "'Sales'[Geo].[Regions]"}});
+    for x in &f {
+        assert_eq!(x["object"], "'Sales'[Geo].[Region]");
+        assert_eq!(x["suggestion"], "'Sales'[Geo].[Regions]");
+        assert_eq!(x["fix"], fix);
+        assert!(x["fix_changes"].as_str().unwrap().contains("[Regions]"), "{x:#}");
+    }
+    check_each_fix(&mut s);
+    run_fix(&mut s, &f[0]);
+    assert!(analyze(&mut s).is_empty());
+    let v = s.report.as_ref().unwrap().pages[0].visuals.last().unwrap();
+    // the stored queryRef follows, and what names it
+    assert_eq!(
+        v.visual_extra["query"]["queryState"]["Rows"]["projections"][1]["queryRef"],
+        "Sales.Geo.Regions"
+    );
+    assert_eq!(
+        v.visual_extra["expansionStates"][0]["levels"][1]["queryRefs"],
+        json!(["Sales.Geo.Regions"])
+    );
+    for p in [
+        json!({"from": "Sales[Geo].[Regions]", "to": "Sales[Geo].[Country]"}),
+        json!({"from": "Sales[Geo].[Nothing]", "to": "Sales[Geo].[Country]"}),
+        json!({"from": "Sales[Geo].[Region]", "to": "Sales[Country]"}),
+        json!({"from": "Sales[Geo].[Region]", "to": "Sales[Geo].[Town]"}),
+    ] {
+        assert!(s.execute("report.rebind", &p).is_err(), "{p}");
+    }
+}
+
+#[test]
+fn a_removed_hierarchy_level_leaves_each_place_by_its_own_fix() {
+    let mut s = with_levels();
+    set_hierarchy(&mut s, &[("Region", "Region")]);
+    let f = analyze(&mut s);
+    // the visual has the only level left already: nothing to re-bind to
+    assert!(f.iter().all(|x| x["fix"]["command"] != "report.rebind"), "{f:#?}");
+    let property = of_rule(&f, "REPORT_BROKEN_PROPERTY");
+    assert_eq!(property.len(), 1, "{f:#?}");
+    assert_eq!(property[0]["fix"]["params"]["place"], "property");
+    check_each_fix(&mut s);
+    assert!(fix_all(&mut s).is_empty());
+    let v = s.report.as_ref().unwrap().pages[0].visuals.last().unwrap();
+    assert_eq!(v.fields.len(), 2);
+    assert!(v.visual_extra.get("expansionStates").is_none());
+
+    // the other level: its filter cards at the three scopes go, the others stay
+    let mut s = with_levels();
+    set_hierarchy(&mut s, &[("Country", "Country")]);
+    let filters = of_rule(&analyze(&mut s), "REPORT_BROKEN_FILTER");
+    assert_eq!(filters.len(), 3, "{filters:#?}");
+    assert!(
+        filters.iter().all(|x| x["fix"]["params"]["place"] == "filter"
+            && x["fix_changes"].as_str().unwrap().contains("filter"))
+    );
+    check_each_fix(&mut s);
+    assert!(fix_all(&mut s).is_empty());
+    let r = s.report.as_ref().unwrap();
+    assert_eq!(r.filter_config.as_ref().unwrap()["filters"][0]["name"], "r1");
+    assert_eq!(
+        r.pages[0].filter_config.as_ref().unwrap()["filters"][0]["name"],
+        "pf"
+    );
+    assert_valid(&mut s);
+}
+
+#[test]
+fn a_sort_on_a_removed_measure_goes_back_to_the_default() {
+    let mut s = with_levels();
+    run(&mut s, "measure.remove", json!({"name": "Margin", "force": true}));
+    let f = analyze(&mut s);
+    let sort = f.iter().find(|x| x["location"]["kind"] == "sort").unwrap();
+    assert_eq!(
+        sort["fix"],
+        json!({"command": "report.remove_reference", "params": {"field": "'Sales'[Margin]",
+               "place": "sort", "page": "p1", "visual": "matrix"}})
+    );
+    assert_eq!(sort["fix_changes"], "the visual takes its default sort");
+    check_each_fix(&mut s);
+    assert!(fix_all(&mut s).is_empty());
+    assert_valid(&mut s);
+}
+
+#[test]
+fn what_names_nothing_goes_without_changing_the_report_s_look() {
+    let mut s = session();
+    let red = json!({"fill": {"solid": {"color": {"expr": {"Literal": {"Value": "'#FF0000'"}}}}}});
+    let r = s.report.as_mut().unwrap();
+    let chart = &mut r.pages[0].visuals[0];
+    chart.visual_extra.insert(
+        "query".into(),
+        json!({"queryState": {
+            "Category": {"projections": [{"field": col("Sales", "Region"), "queryRef": "Sales.Region"}]},
+            "Y": {"projections": [{"field": meas("Sales", "Total"), "queryRef": "Sales.Total"}]}}}),
+    );
+    chart.visual_extra.insert(
+        "objects".into(),
+        json!({"dataPoint": [{"properties": red.clone(), "selector": {"metadata": "Sales.Gone"}},
+                             {"properties": red.clone(), "selector": {"metadata": "Sales.Total"}}],
+               "labels": [{"properties": red, "selector": {"metadata": "Sales.Gone"}}]}),
+    );
+    r.pages[0].extra.insert(
+        "visualInteractions".into(),
+        json!([{"source": "gone", "target": "card", "type": "NoFilter"},
+               {"source": "chart", "target": "gone", "type": "NoFilter"}]),
+    );
+    let f = analyze(&mut s);
+    assert_eq!(of_rule(&f, "REPORT_STALE_SELECTOR").len(), 2, "{f:#?}");
+    assert_eq!(of_rule(&f, "REPORT_DANGLING_INTERACTION").len(), 2, "{f:#?}");
+    // nothing a reader sees changes, so the findings announce no change
+    assert!(f.iter().all(|x| x.get("fix_changes").is_none()), "{f:#?}");
+    check_each_fix(&mut s);
+    // what still applies is refused
+    for p in [
+        json!({"place": "selector", "page": "p1", "visual": "chart", "query_ref": "Sales.Total"}),
+        json!({"place": "interaction", "page": "p1", "visual": "chart"}),
+        json!({"place": "interaction", "page": "p2", "visual": "gone"}),
+        json!({"place": "selector", "page": "p1", "visual": "chart"}),
+        json!({"place": "sort", "page": "p1", "visual": "chart"}),
+    ] {
+        assert!(s.execute("report.remove_reference", &p).is_err(), "{p}");
+    }
+    assert!(fix_all(&mut s).is_empty());
+    let page = &s.report.as_ref().unwrap().pages[0];
+    assert!(page.extra.get("visualInteractions").is_none());
+    let objects = &page.visuals[0].visual_extra["objects"];
+    assert_eq!(objects["dataPoint"].as_array().unwrap().len(), 1);
+    assert!(objects.get("labels").is_none());
+    assert_valid(&mut s);
+}

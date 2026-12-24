@@ -1,9 +1,10 @@
 //! `Text.*` and `Character.*`. Positions and lengths count Unicode scalar values.
 
+use super::criteria::Equation;
 use super::{Builtin, arg, b, conv_err, count, culture_arg, int, items, opt_number, opt_text, text};
 use crate::m::convert;
 use crate::m::eval::Interp;
-use crate::m::value::{Func, Native, Res, Value, expr_err, unsupported};
+use crate::m::value::{Func, Native, Res, Value, expr_err};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Text.From", 1, 2, from),
@@ -43,7 +44,6 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Text.AfterDelimiter", 2, 3, after_delimiter),
     b("Text.BetweenDelimiters", 3, 5, between_delimiters),
     b("Text.Format", 2, 3, format),
-    b("Text.NewGuid", 0, 0, new_guid),
     b("Character.FromNumber", 1, 1, char_from_number),
     b("Character.ToNumber", 1, 1, char_to_number),
 ];
@@ -64,39 +64,58 @@ fn chars(s: &str) -> Vec<char> {
 }
 
 fn from(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let c = culture_arg(interp, arg(a, 1))?;
+    let given = match arg(a, 1) {
+        Value::Null => None,
+        c => Some(culture_arg(interp, c)?),
+    };
+    let c = given.as_ref().unwrap_or(&interp.culture);
     let v = arg(a, 0);
     match v {
         Value::Null => Ok(Value::Null),
-        Value::List(_)
-        | Value::Record(_)
-        | Value::Table(_)
-        | Value::Function(_)
-        | Value::Type(_)
-        | Value::Binary(_) => conv_err(v, "Text"),
-        other => Ok(convert::to_text(other, &c).map_or(Value::Null, Value::text)),
+        Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Function(_) | Value::Type(_) => {
+            conv_err(v, "Text")
+        }
+        Value::Binary(_) => super::misc::binary_to_text(interp, &[v.clone(), Value::Null]),
+        other => Ok(convert::to_text(other, c).map_or(Value::Null, Value::text)),
     }
 }
 
-fn upper(_: &mut Interp, a: &[Value]) -> Res<Value> {
+fn upper(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    if dotted_i(interp, arg(a, 1))? {
+        return map_text(a, |t| t.replace('i', "İ").to_uppercase());
+    }
     map_text(a, str::to_uppercase)
 }
 
-fn lower(_: &mut Interp, a: &[Value]) -> Res<Value> {
+/// Whether the culture (the evaluation's when null) has the letters `ı`/`I` and `i`/`İ`, as Turkish
+/// and Azerbaijani do.
+fn dotted_i(interp: &Interp, culture: &Value) -> Res<bool> {
+    let name = culture_arg(interp, culture)?.name;
+    let language = name.split('-').next().unwrap_or_default();
+    Ok(["tr", "az"].iter().any(|l| language.eq_ignore_ascii_case(l)))
+}
+
+fn lower(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    if dotted_i(interp, arg(a, 1))? {
+        return map_text(a, |t| t.replace('I', "ı").replace('İ', "i").to_lowercase());
+    }
     map_text(a, str::to_lowercase)
 }
 
-fn proper(_: &mut Interp, a: &[Value]) -> Res<Value> {
+fn proper(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    let dotted = dotted_i(interp, arg(a, 1))?;
     map_text(a, |t| {
         // A letter that does not follow another letter starts a word (`O'Neil`, `2Nd`).
         let mut out = String::with_capacity(t.len());
         let mut start = true;
         for c in t.chars() {
             if c.is_alphabetic() {
-                if start {
-                    out.extend(c.to_uppercase());
-                } else {
-                    out.extend(c.to_lowercase());
+                match (c, start) {
+                    ('i', true) if dotted => out.push('İ'),
+                    ('I', false) if dotted => out.push('ı'),
+                    ('İ', false) if dotted => out.push('i'),
+                    (_, true) => out.extend(c.to_uppercase()),
+                    (_, false) => out.extend(c.to_lowercase()),
                 }
                 start = false;
             } else {
@@ -224,30 +243,86 @@ fn fold(s: &str, ci: bool) -> String {
     if ci { s.to_uppercase() } else { s.to_string() }
 }
 
-fn contains(_: &mut Interp, a: &[Value]) -> Res<Value> {
+/// The comparer given, when it is not one of the library's.
+fn own_comparer(v: &Value) -> Res<Option<Equation>> {
+    let e = Equation::comparer(v)?;
+    Ok((!e.by_equality()).then_some(e))
+}
+
+/// Whether `by` finds `part` equal to `s`.
+fn same_text(interp: &mut Interp, by: &Equation, part: &str, s: &str) -> Res<bool> {
+    interp.tick((part.len() / 64) as u64)?;
+    by.same(interp, &Value::text(part), &Value::text(s))
+}
+
+/// Positions, in characters, where `t` has a part as long as `s` that `by` finds equal to it. They
+/// do not overlap; only the first with `once`. An empty `s` is at the start, as without a comparer.
+fn places(interp: &mut Interp, by: &Equation, t: &str, s: &str, once: bool) -> Res<Vec<usize>> {
+    let n = s.chars().count();
+    if n == 0 {
+        return Ok(vec![0]);
+    }
+    let ends: Vec<usize> = t.char_indices().map(|(i, _)| i).chain([t.len()]).collect();
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+    while let (Some(&from), Some(&to)) = (ends.get(i), ends.get(i.saturating_add(n))) {
+        if same_text(interp, by, t.get(from..to).unwrap_or(""), s)? {
+            hits.push(i);
+            if once {
+                break;
+            }
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(hits)
+}
+
+fn contains(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(t) = opt_text(arg(a, 0))? else {
         return Ok(Value::Null);
     };
     let ci = ignore_case(arg(a, 2));
     let s = text(arg(a, 1))?;
+    if let Some(by) = own_comparer(arg(a, 2))? {
+        return Ok(Value::Logical(!places(interp, &by, t, s, true)?.is_empty()));
+    }
     Ok(Value::Logical(fold(t, ci).contains(&fold(s, ci))))
 }
 
-fn starts_with(_: &mut Interp, a: &[Value]) -> Res<Value> {
+fn starts_with(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(t) = opt_text(arg(a, 0))? else {
         return Ok(Value::Null);
     };
     let ci = ignore_case(arg(a, 2));
     let s = text(arg(a, 1))?;
+    if let Some(by) = own_comparer(arg(a, 2))? {
+        let n = s.chars().count();
+        let end = t.char_indices().map(|(i, _)| i).chain([t.len()]).nth(n);
+        return Ok(Value::Logical(match end.and_then(|e| t.get(..e)) {
+            Some(part) => n == 0 || same_text(interp, &by, part, s)?,
+            None => false,
+        }));
+    }
     Ok(Value::Logical(fold(t, ci).starts_with(&fold(s, ci))))
 }
 
-fn ends_with(_: &mut Interp, a: &[Value]) -> Res<Value> {
+fn ends_with(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(t) = opt_text(arg(a, 0))? else {
         return Ok(Value::Null);
     };
     let ci = ignore_case(arg(a, 2));
     let s = text(arg(a, 1))?;
+    if let Some(by) = own_comparer(arg(a, 2))? {
+        let n = s.chars().count();
+        let start = t.chars().count().checked_sub(n);
+        let start = start.and_then(|k| t.char_indices().map(|(i, _)| i).chain([t.len()]).nth(k));
+        return Ok(Value::Logical(match start.and_then(|b| t.get(b..)) {
+            Some(part) => n == 0 || same_text(interp, &by, part, s)?,
+            None => false,
+        }));
+    }
     Ok(Value::Logical(fold(t, ci).ends_with(&fold(s, ci))))
 }
 
@@ -261,12 +336,15 @@ fn occurrences(hay: &str, needle: &str) -> Vec<usize> {
         .collect()
 }
 
-fn position_of(_: &mut Interp, a: &[Value]) -> Res<Value> {
+fn position_of(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = text(arg(a, 0))?;
     let s = text(arg(a, 1))?;
     let ci = ignore_case(arg(a, 3));
-    let hits = occurrences(&fold(t, ci), &fold(s, ci));
     let occ = opt_number(arg(a, 2))?.unwrap_or(0.0);
+    let hits = match own_comparer(arg(a, 3))? {
+        Some(by) => places(interp, &by, t, s, !matches!(occ as i64, 1 | 2))?,
+        None => occurrences(&fold(t, ci), &fold(s, ci)),
+    };
     Ok(match occ as i64 {
         2 => Value::list(hits.into_iter().map(|i| Value::num(i as f64)).collect()),
         1 => Value::num(hits.last().map_or(-1.0, |&i| i as f64)),
@@ -514,12 +592,12 @@ fn between_delimiters(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let s = text(arg(a, 1))?;
     let e = text(arg(a, 2))?;
     let (n, from_end) = delim_index(arg(a, 3))?;
-    let (m, _) = delim_index(arg(a, 4))?;
+    let (m, end_from_end) = delim_index(arg(a, 4))?;
     let Some(i) = nth_delim(t, s, n, from_end) else {
         return Ok(Value::text(""));
     };
     let rest = t.get(i + s.len()..).unwrap_or("");
-    Ok(Value::text(match nth_delim(rest, e, m, false) {
+    Ok(Value::text(match nth_delim(rest, e, m, end_from_end) {
         Some(j) => rest.get(..j).unwrap_or(rest),
         None => rest,
     }))
@@ -568,10 +646,6 @@ fn format(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     }
     out.push_str(rest);
     Ok(Value::text(out))
-}
-
-fn new_guid(_: &mut Interp, _: &[Value]) -> Res<Value> {
-    unsupported("`Text.NewGuid` (non-deterministic)")
 }
 
 fn char_from_number(_: &mut Interp, a: &[Value]) -> Res<Value> {

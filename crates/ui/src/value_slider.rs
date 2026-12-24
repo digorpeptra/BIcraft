@@ -24,6 +24,8 @@ struct Slider {
     visual: String,
     /// In report pixels.
     rect: Rect,
+    /// The smallest value is at the right (a slicer that reads from right to left).
+    reversed: bool,
     values: Vec<Value>,
     /// The value shown now (index in `values`).
     at: usize,
@@ -135,6 +137,7 @@ fn sliders(app: &App) -> Vec<Slider> {
                 page: spec.get("page")?.as_str()?.to_string(),
                 visual: h.visual.clone(),
                 rect: Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, hh)),
+                reversed: spec.get("reversed") == Some(&Value::Bool(true)),
                 values,
                 at,
                 label: spec
@@ -173,6 +176,7 @@ fn at_pointer(s: &Slider, track: Rect, px: f32) -> Option<usize> {
     } else {
         0.0
     };
+    let f = if s.reversed { 1.0 - f } else { f };
     nearest(&s.values, lo + f * (hi - lo))
 }
 
@@ -227,6 +231,7 @@ pub fn overlay(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
                 _ => 0.0,
             };
             let f = if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 };
+            let f = if s.reversed { 1.0 - f } else { f };
             let x = screen.min.x + f * screen.width();
             ui.painter().line_segment(
                 [egui::pos2(x, screen.min.y), egui::pos2(x, screen.max.y)],
@@ -251,10 +256,15 @@ pub fn overlay(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             pick = at_pointer(&s, screen, p.x);
         } else if resp.has_focus() {
             let last = s.values.len().saturating_sub(1);
+            let (less, more) = if s.reversed {
+                (egui::Key::ArrowRight, egui::Key::ArrowLeft)
+            } else {
+                (egui::Key::ArrowLeft, egui::Key::ArrowRight)
+            };
             ui.input(|i| {
-                if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown) {
+                if i.key_pressed(less) || i.key_pressed(egui::Key::ArrowDown) {
                     pick = Some(s.at.saturating_sub(1));
-                } else if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp) {
+                } else if i.key_pressed(more) || i.key_pressed(egui::Key::ArrowUp) {
                     pick = Some(s.at.saturating_add(1).min(last));
                 } else if i.key_pressed(egui::Key::Home) {
                     pick = Some(0);
@@ -335,7 +345,7 @@ fn value_box(
         ui.painter().rect_filled(rect, 0.0, tokens.field_bg);
     }
     let font = egui::FontId::proportional((10.0 * zoom).clamp(6.0, 40.0));
-    let edit = egui::TextEdit::singleline(&mut text)
+    let edit = crate::text_box::TextEdit::singleline(&mut text)
         .id(id)
         .frame(egui::Frame::NONE)
         .font(font)

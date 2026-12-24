@@ -159,6 +159,18 @@ pub fn left_join<D: Dialect + ?Sized>(
     from: &str,
     flatten: bool,
 ) -> Result<String, String> {
+    limited_join(d, i, j, from, flatten, None)
+}
+
+/// [`left_join`] of a table cut to its first `limit` rows ([`RemoteQuery::join_limits`]).
+fn limited_join<D: Dialect + ?Sized>(
+    d: &mut D,
+    i: usize,
+    j: &Join,
+    from: &str,
+    flatten: bool,
+    limit: Option<u64>,
+) -> Result<String, String> {
     let mut items: Vec<String> = j
         .keys
         .iter()
@@ -183,8 +195,9 @@ pub fn left_join<D: Dialect + ?Sized>(
         })
         .collect();
     Ok(format!(
-        " LEFT JOIN (SELECT {} FROM {from}{filter}) AS {} ON {}",
+        " LEFT JOIN (SELECT {} FROM {from}{filter}{}) AS {} ON {}",
         items.join(", "),
+        limit.map_or(String::new(), |n| format!(" LIMIT {n}")),
         d.ident(&format!("bicraft_join{i}")),
         on.join(" AND ")
     ))
@@ -305,6 +318,35 @@ pub fn grouped<D: Dialect + ?Sized>(
     Ok(sql)
 }
 
+/// `SELECT … FROM (groups) AS bicraft_groups [WHERE …] [ORDER BY …] [LIMIT n]`: the statement
+/// `groups` of the grouping `g` with the conditions, the sort and the limit `q` puts on its groups
+/// ([`RemoteQuery::having`]); `groups` itself without any.
+fn of_groups<D: Dialect + ?Sized>(
+    d: &mut D,
+    q: &RemoteQuery,
+    g: &Grouping,
+    groups: String,
+    (asc, desc): (&str, &str),
+) -> Result<String, String> {
+    if q.having.is_empty() && q.sort.is_empty() && q.limit.is_none() {
+        return Ok(groups);
+    }
+    let items: Vec<String> = g
+        .keys
+        .iter()
+        .chain(g.aggregates.iter().map(|a| &a.name))
+        .map(|n| d.ident(n))
+        .collect();
+    Ok(format!(
+        "SELECT {} FROM ({groups}) AS {}{}{}{}",
+        items.join(", "),
+        d.ident("bicraft_groups"),
+        where_clause(d, &q.having, true)?,
+        order_by(d, &q.sort, asc, desc),
+        q.limit.map_or(String::new(), |n| format!(" LIMIT {n}")),
+    ))
+}
+
 /// The column named `n`.
 pub fn find_column<'c>(columns: &'c [RemoteColumn], n: &str) -> Result<&'c RemoteColumn, String> {
     columns
@@ -316,7 +358,8 @@ pub fn find_column<'c>(columns: &'c [RemoteColumn], n: &str) -> Result<&'c Remot
 /// `SELECT … FROM table [LEFT JOIN …] [WHERE …] [ORDER BY …] [LIMIT n]` over `table` (a quoted
 /// name) whose columns are `columns`; `joined` holds each joined table's quoted name and
 /// columns, in the order of [`RemoteQuery::joins`]. A grouping is written by `grouped`, given
-/// the grouping, the `FROM` text and every column (the joins' after the table's); sorts use the words `asc`
+/// the grouping, the `FROM` text and every column (the joins' after the table's), the conditions,
+/// sort and limit on its groups around it ([`RemoteQuery::having`]); sorts use the words `asc`
 /// and `desc`.
 pub fn select_limit<D: Dialect + ?Sized>(
     d: &mut D,
@@ -341,11 +384,13 @@ pub fn select_limit<D: Dialect + ?Sized>(
             col.name.clone_from(n);
             added.push(col);
         }
-        from.push_str(&left_join(d, i, j, name, true)?);
+        let limit = q.join_limits.iter().find(|(at, _)| *at == i).map(|(_, n)| *n);
+        from.push_str(&limited_join(d, i, j, name, true, limit)?);
     }
     let all: Vec<RemoteColumn> = columns.iter().chain(&added).cloned().collect();
     if let Some(g) = &q.group {
-        return grouped(d, g, &from, &all);
+        let groups = grouped(d, g, &from, &all)?;
+        return of_groups(d, q, g, groups, (asc, desc));
     }
     let mut list: Vec<String> = match &q.columns {
         None => all.iter().map(|c| d.ident(&c.name)).collect(),

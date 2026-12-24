@@ -21,6 +21,8 @@
 //!   first row of each (cell, body combination); the body evaluated once per combination met; each
 //!   cell aggregates its combinations, weighted by their rows, in the order of their first rows,
 //!   exactly as the per-cell path does it ([`Engine::weighted`]).
+//! - **One that reads too many combinations of values, or has a `VAR`**: by blocks of rows
+//!   ([`Engine::grouped_blocks`]).
 //!
 //! A `FILTER(T, p)` source whose predicate reads one column is judged once per code of it, as the
 //! per-cell path does. Anything else, a relationship override (`USERELATIONSHIP`,
@@ -37,7 +39,7 @@ use super::super::super::store::ColData;
 use super::linear::{column_of, terms_agg};
 use super::{
     Agg, ColId, Combos, Engine, Env, FCtx, FKind, Fail, Filter, Lut, PredSet, Scope, Tab, TabId, V, internal,
-    rel_key,
+    rel_key, trace,
 };
 
 /// Most groups of the fused key of the tally ([`Engine::grouped_weighted`]).
@@ -89,14 +91,14 @@ pub(super) fn decode(cards: &[usize], mut g: usize, out: &mut [u32]) {
 
 /// How the cells of a grouping map to dense numbers: the grouping columns that reach the table,
 /// their position among the grouping's columns, and their codes.
-struct Cells {
+pub(super) struct Cells {
     pos: Vec<usize>,
     cards: Vec<usize>,
 }
 
 impl Cells {
     /// The cell of a combination of the grouping (`None`: a code none of the rows can have).
-    fn of_combo(&self, combo: &[u32]) -> Option<usize> {
+    pub(super) fn of_combo(&self, combo: &[u32]) -> Option<usize> {
         let mut id = 0usize;
         for (p, card) in self.pos.iter().zip(&self.cards) {
             let c = *combo.get(*p)? as usize;
@@ -157,10 +159,10 @@ impl Kept {
 }
 
 /// What both paths share: the iterated table's rows and the cells.
-struct Setup {
-    cells: Cells,
-    cell_parts: Vec<KPart>,
-    rows: Kept,
+pub(super) struct Setup {
+    pub(super) cells: Cells,
+    pub(super) cell_parts: Vec<KPart>,
+    pub(super) rows: Kept,
 }
 
 impl Engine<'_, '_> {
@@ -233,15 +235,17 @@ impl Engine<'_, '_> {
                 let [Some(src), Some(body)] = args.as_slice() else {
                     return Ok(None);
                 };
-                let Some(setup) = self.iter_setup(src, body, s, fc, groups)? else {
-                    return Ok(None);
-                };
-                if let Some(agg) = terms_agg(&f)
-                    && let Some(v) = self.grouped_terms(agg, body, s, fc, &setup, combos)?
-                {
-                    return Ok(Some(v));
+                if let Some(setup) = self.iter_setup(src, body, s, fc, groups)? {
+                    if let Some(agg) = terms_agg(&f)
+                        && let Some(v) = self.grouped_terms(agg, body, s, fc, &setup, combos)?
+                    {
+                        return Ok(Some(v));
+                    }
+                    if let Some(v) = self.grouped_weighted(&f, (src, body), s, fc, &setup, combos)? {
+                        return Ok(Some(v));
+                    }
                 }
-                self.grouped_weighted(&f, body, s, fc, &setup, combos)
+                self.grouped_blocks(&f, src, body, s, fc, groups, combos)
             }
             _ => Ok(None),
         }
@@ -320,6 +324,36 @@ impl Engine<'_, '_> {
         if !self.row_deps(s.fc, body, t, s.env, &mut deps, 0)? {
             return Ok(None);
         }
+        let Some(mut st) = self.cells_over(t, fc, groups)? else {
+            return Ok(None);
+        };
+        st.rows.keep = match pred {
+            None => None,
+            Some(pe) => {
+                let mut pdeps = Vec::new();
+                if !self.row_deps(s.fc, pe, t, s.env, &mut pdeps, 0)? {
+                    return Ok(None);
+                }
+                let [pc] = pdeps.as_slice() else {
+                    return Ok(None);
+                };
+                let Some(keep) = self.keep_codes(pe, t, *pc, s, fc)? else {
+                    return Ok(None);
+                };
+                Some((*pc, Arc::new(keep)))
+            }
+        };
+        Ok(Some(st))
+    }
+
+    /// The rows of `t` in `fc` and the cells of the grouping `groups` they fall in; `None`: too
+    /// many, or a grouping column that is not a function of a column of `t`.
+    pub(super) fn cells_over(
+        &mut self,
+        t: TabId,
+        fc: &FCtx,
+        groups: &[ColId],
+    ) -> Result<Option<Setup>, Fail> {
         let n = self.rows(t)?;
         let reach = self.reach(fc, t)?;
         let mut cell_parts = Vec::new();
@@ -347,26 +381,15 @@ impl Engine<'_, '_> {
             .filter(|f| reach.get(f.table).copied().unwrap_or(true))
             .cloned()
             .collect();
-        let keep = match pred {
-            None => None,
-            Some(pe) => {
-                let mut pdeps = Vec::new();
-                if !self.row_deps(s.fc, pe, t, s.env, &mut pdeps, 0)? {
-                    return Ok(None);
-                }
-                let [pc] = pdeps.as_slice() else {
-                    return Ok(None);
-                };
-                let Some(keep) = self.keep_codes(pe, t, *pc, s, fc)? else {
-                    return Ok(None);
-                };
-                Some((*pc, Arc::new(keep)))
-            }
-        };
         Ok(Some(Setup {
             cells: Cells { pos, cards },
             cell_parts,
-            rows: Kept { t, n, base, keep },
+            rows: Kept {
+                t,
+                n,
+                base,
+                keep: None,
+            },
         }))
     }
 
@@ -394,7 +417,7 @@ impl Engine<'_, '_> {
         reps.sort_unstable();
         let rep_tab = Tab::rows_of(t, reps.iter().map(|(r, _)| *r).collect());
         let inner = Scope { fc, rc: &[], ..*s };
-        let Ok(vals) = self.each_with(&rep_tab, &inner, |eng, sc| eng.scalar(pe, sc)) else {
+        let Ok(vals) = self.each_row(&rep_tab, pe, &inner) else {
             return Ok(None);
         };
         let mut keep = vec![false; d.values.len()];
@@ -524,7 +547,7 @@ impl Engine<'_, '_> {
     fn grouped_weighted(
         &mut self,
         f: &str,
-        body: &Expr,
+        (src, body): (&Expr, &Expr),
         s: &Scope,
         fc: &FCtx,
         st: &Setup,
@@ -581,7 +604,15 @@ impl Engine<'_, '_> {
             let (rows, g) = (sel.rows, key.groups());
             let (_states, routed) =
                 self.grouped_scan_charge("a tally of cells and combinations", rows, g, 12)?;
-            let Some(tally) = scan::scan_groups_within(&sel, &key, None, 12, routed, scan::Tally::new) else {
+            if self.tracing() {
+                let cells: Vec<ColId> = st.cell_parts.iter().map(|(c, _)| *c).collect();
+                let filters = st.rows.context(fc).filters;
+                self.trace_begin(trace::Kind::Iterate, t, &deps, &cells, &filters);
+                self.trace_scanned(n);
+            }
+            let tally = scan::scan_groups_within(&sel, &key, None, 12, routed, scan::Tally::new);
+            self.trace_tally(tally.as_ref());
+            let Some(tally) = tally else {
                 return internal();
             };
             tally
@@ -623,7 +654,7 @@ impl Engine<'_, '_> {
         order.sort_unstable();
         let rep_tab = Tab::rows_of(t, order.iter().map(|(r, _)| *r).collect());
         let inner = Scope { fc, rc: &[], ..*s };
-        let Ok(vals) = self.each_with(&rep_tab, &inner, |eng, sc| eng.scalar(body, sc)) else {
+        let Ok(vals) = self.each_row(&rep_tab, body, &inner) else {
             return Ok(None);
         };
         let mut val_of: Vec<Option<V>> = vec![None; combo_first.len()];
@@ -659,7 +690,7 @@ impl Engine<'_, '_> {
                 }
             }
             // an error (a text summed): the cells one by one, which report the reference's first
-            let Ok(v) = self.weighted(f, vs) else {
+            let Ok(v) = self.weighted(f, vs, src, body) else {
                 return Ok(None);
             };
             cell_vals.insert(cell, v);

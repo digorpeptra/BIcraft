@@ -627,3 +627,105 @@ fn queries_validate_the_same_without_a_copy_of_the_model() {
         assert_eq!(format!("{overlay:?}"), format!("{copy:?}"), "{q}");
     }
 }
+
+/// `WITH VISUAL SHAPE` (learn.microsoft.com/dax/virtual-table-statement-dax) after a table of the
+/// model's categories and dates, then `rest`.
+fn shaped(shape: &str, rest: &str) -> String {
+    format!(
+        "DEFINE TABLE V = SELECTCOLUMNS(SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Product[Category], \"t1\"), \
+         ROLLUPADDISSUBTOTAL(Sales[Date], \"t2\"), \"x\", [Total Sales]), \"Cat\", Product[Category], \"Day\", \
+         Sales[Date], \"T1\", [t1], \"T2\", [t2], \"Total\", [x]) WITH VISUAL SHAPE {shape} {rest} EVALUATE V"
+    )
+}
+
+const SHAPE: &str = "AXIS rows GROUP [Cat] TOTAL [T1] ORDER BY [Cat] \
+                     AXIS COLUMNS GROUP [Day] TOTAL [T2] ORDER BY [Day] DESC DENSIFY \"Added\"";
+
+#[test]
+fn a_visual_shape_is_read_and_its_calculations_checked() {
+    let q = shaped(
+        SHAPE,
+        "COLUMN V[Run] = RUNNINGSUM([Total], ROWS COLUMNS, HIGHESTPARENT) COLUMN V[Twice] = [Run] * 2 \
+         COLUMN V[Up] = IF(ISATLEVEL([Cat]), COLLAPSE([Total], ROWS))",
+    );
+    let v = check(&q);
+    assert!(v.diagnostics.is_empty(), "{:#?}", v.diagnostics);
+    let Some(crate::ast::Define::Table {
+        shape: Some(shape),
+        span,
+        ..
+    }) = parse_query(&q).0.and_then(|q| q.defines.into_iter().next())
+    else {
+        panic!("no shape");
+    };
+    let axes: Vec<(&str, bool)> = shape
+        .axes
+        .iter()
+        .map(|a| (a.name.as_str(), a.order_by[0].descending))
+        .collect();
+    assert_eq!(axes, [("rows", false), ("COLUMNS", true)]);
+    assert!(q[span.start..span.end].ends_with("DENSIFY \"Added\""));
+    // the table's columns are its expression's, DENSIFY's and the calculations'
+    for (key, known) in [("Run", true), ("Added", true), ("Total", true), ("Nope", false)] {
+        let v = check(&format!("{q} ORDER BY [{key}]"));
+        assert_eq!(v.valid, known, "{key}: {:#?}", v.diagnostics);
+    }
+}
+
+#[test]
+fn what_a_visual_shape_does_not_allow_is_said() {
+    for (shape, rest, code) in [
+        ("", "", "syntax"),
+        ("AXIS ROWS ORDER BY [Cat]", "", "syntax"),
+        // every axis is ordered, by columns of the table named alone
+        ("AXIS ROWS GROUP [Cat] TOTAL [T1]", "", "syntax"),
+        ("AXIS ROWS GROUP V[Cat] TOTAL [T1] ORDER BY [Cat]", "", "syntax"),
+        (
+            "AXIS ROWS GROUP [Cat] ORDER BY [Cat] DENSIFY [Added]",
+            "",
+            "syntax",
+        ),
+        ("AXIS PAGES GROUP [Cat] ORDER BY [Cat]", "", "shape-axis"),
+        (
+            "AXIS ROWS GROUP [Cat] ORDER BY [Cat] AXIS rows GROUP [Day] ORDER BY [Day]",
+            "",
+            "shape-axis",
+        ),
+        ("AXIS ROWS GROUP [Nope] ORDER BY [Cat]", "", "shape-column"),
+        (
+            "AXIS ROWS GROUP [Cat] TOTAL [Cat] ORDER BY [Cat]",
+            "",
+            "shape-column",
+        ),
+        (
+            "AXIS ROWS GROUP [Cat] ORDER BY [Cat] DENSIFY \"total\"",
+            "",
+            "shape-column",
+        ),
+        // the calculations see the table's columns, not the model
+        (SHAPE, "COLUMN V[c] = SUM(Sales[Amount])", "model-reference"),
+        (
+            SHAPE,
+            "COLUMN V[c] = RUNNINGSUM([Total Sales])",
+            "unknown-visual-field",
+        ),
+        (SHAPE, "COLUMN V[c] = [c] + 1", "self-reference"),
+        (
+            SHAPE,
+            "COLUMN V[c] = [d] COLUMN V[d] = [c]",
+            "circular-dependency",
+        ),
+        (SHAPE, "COLUMN V[total] = 1", "duplicate-definition"),
+    ] {
+        let q = shaped(shape, rest);
+        assert_eq!(errors(&q), [code], "{q}");
+    }
+    // visual calculation functions stay refused in a table without a shape
+    let plain = "DEFINE TABLE V = {1, 2} COLUMN V[c] = RUNNINGSUM([Value], ROWS COLUMNS) EVALUATE V";
+    assert!(!check(plain).valid);
+    // truncated clauses never panic
+    let q = shaped(SHAPE, "COLUMN V[Run] = RUNNINGSUM([Total], ROWS COLUMNS)");
+    for end in (0..=q.len()).filter(|e| q.is_char_boundary(*e)) {
+        let _ = check(&q[..end]);
+    }
+}

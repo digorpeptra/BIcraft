@@ -163,7 +163,9 @@ impl Engine<'_, '_> {
                     .all(|b| self.level_reads(&b.value, cols, read, depth))
                     && self.level_reads(body, cols, read, depth)
             }
-            Expr::TableCtor { rows: items, .. } | Expr::Tuple { items, .. } => {
+            Expr::TableCtor { rows: items, .. }
+            | Expr::Tuple { items, .. }
+            | Expr::Chain { operands: items, .. } => {
                 items.iter().all(|x| self.level_reads(x, cols, read, depth))
             }
             Expr::Call { name, args, .. } => {
@@ -350,9 +352,9 @@ impl Engine<'_, '_> {
             Expr::Var { bindings, body, .. } => {
                 bindings.iter().any(|b| self.transitions(&b.value, cols)) || self.transitions(body, cols)
             }
-            Expr::TableCtor { rows: items, .. } | Expr::Tuple { items, .. } => {
-                items.iter().any(|x| self.transitions(x, cols))
-            }
+            Expr::TableCtor { rows: items, .. }
+            | Expr::Tuple { items, .. }
+            | Expr::Chain { operands: items, .. } => items.iter().any(|x| self.transitions(x, cols)),
             Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } | Expr::Name { .. } => false,
         }
     }

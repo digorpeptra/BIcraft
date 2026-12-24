@@ -39,8 +39,7 @@
   reference results (G31, G50).
 - **Translations to review.** Six of the seven interface languages wait for a native speaker
   (G257). Japanese and Chinese need a font of the computer, or of the server for the browser app
-  (G258), and text boxes misplace the caret in Hebrew and
-  Arabic text (G254).
+  (G258).
 - **Unsigned binaries.** The release archives are not code-signed (Windows SmartScreen may warn on
   first run; the macOS programs are not notarized, see [Installing](install.md)), and the Linux
   desktop app has not been run in a full desktop session.

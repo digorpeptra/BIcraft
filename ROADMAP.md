@@ -2,7 +2,7 @@
 
 Goal: an open-source, pure-Rust tool, with a CLI and an MCP server, that reads, writes, validates and compiles Power BI files (PBIX, PBIT, PBIP, PBIR) and validates DAX on Windows, Linux and macOS.
 
-**Stage: pre-1.0**, v0.13.0 released on 2026-12-23 ([CHANGELOG.md](CHANGELOG.md)) · next: the next
+**Stage: pre-1.0**, v0.14.0 released on 2026-12-24 ([CHANGELOG.md](CHANGELOG.md)) · next: the next
 release, which closes every open P1 gap, about 160–460 agent hours of planned lots away
 (**estimated**, [docs/roadmap.md](docs/roadmap.md#plan-to-the-next-release)).
 
@@ -28,7 +28,7 @@ as in [target-app-parity.md](docs/target-app-parity.md#top-20-missing-features-a
 | **Viewer** | BIcraft app (desktop and browser) **47 of 56**, weighted 93%; HTML viewer of `bicraft-cli view` 30 of 56, weighted 68%; `bicraft-cli render` 25 of 33, weighted 90% | measured: `cargo xtask parity` |
 | **Desktop UI controls covered** | **64%** of 1488 in-scope controls of Desktop 2.160 (73% without Get data's connector list) | measured: `cargo xtask parity` over the 2.160 inventory (controls counted in Desktop as a black box) |
 | Engine commands | **323**, each with its button | measured: `cargo xtask parity` counts `COMMANDS` in `crates/engine/src/commands.rs` |
-| Open gaps | <!-- OPEN-GAPS -->**123**: P0 0, P1 7, P2 56, P3 60<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
+| Open gaps | <!-- OPEN-GAPS -->**146**: P0 0, P1 7, P2 62, P3 77<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
 | Connectors that run | **82** of about 211 in Desktop 2.160's Get data | measured: the 2.160 inventory ([gaps.md](docs/gaps.md) G21) |
 | **Ready for real work, agent** (CLI, MCP) | **~80%** (was ~70% on 2026-11-18) | estimated: the written formula of [target-app-parity.md](docs/target-app-parity.md#readiness) on today's measured inputs |
 | **Ready for real work, person in the app** | **~75%** (was ~70% on 2026-11-18) | estimated: same section, discounted by the 2.160 inventory |
@@ -114,10 +114,10 @@ the section below, not among them), above all:
   synthetic report; drill mode, header icons, matrix expansion, Keep all filters and the saved
   drill state agree with Desktop 2.161.851.0 (2026-12-17); cross-report drillthrough is BIcraft's
   own reading.
-- **Distribution**: v0.1.0 (2026-11-28), v0.2.0 and v0.3.0 (2026-12-02), v0.4.0 (2026-12-04), v0.5.0 (2026-12-09), v0.6.0 (2026-12-12), v0.7.0 (2026-12-14), v0.8.0 (2026-12-15), v0.9.0 (2026-12-16), v0.10.0 (2026-12-18), v0.11.0 (2026-12-21), v0.11.1 (2026-12-22), v0.12.0, v0.12.1 and v0.13.0 (2026-12-23) published on
+- **Distribution**: v0.1.0 (2026-11-28), v0.2.0 and v0.3.0 (2026-12-02), v0.4.0 (2026-12-04), v0.5.0 (2026-12-09), v0.6.0 (2026-12-12), v0.7.0 (2026-12-14), v0.8.0 (2026-12-15), v0.9.0 (2026-12-16), v0.10.0 (2026-12-18), v0.11.0 (2026-12-21), v0.11.1 (2026-12-22), v0.12.0, v0.12.1 and v0.13.0 (2026-12-23), v0.14.0 (2026-12-24) published on
   github.com/digorpeptra/BIcraft with Windows, Linux and (since v0.3.0) macOS archives built by `release.yml`
   ([CHANGELOG.md](CHANGELOG.md)); `bicraft-cli` and its library crates packaged for crates.io
-  at 0.13.0 (`bicraft-templates` not yet, it reads `assets/`), not yet published; the binaries are not code-signed.
+  at 0.14.0 (`bicraft-templates` not yet, it reads `assets/`), not yet published; the binaries are not code-signed.
 - **Server and sign-in**: `bicraft-cli serve`'s OIDC is tested only against a local test provider
   with generated keys, never against a real identity provider (the Entra ID, Google, Keycloak and
   Okta setups in docs/auth.md are documentation, not tested); token introspection is tested only
@@ -148,8 +148,8 @@ the section below, not among them), above all:
   target on 2026-12-02 (AGENTS.md §5: built and tested on GitHub's macOS runners, checked
   locally with `cargo check`); the runner jobs are not on `main` yet, so no macOS build has been
   tested or released. No arm64 build locally.
-- **Checks**: the gate (`cargo xtask ci`) runs on the maintainers' Windows machine and in WSL
-  Ubuntu; the public repository's pull requests run the CI workflow on GitHub (Windows, Ubuntu,
+- **Checks**: the gate (`cargo xtask ci`) runs on the maintainers' Windows machine, and on Linux on
+  GitHub's runners or any Linux machine; the public repository's pull requests run the CI workflow on GitHub (Windows, Ubuntu,
   MSRV).
 - **Power BI service**: BIcraft's files and visuals are checked in Power BI Desktop only;
   publishing to the Power BI service and Report Server is not tested.

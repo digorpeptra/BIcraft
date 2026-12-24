@@ -119,3 +119,62 @@ fn the_page_cards_speak_french() {
     h.get_by_label("Cartes de filtre Taille du texte");
     h.get_by_label("Rétablir les valeurs par défaut Cartes de filtre");
 }
+
+/// With nothing selected, the page's reading direction (G256), which its visuals follow.
+#[test]
+fn the_format_tab_sets_the_pages_reading_direction() {
+    let mut h = open_in("en-US");
+    assert!(page(&h).get("rtl").is_none());
+    click(&mut h, "Reading direction Not set: left to right");
+    click(&mut h, "Right to left");
+    let name = page(&h)["name"].clone();
+    assert_eq!(
+        last_sent(&h),
+        ("page.set_direction", json!({"page": name, "direction": "rtl"}))
+    );
+    h.get_by_label("Reading direction Right to left");
+    let p = page(&h);
+    let visuals = p["visuals"].as_array().unwrap();
+    assert!(!visuals.is_empty() && visuals.iter().all(|v| v["rtl"] == json!(true)));
+    // the language, English here, and back to none
+    click(&mut h, "Reading direction Right to left");
+    click(&mut h, "Follow the language");
+    assert_eq!(page(&h)["direction"], json!("auto"));
+    assert!(page(&h).get("rtl").is_none());
+    click(&mut h, "Reading direction Follow the language");
+    click(&mut h, "Not set: left to right");
+    assert!(page(&h).get("direction").is_none());
+}
+
+/// The report's option to turn the file for Power BI Desktop too (G256), under the direction: its
+/// switch, and the visuals of the page Desktop still shows from left to right.
+#[test]
+fn the_format_tab_turns_the_file_for_desktop() {
+    let mut h = open_in("en-US");
+    let turn = |h: &mut Harness<'_, App>| {
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Turn for Power BI Desktop")
+            .click();
+        steps(h, 4);
+    };
+    click(&mut h, "Reading direction Not set: left to right");
+    click(&mut h, "Right to left");
+    assert!(
+        h.query_by_label_contains("still shows from left to right")
+            .is_none()
+    );
+    turn(&mut h);
+    assert_eq!(last_sent(&h), ("report.turn_for_desktop", json!({"on": true})));
+    let stays = |v: &Value| v["desktop_ltr"] == json!(true);
+    let p = page(&h);
+    let any = p["visuals"].as_array().unwrap().iter().any(stays);
+    let said = h
+        .query_by_label_contains("still shows from left to right")
+        .is_some();
+    assert!(any && said);
+    turn(&mut h);
+    assert_eq!(last_sent(&h), ("report.turn_for_desktop", json!({"on": false})));
+    assert!(
+        h.query_by_label_contains("still shows from left to right")
+            .is_none()
+    );
+}

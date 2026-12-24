@@ -19,6 +19,13 @@ the registry (missing or older replaced, newer kept).
 
 ## The visuals
 
+Since 2026-12-23 the histogram and box plot are 1.7.0.0, the bullet chart and the dumbbell 1.8.0.0:
+"Axes, plot area and borders" below (G151). The versions before them, of the same day, added the
+Style card's reading direction ([community-visuals.md](../community-visuals.md#reading-direction), G274);
+unset, they draw as before.
+Since 1.10.0.0 (histogram, box plot) and 1.11.0.0 (bullet, dumbbell) a row's value is written with its own
+dynamic format ([community-visuals.md](../community-visuals.md#dynamic-format-strings-2026-12-23), G345).
+
 | kind | Display name | guid (visual type) | Roles (kind, most fields) |
 |---|---|---|---|
 | `histogram` | BIcraft Histogram | `bicraftHistogram4C8E1A7D3F9B2E6A0D5C` | `values` (Grouping, 1): the numeric column; `frequency` (Measure, 1): each value's weight |
@@ -28,6 +35,9 @@ the registry (missing or older replaced, newer kept).
 
 Since 2026-12-03 all four are 1.4.1.0: only the shared reader of a measure's row colours they
 bundle moved to the runtime, for the chart pack's fx (G151); nothing they draw changed.
+On 2026-12-23 the dumbbell is 1.10.0.0: a legend too long for its row scrolls and says how many entries
+are out of view (G315); the histogram and box plot 1.8.1.0 and the bullet chart 1.9.1.0 change only the
+shared code they bundle.
 The bullet chart is version 1.3.5.0, the histogram and box plot 1.3.6.0, the dumbbell 1.3.8.0
 (2026-12-02: every number in French marks, below; the histogram and box plot's 1.3.5.0, 2026-12-02: the
 histogram's density bars and curve, the box plot's notches and violins, G110; raised with every change of its TypeScript or of what it
@@ -90,6 +100,29 @@ checked: an unknown option or a value out of range is refused):
 | | `colors.start`, `colors.end`, `colors.line` | colour | `#1F6F8B`, `#E07A1F`, `#A6A6A6` |
 | | `labels.show` | bool | true |
 
+### Axes, plot area and borders
+
+Since 2026-12-23 (G151), in the pane and in `visual.set_bicraft_visual`'s `options`; unset, each draws
+as before:
+
+| Option | Type | Default | Visuals |
+|---|---|---|---|
+| `axis.start`, `axis.end` | number: the value axis's range, moved out where it would hide a value | from the data | all four (new on the bullet) |
+| `axis.gridlines` | bool | true; the bullet false (its bands carry the scale) | all four (new on the bullet) |
+| `axis.gridWidth` | 0.5–10 px | 1 | all four |
+| `axis.gridStyle` | `solid`, `dashed`, `dotted` | `solid` | all four |
+| `axis.color` | colour of the axis line | the look's | all four |
+| `colors.grid` | colour | the look's | all four (new on the bullet) |
+| `plotArea.color`, `plotArea.transparency` | colour, 0–100 % | none, 0 | all four (not the slope chart) |
+| `outline.show`, `outline.color`, `outline.width` | bool, colour, 0.5–10 px: the bars' border | false, the look's label ink, 1 | histogram, bullet |
+| `legend.position` | `Top`, `Bottom` | `Top` | dumbbell (not the slope chart) |
+
+The axis titles are the X axis and Y axis text cards' (`categoryAxis.showAxisTitle`,
+`valueAxis.showAxisTitle` and their fonts): the fields' names, the category axis's along the names
+and the value axis's along the scale, whatever the orientation. The histogram's Y title says what
+its bars measure (the frequency's name, a count, a density or a share of the total). The box plot
+takes the Data labels card for its medians.
+
 The values are stored as PBIR literals of the visual's `objects` (`12D`, `true`, a fill's
 `{solid: {color}}`), the entry without selector. The snapshot gives them to the renderer as
 `bicraft_visual: {kind, options: {object: {property: value}}, cards, rules?}`; a value of the
@@ -100,7 +133,7 @@ object of the capabilities, each option with its control and its English and Fre
 own Format pane draws a row for every option above, with a "Bind to a measure" list under the
 bullet's value colour and the dumbbell's start and end colours.
 
-### Names in English and French
+### Names in seven languages
 
 Since 1.0.3.0 (2026-11-24) every data role, format card and format option of
 `capabilities.json` carries a `displayNameKey` (`Role_<role>`, `Object_<object>`,
@@ -110,10 +143,12 @@ Since 1.0.3.0 (2026-11-24) every data role, format card and format option of
 localization Microsoft Learn describes ("Add the locale in Power BI for Power BI visuals":
 `displayNameKey` in capabilities.json, `stringResources/<locale>/resources.resjson` in the
 project), packaged where the MIT `powerbi-visuals-webpack-plugin` (`src/extractor/localization.js`,
-`getVisualConfig` in `src/index.js`, commit 8abcf7a5) puts them. The French is BIcraft's own,
-translated from the meaning of the English (`FR` in `crates/engine/src/visual_runtime.rs`, shared
-by the nine visuals; a name without its French fails the build). The format pane's cards were
-already drawn in the host's language by `getFormattingModel`. Not yet seen in a French Desktop.
+`getVisualConfig` in `src/index.js`, commit 8abcf7a5) puts them. Since 2026-12-23 (G311)
+there are seven: `de-DE`, `es-ES`, `pt-BR`, `ja-JP` and `zh-CN` beside those two. The phrases are
+BIcraft's own, translated from the meaning of the English (`crates/render/src/visual_words/`,
+[community-visuals.md](../community-visuals.md#languages)); a name without its translation fails the
+build. The format pane's cards are drawn in the host's language by `getFormattingModel`. Not yet seen
+in a Desktop in another language than English.
 
 ### Dates in labels
 
@@ -334,7 +369,8 @@ What one selects:
 - **dumbbell**: a row's category value; the tooltip lists the row's fields.
 
 The first element of each unit (a bar, a box, a dot) is its tab stop. In high contrast, bullet
-bands and box fills become outlines over the background; everything else takes the foreground.
+bands and box fills become outlines over the background, a dumbbell's start a ring
+([visual-look.md](visual-look.md#high-contrast)); everything else takes the foreground.
 
 A unit made of several category values (a histogram bin) is selected when all its ids are
 among the host's selection; its context menu is the first value's.

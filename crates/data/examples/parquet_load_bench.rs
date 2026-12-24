@@ -7,14 +7,17 @@
 //!
 //! Writes `Ventes.parquet` (BIcraft's own Parquet writer: a date, two `INT32` keys, a
 //! `DECIMAL(18, 2)`, a dictionary-encoded text with repeats, a double) and `Ventes.csv` (the
-//! same rows, typed by a `Table.TransformColumnTypes` step) into `DIR` (the OS temp dir when
-//! omitted), then loads each through the fast path of a refresh's shape (`load_m_chunks`, the
+//! same rows, typed by a `Table.TransformColumnTypes` step) into `DIR` (a temporary folder,
+//! removed at the end, when omitted), then loads each through the fast path of a refresh's shape (`load_m_chunks`, the
 //! chunks' columns packed where they can be), dropping every chunk the sink receives;
 //! `parquet load (cells)` takes the chunks one cell per row (`load_m_chunked`), as before
 //! G136's packed chunks; `parquet reader` decodes the file with no load at all, as `Value`s per
 //! cell, and `parquet typed reader` into the typed buffers the fast path converts. One untimed
 //! warm-up, then three timed runs per case; prints the median. The numbers are indicative: they
 //! measure this machine in its current state.
+
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -43,10 +46,12 @@ fn run(args: &[String]) -> Result<(), String> {
         None => 1_000_000,
         Some(n) => n.parse::<usize>().map_err(|_| format!("not a row count: {n}"))?,
     };
-    let dir = args.get(1).map_or_else(
-        || std::env::temp_dir().join("bicraft-g136"),
-        std::path::PathBuf::from,
-    );
+    // without a folder given, one of its own, removed at the end
+    let given = args.get(1).map(std::path::PathBuf::from);
+    let own = given.is_none().then(|| tempdir::TempDir::new("bench"));
+    let dir = given
+        .or_else(|| own.as_ref().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let parquet = dir.join("Ventes.parquet");
     let csv = dir.join("Ventes.csv");

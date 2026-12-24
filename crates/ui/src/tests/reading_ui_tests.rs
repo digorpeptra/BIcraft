@@ -233,6 +233,122 @@ fn ended_access_takes_the_report_away_and_says_so_until_it_comes_back() {
     }
 }
 
+/// A server that lost a frame's view (a restart) opens another, which is on the report's own page:
+/// the frame asks for the page its reader was on, and never says that the access ended.
+#[test]
+fn a_view_opened_in_place_of_a_lost_one_goes_back_to_the_page_shown() {
+    let links: std::rc::Rc<std::cell::RefCell<Option<crate::source::Link>>> = Default::default();
+    let asked: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>> = Default::default();
+    let (keep, to) = (links.clone(), asked.clone());
+    let mut shell = engine_shell(Caps::BROWSER, reading_session);
+    shell.start_source = Box::new(move |_, link| {
+        *keep.borrow_mut() = Some(link);
+        struct Asked(std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>);
+        impl crate::source::Driver for Asked {
+            fn request(&self, r: crate::source::Request) {
+                if let crate::source::Request::Interact(a) = r {
+                    self.0.borrow_mut().push(a);
+                }
+            }
+        }
+        Running::Driven(Box::new(Asked(to.clone())))
+    });
+    let mut app = App::new("en-US", shell).with_sync_render();
+    app.chrome = Chrome::Report {
+        tabs: true,
+        fixed: true,
+    };
+    app.open_path(Path::new("reading.pbip"));
+    let mut h = harness(app, (900.0, 600.0));
+    wait(&mut h, "the source started", |_| links.borrow().is_some());
+    let send = |u| links.borrow().as_ref().unwrap().send(u);
+    let mut s = reading_session();
+    let mut snapshot = |page: usize| {
+        let name = s.report.as_ref().unwrap().pages[page].name.clone();
+        s.execute("page.set_active", &json!({"page": name})).unwrap();
+        send(Update::Snapshot(crate::source::Loaded {
+            snap: std::sync::Arc::new(s.snapshot()),
+            assets: Default::default(),
+            seq: 1,
+        }));
+    };
+    snapshot(1);
+    wait(&mut h, "the page drawn", |h| h.state().shown.is_some());
+    let shown = active_page(&h);
+    send(Update::Connected {
+        access: "reader".into(),
+    });
+    send(Update::Reopened);
+    snapshot(0);
+    steps(&mut h, 3);
+    assert_eq!(
+        asked.borrow().last(),
+        Some(&json!({"action": "page", "page": shown}))
+    );
+    assert!(h.query_by_label_contains("has ended").is_none());
+}
+
+/// In a frame Tab goes through the visuals, then the page tabs, and there the page's shell lets the
+/// browser take the focus out; Shift+Tab goes back the same way. A frame that shows no control holds
+/// nobody.
+#[test]
+fn tab_goes_through_a_frame_and_out_of_it() {
+    let mut h = open(|app| {
+        app.chrome = Chrome::Report {
+            tabs: true,
+            fixed: true,
+        };
+    });
+    let leaves = |h: &Harness<'static, App>, back| crate::keyboard::leaves(h.state(), back);
+    let on_visual = |h: &Harness<'static, App>| crate::visual_focus::focused(h.state(), &h.ctx).is_some();
+    let on_tab = |h: &Harness<'static, App>, i: usize| h.get_by_label(&pages(h)[i].1).is_focused();
+    steps(&mut h, 2);
+    assert!(leaves(&h, true) && !leaves(&h, false), "nothing focused yet");
+    let walk = |h: &mut Harness<'static, App>, back: bool| {
+        let shift = Modifiers {
+            shift: back,
+            ..Modifiers::NONE
+        };
+        let mut visits = Vec::new();
+        for _ in 0..30 {
+            if leaves(h, back) && !visits.is_empty() {
+                return visits;
+            }
+            key(h, Key::Tab, shift);
+            steps(h, 2);
+            visits.push((on_visual(h), on_tab(h, 0), on_tab(h, 1)));
+        }
+        panic!("Tab never leaves: {visits:?}");
+    };
+    let there = walk(&mut h, false);
+    let first = |v: &[(bool, bool, bool)]| v.iter().position(|v| v.0).unwrap();
+    assert!(
+        there.iter().filter(|v| v.0).count() >= 2,
+        "both visuals: {there:?}"
+    );
+    assert!(first(&there) < there.iter().position(|v| v.1).unwrap());
+    assert!(there.last().unwrap().2, "the last tab is last: {there:?}");
+    let back = walk(&mut h, true);
+    assert_eq!(back.len() + 1, there.len(), "the same way: {back:?}");
+    assert!(back.iter().position(|v| v.1).unwrap() < first(&back));
+    // the focus out, then in again: from the start
+    let ctx = h.ctx.clone();
+    crate::keyboard::left(h.state_mut(), &ctx);
+    steps(&mut h, 2);
+    key(&mut h, Key::Tab, Modifiers::NONE);
+    steps(&mut h, 2);
+    assert!(leaves(&h, true));
+
+    h.state_mut().ended = true;
+    steps(&mut h, 3);
+    assert!(leaves(&h, true) && leaves(&h, false), "nothing to hold");
+    // the window that is not a frame's keeps Tab in its sections
+    h.state_mut().ended = false;
+    h.state_mut().chrome = Chrome::Viewer;
+    steps(&mut h, 3);
+    assert!(!leaves(&h, true) && !leaves(&h, false));
+}
+
 #[test]
 fn an_editor_switches_to_the_viewer_and_back() {
     let mut h = open(|_| {});
@@ -337,14 +453,18 @@ fn the_outline_says_what_the_page_draws() {
         let i = stops.iter().position(|s| v["name"] == s.name.as_str()).unwrap();
         (v["data"].clone(), o.visuals[i].values.clone().unwrap())
     };
-    let (data, items) = drawn("slicer");
-    let names: Vec<_> = items.rows.iter().map(|r| r[0].as_str()).collect();
-    let raw = data["rows"].as_array().unwrap();
+    let slicer = o.visuals.iter().find(|v| !v.items.is_empty()).unwrap();
+    let names: Vec<_> = slicer.items.iter().map(|i| i.label.as_str()).collect();
+    let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap();
+    let raw = visuals.iter().find(|v| v["type"] == "slicer").unwrap()["data"]["rows"].clone();
+    let raw: Vec<_> = raw
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[0].as_str().unwrap())
+        .collect();
     assert!(names.len() > 1);
-    assert_eq!(
-        names,
-        raw.iter().map(|r| r[0].as_str().unwrap()).collect::<Vec<_>>()
-    );
+    assert_eq!(names, raw);
     let (data, card) = drawn("card");
     assert_eq!(card.columns.len(), data["columns"].as_array().unwrap().len());
     assert!(card.rows[0].iter().all(|c| !c.is_empty()), "{card:?}");
@@ -362,6 +482,83 @@ fn the_outline_says_what_the_page_draws() {
     h.state_mut().chrome = Chrome::Full;
     let editing = f.changed(h.state()).unwrap();
     assert!(editing.title.is_empty() && editing.visuals.is_empty());
+}
+
+/// The words' controls do what a click does: an item of the slicer filters the page and says that
+/// it is on under the same key, a page tab shows its page.
+#[test]
+fn the_outlines_controls_operate_the_report() {
+    let mut h = open_as_reader();
+    let fonts = crate::pages::font_book();
+    let toys = |h: &Harness<'_, App>| {
+        let o = crate::outline::outline(h.state(), &fonts);
+        let items = o.visuals.into_iter().flat_map(|v| v.items);
+        items.into_iter().find(|i| i.label == "Toys").unwrap()
+    };
+    let before = toys(&h);
+    assert!(!before.on);
+    crate::outline::operate(h.state_mut(), before.action.clone());
+    wait(&mut h, "Toys selected", |h| {
+        slicer_and_card(h) == (json!(["Toys"]), json!([[5]]))
+    });
+    let after = toys(&h);
+    assert!(after.on && after.key == before.key);
+
+    let o = crate::outline::outline(h.state(), &fonts);
+    let on: Vec<bool> = o.pages.iter().map(|p| p.on).collect();
+    assert_eq!(on, [true, false]);
+    let detail = pages(&h)[1].0.clone();
+    crate::outline::operate(h.state_mut(), o.pages[1].action.clone());
+    wait(&mut h, "the second page", |h| active_page(h) == detail);
+    assert!(crate::outline::outline(h.state(), &fonts).pages[1].on);
+    // nothing to operate once the access has ended, nor pages where the view hides their tabs
+    h.state_mut().chrome = Chrome::Report {
+        tabs: false,
+        fixed: true,
+    };
+    assert!(crate::outline::outline(h.state(), &fonts).pages.is_empty());
+    h.state_mut().ended = true;
+    let first = o.pages[0].action.clone();
+    crate::outline::operate(h.state_mut(), first);
+    steps(&mut h, 4);
+    assert_eq!(h.state().last_action.clone().unwrap()["page"], json!(detail));
+}
+
+/// A server that keeps what its readers leave (`view.kept`) gives them a way back to the
+/// report's own state, and says when a view opened as they left it: in the viewer and in the
+/// report-only view, which has no other toolbar.
+#[test]
+fn a_view_shown_as_the_reader_left_it_says_so_and_can_be_reset() {
+    let set = |h: &mut Harness<'static, App>, kept: serde_json::Value| {
+        let loaded = h.state_mut().loaded.as_mut().unwrap();
+        std::sync::Arc::make_mut(&mut loaded.snap)["view"]["kept"] = kept;
+        steps(h, 3);
+    };
+    let left = "Shown as you left it";
+    let mut h = open_as_reader();
+    // nothing is kept here: no button
+    assert!(h.query_by_label("Reset view").is_none());
+    set(&mut h, json!({"changed": false, "restored": false}));
+    assert!(h.get_by_label("Reset view").accesskit_node().is_disabled());
+    assert!(h.query_by_label(left).is_none());
+    for chrome in [
+        Chrome::Viewer,
+        Chrome::Report {
+            tabs: false,
+            fixed: true,
+        },
+    ] {
+        h.state_mut().chrome = chrome;
+        set(&mut h, json!({"changed": true, "restored": true}));
+        let said = h.get_by_label(left).accesskit_node().live();
+        assert_eq!(said, egui::accesskit::Live::Polite);
+        h.state_mut().last_action = None;
+        h.get_by_label("Reset view").click();
+        wait(&mut h, "the reset", |h| {
+            h.state().last_action == Some(json!({"action": "reset"}))
+        });
+        steps(&mut h, 4);
+    }
 }
 
 /// Values cut short say of how many rows they are the first, unless the result only says that it
@@ -388,4 +585,63 @@ fn the_outline_counts_no_row_the_result_did_not_count() {
     let (said, _) = cut(json!({"total_rows": null, "total_rows_over": 7000}));
     let said = said.unwrap();
     assert!(said.starts_with("The first ") && !said.contains("700"), "{said}");
+}
+
+/// The reading views from the keyboard: Ctrl+Right enters a focused slicer's items, Space picks
+/// one, Escape comes back to the slicer and then to the page; what changed is said in a live
+/// region, which the report-only view has too.
+#[test]
+fn a_reader_picks_a_slicers_item_from_the_keyboard() {
+    let report = Chrome::Report {
+        tabs: true,
+        fixed: true,
+    };
+    for chrome in [Chrome::Viewer, report] {
+        let mut h = open(|app| app.chrome = chrome);
+        wait(&mut h, "the slicer's items drawn", |h| has_item(h, "Toys"));
+        let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+        let slicer = snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["type"] == "slicer")
+            .and_then(|v| v["name"].as_str())
+            .unwrap()
+            .to_string();
+        let on_slicer = crate::visual_focus::id(&slicer);
+        h.state_mut().keyboard.keyboard = true;
+        h.ctx.memory_mut(|m| m.request_focus(on_slicer));
+        steps(&mut h, 3);
+        key(&mut h, Key::ArrowRight, Modifiers::COMMAND);
+        steps(&mut h, 3);
+        let item = |h: &Harness<'_, App>| {
+            h.root()
+                .children_recursive()
+                .find(|n| n.accesskit_node().is_focused())
+                .and_then(|n| n.accesskit_node().label())
+        };
+        for _ in 0..6 {
+            if item(&h).as_deref() == Some("Toys") {
+                break;
+            }
+            key(&mut h, Key::ArrowDown, Modifiers::NONE);
+            steps(&mut h, 3);
+        }
+        key(&mut h, Key::Space, Modifiers::NONE);
+        wait(&mut h, "Toys selected", |h| {
+            slicer_and_card(h) == (json!(["Toys"]), json!([[5]]))
+        });
+        steps(&mut h, 4);
+        let said = h.root().children_recursive().any(|n| {
+            let a = n.accesskit_node();
+            a.role() == egui::accesskit::Role::Status && a.label().is_some_and(|l| l == "Toys: selected")
+        });
+        assert!(said, "{chrome:?}: {:?}", h.state().status);
+        key(&mut h, Key::Escape, Modifiers::NONE);
+        steps(&mut h, 3);
+        assert!(h.ctx.memory(|m| m.has_focus(on_slicer)), "back on the slicer");
+        key(&mut h, Key::Escape, Modifiers::NONE);
+        steps(&mut h, 3);
+        assert!(!h.ctx.memory(|m| m.has_focus(on_slicer)), "then on the page");
+    }
 }

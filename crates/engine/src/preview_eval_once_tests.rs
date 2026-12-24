@@ -401,6 +401,59 @@ fn conditions_over_a_columns_values_match_the_reference() {
     }
 }
 
+/// Variables the condition defines, and columns of outer rows, over tables, columns' values and
+/// tuples.
+#[test]
+fn variables_and_outer_rows_in_a_condition_match_the_reference() {
+    let mut r = Rng(env("BICRAFT_FUZZ_SEED", 0x5));
+    let cases = env("BICRAFT_FUZZ_CASES", 120);
+    let mut answered = 0u64;
+    let mut s = star(r.next(), 150, "en-US", false);
+    for i in 0..cases {
+        if i % 25 == 24 {
+            let culture = r.pick(&["en-US", "tr-TR", "sv-SE"]);
+            s = star(r.next(), 70 + r.below(200), culture, false);
+        }
+        let (col, values) = VALUES[r.below(VALUES.len() as u64) as usize];
+        let (op, v) = (r.pick(OPS), r.pick(values));
+        // the outer rows hold `F[Qty]`, or `D[Month]` and `F[Qty]`: the rows filtered have their own
+        // `D[Month]` over the whole table, and the outer one over the values of another column
+        let outer = r.pick(&["F[Qty] * 20", "F[Qty]", "D[Month]", "D[Month] * 30 + F[Qty]"]);
+        let cond = match r.below(7) {
+            0 => format!("VAR v = {v} RETURN {col} {op} v"),
+            1 => format!("VAR v = {v} VAR w = v RETURN {col} {op} w || D[Key] = 3"),
+            2 => format!("VAR v = {v} RETURN VAR k = D[Key] RETURN {col} {op} v && k > 4"),
+            3 => format!("D[Key] {op} {outer}"),
+            4 => format!("VAR k = {outer} RETURN D[Key] {op} k"),
+            5 => format!("D[Key] {op} {outer} && {col} {op} {v}"),
+            _ => format!("VAR k = D[Key] RETURN k {op} {outer}"),
+        };
+        let src = match r.below(4) {
+            0 => "ALL(D[Key])".to_string(),
+            1 => "ALL(D[Key], D[Month])".to_string(),
+            2 => format!("ALL({col})"),
+            _ => "ALL(D)".to_string(),
+        };
+        let item = match r.below(3) {
+            0 => format!("CALCULATE(COUNTROWS(F), FILTER({src}, {cond}))"),
+            1 => format!("COUNTROWS(FILTER({src}, {cond}))"),
+            _ => format!("SUMX(FILTER({src}, {cond}), 1 + D[Key])"),
+        };
+        let rows = r.pick(&[
+            "SUMMARIZE(F, D[Month], F[Qty])",
+            "SUMMARIZE(F, D[Month], F[Qty])",
+            "F",
+        ]);
+        let q = match r.below(3) {
+            0 => format!("{LAST}EVALUATE ROW(\"x\", SUMX({rows}, {item}))"),
+            1 => format!("{LAST}EVALUATE ROW(\"x\", MAXX(VALUES(D[Month]), SUMX(VALUES(F[Qty]), {item})))"),
+            _ => format!("{LAST}EVALUATE ADDCOLUMNS(SUMMARIZE(F, D[Month], F[Qty]), \"x\", {item})"),
+        };
+        answered += u64::from(check(&mut s, &q).is_ok());
+    }
+    assert!(answered * 4 > cases, "{answered} of {cases} have an answer");
+}
+
 /// What a condition may not do: evaluate a part no row reaches, keep a value the row changes.
 #[test]
 fn a_part_is_evaluated_when_reached_and_only_when_no_row_changes_it() {
@@ -451,6 +504,7 @@ fn running_totals_take_the_paths() {
         "FILTER(ALL(D), D[Day] <= MAX(D[Day]) && D[Month] = MAX(D[Month]))",
         "FILTER(ALL(D), D[Day] > MAX(D[Day]) - 30 && MAX(D[Day]) >= D[Day])",
         "FILTER(ALL(D), D[Word] < MAX(D[Word]) || D[Day] = MIN(D[Day]))",
+        "FILTER(ALL(D), VAR d = MAX(D[Day]) RETURN D[Day] <= d)",
     ];
     for t in by_order {
         let q = format!(
@@ -475,5 +529,46 @@ fn running_totals_take_the_paths() {
         let cells = after.0 - before.0;
         // (cold and warm; a value per part and cell, not per row)
         assert!(cells > 0 && cells < 200, "{cells} evaluations: {q}");
+    }
+}
+
+/// `CALCULATE` under `ALLSELECTED` of every column the rows filter has one value, whatever the row,
+/// and a variable that is the row's column is that column: both are read once. The near misses
+/// change with the row.
+#[test]
+fn allselected_and_a_column_variable_are_read_once() {
+    let mut s = star(12, 300, "en-US", false);
+    let run = |s: &mut Session, t: &str| {
+        let q = format!(
+            "{LAST}EVALUATE CALCULATETABLE(ROW(\"n\", COUNTROWS({t}), \"k\", SUMX({t}, D[Key])), D[Key] > 40, D[Key] < 260)"
+        );
+        let before = once_hits();
+        check(s, &q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let after = once_hits();
+        (after.0 - before.0, after.1 - before.1)
+    };
+    for t in [
+        "FILTER(ALL(D), D[Key] >= CALCULATE(MIN(D[Key]), ALLSELECTED(D)) + 3)",
+        "FILTER(VALUES(D[Key]), D[Key] >= CALCULATE(MIN(D[Key]), ALLSELECTED(D[Key])) + 3)",
+        "FILTER(D, D[Key] < CALCULATE([Last], ALLSELECTED()))",
+        "FILTER(ALL(D[Key]), D[Key] <= CALCULATE(MAX(D[Key]), REMOVEFILTERS(D)) - 9)",
+    ] {
+        let (parts, _) = run(&mut s, t);
+        // (twice in the query, cold then warm)
+        assert!(parts > 0 && parts <= 4, "{t}: {parts}");
+    }
+    for t in [
+        "FILTER(ALL(D), VAR k = D[Key] VAR m = MAX(D[Key]) RETURN k <= m)",
+        "FILTER(D, VAR m = MIN(D[Key]) VAR k = D[Key] RETURN k > m + 2 && k < 200)",
+    ] {
+        assert!(run(&mut s, t).1 > 0, "{t}");
+    }
+    for t in [
+        "FILTER(ALL(D), D[Key] >= CALCULATE(MIN(D[Key]), ALLSELECTED(D[Month])))",
+        "FILTER(ALL(D[Key], D[Month]), D[Key] >= 30 * CALCULATE(MIN(D[Month]), ALLSELECTED(D[Key])))",
+        "FILTER(ALL(D), VAR k = D[Key] VAR m = k + 1 RETURN D[Month] < m)",
+        "FILTER(ALL(D), VAR k = D[Key] VAR m = MAX(D[Key]) RETURN CALCULATE(COUNTROWS(D), D[Key] = k) <= m)",
+    ] {
+        run(&mut s, t);
     }
 }

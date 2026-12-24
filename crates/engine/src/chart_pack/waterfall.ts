@@ -10,9 +10,11 @@
 // crates/render/src/chart_pack/waterfall.rs.
 "use strict";
 
-import { GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, dressed, est, fit, fmtAuto, fmtFixed, gridLine, highlighted, line, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optionsOf, outlined, plotBack, Prim, r2, rect, rowsOf, shownOr, styledLine, text, textIn, unitText } from "./kit";
-import { TextOpts, domain, localNum, tickDecimals } from "./spec";
+import { GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, dressed, est, fit, fmtAuto, fmtFixed, gridLine, highlighted, line, langOf, ownFormat, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optionsOf, outlined, plotBack, Prim, r2, rect, rowsOf, shownOr, styledLine, text, textIn, unitText } from "./kit";
+import { TextOpts, domain, localNum, percentText, tickDecimals } from "./spec";
 import { Look, bar, color, dim, minimal, mix, part, pushCard, valueLabel } from "./runtime/style";
+import { inked } from "./runtime/contrast";
+import { word } from "./runtime/strings";
 import { formatNumber } from "./runtime/format";
 import { rowColorIn } from "./runtime/fills";
 
@@ -57,7 +59,7 @@ export function numOf(v: any): number | null {
 /** A number written with a column's format string (`f`), or as BIcraft writes numbers without one. */
 export function fmtNum(v: number, f: string, lang: string): string {
     const g = Array.from(f).slice(0, 200).join("");
-    return g.trim() === "" ? localNum(fmtAuto(v), lang) : formatNumber(v, g, lang === "fr" ? "fr-FR" : "en-US");
+    return g.trim() === "" ? localNum(fmtAuto(v), lang) : formatNumber(v, g, lang);
 }
 
 /** `s` with a plus sign when `v` is above zero and the text has no sign of its own. */
@@ -67,8 +69,8 @@ export function signed(v: number, s: string): string {
 
 /** A change as a signed percentage with one decimal. */
 export function pctText(p: number, lang?: string): string {
-    const s = fmtFixed(p * 100, 1);
-    return signed(p, String(lang || "").slice(0, 2).toLowerCase() === "fr" ? s.replace(".", ",") + " %" : s + "%");
+    const l = lang || "";
+    return signed(p, percentText(localNum(fmtFixed(p * 100, 1), l), l));
 }
 
 /**
@@ -77,8 +79,7 @@ export function pctText(p: number, lang?: string): string {
  * `formatNumber` groups them).
  */
 export function tickText(t: number, d: number, lang: string): string {
-    const s = fmtFixed(t, d);
-    return lang === "fr" ? s.replace(/[,.]/g, (c) => (c === "," ? "\u00a0" : ",")) : s;
+    return localNum(fmtFixed(t, d), lang);
 }
 
 /** Whether a subtotal flag cell is set: true, a number other than 0, or a text other than "", "0", "false", "no", "non". */
@@ -129,7 +130,7 @@ function measureTitle(input: any): string {
 }
 
 /** The steps, subtotals and total of the input. */
-function itemsOf(input: any, o: any, fr: boolean): Item[] {
+function itemsOf(input: any, o: any, lang: string): Item[] {
     const rows = rowsOf(input, MAX_ROWS);
     let nm = 0;
     for (const r of rows) {
@@ -137,7 +138,7 @@ function itemsOf(input: any, o: any, fr: boolean): Item[] {
     }
     const names: any[] = input && Array.isArray(input.names) ? input.names : [];
     const every = Math.floor(optNum(o, "subtotalEvery", 0, 100, 0));
-    const subName = fr ? "Sous-total" : "Subtotal";
+    const subName = word(lang, "Subtotal");
     const items: Item[] = [];
     let run = 0;
     let steps = 0;
@@ -225,7 +226,7 @@ function itemsOf(input: any, o: any, fr: boolean): Item[] {
         if (last && last.kind === "sub") {
             items.pop();
         }
-        items.push({ kind: "total", label: "Total", value: run, start: 0, end: run, row: -1, measure: 0, index: -1, hl: null });
+        items.push({ kind: "total", label: word(lang, "Total"), value: run, start: 0, end: run, row: -1, measure: 0, index: -1, hl: null });
     }
     return items;
 }
@@ -253,6 +254,11 @@ function fillOf(input: any, k: Look, o: any, it: Item): string {
         return fx;
     }
     return it.value >= 0 ? optColor(o, "increaseFill", INCREASE) : optColor(o, "decreaseFill", DECREASE);
+}
+
+/** Bar `p` of item `it`: a fall is hatched in high contrast, where a rise is plain (`lit`: its highlighted part tells). */
+function fall(p: Prim, it: Item, lit: boolean): Prim {
+    return it.kind === "step" && it.value < 0 && !lit ? inked(p, "hatch", 1) : p;
 }
 
 /** The label of an item for the label mode (`value`, `percent`, `both`, `none`). */
@@ -290,7 +296,8 @@ function labelOf(input: any, it: Item, mode: string, lang: string, t: TextOpts, 
     if (mode === "none") {
         return "";
     }
-    const f = formatAt(input, FIRST_MEASURE + it.measure);
+    const own = ownFormat(input, FIRST_MEASURE + it.measure, it.row);
+    const f = own !== null ? own : formatAt(input, FIRST_MEASURE + it.measure);
     // the Data labels card's display units and decimals, when set, over the field's format
     const num = unitText(t, it.value, maxAbs, lang, fmtNum(it.value, f, lang));
     const v = it.kind === "step" ? signed(it.value, num) : num;
@@ -308,9 +315,9 @@ function labelOf(input: any, it: Item, mode: string, lang: string, t: TextOpts, 
 export function layoutWaterfall(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     const k = lookOfInput(input);
-    const lang = input && input.lang === "fr" ? "fr" : "en";
+    const lang = langOf(input);
     const out: Out = { prims: [], hits: [] };
-    const items = itemsOf(input, o, lang === "fr");
+    const items = itemsOf(input, o, lang);
     if (items.length === 0) {
         return out;
     }
@@ -365,10 +372,11 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     if (hasTarget) {
         const f = formatAt(input, FIRST_MEASURE);
         const diff = fin - target;
-        header = (lang === "fr" ? "Écart à la cible : " : "vs target: ") + signed(diff, fmtNum(diff, f, lang));
+        header = signed(diff, fmtNum(diff, f, lang));
         if (target !== 0) {
             header += " (" + pctText(diff / Math.abs(target), lang) + ")";
         }
+        header = word(lang, "vs target: {0}", header);
     }
     let top = PAD + (header !== "" ? k.name + 8 : 0);
     if (header !== "") {
@@ -446,12 +454,12 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             const hit = { row: it.row, prim: p.length, item: i, kind: it.kind, label: it.label, value: it.value, start: it.start, end: it.end, measure: it.measure };
             out.hits.push(hit);
             const mark = outlined(bar(k, cx - bw / 2, y, bw, bh, fill, sq), o, k);
-            p.push(lit && it.kind === "step" ? dim(mark) : mark);
+            p.push(fall(lit && it.kind === "step" ? inked(dim(mark), "empty") : mark, it, lit));
             const hv = lit && it.kind === "step" ? part(it.value, it.hl) : null;
             if (hv !== null) {
                 const c = yOf(it.start + hv);
                 out.hits.push(Object.assign({}, hit, { prim: p.length }));
-                p.push(outlined(bar(k, cx - bw / 2, Math.min(a, c), bw, Math.max(Math.abs(a - c), 1), fill, ""), o, k));
+                p.push(fall(outlined(bar(k, cx - bw / 2, Math.min(a, c), bw, Math.max(Math.abs(a - c), 1), fill, ""), o, k), it, false));
             }
             if (connectors && i + 1 < n) {
                 const ly = yOf(it.end);
@@ -525,12 +533,12 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         const hit = { row: it.row, prim: p.length, item: i, kind: it.kind, label: it.label, value: it.value, start: it.start, end: it.end, measure: it.measure };
         out.hits.push(hit);
         const mark = outlined(bar(k, x, cy - bh / 2, bw, bh, fill, sq), o, k);
-        p.push(lit && it.kind === "step" ? dim(mark) : mark);
+        p.push(fall(lit && it.kind === "step" ? inked(dim(mark), "empty") : mark, it, lit));
         const hv = lit && it.kind === "step" ? part(it.value, it.hl) : null;
         if (hv !== null) {
             const c = xOf(it.start + hv);
             out.hits.push(Object.assign({}, hit, { prim: p.length }));
-            p.push(outlined(bar(k, Math.min(a, c), cy - bh / 2, Math.max(Math.abs(a - c), 1), bh, fill, ""), o, k));
+            p.push(fall(outlined(bar(k, Math.min(a, c), cy - bh / 2, Math.max(Math.abs(a - c), 1), bh, fill, ""), o, k), it, false));
         }
         if (connectors && i + 1 < n) {
             const lx = xOf(it.end);

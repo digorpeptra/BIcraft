@@ -15,7 +15,7 @@ use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const COMMAND: &str = "table.set_aggregations";
 /// The summarizations, as the command names them ("": none).
@@ -196,6 +196,7 @@ fn pick(
     value: &mut String,
     options: &[(String, String)],
     enabled: bool,
+    why: &str,
 ) {
     let shown = options
         .iter()
@@ -215,18 +216,18 @@ fn pick(
         r.response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, format!("{label}: {shown}"))
         });
+        r.response.why(enabled, why);
     });
 }
 
 /// Draws the dialog when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.aggs.clone() else {
+    let Some(mut d) = app.cmd.aggs.take() else {
         return;
     };
     let l = app.lang;
     let all = tables(app);
     if !all.iter().any(|t| s(t, "name") == d.table) {
-        app.cmd.aggs = None;
         return;
     }
     let state = crate::ribbon::state(app, COMMAND);
@@ -250,7 +251,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     let text = l.t("Precedence", "Priorité");
                     let lr = ui.label(text);
                     ui.add(
-                        egui::TextEdit::singleline(&mut d.precedence)
+                        crate::text_box::TextEdit::singleline(&mut d.precedence)
                             .char_limit(10)
                             .desired_width(60.0),
                     )
@@ -273,6 +274,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     .filter(|n| *n != d.table)
                     .map(|n| (n.clone(), n))
                     .collect();
+                let no_summ = l.t(
+                    "Choose a summarization first.",
+                    "Choisissez d'abord une synthèse.",
+                );
                 egui::ScrollArea::vertical()
                     .id_salt("bicraft-aggs-rows")
                     .max_height(360.0)
@@ -295,6 +300,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                         &mut summ,
                                         &summ_options,
                                         true,
+                                        "",
                                     );
                                     r.summarization =
                                         SUMMARIZATIONS.iter().copied().find(|x| *x == summ).unwrap_or("");
@@ -306,6 +312,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                         &mut r.base_table,
                                         &table_options,
                                         on,
+                                        no_summ,
                                     );
                                     let column_options: Vec<(String, String)> = all
                                         .iter()
@@ -326,6 +333,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                         &mut r.base_column,
                                         &column_options,
                                         on && r.summarization != "countTableRows",
+                                        if on {
+                                            l.t(
+                                                "Counting rows takes no column.",
+                                                "Compter les lignes ne prend pas de colonne.",
+                                            )
+                                        } else {
+                                            no_summ
+                                        },
                                     );
                                     ui.end_row();
                                 }
@@ -365,7 +380,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             apply |= footer.ok();
             close |= footer.cancel.clicked();
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     if apply {

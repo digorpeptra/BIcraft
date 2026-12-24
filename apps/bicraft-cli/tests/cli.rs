@@ -103,6 +103,24 @@ fn visual_new_build_and_pack() {
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["guid"], "cliVisual1");
     assert!(out.exists());
+    // smaller, and with its source map
+    let size = |args: &[&str]| -> (u64, bool) {
+        let mut all = vec!["visual", "pack", p];
+        all.extend(args);
+        let (code, v) = exit_code(&all);
+        assert_eq!(code, 0, "{v}");
+        (v["js_bytes"].as_u64().unwrap(), v["source_map_bytes"].is_u64())
+    };
+    let (plain, small, mapped) = (
+        size(&[]),
+        size(&["--minify"]),
+        size(&["--minify", "--source-map"]),
+    );
+    assert!(
+        small.0 < plain.0 && small.0 < mapped.0,
+        "{plain:?} {small:?} {mapped:?}"
+    );
+    assert_eq!((plain.1, small.1, mapped.1), (false, false, true));
     // a malformed project: exit 1; usage errors: exit 2
     std::fs::write(proj.join("src/visual.ts"), "export class Visual {").unwrap();
     assert_eq!(exit_code(&["visual", "build", p]).0, 1);
@@ -131,8 +149,8 @@ fn visual_export_writes_bicraft_visuals() {
     let all = dir.join("all");
     let (code, v) = exit_code(&["visual", "export", "--all", "--out", all.to_str().unwrap()]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!(v["count"], 14);
-    assert_eq!(std::fs::read_dir(&all).unwrap().count(), 14);
+    assert_eq!(v["count"], 17);
+    assert_eq!(std::fs::read_dir(&all).unwrap().count(), 17);
     // an unknown visual: exit 1; usage errors: exit 2
     assert_eq!(
         exit_code(&["visual", "export", "nope", "--out", all.to_str().unwrap()]).0,
@@ -900,5 +918,23 @@ fn redact_writes_a_copy_without_the_secrets() {
         }
     }
     assert_eq!(exit_code(&["redact", src.to_str().unwrap()]).0, 2);
+    // --dry-run lists the same placeholders with their places, and writes nothing
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    let before = files();
+    let (code, dry) = exit_code(&["redact", src.to_str().unwrap(), "--dry-run"]);
+    assert_eq!(code, 0, "{dry}");
+    assert_eq!(dry["placeholders"], v["placeholders"]);
+    assert!(dry["placeholders"][0]["places"][0].is_string(), "{dry}");
+    assert_eq!(files(), before);
+    assert_eq!(
+        exit_code(&[
+            "redact",
+            src.to_str().unwrap(),
+            red.to_str().unwrap(),
+            "--dry-run"
+        ])
+        .0,
+        2
+    );
     assert_eq!(exit_code(&["redact", "a", "b", "--bogus"]).0, 2);
 }

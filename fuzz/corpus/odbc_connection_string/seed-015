@@ -1,0 +1,1 @@
+driver={HDBODBC};serverNode={h1:30015,h2:30015};encrypt=TRUE

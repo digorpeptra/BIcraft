@@ -428,7 +428,12 @@ pub fn read_model(pkg: &Package) -> Result<SemanticModel, Error> {
 
 /// [`read_model`] with explicit [`DataModelLimits`].
 pub fn read_model_with(pkg: &Package, limits: &DataModelLimits) -> Result<SemanticModel, Error> {
-    read_model_keeping(pkg, limits).map(|(model, _)| model)
+    match pkg.get(DATA_MODEL) {
+        Some(part) if !part.is_deferred() && pkg.get(DATA_MODEL_SCHEMA).is_none() => {
+            read_data_model_with(&part.data, limits)
+        }
+        _ => read_model_keeping(pkg, limits).map(|(model, _)| model),
+    }
 }
 
 /// [`read_model_with`], also returning the decompressed backup of a `DataModel` part when it
@@ -461,6 +466,9 @@ pub fn read_data_model(part: &[u8]) -> Result<SemanticModel, Error> {
 /// A part whose backup is larger than `limits.max_bytes` but within `limits.max_ratio` of the
 /// part is read as a stream instead ([`large`]): only `metadata.sqlitedb` is kept in memory.
 pub fn read_data_model_with(part: &[u8], limits: &DataModelLimits) -> Result<SemanticModel, Error> {
+    if let Some(model) = large::read_data_model_ranged(part, limits) {
+        return Ok(model);
+    }
     read_data_model_keeping(part, limits).map(|(model, _)| model)
 }
 
@@ -647,7 +655,7 @@ mod report;
 pub use large::{
     MAX_STREAMED_FILE_BYTES, backup_index_at, read_data_model_bytes_streamed, read_data_model_streamed,
 };
-pub use report::{CONTENT_TYPES, ReportWrite, SECURITY_BINDINGS, report_format, write_report};
+pub use report::{CONTENT_TYPES, ReportWrite, SECURITY_BINDINGS, forget_part, report_format, write_report};
 
 #[doc(hidden)]
 pub mod synthetic;

@@ -311,8 +311,7 @@ fn ocsp_needs_a_client_ca_and_survives_a_reload() {
             .is_ok()
     );
 
-    let dir = std::env::temp_dir().join(format!("bicraft-ocsp-reload-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("ocsp-reload");
     let ca = ocsp_pki::pem("CERTIFICATE", &p.ca_der);
     let files = [("cert.pem", &cert), ("key.pem", &key), ("ca.pem", &ca)];
     for (name, bytes) in files {
@@ -334,5 +333,4 @@ fn ocsp_needs_a_client_ca_and_survives_a_reload() {
     std::fs::write(dir.join("ca.pem"), [ca.as_slice(), b"\n"].concat()).unwrap();
     assert_eq!(acceptor.reload(), Ok(true));
     assert!(!accepted(&acceptor, &p.ca_der, Some(&revoked)));
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,0 +1,1 @@
+Provider=MSOLEDBSQL19;Data Source=tcp:db,1433;Initial Catalog="a;b";Use Encryption for Data=Mandatory

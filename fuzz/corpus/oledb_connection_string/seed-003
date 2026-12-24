@@ -1,0 +1,1 @@
+Provider=MSOLAP.8;Data Source=https://h/olap/msmdpump.dll;Initial Catalog=Sales

@@ -32,6 +32,14 @@
 //!   gets the sums and counts of every row's double and of the Currency rows alone, and the
 //!   measure takes the Currency aggregate where every value of the group is a Currency.
 //!
+//! A measure made of several of these (`DIVIDE(SUM(…), [Units])`, a `CALCULATE`, last year's value)
+//! has each read so where it stands and the rest evaluated over the groups
+//! (`preview_dq_composite.rs`).
+//!
+//! A dimension is grouped by the columns the visual reads, and by its key only where something
+//! reads the key or counts its rows ([`slim`]); one small enough is not joined at all, the fact
+//! grouped by its own key ([`fewer_joins`]).
+//!
 //! A column of another table (a dimension) is read through a join: the dimension must be a
 //! DirectQuery or Dual table of the same connection, on the one side of an active many-to-one
 //! relationship from the fact, filtering one way or both ([`relation`]), on whole-number keys, or
@@ -80,6 +88,20 @@
 //! that one links the fact to it ([`chain`]); so is a `RELATED` reached through middle tables in
 //! such a pass, as `RELATED` follows the activated relationship (G204).
 //!
+//! Measures of several facts (sales and purchases by product and month) are answered by a query per
+//! fact ([`Grouped::several`]), each grouped by the visual's columns that fact reaches: a column it
+//! does not reach does not filter it. The copy holds each fact's groups and the dimensions as their
+//! source holds them, so DAX relates both facts to them as over the rows. That holds while filters
+//! cross relationships one way: one crossing both ways would take a filter from one fact's rows to
+//! the other through the dimension's, which groups do not name.
+//!
+//! The tables related to the visual's that it does not read are not read either
+//! (`preview_dq_others.rs`).
+//!
+//! A filter on a measure or an aggregation, and a top N filter, are answered from the groups too,
+//! which hold what they read; the source applies them itself where it can
+//! (`preview_dq_having.rs`).
+//!
 //! The visual runs on a state of its own over a copy of the model whose tables have those
 //! columns (`State::dq_model`), so nothing of the session sees the groups as the tables' rows.
 //! Any other visual, a query the source would not run whole (a key of a non-binary collation,
@@ -94,7 +116,7 @@ use bicraft_model::{Column, DataType, Measure, Relationship, SemanticModel, Tabl
 use bicraft_report::{FieldRef, Visual};
 use serde_json::{Value, json};
 
-use super::super::filters::{Applied, Item, Operand};
+use super::super::filters::{Applied, Cond, Item, Operand};
 use super::super::store::{ColData, LiteralTable, literal_key, model_table};
 use super::super::{PreviewLimits, State, compute_visual, field_params, format, plan, sparks, viscalc};
 use super::{
@@ -103,6 +125,14 @@ use super::{
 };
 use crate::Session;
 
+#[path = "preview_dq_composite.rs"]
+mod composite;
+#[path = "preview_dq_formats.rs"]
+pub(super) mod formats;
+#[path = "preview_dq_having.rs"]
+pub(super) mod having;
+#[path = "preview_dq_others.rs"]
+mod others;
 #[path = "preview_dq_row.rs"]
 mod row;
 
@@ -152,22 +182,37 @@ struct Simple {
 /// `AVERAGEX`), read as the matching aggregate of `e`: of a column of the table (qualified or
 /// not) when `e` is one and there is no filter, else of the row expression (bound by
 /// `row::bind`).
-fn iterator(expr: &str) -> Option<Simple> {
-    let (Some(e), diags) = bicraft_dax::parse_expression(expr) else {
-        return None;
-    };
-    if !diags.is_empty() {
-        return None;
-    }
-    iterator_of(&e)
-}
-
-/// [`iterator`] of a parsed expression.
+/// `COUNTROWS(FILTER(table, c))` counts a constant of the rows kept.
 fn iterator_of(e: &bicraft_dax::ast::Expr) -> Option<Simple> {
     use bicraft_dax::ast::Expr;
     let Expr::Call { name, args, .. } = e else {
         return None;
     };
+    // the rows a filter keeps: a value counted on each
+    if name.eq_ignore_ascii_case("COUNTROWS")
+        && let [
+            Some(
+                over @ Expr::Call {
+                    name: filter, args, ..
+                },
+            ),
+        ] = args.as_slice()
+        && filter.eq_ignore_ascii_case("FILTER")
+        && let [Some(Expr::Name { name: table, .. }), Some(c)] = args.as_slice()
+    {
+        let one = Expr::Number {
+            text: "1".into(),
+            span: over.span(),
+        };
+        return Some(Simple {
+            func: "COUNT".into(),
+            table: table.clone(),
+            column: None,
+            row: Some(Box::new((one, Some(c.clone())))),
+            bare: false,
+            activates: None,
+        });
+    }
     let func = match name.to_ascii_uppercase().as_str() {
         "SUMX" => "SUM",
         "MINX" => "MIN",
@@ -272,7 +317,7 @@ fn simple(expr: &str) -> Option<Simple> {
 }
 
 /// `CALCULATE(m, USERELATIONSHIP(t1[c1], t2[c2]))` where `m` is `FUNC(table[column])`,
-/// `COUNTROWS(table)` or an iterator ([`iterator`]): `m` read with the relationship it activates.
+/// `COUNTROWS(table)` or an iterator ([`iterator_of`]): `m` read with the relationship it activates.
 fn activated(expr: &str) -> Option<Simple> {
     use bicraft_dax::ast::Expr;
     let (Some(Expr::Call { name, args, .. }), diags) = bicraft_dax::parse_expression(expr) else {
@@ -381,10 +426,17 @@ struct Dim<'m> {
     /// ([`whole`]): related many-to-many ([`relation_many`]), reached through such a dimension,
     /// or whose relationship's column the groups also hold as it is ([`grouped`]'s end).
     apart: bool,
+    /// Whether the visual or a filter reads its key column itself.
+    key_read: bool,
+    /// Grouped by the columns the visual reads and not by its key ([`slim`]).
+    keyless: bool,
+    /// Joined as its first [`JOINED_ROWS`] rows, which are all of them ([`joins`]).
+    cut: bool,
 }
 
 impl<'m> Dim<'m> {
     fn col(&mut self, c: &'m Column) {
+        self.key_read |= std::ptr::eq(c, self.key);
         if !std::ptr::eq(c, self.key) && !self.cols.iter().any(|x| std::ptr::eq(*x, c)) {
             self.cols.push(c);
         }
@@ -447,8 +499,10 @@ struct Grouped<'m> {
     /// Data columns of `table` the groups are keyed by.
     keys: Vec<&'m Column>,
     aggs: Vec<Agg>,
-    /// Measures rewritten over the aggregate columns: (name, new expression).
-    measures: Vec<(String, String)>,
+    /// The visual's measures taken apart, and its leaves this pass answers, each rewritten over
+    /// the aggregate columns: (its place in the leaves, its new expression).
+    parts: composite::Composite<'m>,
+    leaves: Vec<(usize, String)>,
     /// Hidden measures added to the copy: (name, expression).
     added: Vec<(String, String)>,
     swaps: Vec<Swap>,
@@ -463,6 +517,16 @@ struct Grouped<'m> {
     /// none), answered by a query of their own whose groups the copy stacks with the others'.
     pass: usize,
     passes: usize,
+    /// The passes are the visual's facts, one each, and not sets of relationships of one fact.
+    several: bool,
+    /// Whether the visual has values where the groups are only ([`composite::Composite::strict`]);
+    /// not over several facts, a dimension row of one having none of another.
+    strict: bool,
+    /// The visual's aggregations its filters read, answered by hidden measures of the copy
+    /// ([`Swap`] for a field): (the operand, the measure).
+    operands: Vec<(Operand, String)>,
+    /// What the source does with the groups before it sends them.
+    after: having::After,
 }
 
 impl<'m> Grouped<'m> {
@@ -593,11 +657,64 @@ impl<'m> Grouped<'m> {
         Some(())
     }
 
+    /// A hidden measure `expr` of the copy: its name.
+    fn measure(&mut self, expr: String) -> String {
+        let measure = format!("{}m{}", prefix(self.pass), self.added.len());
+        self.added.push((measure.clone(), expr));
+        measure
+    }
+
+    /// The implicit aggregation `function` of `c` read from the groups: as the copy's column of
+    /// that name (`None`), or as a DAX expression over hidden ones with what the visual calls it
+    /// and its type.
+    #[allow(clippy::type_complexity)]
+    fn aggregation(
+        &mut self,
+        function: &str,
+        c: &'m Column,
+    ) -> Option<Option<(String, &'static str, &'static str)>> {
+        let ordered = numeric(c.data_type) || c.data_type == DataType::DateTime;
+        match function {
+            "Sum" if numeric(c.data_type) => self.implicit(Func::Sum, c)?,
+            "Min" if ordered => self.implicit(Func::Min, c)?,
+            "Max" if ordered => self.implicit(Func::Max, c)?,
+            // "Count" is the distinct count: its values are keys
+            "Count" => self.key(c),
+            "Avg" if numeric(c.data_type) => {
+                let sum = dax_ref(&self.table.name, &self.hidden(Func::Sum, Some(c)));
+                let count = dax_ref(&self.table.name, &self.hidden(Func::Count, Some(c)));
+                let expr = format!("DIVIDE(SUM({sum}), SUM({count}))");
+                return Some(Some((expr, "Average", "double")));
+            }
+            "CountNonNull" if c.data_type != DataType::String => {
+                let count = dax_ref(&self.table.name, &self.hidden(Func::Count, Some(c)));
+                return Some(Some((format!("SUM({count})"), "Count", "int64")));
+            }
+            _ => return None,
+        }
+        Some(None)
+    }
+
+    /// The same of a filter, over hidden columns: the visual may show another aggregation of `c`.
+    /// `None` inside: read as the copy's column of that name (a distinct count).
+    fn operand(&mut self, function: &str, c: &'m Column) -> Option<Option<String>> {
+        let func = match function {
+            "Sum" => Func::Sum,
+            "Min" => Func::Min,
+            "Max" => Func::Max,
+            _ => return Some(self.aggregation(function, c)?.map(|(expr, ..)| expr)),
+        };
+        if !(numeric(c.data_type) || (func != Func::Sum && c.data_type == DataType::DateTime)) {
+            return None;
+        }
+        let column = dax_ref(&self.table.name, &self.hidden(func, Some(c)));
+        Some(Some(format!("{}({column})", function.to_ascii_uppercase())))
+    }
+
     /// Field `field` (an implicit aggregation labelled `label`) answered by a hidden measure
     /// `expr` of the copy.
     fn swap(&mut self, field: usize, expr: String, label: String, data_type: &'static str) {
-        let measure = format!("{}m{}", prefix(self.pass), self.added.len());
-        self.added.push((measure.clone(), expr));
+        let measure = self.measure(expr);
         self.swaps.push(Swap {
             field,
             measure,
@@ -640,12 +757,15 @@ fn data_column<'m>(t: &'m Table, name: &str) -> Option<&'m Column> {
         .find(|c| c.expression.is_none() && c.name.eq_ignore_ascii_case(name))
 }
 
-/// Whether a relationship from `fk` to `key` may be joined at the source: on whole numbers, or
-/// on texts, whose matches [`text_join`] checks before the join is sent.
+/// Whether a relationship from `fk` to `key` may be joined at the source: on whole numbers, on
+/// dates (the join folds on two columns of dates without a time of day only), or on texts, whose
+/// matches [`text_join`] checks before the join is sent.
 fn key_kinds(fk: &Column, key: &Column) -> bool {
     matches!(
         (fk.data_type, key.data_type),
-        (DataType::Int64, DataType::Int64) | (DataType::String, DataType::String)
+        (DataType::Int64, DataType::Int64)
+            | (DataType::DateTime, DataType::DateTime)
+            | (DataType::String, DataType::String)
     )
 }
 
@@ -946,6 +1066,46 @@ fn relation_many<'m>(
     found
 }
 
+/// The tables the filters of `t`'s rows may come from: `d` is one when active relationships lead
+/// from `t`, the many side, to it.
+fn reaches(model: &SemanticModel, t: &Table, d: &Table) -> bool {
+    let mut seen: Vec<&Table> = vec![t];
+    let mut i = 0;
+    while let Some(&at) = seen.get(i) {
+        for r in model.relationships.iter().filter(|r| r.is_active) {
+            if model_table(model, &r.from_table).is_some_and(|x| std::ptr::eq(x, at))
+                && let Some(to) = model_table(model, &r.to_table)
+                && !seen.iter().any(|x| std::ptr::eq(*x, to))
+            {
+                seen.push(to);
+            }
+        }
+        i += 1;
+    }
+    seen.iter().skip(1).any(|x| std::ptr::eq(*x, d))
+}
+
+/// Whether each of `facts` can be grouped on its own ([`Grouped::several`]): none is a dimension
+/// of another, and every active relationship of the model is many-to-one and filters one way, so a
+/// filter reaches a fact only from the tables the fact reaches.
+fn apart_facts(model: &SemanticModel, facts: &[&Table]) -> bool {
+    let is = |c: &Option<String>, default: bool, v: &[&str]| {
+        c.as_deref()
+            .map_or(default, |c| v.iter().any(|v| c.eq_ignore_ascii_case(v)))
+    };
+    let one_way = |r: &Relationship| {
+        is(&r.from_cardinality, true, &["many"])
+            && is(&r.to_cardinality, true, &["one"])
+            && is(&r.cross_filtering_behavior, true, &["oneDirection"])
+    };
+    model.relationships.iter().filter(|r| r.is_active).all(one_way)
+        && facts.iter().all(|t| {
+            facts
+                .iter()
+                .all(|d| std::ptr::eq(*t, *d) || !reaches(model, t, d))
+        })
+}
+
 /// Whether relationship `r` links tables `a` and `b` (either way).
 fn links(model: &SemanticModel, r: &Relationship, a: &Table, b: &Table) -> bool {
     match (model_table(model, &r.from_table), model_table(model, &r.to_table)) {
@@ -1087,6 +1247,9 @@ fn joinable<'m>(
         pass,
         upper: false,
         apart: false,
+        key_read: false,
+        keyless: false,
+        cut: false,
     })
 }
 
@@ -1114,14 +1277,16 @@ const SECURED: &str = "row-level security applies: the rows are read";
 /// Why: something of the visual reads more than the values of its own cells.
 const FEATURES: &str = "the visual uses what groups cannot answer (a calculation group, a \
                         decomposition tree, Show value as, sparklines, visual calculations, \
-                        conditional formatting, error bars, field parameters or a filter on values): \
-                        the rows are read";
+                        conditional formatting, error bars or field parameters): the rows are read";
 
-/// Why: a measure or field that is not one aggregate of the fact the source computes.
-const MEASURES: &str = "a measure or field that is not one aggregate of the DirectQuery table's \
+/// Why: a measure or field that is not made of aggregates of the fact the source computes.
+const MEASURES: &str = "a measure or field that is not made of aggregates of the DirectQuery table's \
                         columns the source computes (SUM, MIN, MAX, COUNT, AVERAGE, COUNTROWS, \
-                        DISTINCTCOUNT, an iterator over a row expression), or aggregates of several \
-                        tables: the rows are read";
+                        DISTINCTCOUNT, an iterator over a row expression) and of functions the \
+                        groups answer: the rows are read";
+
+/// Why: aggregates of several tables that are not facts apart ([`apart_facts`]).
+const SEVERAL: &str = "measures of several DirectQuery tables, one of which filters another, or in a                        model where a relationship filters both ways or is not many-to-one: the rows                        are read";
 
 /// Why: a filter that is not a condition on columns.
 const FILTERS: &str = "a filter the groups cannot test (not a condition on columns): the rows are read";
@@ -1154,6 +1319,14 @@ const ROW: &str = "an iterator whose row expression the source cannot compute as
 /// Why: a joined dimension's key is not unique at the source.
 const UNIQUE: &str = "a dimension whose key is not unique at the source (the join would repeat the \
                       fact's rows): the rows are read";
+
+/// Why: the groups would be about as many as the rows ([`spread`]).
+const SPREAD: &str = "the measures need about as many groups as the table has rows (each customer's \
+                      days, for last year's value by customer): the rows are read";
+
+/// Why: a top N filter would make too many groups ([`having::crowded`]).
+const CROWDED: &str = "a top N filter over many values of a column the visual does not show, which the \
+                       source did not tell: the rows are read";
 
 /// Why: the grouped query was not answered as the model's rows would be.
 const SENT: &str = "the grouped query would not run whole at the source, failed, counted rows the \
@@ -1300,56 +1473,87 @@ fn grouped<'m>(
         return None;
     }
     let p = plan(applied);
-    if !p.values.is_empty() {
+    // what its filters on values and its top N filters read
+    let mut operands: Vec<&Operand> = p.values.iter().flat_map(Cond::operands).collect();
+    operands.extend(p.items.iter().filter_map(|it| match it {
+        Item::TopN(t) => Some(&t.by),
+        Item::Cond(_) => None,
+    }));
+    if operands.iter().any(|o| matches!(o, Operand::Col { .. })) {
+        *why = Some(FILTERS);
         return None;
     }
-    // the measures the visual may evaluate (named anywhere in it), each a simple aggregate
+    // the measures the visual may evaluate (named anywhere in it), made of simple aggregates
     *why = Some(MEASURES);
     let text = serde_json::to_string(v).unwrap_or_default();
-    let mut measures: Vec<(&str, Simple)> = Vec::new();
+    let mut named: Vec<(&'m str, &'m str)> = Vec::new();
     for m in model.tables.iter().flat_map(|t| t.measures.iter()) {
         let quoted = serde_json::to_string(&m.name).unwrap_or_default();
-        if text.contains(&quoted) {
-            if m.extra.get("formatStringDefinition").is_some() {
-                return None;
-            }
-            let s = simple(&m.expression)
-                .or_else(|| iterator(&m.expression))
-                .or_else(|| activated(&m.expression))?;
-            // `[a]` names a measure before a column: such a name is not read as a column
-            let named = |c: &str| {
-                model
-                    .tables
-                    .iter()
-                    .flat_map(|t| t.measures.iter())
-                    .any(|x| x.name.eq_ignore_ascii_case(c))
-            };
-            if s.bare && s.column.iter().any(|c| named(c)) {
-                return None;
-            }
-            measures.push((m.name.as_str(), s));
+        let filters = operands
+            .iter()
+            .any(|o| matches!(o, Operand::Measure { name, .. } if name.eq_ignore_ascii_case(&m.name)));
+        if text.contains(&quoted) || filters {
+            named.push((m.name.as_str(), m.expression.as_str()));
         }
     }
-    // the fact: the one table every aggregation and measure reads
-    let mut fact: Option<&'m Table> = None;
-    let mut one = |t: &'m Table| -> Option<()> {
-        match fact {
-            Some(x) if !std::ptr::eq(x, t) => None,
-            _ => {
-                fact = Some(t);
-                Some(())
-            }
+    // the format string expressions of those it shows
+    let shown: Vec<(&'m str, &'m str)> = model
+        .tables
+        .iter()
+        .flat_map(|t| t.measures.iter())
+        .filter(|m| formats::is_format(m))
+        .map(|m| (m.name.as_str(), m.expression.as_str()))
+        .collect();
+    let mut parts = composite::read(model, &named, &shown, None)?;
+    // aggregates of several tables: those of the dimensions of one of them are the dimensions'
+    // own, computed from their rows
+    let top = composite::fact(model, &parts, |t, d| {
+        relation(model, t, d).is_some() || chain(model, t, d, None).is_some()
+    });
+    if let Some(Some(t)) = top {
+        parts = composite::read(model, &named, &shown, Some(t))?;
+    }
+    // `[a]` names a measure before a column: such a name is not read as a column
+    let is_measure = |c: &str| {
+        model
+            .tables
+            .iter()
+            .flat_map(|t| t.measures.iter())
+            .any(|x| x.name.eq_ignore_ascii_case(c))
+    };
+    if parts
+        .leaves
+        .iter()
+        .any(|l| l.simple.bare && l.simple.column.iter().any(|c| is_measure(c)))
+    {
+        return None;
+    }
+    let measures: Vec<&Simple> = parts.leaves.iter().map(|l| &l.simple).collect();
+    // the facts: the tables the aggregations and measures read, one but for a visual over several
+    let mut facts: Vec<&'m Table> = composite::aggregated(model, &parts)?;
+    let mut one = |table: &str| -> Option<()> {
+        let t = model_table(model, table)?;
+        if !facts.iter().any(|x| std::ptr::eq(*x, t)) {
+            facts.push(t);
         }
+        Some(())
     };
     for f in &v.fields {
         match &f.field {
-            FieldRef::Aggregation { table, .. } => one(model_table(model, table)?)?,
+            FieldRef::Aggregation { table, .. } => one(table)?,
             FieldRef::Other { .. } => return None,
             _ => {}
         }
     }
-    for (_, m) in &measures {
-        one(model_table(model, &m.table)?)?;
+    for o in &operands {
+        if let Operand::Agg { table, .. } = o {
+            one(table)?;
+        }
+    }
+    let several = facts.len() > 1;
+    if several && !apart_facts(model, &facts) {
+        *why = Some(SEVERAL);
+        return None;
     }
     // every table the visual reads
     let mut read: Vec<&'m Table> = Vec::new();
@@ -1365,12 +1569,26 @@ fn grouped<'m>(
             add(table)?;
         }
     }
-    for (_, m) in &measures {
-        add(&m.table)?;
+    for t in &facts {
+        add(&t.name)?;
+    }
+    for t in parts
+        .columns
+        .iter()
+        .map(|(t, _)| *t)
+        .chain(parts.rows.iter().copied())
+    {
+        add(&t.name)?;
     }
     *why = Some(FILTERS);
     for it in &p.items {
-        let Item::Cond(c) = it else { return None };
+        let c = match it {
+            Item::Cond(c) => c,
+            Item::TopN(t) => {
+                add(&t.table)?;
+                continue;
+            }
+        };
         for o in c.operands() {
             let Operand::Col { table, .. } = o else {
                 return None;
@@ -1379,11 +1597,19 @@ fn grouped<'m>(
         }
     }
     *why = Some(MEASURES);
-    let t = match (fact, read.as_slice()) {
-        (Some(t), _) => t,
-        (None, [t]) => *t,
+    let t = match (facts.as_slice(), read.as_slice()) {
+        ([t], _) | ([], [t]) => *t,
+        ([_, _, ..], _) => *facts.get(pass)?,
         _ => return None,
     };
+    // the groups are not the table's rows
+    if parts
+        .rows
+        .iter()
+        .any(|x| std::ptr::eq(*x, t) || facts.iter().any(|f| std::ptr::eq(*f, *x)))
+    {
+        return None;
+    }
     *why = Some(FACT);
     if !crate::storage_mode::is_direct_query(model, t)
         || crate::direct_query::runnable(s, t).is_err()
@@ -1397,7 +1623,7 @@ fn grouped<'m>(
     // and beside another pass no measure counts distinct values (a key of every pass's groups,
     // which the other passes' groups would count in the blank row)
     let mut activations: Vec<Option<&'m Relationship>> = Vec::with_capacity(measures.len());
-    for (_, m) in &measures {
+    for m in &measures {
         activations.push(match m.activates.as_deref() {
             Some(pair) => activatable(model, pair).ok()?,
             None => None,
@@ -1417,13 +1643,19 @@ fn grouped<'m>(
     if overs.is_empty() {
         overs.push(None);
     }
-    let over = *overs.get(pass)?;
+    let over = *overs.get(if several { 0 } else { pass })?;
+    if several && overs.iter().any(Option::is_some) {
+        return None;
+    }
     if overs.iter().flatten().any(|r| {
         !model_table(model, &r.from_table).is_some_and(|x| std::ptr::eq(x, t))
             || v.fields
                 .iter()
                 .any(|f| matches!(f.field, FieldRef::Aggregation { .. }))
-    }) || (overs.len() > 1 && measures.iter().any(|(_, m)| m.func == "DISTINCTCOUNT"))
+    }) || (overs.len() > 1 && measures.iter().any(|m| m.func == "DISTINCTCOUNT"))
+        // the other passes' groups hold a blank key of the relationships they do not join, which
+        // only the aggregates pass over
+        || (overs.iter().any(Option::is_some) && !parts.strict)
     {
         return None;
     }
@@ -1431,18 +1663,30 @@ fn grouped<'m>(
         table: t,
         keys: Vec::new(),
         aggs: Vec::new(),
-        measures: Vec::new(),
+        parts: composite::Composite::default(),
+        leaves: Vec::new(),
         added: Vec::new(),
         swaps: Vec::new(),
         dims: Vec::new(),
         reads: Vec::new(),
         guards: Vec::new(),
         pass,
-        passes: overs.len(),
+        passes: if several { facts.len() } else { overs.len() },
+        several,
+        strict: parts.strict && !several,
+        operands: Vec::new(),
+        after: having::After::default(),
     };
     *why = Some(TABLES);
     for d in read.iter().copied().filter(|x| !std::ptr::eq(*x, t)) {
         if g.dims.iter().any(|x| std::ptr::eq(x.table, d)) {
+            continue;
+        }
+        // of several facts, each is grouped by what it reaches; what none reaches is no group
+        if several && !reaches(model, t, d) {
+            if !facts.iter().any(|f| std::ptr::eq(*f, d) || reaches(model, f, d)) {
+                return None;
+            }
             continue;
         }
         if let Some(dim) = joinable(s, model, t, d, true, (over, pass)) {
@@ -1467,6 +1711,9 @@ fn grouped<'m>(
                 pass,
                 upper: false,
                 apart: true,
+                key_read: false,
+                keyless: false,
+                cut: false,
             });
             continue;
         }
@@ -1504,6 +1751,9 @@ fn grouped<'m>(
                                     pass,
                                     upper: false,
                                     apart: false,
+                                    key_read: false,
+                                    keyless: false,
+                                    cut: false,
                                 })
                             }
                             None => None,
@@ -1533,6 +1783,9 @@ fn grouped<'m>(
                                 pass,
                                 upper: false,
                                 apart: true,
+                                key_read: false,
+                                keyless: false,
+                                cut: false,
                             }
                         }
                     };
@@ -1556,7 +1809,10 @@ fn grouped<'m>(
                 g.key(b?);
             }
         } else {
-            let d = g.dims.iter_mut().find(|d| std::ptr::eq(d.table, tt))?;
+            let Some(d) = g.dims.iter_mut().find(|d| std::ptr::eq(d.table, tt)) else {
+                // another fact's, or a dimension this one does not reach: it filters no row of it
+                return several.then_some(());
+            };
             d.col(c);
             if let Some(b) = by {
                 d.col(b?);
@@ -1567,47 +1823,54 @@ fn grouped<'m>(
     for (i, f) in v.fields.iter().enumerate() {
         match &f.field {
             FieldRef::Column { table, column: name } => column(&mut g, table, name)?,
-            FieldRef::Aggregation { column, function, .. } => {
+            FieldRef::Aggregation {
+                table,
+                column,
+                function,
+            } => {
+                if !t.name.eq_ignore_ascii_case(table) {
+                    continue;
+                }
                 let c = data_column(t, column)?;
-                let label = |what: &str| format!("{what} of {}", c.name);
-                match function.as_str() {
-                    "Sum" if numeric(c.data_type) => g.implicit(Func::Sum, c)?,
-                    "Min" if numeric(c.data_type) || c.data_type == DataType::DateTime => {
-                        g.implicit(Func::Min, c)?
-                    }
-                    "Max" if numeric(c.data_type) || c.data_type == DataType::DateTime => {
-                        g.implicit(Func::Max, c)?
-                    }
-                    // "Count" is the distinct count: its values are keys
-                    "Count" => g.key(c),
-                    "Avg" if numeric(c.data_type) => {
-                        let sum = dax_ref(&t.name, &g.hidden(Func::Sum, Some(c)));
-                        let count = dax_ref(&t.name, &g.hidden(Func::Count, Some(c)));
-                        let expr = format!("DIVIDE(SUM({sum}), SUM({count}))");
-                        g.swap(i, expr, label("Average"), "double");
-                    }
-                    "CountNonNull" if c.data_type != DataType::String => {
-                        let count = dax_ref(&t.name, &g.hidden(Func::Count, Some(c)));
-                        g.swap(i, format!("SUM({count})"), label("Count"), "int64");
-                    }
-                    _ => return None,
+                if let Some((expr, what, data_type)) = g.aggregation(function, c)? {
+                    g.swap(i, expr, format!("{what} of {}", c.name), data_type);
                 }
             }
             FieldRef::Measure { .. } | FieldRef::Other { .. } => {}
         }
     }
-    for it in &p.items {
-        if let Item::Cond(c) = it {
-            for o in c.operands() {
-                if let Operand::Col { table, column: name } = o {
-                    column(&mut g, table, name)?;
-                }
-            }
+    for o in &operands {
+        if let Operand::Agg {
+            table,
+            column,
+            function,
+        } = o
+            && t.name.eq_ignore_ascii_case(table)
+            && !g.operands.iter().any(|(x, _)| x == *o)
+            && let Some(expr) = g.operand(function, data_column(t, column)?)?
+        {
+            let measure = g.measure(expr);
+            g.operands.push(((*o).clone(), measure));
         }
     }
+    for it in &p.items {
+        match it {
+            Item::Cond(c) => {
+                for o in c.operands() {
+                    if let Operand::Col { table, column: name } = o {
+                        column(&mut g, table, name)?;
+                    }
+                }
+            }
+            Item::TopN(x) => column(&mut g, &x.table, &x.column)?,
+        }
+    }
+    for (x, name) in &parts.columns {
+        column(&mut g, &x.name, name)?;
+    }
     *why = Some(MEASURES);
-    for ((name, m), a) in measures.iter().zip(&activations) {
-        if !same(*a, over) {
+    for ((leaf, m), a) in measures.iter().enumerate().zip(&activations) {
+        if !same(*a, over) || !t.name.eq_ignore_ascii_case(&m.table) {
             continue;
         }
         // the copy keeps the model's relationships: an activating measure still activates its
@@ -1671,6 +1934,9 @@ fn grouped<'m>(
                                                     pass,
                                                     upper: false,
                                                     apart: false,
+                                                    key_read: false,
+                                                    keyless: false,
+                                                    cut: false,
                                                 }
                                             }
                                         };
@@ -1766,7 +2032,7 @@ fn grouped<'m>(
                 g.reads
                     .push(c.source_column.clone().unwrap_or_else(|| c.name.clone()));
             }
-            g.measures.push(((*name).to_string(), activate(expr)));
+            g.leaves.push((leaf, activate(expr)));
             *why = Some(MEASURES);
             continue;
         }
@@ -1794,7 +2060,7 @@ fn grouped<'m>(
             }
             _ => return None,
         };
-        g.measures.push(((*name).to_string(), activate(expr)));
+        g.leaves.push((leaf, activate(expr)));
     }
     if g.settle().is_none() {
         *why = Some(COLUMNS);
@@ -1824,8 +2090,126 @@ fn grouped<'m>(
         *why = Some(COLUMNS);
         return None;
     }
+    g.parts = parts;
     *why = None;
     Some(g)
+}
+
+/// The dimensions of `g` grouped by the columns the visual reads instead of by their key
+/// ([`Dim::keyless`]): a visual by category and year then gets a group per category and year, not
+/// one per product and day. Only a dimension related to the fact itself, read by no other table's
+/// join, its key by nothing, and whose rows no measure counts ([`composite::Composite::rows`]):
+/// nothing then sees how many rows of it a value of its columns has, nor whether a blank one is a
+/// row's or the blank row's.
+fn slim(g: &mut Grouped<'_>) {
+    if g.passes != 1 && !g.several {
+        return;
+    }
+    let before: Vec<usize> = g.dims.iter().filter_map(|d| d.after).collect();
+    for (j, d) in g.dims.iter_mut().enumerate() {
+        d.keyless = d.keyed
+            && !d.apart
+            && d.after.is_none()
+            && !d.key_read
+            && !d.cols.is_empty()
+            && !before.contains(&j)
+            && !g.parts.rows.iter().any(|x| std::ptr::eq(*x, d.table));
+    }
+}
+
+/// The groups `data` related to dimension `d`, the `j`-th, read without its key: a number per
+/// combination of the columns read, in the groups' relationship column and as the key of the
+/// dimension's rows. The rows are the groups' combinations, or with `held` (the dimension as its
+/// source holds it, [`whole`]) those of its rows, each once; a group then of no such row, whose
+/// columns are all blank, belongs to the blank row. `None` for a group of another combination
+/// (the source changed between the two queries).
+fn numbered(
+    model: &SemanticModel,
+    d: &Dim<'_>,
+    j: usize,
+    data: &LiteralTable,
+    held: Option<&LiteralTable>,
+) -> Option<(LiteralTable, LiteralTable)> {
+    let first = held.map_or(0, |h| h.rows);
+    let rows = first.checked_add(data.rows)?;
+    // each column's values of both, coded together: a text spelt two ways is one value
+    let mut cols: Vec<Arc<ColData>> = Vec::with_capacity(d.cols.len());
+    for (k, c) in d.cols.iter().enumerate() {
+        let of = data.columns.get(&dim_col(d.pass, j, k).to_lowercase())?;
+        cols.push(match held {
+            None => Arc::clone(of),
+            Some(h) => {
+                let own = h.columns.get(&c.name.to_lowercase())?;
+                let values: Vec<CellValue> = (0..h.rows)
+                    .map(|r| cell(own, r))
+                    .chain((0..data.rows).map(|r| cell(of, r)))
+                    .collect();
+                let values = crate::datasrc::stored_values(model, true, &values);
+                Arc::new(ColData::from_stored(values).ok()?)
+            }
+        });
+    }
+    let key = |n: u32| match d.key.data_type {
+        DataType::String => CellValue::Text(n.to_string()),
+        DataType::DateTime => CellValue::DateTime(f64::from(n)),
+        _ => CellValue::Int(i64::from(n)),
+    };
+    let mut seen: HashMap<Vec<u32>, u32> = HashMap::new();
+    let mut kept: Vec<usize> = Vec::new();
+    let mut fk: Vec<CellValue> = Vec::with_capacity(data.rows);
+    for r in 0..rows {
+        let row: Vec<u32> = cols.iter().map(|c| c.codes.get(r)).collect::<Option<_>>()?;
+        let known = seen.get(&row).copied();
+        let n = match known {
+            Some(n) => Some(n),
+            // code 0 is blank
+            None if held.is_some() && r >= first => {
+                if row.iter().any(|c| *c != 0) {
+                    return None;
+                }
+                None
+            }
+            None => {
+                let n = u32::try_from(seen.len()).ok()?.checked_add(1)?;
+                seen.insert(row, n);
+                kept.push(r);
+                Some(n)
+            }
+        };
+        if r >= first {
+            fk.push(n.map_or(CellValue::Null, key));
+        }
+    }
+    let mut groups = data.columns.clone();
+    groups.insert(d.fk.name.to_lowercase(), Arc::new(ColData::from_stored(fk).ok()?));
+    let mut columns = HashMap::new();
+    for c in d.table.columns.iter().filter(|c| c.expression.is_none()) {
+        let values: Vec<CellValue> = if std::ptr::eq(c, d.key) {
+            (1..=u32::try_from(kept.len()).ok()?).map(key).collect()
+        } else {
+            match d.cols.iter().position(|x| std::ptr::eq(*x, c)) {
+                Some(k) => {
+                    let from = cols.get(k)?;
+                    kept.iter().map(|r| cell(from, *r)).collect()
+                }
+                None => vec![CellValue::Null; kept.len()],
+            }
+        };
+        columns.insert(
+            c.name.to_lowercase(),
+            Arc::new(ColData::from_stored(values).ok()?),
+        );
+    }
+    Some((
+        LiteralTable {
+            rows: data.rows,
+            columns: groups,
+        },
+        LiteralTable {
+            rows: kept.len(),
+            columns,
+        },
+    ))
 }
 
 /// The source query of `g`: the fact's columns `read` and conditions (in `pushed`, by table),
@@ -1870,7 +2254,7 @@ fn joined_query(
         if let Some((_, c)) = pushed.iter().find(|(x, _)| std::ptr::eq(*x, d.table)) {
             dconds.extend(c.iter().map(|p| p.m.clone()));
         }
-        let (mut cols, mut names) = if d.keyed {
+        let (mut cols, mut names) = if d.keyed && !d.keyless {
             (vec![key.clone()], vec![dim_key(d.pass, j)])
         } else {
             (Vec::new(), Vec::new())
@@ -1889,6 +2273,12 @@ fn joined_query(
             dconds.join(" and "),
         ));
         let (mut left, mut right) = (last.clone(), format!("bicraft_dq_dim{j}"));
+        if d.cut {
+            out.push_str(&format!(
+                "    bicraft_dq_dimrows{j} = Table.FirstN({right}, {JOINED_ROWS}),\n"
+            ));
+            right = format!("bicraft_dq_dimrows{j}");
+        }
         let (mut lkey, mut rkey) = (d.via.clone().unwrap_or_else(|| source(d.fk)), key.clone());
         // keys spelt several ways: both upper-cased without trailing spaces ([`text_join`])
         if d.upper {
@@ -1921,16 +2311,212 @@ fn joined_query(
     Some(out)
 }
 
+/// The first column of the answer to `text`, a query over `t`'s, when the source runs it whole.
+fn first_column(s: &Session, model: &SemanticModel, t: &Table, text: &str) -> Option<Vec<CellValue>> {
+    let expr = crate::direct_query::source_query(t)?;
+    let opts = options(s, model, t, &expr, text).ok()?;
+    let folded = bicraft_data::m::folding::probe(text, &opts)
+        .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded);
+    if !folded {
+        return None;
+    }
+    let data = bicraft_data::m::folding::diagnose(text, &opts)
+        .ok()?
+        .result
+        .ok()?;
+    Some(data.columns().first()?.values.clone())
+}
+
+/// A row count a source sent.
+fn counted(v: &CellValue) -> Option<usize> {
+    match v {
+        CellValue::Int(n) => usize::try_from(*n).ok(),
+        CellValue::Real(x) if x.is_finite() && *x >= 0.0 && x.fract() == 0.0 => format!("{x}").parse().ok(),
+        _ => None,
+    }
+}
+
+/// Most rows of a dimension read whole rather than joined at the source.
+const MAX_READ_WHOLE: usize = 100_000;
+
+/// Most groups the dimensions read whole rather than joined may make, where there are several.
+const MAX_SPLIT: f64 = 10_000.0;
+
+/// The same where the source joins slowly ([`SLOW_JOINS`]), when each of those groups stands for
+/// [`FEW_GROUPS`] rows or more.
+const MAX_SPLIT_SLOW: f64 = 200_000.0;
+const FEW_GROUPS: f64 = 20.0;
+
+/// The connectors whose servers join by looking each row of the fact up (nested loops): grouping
+/// the fact by its keys and relating the groups is quicker, and so is a joined table cut to its
+/// first rows, which such a server keeps and indexes by the key instead of merging it into the
+/// statement (G281, measured on MariaDB 10.11).
+const SLOW_JOINS: &[&str] = &["mysql", "mariadb"];
+
+/// The rows a small dimension is cut to where joins are slow ([`Dim::cut`]): far more than it has
+/// ([`MAX_READ_WHOLE`]). A large one kept so would cost more than its lookups.
+const JOINED_ROWS: usize = 1_000_000;
+
+/// Whether every connector of the query of `t` is one of `names`.
+fn runs_on(s: &Session, t: &Table, names: &[&str]) -> bool {
+    let Some(expr) = crate::direct_query::source_query(t) else {
+        return false;
+    };
+    let used = crate::query_folding::needed_connectors(s, &expr);
+    !used.is_empty() && used.iter().all(|c| names.contains(c))
+}
+
+/// How many combinations of the columns read of `d` its rows `rows` hold.
+fn combinations(d: &Dim<'_>, rows: &LiteralTable) -> usize {
+    let cols: Vec<&ColData> = d
+        .cols
+        .iter()
+        .filter_map(|c| rows.columns.get(&c.name.to_lowercase()).map(|c| &**c))
+        .collect();
+    let distinct: HashSet<Vec<Option<u32>>> = (0..rows.rows)
+        .map(|r| cols.iter().map(|c| c.codes.get(r)).collect())
+        .collect();
+    distinct.len()
+}
+
+/// `n` as a factor of a number of groups, at least 1.
+fn factor(n: usize) -> f64 {
+    u32::try_from(n).map_or(f64::INFINITY, f64::from).max(1.0)
+}
+
+/// Reads whole the dimensions of `g` the source need not join ([`Grouped::apart`]): the fact is
+/// grouped by its own key of each, which spares the source a join of every row, and a grouping by
+/// the dimension's texts. That makes a group per key and not per combination of the columns read,
+/// so with several dimensions only those that keep the groups within [`MAX_SPLIT`], the one that
+/// adds fewest first; the only one, up to [`MAX_READ_WHOLE`] rows. `counts`: each dimension's
+/// keys, where it is joined.
+fn fewer_joins(
+    s: &Session,
+    model: &SemanticModel,
+    g: &mut Grouped<'_>,
+    counts: &[Option<usize>],
+    pushed: &[(&Table, Vec<Pushed>)],
+) {
+    if let [Some(keys)] = counts {
+        if *keys <= MAX_READ_WHOLE {
+            g.apart(0);
+        }
+        return;
+    }
+    // every dimension related to the fact itself, joined and small
+    let mut groups = 1.0f64;
+    let mut adds: Vec<(usize, f64)> = Vec::with_capacity(counts.len());
+    for (j, (d, keys)) in g.dims.iter().zip(counts).enumerate() {
+        let Some(keys) = keys.filter(|k| *k <= MAX_READ_WHOLE && d.keyed && d.after.is_none()) else {
+            return;
+        };
+        let read = if d.key_read {
+            keys
+        } else {
+            let Some((rows, _)) = whole(s, model, d, pushed) else {
+                return;
+            };
+            combinations(d, &rows)
+        };
+        groups *= factor(read);
+        if d.vals.is_empty() {
+            adds.push((j, factor(keys) / factor(read)));
+        }
+    }
+    adds.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let within = |most: f64| -> Vec<usize> { splits(groups, &adds, most) };
+    let mut chosen = within(MAX_SPLIT);
+    // the rows are counted only where more groups would spare a join
+    if within(MAX_SPLIT_SLOW) != chosen
+        && runs_on(s, g.table, SLOW_JOINS)
+        && let Some(rows) = fact_rows(s, model, g, pushed).and_then(|n| u32::try_from(n).ok())
+    {
+        chosen = within((f64::from(rows) / FEW_GROUPS).clamp(MAX_SPLIT, MAX_SPLIT_SLOW));
+    }
+    for j in chosen {
+        g.apart(j);
+    }
+}
+
+/// Which dimensions are read whole for `groups` groups to stay within `most`: each of `adds` (the
+/// dimension, how many times the groups its keys make), fewest first, while they do.
+fn splits(mut groups: f64, adds: &[(usize, f64)], most: f64) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (j, by) in adds {
+        if groups * by <= most {
+            groups *= by;
+            out.push(*j);
+        }
+    }
+    out
+}
+
+/// Fewest combinations of the dimensions for which [`spread`] counts the fact's rows.
+const MANY_COMBINATIONS: f64 = 1_000_000.0;
+
+/// Whether `rows` rows spread over `combinations` of the dimensions fill more groups than half
+/// the rows, each combination as likely as another.
+fn few_per_group(combinations: f64, rows: f64) -> bool {
+    combinations * (1.0 - (-rows / combinations).exp()) > rows / 2.0
+}
+
+/// Whether the groups of `g`, whose dimensions are read whole, would be about as many as the
+/// fact's rows: last year's value by customer keeps a group per customer and day. Sending, relating
+/// and evaluating them then costs more than the rows. The dimensions' combinations are counted
+/// first, and the rows at the source only when there are many.
+fn spread(s: &Session, model: &SemanticModel, g: &Grouped<'_>, pushed: &[(&Table, Vec<Pushed>)]) -> bool {
+    if g.strict {
+        return false;
+    }
+    let mut many = 1.0f64;
+    for d in g.dims.iter().filter(|d| d.keyed && d.after.is_none()) {
+        let Some((rows, _)) = whole(s, model, d, pushed) else {
+            return false;
+        };
+        many *= factor(if d.keyless {
+            combinations(d, &rows)
+        } else {
+            rows.rows
+        });
+    }
+    many >= MANY_COMBINATIONS
+        && fact_rows(s, model, g, pushed)
+            .and_then(|n| u32::try_from(n).ok())
+            .is_some_and(|n| few_per_group(many, f64::from(n)))
+}
+
+/// How many rows of the fact of `g` its own conditions among `pushed` keep, counted at the source
+/// and kept for the session.
+fn fact_rows(
+    s: &Session,
+    model: &SemanticModel,
+    g: &Grouped<'_>,
+    pushed: &[(&Table, Vec<Pushed>)],
+) -> Option<usize> {
+    let expr = crate::direct_query::source_query(g.table)?;
+    let conds = pushed
+        .iter()
+        .find(|(x, _)| std::ptr::eq(*x, g.table))
+        .map_or(&[][..], |(_, c)| c.as_slice());
+    let text = wrap(&expr, None, conds, Some("{}, {{\"n\", each Table.RowCount(_)}}"));
+    let key = key_of(s, g.table, &text);
+    let known = cache(s).counts.get(&key).copied();
+    if let Some(n) = known {
+        return n;
+    }
+    let n = first_column(s, model, g.table, &text).and_then(|n| n.first().and_then(counted));
+    cache(s).counts.insert(key, n);
+    n
+}
+
 /// Whether the key of dimension `d` holds each non-null value once at the source: the number of
 /// its non-null rows (one folded `COUNT(*)`) equals the number of its distinct non-null values
 /// (one folded `GROUP BY` of the key), kept for the session. A key held twice would repeat the
 /// fact's rows in the join, while DAX relates each fact row to every dimension row of its key
-/// value, so such a dimension leaves the visual on the rows. `false` when the source would not
-/// answer both queries whole.
-fn unique_key(s: &Session, model: &SemanticModel, d: &Dim<'_>) -> bool {
-    let Some(expr) = crate::direct_query::source_query(d.table) else {
-        return false;
-    };
+/// value, so such a dimension leaves the visual on the rows. The number of keys; `None` when some
+/// key is held twice or the source would not answer both queries whole.
+fn unique_key(s: &Session, model: &SemanticModel, d: &Dim<'_>) -> Option<usize> {
+    let expr = crate::direct_query::source_query(d.table)?;
     let expr = expr.as_str();
     let key = d.key.source_column.clone().unwrap_or_else(|| d.key.name.clone());
     let read = [key.clone()];
@@ -1955,30 +2541,13 @@ fn unique_key(s: &Session, model: &SemanticModel, d: &Dim<'_>) -> bool {
     if let Some(u) = known {
         return u;
     }
-    let read = |text: &str| -> Option<Vec<CellValue>> {
-        let opts = options(s, model, d.table, expr, text).ok()?;
-        let folded = bicraft_data::m::folding::probe(text, &opts)
-            .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded);
-        if !folded {
-            return None;
-        }
-        let data = bicraft_data::m::folding::diagnose(text, &opts)
-            .ok()?
-            .result
-            .ok()?;
-        Some(data.columns().first()?.values.clone())
-    };
-    let count = |v: &CellValue| match v {
-        CellValue::Int(n) => usize::try_from(*n).ok(),
-        CellValue::Real(x) if x.is_finite() && *x >= 0.0 && x.fract() == 0.0 => format!("{x}").parse().ok(),
-        _ => None,
-    };
+    let read = |text: &str| first_column(s, model, d.table, text);
     let unique = match (read(&rows), read(&distinct)) {
         (Some(n), Some(keys)) => {
-            let n = n.first().map_or(Some(0), count);
-            n == Some(keys.len())
+            let n = n.first().map_or(Some(0), counted);
+            n.filter(|n| *n == keys.len())
         }
-        _ => false,
+        _ => None,
     };
     cache(s).unique.insert(cache_key, unique);
     unique
@@ -2089,6 +2658,8 @@ fn union_rows(a: &LiteralTable, b: &LiteralTable, key: &str) -> Option<LiteralTa
 struct Answer {
     fetched: Vec<Column>,
     f: Arc<Fetched>,
+    /// The groups as the copy holds them (numbered by [`numbered`] for a dimension without key).
+    data: Arc<LiteralTable>,
     broken: bool,
 }
 
@@ -2118,10 +2689,15 @@ fn answer(
             .enumerate()
             .find(|(_, d)| d.keyed && std::ptr::eq(d.fk, c))
         {
-            fetched.push(Column {
-                source_column: Some(dim_key(d.pass, j)),
-                ..c.clone()
-            });
+            if d.keyless {
+                // numbered here ([`numbered`])
+                absent.push(c.clone());
+            } else {
+                fetched.push(Column {
+                    source_column: Some(dim_key(d.pass, j)),
+                    ..c.clone()
+                });
+            }
             continue;
         }
         match g.aggs.iter().find(|a| a.target == c.name) {
@@ -2189,7 +2765,9 @@ fn answer(
     }
     let mut keys: Vec<String> = g.keys.iter().map(|c| m_text(&source(c))).collect();
     for (j, d) in g.dims.iter().enumerate().filter(|(_, d)| d.keyed && !d.apart) {
-        keys.push(m_text(&dim_key(d.pass, j)));
+        if !d.keyless {
+            keys.push(m_text(&dim_key(d.pass, j)));
+        }
         keys.extend((0..d.cols.len()).map(|k| m_text(&dim_col(d.pass, j, k))));
     }
     let aggs: Vec<String> = g
@@ -2223,7 +2801,7 @@ fn answer(
         .unwrap_or_default();
     let expr = crate::direct_query::source_query(t)?;
     let expr = expr.as_str();
-    let text = joined_query(g, &read, pushed, &group)?;
+    let text = g.after.wrap(joined_query(g, &read, pushed, &group)?);
     let key = key_of(s, t, &text);
 
     // only a query the source runs whole: else the rows, as before
@@ -2235,13 +2813,20 @@ fn answer(
                 bicraft_data::m::folding::probe(&text, &opts)
                     .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded)
             });
-            cache(s).folds.insert(key.clone(), f);
+            cache(s).folds.insert(key, f);
             f
         }
     };
     if !folds {
         return None;
     }
+    // two visuals may send one statement and read a column of it by two names: an implicit sum as
+    // the fact's own column, a measure's as a hidden one
+    let names: Vec<(&str, Option<&str>)> = fetched
+        .iter()
+        .map(|c| (c.name.as_str(), c.source_column.as_deref()))
+        .collect();
+    let key = key_of(s, t, &format!("{text}\n{names:?}"));
     let cached = cache(s).get(&key);
     let f: Arc<Fetched> = match cached {
         Some(f) => f,
@@ -2279,7 +2864,13 @@ fn answer(
             broken |= (0..data.rows).any(|r| key.codes.get(r) == Some(0));
         }
     }
-    Some(Answer { fetched, f, broken })
+    let data = Arc::clone(&f.data);
+    Some(Answer {
+        fetched,
+        f,
+        data,
+        broken,
+    })
 }
 
 /// Dimension `d` as its source holds it, with the conditions `pushed` sends it (its key and the
@@ -2313,6 +2904,96 @@ fn whole(
     Some((LiteralTable { rows, columns }, Arc::clone(&f.meta)))
 }
 
+/// How the source joins each dimension of `g` ([`Dim::upper`], [`Dim::cut`]), or that it is read
+/// whole; how many keys each one joined has. `None`, with `why`, when one cannot be read so.
+fn joins(
+    s: &Session,
+    model: &SemanticModel,
+    g: &mut Grouped<'_>,
+    why: &mut Option<&'static str>,
+) -> Option<Vec<Option<usize>>> {
+    let slow = runs_on(s, g.table, SLOW_JOINS);
+    let mut counts: Vec<Option<usize>> = vec![None; g.dims.len()];
+    // the dimensions in the order they were joined, each before those joined after it
+    for j in 0..g.dims.len() {
+        let d = g.dims.get(j)?;
+        if d.apart {
+            continue;
+        }
+        let upper = match text_join(s, model, d) {
+            KeyJoin::Exact => false,
+            KeyJoin::Upper => true,
+            // text keys the source cannot match as the model does: the dimension read whole,
+            // DAX relating the keys as stored
+            KeyJoin::Whole => {
+                if g.apart(j).is_none() {
+                    *why = Some(SPELT);
+                    return None;
+                }
+                continue;
+            }
+            KeyJoin::Unread => {
+                *why = Some(COLLATION);
+                return None;
+            }
+        };
+        let Some(keys) = unique_key(s, model, d) else {
+            *why = Some(UNIQUE);
+            return None;
+        };
+        let d = g.dims.get_mut(j)?;
+        d.upper = upper;
+        d.cut = slow && keys <= MAX_READ_WHOLE;
+        if let Some(x) = counts.get_mut(j) {
+            *x = Some(keys);
+        }
+    }
+    Some(counts)
+}
+
+/// The dimensions several facts share related to each by the same numbers: one is grouped without
+/// its key ([`Dim::keyless`]) for every fact, by the same columns, or for none.
+fn same_keys(gs: &mut [Grouped<'_>]) {
+    let mut keyed: Vec<*const Table> = Vec::new();
+    for d in gs.iter().flat_map(|g| g.dims.iter()) {
+        let same = gs
+            .iter()
+            .flat_map(|g| g.dims.iter())
+            .filter(|x| std::ptr::eq(x.table, d.table))
+            .all(|x| {
+                x.keyless
+                    && x.cols.len() == d.cols.len()
+                    && x.cols.iter().zip(&d.cols).all(|(a, b)| std::ptr::eq(*a, *b))
+            });
+        if !same {
+            keyed.push(std::ptr::from_ref(d.table));
+        }
+    }
+    for d in gs.iter_mut().flat_map(|g| g.dims.iter_mut()) {
+        d.keyless &= !keyed.contains(&std::ptr::from_ref(d.table));
+    }
+}
+
+/// `o` read as the operand `read_as` gives for it.
+fn read_operand(o: &mut Operand, read_as: &[(&Operand, Operand)]) {
+    if let Some((_, to)) = read_as.iter().find(|(from, _)| **from == *o) {
+        *o = to.clone();
+    }
+}
+
+/// The operands of `c` read as `read_as` gives them.
+fn read_operands(c: &mut Cond, read_as: &[(&Operand, Operand)]) {
+    match c {
+        Cond::In { exprs, .. } => exprs.iter_mut().for_each(|o| read_operand(o, read_as)),
+        Cond::Cmp { left, .. } | Cond::Text { left, .. } => read_operand(left, read_as),
+        Cond::Not(x) => read_operands(x, read_as),
+        Cond::And(a, b) | Cond::Or(a, b) => {
+            read_operands(a, read_as);
+            read_operands(b, read_as);
+        }
+    }
+}
+
 /// The data of `v` from groups its DirectQuery table's source computed; `None`: the visual takes
 /// the row path (`preview_dq.rs`). A visual of several passes ([`Grouped::pass`]) sends one
 /// query per pass, each over the same keys, and the copy of the fact holds the groups of every
@@ -2320,7 +3001,30 @@ fn whole(
 /// and a relationship's column holds the joined key only in the groups of the passes that join
 /// its dimension, so each measure adds up its own pass's groups, through its own relationship,
 /// and a group one pass has and another lacks shows blank for the other's measures, as DAX does.
+///
+/// The formats of its values come from the same groups when a measure has a dynamic format string
+/// (`preview_dq_formats.rs`) and the caller shows them ([`State::dq_formats`]).
 pub(super) fn compute(
+    s: &Session,
+    st: &mut State,
+    model: &SemanticModel,
+    v: &Visual,
+    applied: &Applied,
+    limits: &PreviewLimits,
+    why: &mut Option<&'static str>,
+) -> Option<Value> {
+    if s.direct_query.allow.is_empty() || s.direct_query.rows_only || !formats::has_any(model, v) {
+        return from_groups(s, st, model, v, applied, limits, why);
+    }
+    *why = Some(MEASURES);
+    if !st.dq_formats {
+        return None;
+    }
+    let with = formats::with_measures(model, v)?;
+    from_groups(s, st, &with, v, applied, limits, why)
+}
+
+fn from_groups(
     s: &Session,
     st: &mut State,
     model: &SemanticModel,
@@ -2336,71 +3040,75 @@ pub(super) fn compute(
     for pass in 1..passes {
         gs.push(grouped(s, st, model, v, applied, pass, why)?);
     }
-    let t = gs.first()?.table;
-    for g in &mut gs {
-        // the dimensions in the order they were joined, each before those joined after it
-        for j in 0..g.dims.len() {
-            let d = g.dims.get(j)?;
-            if d.apart {
-                continue;
-            }
-            let upper = match text_join(s, model, d) {
-                KeyJoin::Exact => false,
-                KeyJoin::Upper => true,
-                // text keys the source cannot match as the model does: the dimension read whole,
-                // DAX relating the keys as stored
-                KeyJoin::Whole => {
-                    if g.apart(j).is_none() {
-                        *why = Some(SPELT);
-                        return None;
-                    }
-                    continue;
-                }
-                KeyJoin::Unread => {
-                    *why = Some(COLLATION);
-                    return None;
-                }
-            };
-            if !unique_key(s, model, d) {
-                *why = Some(UNIQUE);
-                return None;
-            }
-            g.dims.get_mut(j)?.upper = upper;
-        }
+    let several = gs.first()?.several;
+    if having::crowded(s, model, v, applied) {
+        *why = Some(CROWDED);
+        return None;
     }
     let pushed = pushable(s, st, model, v, applied);
+    for g in &mut gs {
+        let counts = joins(s, model, g, why)?;
+        if (passes == 1 || several) && !s.direct_query.joined {
+            fewer_joins(s, model, g, &counts, &pushed);
+        }
+        slim(g);
+    }
+    if several {
+        same_keys(&mut gs);
+    }
+    let others = others::of(s, model, &mut gs, &pushed);
+    if let [g] = gs.as_mut_slice() {
+        g.after = having::of(s, model, v, applied, g);
+    }
+    if gs.iter().any(|g| spread(s, model, g, &pushed)) {
+        *why = Some(SPREAD);
+        return None;
+    }
     *why = Some(SENT);
-    let answers: Vec<Answer> = gs
+    let mut answers: Vec<Answer> = gs
         .iter()
         .map(|g| answer(s, model, g, &pushed))
         .collect::<Option<_>>()?;
-    // the copied fact: the columns some pass returns, then the model's others (blank)
-    let mut columns: Vec<Column> = Vec::new();
-    for c in answers.iter().flat_map(|a| a.fetched.iter()) {
-        if !columns.iter().any(|x| x.name == c.name) {
-            columns.push(c.clone());
-        }
-    }
-    for c in t.columns.iter().filter(|c| c.expression.is_none()) {
-        if !columns.iter().any(|x| x.name == c.name) {
-            columns.push(c.clone());
+    // the facts: the table every pass groups, or each pass's own
+    let mut facts: Vec<&Table> = Vec::new();
+    for g in &gs {
+        if !facts.iter().any(|x| std::ptr::eq(*x, g.table)) {
+            facts.push(g.table);
         }
     }
     let mut copy = model.clone();
-    let at = model.tables.iter().position(|x| std::ptr::eq(x, t))?;
-    let ct = copy.tables.get_mut(at)?;
-    ct.columns = columns;
-    for (name, expr) in gs.iter().flat_map(|g| g.added.iter()) {
-        ct.measures.push(Measure {
-            name: name.clone(),
-            expression: expr.clone(),
-            is_hidden: true,
-            ..Measure::default()
-        });
+    for i in &others.left_out {
+        copy.relationships.get_mut(*i)?.is_active = false;
     }
-    for (name, expr) in gs.iter().flat_map(|g| g.measures.iter()) {
+    for t in &facts {
+        // the copied fact: the columns some pass returns, then the model's others (blank)
+        let mut columns: Vec<Column> = Vec::new();
+        let returned = gs.iter().zip(&answers).filter(|(g, _)| std::ptr::eq(g.table, *t));
+        for c in returned
+            .flat_map(|(_, a)| a.fetched.iter())
+            .chain(t.columns.iter().filter(|c| c.expression.is_none()))
+        {
+            if !columns.iter().any(|x| x.name == c.name) {
+                columns.push(c.clone());
+            }
+        }
+        let at = model.tables.iter().position(|x| std::ptr::eq(x, *t))?;
+        let ct = copy.tables.get_mut(at)?;
+        ct.columns = columns;
+        let own = gs.iter().filter(|g| std::ptr::eq(g.table, *t));
+        for (name, expr) in own.flat_map(|g| g.added.iter()) {
+            ct.measures.push(Measure {
+                name: name.clone(),
+                expression: expr.clone(),
+                is_hidden: true,
+                ..Measure::default()
+            });
+        }
+    }
+    let edits: Vec<&(usize, String)> = gs.iter().flat_map(|g| g.leaves.iter()).collect();
+    for (name, expr) in gs.first()?.parts.rewritten(&edits)? {
         for m in copy.tables.iter_mut().flat_map(|x| x.measures.iter_mut()) {
-            if m.name == *name {
+            if m.name == name {
                 m.expression = expr.clone();
             }
         }
@@ -2412,17 +3120,33 @@ pub(super) fn compute(
             p.mode = Some("directQuery".into());
         }
     }
-    let t2 = copy.tables.get(at)?.clone();
     // each dimension's rows the groups name, from every pass that joins it; a dimension the
     // visual reads as the source holds it when a chain breaks ([`whole`])
     let broken = answers.iter().any(|a| a.broken);
     let mut dims: Vec<(usize, LiteralTable)> = Vec::new();
     let mut read_whole: Vec<(String, Arc<Meta>)> = Vec::new();
-    for (g, a) in gs.iter().zip(&answers) {
+    for (g, a) in gs.iter().zip(answers.iter_mut()) {
         for (j, d) in g.dims.iter().enumerate() {
             let i = model.tables.iter().position(|x| std::ptr::eq(x, d.table))?;
+            if d.keyless {
+                let held = if g.strict {
+                    None
+                } else {
+                    let (rows, meta) = whole(s, model, d, &pushed)?;
+                    read_whole.push((d.table.name.to_lowercase(), meta));
+                    Some(rows)
+                };
+                let (data, rows) = numbered(model, d, j, &a.data, held.as_ref())?;
+                a.data = Arc::new(data);
+                // several facts: numbered from the dimension's rows, the same for each
+                if !dims.iter().any(|(x, _)| *x == i) {
+                    dims.push((i, rows));
+                }
+                continue;
+            }
             // a many-to-many dimension is always read so ([`relation_many`])
-            let rows = if (broken && d.keyed) || d.apart {
+            // a value outside the groups may be a dimension row's no group names
+            let rows = if ((broken || !g.strict) && d.keyed) || d.apart {
                 if dims.iter().any(|(x, _)| *x == i) {
                     continue;
                 }
@@ -2430,7 +3154,7 @@ pub(super) fn compute(
                 read_whole.push((d.table.name.to_lowercase(), meta));
                 rows
             } else {
-                dim_rows(d, j, &a.f.data)?
+                dim_rows(d, j, &a.data)?
             };
             match dims.iter_mut().find(|(x, _)| *x == i) {
                 Some((_, have)) => *have = union_rows(have, &rows, &d.key.name.to_lowercase())?,
@@ -2438,30 +3162,46 @@ pub(super) fn compute(
             }
         }
     }
-    let data: Arc<LiteralTable> = match answers.as_slice() {
-        [a] => Arc::clone(&a.f.data),
-        _ => {
-            let parts: Vec<&LiteralTable> = answers.iter().map(|a| &*a.f.data).collect();
-            Arc::new(stacked(&parts)?)
-        }
-    };
     let mut iso = isolated(st);
+    for x in &others.blank {
+        let rows = Arc::new(others::blank_row(x)?);
+        iso.literal
+            .insert(x.name.to_lowercase(), (literal_key(x), Ok(rows)));
+    }
+    for t in &facts {
+        let parts: Vec<&Arc<LiteralTable>> = gs
+            .iter()
+            .zip(&answers)
+            .filter(|(g, _)| std::ptr::eq(g.table, *t))
+            .map(|(_, a)| &a.data)
+            .collect();
+        let data = match parts.as_slice() {
+            [data] => Arc::clone(data),
+            _ => Arc::new(stacked(&parts.iter().map(|d| &***d).collect::<Vec<_>>())?),
+        };
+        let at = model.tables.iter().position(|x| std::ptr::eq(x, *t))?;
+        iso.literal.insert(
+            t.name.to_lowercase(),
+            (literal_key(copy.tables.get(at)?), Ok(data)),
+        );
+    }
     for (i, rows) in dims {
         let dt = copy.tables.get(i)?;
         iso.literal
             .insert(dt.name.to_lowercase(), (literal_key(dt), Ok(Arc::new(rows))));
     }
     iso.dq_model = Some(Arc::new(copy));
-    iso.literal
-        .insert(t.name.to_lowercase(), (literal_key(&t2), Ok(Arc::clone(&data))));
     // implicit averages and counts: their fields read the hidden measures
-    let swaps: Vec<&Swap> = gs.iter().flat_map(|g| g.swaps.iter()).collect();
+    let swaps: Vec<(&Table, &Swap)> = gs
+        .iter()
+        .flat_map(|g| g.swaps.iter().map(move |sw| (g.table, sw)))
+        .collect();
     let swapped;
     let visual = if swaps.is_empty() {
         v
     } else {
         let mut w = v.clone();
-        for sw in &swaps {
+        for (t, sw) in &swaps {
             let b = w.fields.get_mut(sw.field)?;
             b.field = FieldRef::Measure {
                 table: t.name.clone(),
@@ -2471,13 +3211,59 @@ pub(super) fn compute(
         swapped = w;
         &swapped
     };
+    // and the filters on them
+    let read_as: Vec<(&Operand, Operand)> = gs
+        .iter()
+        .flat_map(|g| g.operands.iter().map(move |o| (g.table, o)))
+        .map(|(t, (o, measure))| {
+            let table = t.name.clone();
+            let name = measure.clone();
+            (o, Operand::Measure { table, name })
+        })
+        .collect();
+    let replaced;
+    let applied = if read_as.is_empty() {
+        applied
+    } else {
+        let mut a = applied.clone();
+        for it in &mut a.items {
+            match it {
+                Item::Cond(c) => read_operands(c, &read_as),
+                Item::TopN(t) => read_operand(&mut t.by, &read_as),
+            }
+        }
+        replaced = a;
+        &replaced
+    };
+    // an answer without a filter the evaluator gave up on is none (`compute_inner` then shows the
+    // visual unfiltered): the values may be too many one by one, and not all at once
+    let ignored = !plan(applied).ignored.is_empty();
+    let answered = |d: &Value| {
+        d.get("status").and_then(Value::as_str) == Some("ok")
+            && (ignored || d.get("filters_ignored").and_then(Value::as_bool) != Some(true))
+    };
     let mut d = compute_visual(s, &mut iso, visual, applied, limits);
-    if d.get("status").and_then(Value::as_str) != Some("ok") {
+    // too many cells one by one: all at once, which may read a table no measure filters (none
+    // here activates a relationship, so the tables filtered are held)
+    if !answered(&d)
+        && gs
+            .iter()
+            .flat_map(|g| &g.parts.leaves)
+            .all(|l| l.simple.activates.is_none())
+    {
+        iso.dq_groups = true;
+        d = compute_visual(s, &mut iso, visual, applied, limits);
+    }
+    if !answered(&d) {
         return None;
     }
     *why = None;
+    if formats::has_any(model, v) {
+        super::super::general::formats::add(s, &mut iso, visual, applied, limits, &mut d);
+        formats::settle(&mut d);
+    }
     // the swapped fields keep their name, kind and type
-    for sw in &swaps {
+    for (_, sw) in &swaps {
         let shown = v.fields.get(sw.field).and_then(|b| b.display_name.clone());
         if let Some(c) = d.get_mut("columns").and_then(|c| c.get_mut(sw.field)) {
             c["name"] = json!(shown.unwrap_or_else(|| sw.label.clone()));
@@ -2485,39 +3271,38 @@ pub(super) fn compute(
             c["data_type"] = json!(sw.data_type);
         }
     }
-    // one note for every pass's statement
-    let meta = match answers.as_slice() {
-        [a] => Arc::clone(&a.f.meta),
-        _ => {
-            let mut filters: Vec<String> = Vec::new();
-            for f in answers.iter().flat_map(|a| a.f.meta.filters.iter()) {
-                if !filters.contains(f) {
-                    filters.push(f.clone());
-                }
-            }
-            Arc::new(Meta {
-                connectors: answers.first()?.f.meta.connectors.clone(),
-                queries: answers
-                    .iter()
-                    .flat_map(|a| a.f.meta.queries.iter().cloned())
-                    .collect(),
-                rows: answers.iter().map(|a| a.f.meta.rows).sum(),
-                millis: answers
-                    .iter()
-                    .fold(0u64, |n, a| n.saturating_add(a.f.meta.millis)),
-                filters,
-                path: "aggregate",
-            })
-        }
-    };
     let mut metas = std::collections::HashMap::new();
     let mut used = iso.dq_used.clone();
-    for name in std::iter::once(t)
-        .chain(gs.iter().flat_map(|g| g.dims.iter()).map(|d| d.table))
-        .map(|x| x.name.to_lowercase())
-    {
-        metas.insert(name.clone(), Arc::clone(&meta));
-        used.insert(name);
+    used.retain(|t| !others.blank.iter().any(|x| x.name.eq_ignore_ascii_case(t)));
+    for t in &facts {
+        // one note for every pass's statement
+        let of: Vec<(&Grouped<'_>, &Meta)> = gs
+            .iter()
+            .zip(&answers)
+            .filter(|(g, _)| std::ptr::eq(g.table, *t))
+            .map(|(g, a)| (g, &*a.f.meta))
+            .collect();
+        let mut filters: Vec<String> = Vec::new();
+        for f in of.iter().flat_map(|(_, m)| m.filters.iter()) {
+            if !filters.contains(f) {
+                filters.push(f.clone());
+            }
+        }
+        let meta = Arc::new(Meta {
+            connectors: of.first()?.1.connectors.clone(),
+            queries: of.iter().flat_map(|(_, m)| m.queries.iter().cloned()).collect(),
+            rows: of.iter().map(|(_, m)| m.rows).sum(),
+            millis: of.iter().fold(0u64, |n, (_, m)| n.saturating_add(m.millis)),
+            filters,
+            path: "aggregate",
+        });
+        for name in std::iter::once(*t)
+            .chain(of.iter().flat_map(|(g, _)| g.dims.iter()).map(|d| d.table))
+            .map(|x| x.name.to_lowercase())
+        {
+            metas.entry(name.clone()).or_insert_with(|| Arc::clone(&meta));
+            used.insert(name);
+        }
     }
     metas.extend(read_whole);
     note(s, model, &mut d, &used, &metas);
@@ -2527,6 +3312,17 @@ pub(super) fn compute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`iterator_of`] of the text `expr`.
+    fn iterator(expr: &str) -> Option<Simple> {
+        let (Some(e), diags) = bicraft_dax::parse_expression(expr) else {
+            return None;
+        };
+        if !diags.is_empty() {
+            return None;
+        }
+        iterator_of(&e)
+    }
 
     /// The evaluator's iterators over rows `a / b` (0 divisors: +∞, -∞, NaN for 0 / 0, both
     /// infinities) are what [`infinite`] gives from the finite rows' aggregate and the counts by
@@ -2579,6 +3375,26 @@ mod tests {
         }
         for v in ["\"inf\"", "\"-inf\"", "\"NaN\""] {
             assert!(seen.contains(v), "{v}: {seen}");
+        }
+    }
+
+    /// The dimensions that add the fewest groups are read whole first, those past the bound joined.
+    #[test]
+    fn dimensions_are_read_whole_while_the_groups_stay_few() {
+        let adds = [(2, 2.0), (0, 50.0), (1, 365.0)];
+        assert_eq!(splits(21.0, &adds, 41.0), Vec::<usize>::new());
+        assert_eq!(splits(21.0, &adds, 10_000.0), [2, 0]);
+        assert_eq!(splits(21.0, &adds, 1_000_000.0), [2, 0, 1]);
+    }
+
+    /// Grouping is for fewer groups than rows: many rows over few combinations, not few rows over
+    /// many, whatever the number of combinations past the rows.
+    #[test]
+    fn groups_as_many_as_the_rows_are_told_apart() {
+        for rows in [2e6, 5e6, 1e9] {
+            assert!(!few_per_group(rows / 100.0, rows));
+            assert!(few_per_group(rows, rows));
+            assert!(few_per_group(rows * 1e6, rows));
         }
     }
 

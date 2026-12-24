@@ -466,11 +466,17 @@ pub fn copy(app: &mut App, ctx: &egui::Context, visual: &str) -> bool {
 }
 
 /// The cell hit of the keyboard's focused data point `at` in `visual` (`crate::point_keys`):
-/// the cell at the left of its region (a table's row: its first cell drawn).
+/// the cell at the start of its region (a table's row: its first cell drawn, at the right in a table
+/// read from right to left).
 fn focused_hit<'a>(app: &'a App, visual: &str, at: usize) -> Option<&'a Hit> {
     let t = crate::point_keys::targets(app, visual).into_iter().nth(at)?;
-    let (x, y, _, h) = t.bounds;
-    let hit = bicraft_render::hits::hit_at(hits(app), x + 1.0, y + h / 2.0)?;
+    let (x, y, w, h) = t.bounds;
+    let start = if app.reads_rtl(visual) {
+        x + w - 1.0
+    } else {
+        x + 1.0
+    };
+    let hit = bicraft_render::hits::hit_at(hits(app), start, y + h / 2.0)?;
     (hit.visual == visual && body_cell(hit).is_some()).then_some(hit)
 }
 
@@ -486,16 +492,14 @@ pub fn focused_centre(app: &App, visual: &str, at: usize) -> Option<(f32, f32)> 
     Some((x + w / 2.0, y + h / 2.0))
 }
 
-/// Shift and an arrow, with a cell of a table or matrix focused from the keyboard: the
-/// selection grows from that cell to the next one drawn that way. True when a key was taken.
+/// Shift and an arrow, with a cell of a table or matrix focused from the keyboard, or one clicked
+/// while no visual is selected: the selection grows from that cell to the next one drawn that way. True when a key was taken.
 /// Escape clears the selection (and goes on to the data points' own Escape).
 pub fn keys(app: &mut App, ui: &Ui) -> bool {
     if app.cells.is_some() && ui.input(|i| i.key_pressed(Key::Escape)) {
         app.cells = None;
     }
-    let Some((visual, at)) = crate::point_keys::focus(ui.ctx()) else {
-        return false;
-    };
+    let focus = crate::point_keys::focus(ui.ctx());
     let step = [
         (Key::ArrowLeft, (0i64, -1i64)),
         (Key::ArrowRight, (0, 1)),
@@ -514,9 +518,19 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
     let Some((key, (dr, dc))) = step else {
         return false;
     };
-    let Some((r, c, rows)) = focused_cell(app, &visual, at) else {
+    let start_at = match focus {
+        Some((visual, at)) => focused_cell(app, &visual, at).map(|cell| (visual, cell)),
+        // no visual selected (the phone layout read on a narrow window): from the cell clicked
+        None if crate::canvas::selection(app).is_empty() => app
+            .cells
+            .as_ref()
+            .and_then(|s| s.anchor.map(|(r, c)| (s.visual.clone(), (r, c, s.rows)))),
+        None => None,
+    };
+    let Some((visual, (r, c, rows))) = start_at else {
         return false;
     };
+    let dc = if app.reads_rtl(&visual) { -dc } else { dc };
     ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, key));
     let mine = app.cells.as_ref().is_some_and(|s| s.visual == visual);
     if !mine || app.cells.as_ref().is_some_and(|s| s.anchor.is_none()) {

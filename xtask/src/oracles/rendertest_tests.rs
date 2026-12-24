@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::read_json;
 use super::rendertest::{self, Item, PROJECT};
-use super::tempdir::TempDir;
+use crate::tempdir::TempDir;
 
 fn fixture_dir() -> PathBuf {
     crate::root().join("testsupport").join("rendertest")

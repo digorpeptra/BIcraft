@@ -165,6 +165,14 @@ pub(crate) fn apply(
     params: &Value,
     f: impl FnOnce(&mut SemanticModel) -> Result<Edit, String>,
 ) -> Result<Value, String> {
+    apply_boxed(s, params, Box::new(f))
+}
+
+/// What an edit does to the model.
+type EditFn<'a> = Box<dyn FnOnce(&mut SemanticModel) -> Result<Edit, String> + 'a>;
+
+/// [`apply`], compiled once instead of once per editing command.
+fn apply_boxed(s: &mut Session, params: &Value, f: EditFn<'_>) -> Result<Value, String> {
     let force = force(params)?;
     let update_report = opt_bool(params, "update_report")?.unwrap_or(false);
     let current = model(s)?;
@@ -898,6 +906,7 @@ pub(crate) fn model_new(s: &mut Session, p: &Value) -> Result<Value, String> {
     s.model = Some(empty_model(name, culture));
     crate::source_settings::forget_confirmation(s);
     s.vpax_statistics = None;
+    s.import_notes = None;
     s.model_error = None;
     s.dirty = true;
     s.report = None;

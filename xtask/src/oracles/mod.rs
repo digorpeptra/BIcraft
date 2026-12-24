@@ -45,9 +45,6 @@ mod slicers;
 mod states;
 mod storage_compare;
 mod synth;
-#[cfg(test)]
-#[path = "../../../testsupport/tempdir.rs"]
-mod tempdir;
 mod tmdl_model;
 mod viscalc;
 

@@ -45,7 +45,7 @@ BinaryFormat.7BitEncodedUnsignedInteger(binary as binary) as any | Reads an unsi
 BinaryFormat.Binary(optional length as any) as function | A format that reads bytes: a count of them (a number or a format that reads it), or all the rest.
 BinaryFormat.Byte(binary as binary) as any | Reads one byte as a number from 0 to 255.
 BinaryFormat.ByteOrder(binaryFormat as function, byteOrder as number) as function | The format reading its numbers in another byte order (big-endian by default).
-BinaryFormat.Choice(binaryFormat as function, chooseFunction as function, optional type as nullable type, optional combineFormats as nullable logical) as function | A format that reads a value, then the value read by the format the function picks for it.
+BinaryFormat.Choice(binaryFormat as function, chooseFunction as function, optional type as nullable type, optional combineFunction as nullable function) as function | A format that reads a value, then the value read by the format the function picks for it; the last function combines the two.
 BinaryFormat.Decimal(binary as binary) as any | Reads a 16-byte .NET decimal number.
 BinaryFormat.Double(binary as binary) as any | Reads an 8-byte floating-point number.
 BinaryFormat.Group(binaryFormat as function, group as list, optional extra as nullable function, optional lastKey as any) as function | A format that reads items each introduced by a key, as a list in the order the group lists them.
@@ -194,6 +194,7 @@ Diagnostics.ActivityId() as nullable text | An identifier of the running evaluat
 Diagnostics.CorrelationId() as nullable text | An identifier relating the evaluation's requests; null without a clock.
 Diagnostics.Trace(traceLevel as number, message as anynonnull, value as any, optional delayed as nullable logical) as any | Writes a trace message and returns the value unchanged.
 Double.From(value as any, optional culture as nullable text) as nullable number | Converts a value to a double-precision number.
+DeltaLake.Table(directory as table, optional options as nullable record) as any | The rows of a Delta Lake table's last version, from the listing of its folder as a tree (Folder.Contents); deletion vectors, nested columns and reader features BIcraft does not know are refused.
 Duration.Days(duration as nullable duration) as nullable number | The days part of a duration.
 Duration.From(value as any) as nullable duration | Converts text or a number of days to a duration.
 Duration.FromText(text as nullable text) as nullable duration | Reads a duration written as text (d.hh:mm:ss).
@@ -409,6 +410,7 @@ Table.AggregateTableColumn(table as table, column as text, aggregations as list)
 Table.AlternateRows(table as table, offset as number, skip as number, take as number) as table | From offset, keeps take rows then skips skip rows, again and again.
 Table.ApproximateRowCount(table as table) as number | The number of rows, which may be an estimate.
 Table.Buffer(table as table, optional options as nullable record) as table | Evaluates a table once and keeps it in memory.
+Table.ClearDown(table as table, columns as list) as table | Makes the listed columns null in each row where all of them repeat the row before.
 Table.Column(table as table, column as text) as list | The values of one column, as a list.
 Table.ColumnCount(table as table) as number | The number of columns.
 Table.ColumnNames(table as table) as list | The column names, in order.
@@ -626,14 +628,18 @@ Xml.Tables(contents as any, optional options as nullable record, optional encodi
 pub(crate) const CONSTANTS: &str = "\
 How a sort orders values | Order.Ascending Order.Descending
 How two tables join | JoinKind.Inner JoinKind.LeftOuter JoinKind.RightOuter JoinKind.FullOuter JoinKind.LeftAnti JoinKind.RightAnti JoinKind.LeftSemi JoinKind.RightSemi
-How a join is worked out | JoinAlgorithm.Dynamic
+How a join is worked out | JoinAlgorithm.Dynamic JoinAlgorithm.PairwiseHash JoinAlgorithm.SortMerge JoinAlgorithm.LeftHash JoinAlgorithm.RightHash JoinAlgorithm.LeftIndex JoinAlgorithm.RightIndex
+A side of a join | JoinSide.Left JoinSide.Right
+When a buffered value is read | BufferMode.Eager BufferMode.Delayed
+The level of a trace message | TraceLevel.Critical TraceLevel.Error TraceLevel.Warning TraceLevel.Information TraceLevel.Verbose
+The end a search counts from | RelativePosition.FromStart RelativePosition.FromEnd
 What a step does with a missing field or column | MissingField.Error MissingField.Ignore MissingField.UseNull
 How Table.Group groups rows | GroupKind.Local GroupKind.Global
 How quotes are read in delimited text | QuoteStyle.None QuoteStyle.Csv
 How CSV values are quoted | CsvStyle.QuoteAfterDelimiter CsvStyle.QuoteAlways
 The byte order of the numbers a binary format reads | ByteOrder.LittleEndian ByteOrder.BigEndian
 How often an item of a binary group appears | BinaryOccurrence.Optional BinaryOccurrence.Required BinaryOccurrence.Repeating
-A compression format | Compression.GZip Compression.Deflate Compression.Snappy Compression.Brotli Compression.LZ4 Compression.Zstandard
+A compression format | Compression.None Compression.GZip Compression.Deflate Compression.Snappy Compression.Brotli Compression.LZ4 Compression.Zstandard
 How bytes are written as text | BinaryEncoding.Base64 BinaryEncoding.Hex
 Which occurrences a search returns | Occurrence.First Occurrence.Last Occurrence.All
 How a number is rounded | RoundingMode.Up RoundingMode.Down RoundingMode.AwayFromZero RoundingMode.TowardZero RoundingMode.ToEven
@@ -648,7 +654,7 @@ The culture of the evaluation | Culture.Current
 The parameter node of an expression tree | RowExpression.Row ItemExpression.Item
 The protocol of a Spark connection | SparkProtocol.Standard SparkProtocol.Azure SparkProtocol.HTTP
 The transport of a Hive LLAP connection | HiveProtocol.Standard HiveProtocol.HTTP
-A type | Any.Type None.Type Null.Type Logical.Type Number.Type Text.Type Date.Type DateTime.Type DateTimeZone.Type Time.Type Duration.Type Binary.Type List.Type Record.Type Table.Type Function.Type Type.Type Int64.Type Int32.Type Int16.Type Int8.Type Byte.Type Double.Type Single.Type Decimal.Type Currency.Type Percentage.Type RankKind.Type PercentileMode.Type SparkProtocol.Type HiveProtocol.Type
+A type | Any.Type None.Type Null.Type Logical.Type Number.Type Text.Type Date.Type DateTime.Type DateTimeZone.Type Time.Type Duration.Type Binary.Type List.Type Record.Type Table.Type Function.Type Type.Type Int64.Type Int32.Type Int16.Type Int8.Type Byte.Type Double.Type Single.Type Decimal.Type Currency.Type Percentage.Type RankKind.Type PercentileMode.Type BinaryEncoding.Type BinaryOccurrence.Type BufferMode.Type ByteOrder.Type Compression.Type CsvStyle.Type Day.Type ExtraValues.Type GroupKind.Type JoinAlgorithm.Type JoinKind.Type JoinSide.Type MissingField.Type Occurrence.Type Order.Type Precision.Type QuoteStyle.Type RelativePosition.Type RoundingMode.Type TextEncoding.Type TraceLevel.Type SparkProtocol.Type HiveProtocol.Type
 ";
 
 /// The M keywords, with what each one does.

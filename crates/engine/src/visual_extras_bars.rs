@@ -37,12 +37,16 @@ pub(super) const ERROR_PROPS: &[&str] = &[
     "barWidth",
     "markerShow",
     "markerShape",
+    "markerSize",
     "shadeShow",
     "shadeBandStyle",
     "shadeColor",
     "shadeTransparency",
     "labelShow",
+    "labelFormat",
+    "labelColor",
     "tooltipShow",
+    "tooltipFormat",
 ];
 const ERROR_KEYS: &[&str] = &[
     "kind",
@@ -58,12 +62,16 @@ const ERROR_KEYS: &[&str] = &[
     "width",
     "marker",
     "marker_shape",
+    "marker_size",
     "band",
     "band_style",
     "band_color",
     "transparency",
     "data_label",
+    "label_format",
+    "label_color",
     "tooltip",
+    "tooltip_format",
 ];
 /// The `plotAreaShading` properties modelled.
 pub(super) const SHADING_PROPS: &[&str] = &[
@@ -93,6 +101,8 @@ pub(crate) const MARKER_SHAPES: &[&str] = &[
     "plus",
     "none",
 ];
+/// The theme schema's `error.labelFormat` and `error.tooltipFormat` values.
+pub(crate) const BOUND_FORMATS: &[&str] = &["absolute", "relativeNumeric", "relativePercentage", "range"];
 /// The theme schema's `error.shadeBandStyle` values.
 pub(crate) const BAND_STYLES: &[&str] = &["fill", "line", "fillLine"];
 
@@ -114,12 +124,16 @@ const ERROR_OPTS: &[Opt] = &[
     ("width", "barWidth", Kind::Num(0.0, 100.0)),
     ("marker", "markerShow", Kind::Bool),
     ("marker_shape", "markerShape", Kind::Enum(MARKER_SHAPES)),
+    ("marker_size", "markerSize", Kind::Num(1.0, 50.0)),
     ("band", "shadeShow", Kind::Bool),
     ("band_style", "shadeBandStyle", Kind::Enum(BAND_STYLES)),
     ("band_color", "shadeColor", Kind::Color),
     ("transparency", "shadeTransparency", Kind::Num(0.0, 100.0)),
     ("data_label", "labelShow", Kind::Bool),
+    ("label_format", "labelFormat", Kind::Enum(BOUND_FORMATS)),
+    ("label_color", "labelColor", Kind::Color),
     ("tooltip", "tooltipShow", Kind::Bool),
+    ("tooltip_format", "tooltipFormat", Kind::Enum(BOUND_FORMATS)),
 ];
 const SHADING_OPTS: &[Opt] = &[
     ("upper_color", "upperShadingColor", Kind::Color),
@@ -236,7 +250,7 @@ fn bound_field(ctx: &Ctx<'_>, v: &Visual, text: &str, what: &str) -> Result<Fiel
 
 /// An `error_bars` line: `{kind, measure?, upper?, lower?, relative?, show?, bar?, color?,
 /// match_series?, width?, marker?, marker_shape?, band?, band_style?, band_color?, transparency?,
-/// data_label?, tooltip?}`.
+/// data_label?, label_format?, label_color?, marker_size?, tooltip?, tooltip_format?}`.
 pub(super) fn parse_error(
     o: &Map<String, Value>,
     what: &str,

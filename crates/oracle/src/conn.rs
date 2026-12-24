@@ -705,7 +705,7 @@ impl Conn {
     }
 
     /// Runs `sql` (a statement that returns no rows, e.g. `SELECT * FROM t WHERE 1 = 0`): its
-    /// columns.
+    /// columns, those of a type BIcraft does not read too: a query that leaves them out runs.
     pub fn describe(&mut self, sql: &str) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.query_each(sql, 0, &mut |_, _| Ok(()))
     }
@@ -1111,7 +1111,9 @@ impl Query {
                 if columns.is_empty() {
                     return Err(bad("an answer without columns"));
                 }
-                for col in &columns {
+                // no row is asked for: only the columns are described (`Conn::describe`)
+                let read = columns.iter().filter(|_| self.max_rows > 0);
+                for col in read {
                     if let Some(why) = types::refused(col.ora) {
                         return Err(Fault::Error(ConnectError::new(
                             ConnectErrorKind::DataSource,

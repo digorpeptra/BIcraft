@@ -1,0 +1,1 @@
+Driver={Cloudera ODBC Driver for Apache Hive};Host=h;Schema=s;ThriftTransport=2;HTTPPath=cliservice

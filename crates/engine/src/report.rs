@@ -5,7 +5,7 @@
 //! are resolved against the open model (see `refs.rs`). Pages and visuals get 20-hex-digit names,
 //! like Power BI Desktop gives them; they become PBIR folder names.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bicraft_model::SemanticModel;
 use bicraft_report::{FieldBinding, FieldRef, Page, Position, Report, Visual};
@@ -17,6 +17,7 @@ use crate::refs::{
     ParsedField, SiteKind, check_field, field_json, field_text, find_refs, parse_field, raw_documents_ref,
     resolve_field, same_field,
 };
+use crate::roles::Typed;
 use crate::{Session, Source};
 
 /// Page `displayOption` values.
@@ -218,14 +219,27 @@ pub(crate) fn opt_index(p: &Value, key: &str) -> Result<Option<usize>, String> {
     }
 }
 
-/// A data role name: `Values`, `Category`, `Y`, `Rows`…
+/// A built-in visual's data role name: `Values`, `Category`, `Y`, `Rows`…
 pub(crate) fn check_role(role: &str) -> Result<(), String> {
-    if role.is_empty() || role.len() > 100 || !role.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(format!(
-            "`{role}` is not a data role name like Values, Category, Y, Legend or Rows"
-        ));
+    if role.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        check_any_role(role)
+    } else {
+        Err(not_a_role(role))
+    }
+}
+
+/// A data role name of any visual: a custom visual's may be a few words (the capabilities schema
+/// lets a condition name a role of letters, digits, `_`, `-` and spaces).
+pub(crate) fn check_any_role(role: &str) -> Result<(), String> {
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.');
+    if role.trim().is_empty() || role.len() > 100 || !role.chars().all(plain) {
+        return Err(not_a_role(role));
     }
     Ok(())
+}
+
+fn not_a_role(role: &str) -> String {
+    format!("`{role}` is not a data role name like Values, Category, Y, Legend or Rows")
 }
 
 /// Data-role findings of an edit: errors fail it (unless `force`, which keeps them as warnings),
@@ -385,7 +399,12 @@ pub(crate) fn mentions(v: &Value, text: &str, depth: usize) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) fn report_new(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &[])?;
+    allow(p, &["base_theme"])?;
+    let without_base = match opt_str(p, "base_theme")? {
+        None | Some("fluent2") => false,
+        Some("none") => true,
+        Some(_) => return Err("`base_theme` must be \"fluent2\" or \"none\"".into()),
+    };
     if s.report.is_some() {
         return Err("a report is already open; edit it with page.* and visual.* commands".into());
     }
@@ -396,7 +415,12 @@ pub(crate) fn report_new(s: &mut Session, p: &Value) -> Result<Value, String> {
         ));
     }
     let name = new_object_name(|_| false);
-    let report = bicraft_pbip::blank_report(&name);
+    let mut report = bicraft_pbip::blank_report(&name);
+    if without_base {
+        // as BIcraft wrote new reports until 2026-12-13: Desktop draws the classic look
+        // (docs/formats/pbip.md, "Base theme of a new report")
+        report.theme_collection = Some(json!({}));
+    }
     let out = json!({
         "pages": [{"name": name, "display_name": report.pages.first().map(|p| p.display_name.clone())}],
         "active_page": name,
@@ -507,7 +531,30 @@ impl Issues {
 
 pub(crate) fn report_validate(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &[])?;
-    report_validation(s, true)
+    report_checked(s)
+}
+
+/// Every check of `report.validate`: [`report_validation`] with the schemas, then the labels that
+/// do not read on their bars, which are drawn to be found ([`crate::label_contrast`]).
+pub(crate) fn report_checked(s: &Session) -> Result<Value, String> {
+    let mut out = report_validation(s, true)?;
+    let faint = crate::label_contrast::faint_labels(s, report_ref(s)?);
+    let mut issues = Issues::default();
+    for (at, message) in faint.warnings {
+        issues.push(false, at, message);
+    }
+    if issues.warnings > 0 {
+        let before = out["warning_count"].as_u64().unwrap_or(0);
+        out["warning_count"] = json!(before.saturating_add(issues.warnings as u64));
+        if let Some(list) = out["issues"].as_array_mut() {
+            let room = MAX_ISSUES.saturating_sub(list.len());
+            list.extend(issues.list.into_iter().take(room));
+        }
+    }
+    if faint.unchecked > 0 {
+        out["labels_not_checked"] = json!(faint.unchecked);
+    }
+    Ok(out)
 }
 
 /// `report.validate` on a shared borrow (also used by [`Session::snapshot`]). `schemas: false`
@@ -543,6 +590,7 @@ pub(crate) fn report_validation(s: &Session, schemas: bool) -> Result<Value, Str
         );
     }
     let mut page_names = HashSet::new();
+    let mut customs: HashMap<String, Option<bicraft_visuals::VisualType>> = HashMap::new();
     for page in &r.pages {
         let at = json!({"page": page.display_name});
         if !page_names.insert(page.name.to_lowercase()) {
@@ -560,12 +608,20 @@ pub(crate) fn report_validation(s: &Session, schemas: bool) -> Result<Value, Str
             .collect();
         for v in &page.visuals {
             let at = json!({"page": page.display_name, "visual": v.name});
-            for i in crate::roles::check_bindings(model, v.visual_type.as_deref(), &v.fields) {
+            let name = v.visual_type.as_deref();
+            let custom = name.and_then(|n| {
+                customs
+                    .entry(n.to_string())
+                    .or_insert_with(|| crate::custom_visual_roles::of_type(r, name))
+                    .as_ref()
+            });
+            for i in crate::roles::check_bindings(model, Typed { name, custom }, &v.fields) {
                 let mut at = at.clone();
                 if let (Some(o), Some(role)) = (at.as_object_mut(), &i.role) {
                     o.insert("role".into(), json!(role));
                 }
-                issues.push(i.error, at, i.message);
+                // a custom visual's limits are read from its package, not seen in Desktop: a warning
+                issues.push(i.error && custom.is_none(), at, i.message);
             }
             if !visual_names.insert(v.name.to_lowercase()) {
                 issues.push(true, at.clone(), format!("duplicate visual name `{}`", v.name));
@@ -1005,7 +1061,7 @@ fn parse_field_list(v: &Value) -> Result<Vec<(String, String)>, String> {
             }
             allow(item, &["role", "field"]).map_err(|e| format!("fields[{i}]: {e}"))?;
             let role = str_param(item, "role").map_err(|e| format!("fields[{i}]: {e}"))?;
-            check_role(role).map_err(|e| format!("fields[{i}]: {e}"))?;
+            check_any_role(role).map_err(|e| format!("fields[{i}]: {e}"))?;
             let field = str_param(item, "field").map_err(|e| format!("fields[{i}]: {e}"))?;
             Ok((role.to_string(), field.to_string()))
         })
@@ -1089,6 +1145,11 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
         ));
     }
     let measures = crate::report_measures::report_measures(r);
+    let custom = crate::custom_visual_roles::of_type(r, Some(visual_type));
+    let typed = Typed {
+        name: Some(visual_type),
+        custom: custom.as_ref(),
+    };
     let mut fields: Vec<FieldBinding> = Vec::with_capacity(requested.len());
     for (role, text) in &requested {
         let own = match builtin {
@@ -1111,7 +1172,7 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
             },
         };
         let role = own
-            .or_else(|| crate::roles::canonical_role(Some(visual_type), role))
+            .or_else(|| crate::roles::canonical_role(typed, role))
             .map_or_else(|| role.clone(), str::to_string);
         let role = &role;
         let field = resolve_for_binding(model, &measures, text, force, &mut warnings)?;
@@ -1130,7 +1191,7 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
         });
     }
     role_verdict(
-        crate::roles::check_bindings(model, Some(visual_type), &fields),
+        crate::roles::check_bindings(model, typed, &fields),
         force,
         &mut warnings,
     )?;
@@ -1264,13 +1325,14 @@ pub(crate) fn visual_bind(s: &mut Session, p: &Value) -> Result<Value, String> {
     let key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let role = str_param(p, "role")?;
-    check_role(role)?;
+    check_any_role(role)?;
     let text = str_param(p, "field")?;
     let index = opt_index(p, "index")?;
     let force = force(p)?;
     let (model, r) = parts(s)?;
     let measures = crate::report_measures::report_measures(r);
     let pi = page_index(r, key)?;
+    let custom = crate::custom_visual_roles::of_visual(r, pi, visual);
     let page = page_at_mut(r, pi)?;
     let vi = visual_index(page, visual)?;
     let mut warnings = Vec::new();
@@ -1296,12 +1358,16 @@ pub(crate) fn visual_bind(s: &mut Session, p: &Value) -> Result<Value, String> {
     {
         return Err(format!("{} is already bound to role {role}", field_text(&field)));
     }
+    let typed = Typed {
+        name: v.visual_type.as_deref(),
+        custom: custom.as_ref(),
+    };
     // Keep the role's spelling when the visual already uses it, else Desktop's.
     let role = in_role
         .first()
         .and_then(|&i| v.fields.get(i))
         .map(|b| b.role.clone())
-        .or_else(|| crate::roles::canonical_role(v.visual_type.as_deref(), role).map(str::to_string))
+        .or_else(|| crate::roles::canonical_role(typed, role).map(str::to_string))
         .unwrap_or_else(|| role.to_string());
     let field = crate::roles::desktop_field(v.visual_type.as_deref(), &role, field);
     let at = match index {
@@ -1326,11 +1392,8 @@ pub(crate) fn visual_bind(s: &mut Session, p: &Value) -> Result<Value, String> {
         },
     );
     // Judged on what the binding adds: issues the visual already had are not this command's.
-    let before = crate::roles::check_bindings(model, v.visual_type.as_deref(), &v.fields);
-    let added = crate::roles::new_issues(
-        &before,
-        crate::roles::check_bindings(model, v.visual_type.as_deref(), &after),
-    );
+    let before = crate::roles::check_bindings(model, typed, &v.fields);
+    let added = crate::roles::new_issues(&before, crate::roles::check_bindings(model, typed, &after));
     role_verdict(added, force, &mut warnings)?;
     v.fields = after;
     let out = json!({
@@ -1409,6 +1472,13 @@ pub(crate) fn visual_unbind(s: &mut Session, p: &Value) -> Result<Value, String>
         .filter(|(i, _)| !doomed.contains(i))
         .map(|(_, b)| b)
         .collect();
+    // the stored query as it will be written: the removed fields are not in the report any more
+    if v.visual_extra.contains_key("query") {
+        match bicraft_report::query::effective(v) {
+            Some(q) => v.visual_extra.insert("query".into(), q),
+            None => v.visual_extra.shift_remove("query"),
+        };
+    }
     let out = json!({
         "page": page.name,
         "visual": v.name,

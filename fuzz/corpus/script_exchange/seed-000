@@ -1,0 +1,6 @@
+a,b,c,d
+int,float,text,logical
+1,2.5,sx,1
+-9223372036854775808,NaN,"s""q""
+",0
+,Inf,,

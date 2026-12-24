@@ -57,7 +57,7 @@ use std::time::Duration;
 
 use bicraft_data::connect::{
     Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
-    RemoteType, Source,
+    Source,
 };
 
 pub use answer::{read_error, read_page, read_page_of};
@@ -613,6 +613,10 @@ impl Source for OpenSearchSource {
         Ok(out)
     }
 
+    fn may_hold_binary(&self) -> bool {
+        true
+    }
+
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         let index = self.index(path)?.to_string();
         let fields = self.fields(&index)?;
@@ -665,7 +669,7 @@ impl Source for OpenSearchSource {
                 .map(|n| find_field(product, &fields, &index, n))
                 .collect::<Result<_, _>>()?,
         };
-        if let Some(f) = read.iter().find(|f| f.column.ty == RemoteType::Any) {
+        if let Some(f) = read.iter().find(|f| answer::unread(&f.column)) {
             return Err(unread(product, f));
         }
         let columns: Vec<RemoteColumn> = read.iter().map(|f| f.column.clone()).collect();

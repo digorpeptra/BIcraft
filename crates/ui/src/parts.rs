@@ -20,7 +20,7 @@ fn state(name: &str) -> State {
 }
 
 /// Before a frame: asks the shell for the parts wanted since the last one, and says once when the
-/// words of the interface's language cannot be had.
+/// words of the interface's language, or a face with Calibri's widths, cannot be had.
 pub(crate) fn follow(app: &mut App, ctx: &egui::Context) {
     for name in bicraft_parts::take_wanted() {
         let Some(load) = &app.shell.load_part else {
@@ -41,6 +41,27 @@ pub(crate) fn follow(app: &mut App, ctx: &egui::Context) {
         app.wordless = Some(app.lang);
         app.error = Some(no_words(app.lang));
     }
+    say_faceless(app, &bicraft_parts::CALIBRI_FACES);
+}
+
+/// Says once that the server could not give one of `faces`: the pages stay in the next face.
+fn say_faceless(app: &mut App, faces: &[&str]) {
+    if app.faceless
+        || !faces
+            .iter()
+            .any(|f| bicraft_parts::asked(f) == Some(State::Failed))
+    {
+        return;
+    }
+    app.faceless = true;
+    app.error = Some(
+        app.lang
+            .t(
+                "The server could not give the font with Calibri's widths: text in Calibri is drawn with a wider font. Reload the page to try again.",
+                "Le serveur n'a pas pu donner la police aux largeurs de Calibri : le texte en Calibri est dessiné avec une police plus large. Rechargez la page pour réessayer.",
+            )
+            .to_string(),
+    );
 }
 
 /// The language is chosen (again): its words are asked for again if they could not be had.
@@ -97,6 +118,22 @@ mod tests {
 
     use super::*;
     use crate::shell::{Caps, Shell};
+
+    /// The pages drawn without Calibri's widths say so, once: a message the reader closed stays closed.
+    #[test]
+    fn a_face_the_server_cannot_give_is_said_once() {
+        const FACE: &str = "a-face-for-the-message";
+        let shell = Shell::new(Caps::DESKTOP, |_, link| crate::source::spawn(link, |_| {}));
+        let mut app = App::new("en-US", shell);
+        assert_eq!(bicraft_parts::get(FACE), None);
+        say_faceless(&mut app, &[FACE]);
+        assert_eq!(app.error, None, "still coming");
+        bicraft_parts::provide(FACE, None);
+        say_faceless(&mut app, &[FACE]);
+        assert!(app.error.take().is_some_and(|e| e.contains("Calibri")));
+        say_faceless(&mut app, &[FACE]);
+        assert_eq!(app.error, None);
+    }
 
     /// A server that cannot answer: the place of the part says so, and Try again asks again.
     #[test]

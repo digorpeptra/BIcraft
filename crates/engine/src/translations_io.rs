@@ -22,8 +22,8 @@
 //! text comes back exactly. XLSX cells are inline strings (never formulas): written as they are.
 //!
 //! The import matches rows by kind and full name (case-insensitive, as names are), adds the
-//! cultures of new columns that hold at least one translation (a well-formed name whose
-//! language BIcraft's locale tables know), sets every non-empty cell, and reports rows whose
+//! cultures of new columns that hold at least one translation (a well-formed name; a language
+//! BIcraft's locale tables lack needs its region and is reported in `warnings`), sets every non-empty cell, and reports rows whose
 //! object no longer exists, rows whose `Default` no longer matches the model (stale: the source
 //! text changed since the export) and cells it could not use. An empty cell changes nothing;
 //! nothing is ever translated by the program.
@@ -239,7 +239,7 @@ fn rows(m: &SemanticModel, caps: &[Captions]) -> Vec<Row> {
 
 /// A culture column's name checked against the model and BIcraft's locale tables: the model's
 /// own spelling of a culture it has, else the table's spelling of a culture it lists, else the
-/// name as given when the tables know its language.
+/// name as given when the tables know its language or it names a region ([`with_region`]).
 fn culture_name(m: &SemanticModel, given: &str) -> Result<String, String> {
     let given = given.trim();
     if let Some(i) = culture_index(m, given) {
@@ -255,10 +255,49 @@ fn culture_name(m: &SemanticModel, given: &str) -> Result<String, String> {
     }
     match bicraft_locale::Locale::find(&norm) {
         Some(l) if !l.is_invariant() => Ok(norm),
-        _ => Err(format!(
-            "`{given}` is not a culture BIcraft knows: its language is not in BIcraft's locale tables"
-        )),
+        _ => with_region(&norm).ok_or_else(|| {
+            format!(
+                "`{given}` is not a culture BIcraft knows: a language that is not in its locale tables needs a region, as in cy-GB"
+            )
+        }),
     }
+}
+
+/// A language with a region, and a script between them or not (`cy-GB`, `uz-Latn-UZ`, `es-419`), in
+/// the usual case; `None` for any other name. A column header that is only a short word (`Old`)
+/// is thus never taken for a language.
+fn with_region(name: &str) -> Option<String> {
+    let parts: Vec<&str> = name.split('-').collect();
+    let (lang, script, region) = match parts.as_slice() {
+        [l, r] => (*l, None, *r),
+        [l, s, r] => (*l, Some(*s), *r),
+        _ => return None,
+    };
+    let letters = |s: &str| s.chars().all(|c| c.is_ascii_alphabetic());
+    let region_ok = (region.len() == 2 && letters(region))
+        || (region.len() == 3 && region.chars().all(|c| c.is_ascii_digit()));
+    if !region_ok || script.is_some_and(|s| s.len() != 4 || !letters(s)) {
+        return None;
+    }
+    let mut out = lang.to_ascii_lowercase();
+    if let Some(s) = script {
+        let (first, rest) = s.split_at_checked(1)?;
+        out.push('-');
+        out.push_str(&first.to_ascii_uppercase());
+        out.push_str(&rest.to_ascii_lowercase());
+    }
+    out.push('-');
+    out.push_str(&region.to_ascii_uppercase());
+    Some(out)
+}
+
+/// The cultures among `names` whose language BIcraft's locale tables lack, one warning each.
+fn unknown_languages(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| bicraft_locale::Locale::find(n).is_none_or(|l| l.is_invariant()))
+        .map(|n| format!("`{n}`: BIcraft does not know this language; check its spelling"))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -851,6 +890,12 @@ pub(crate) fn translations_import(s: &mut Session, p: &Value) -> Result<Value, S
         "duplicate_count": n_dup,
         "ignored_columns": ignored,
     });
+    let mut warnings = unknown_languages(&added);
+    if !warnings.is_empty()
+        && let Some(o) = result.as_object_mut()
+    {
+        o.insert("warnings".into(), json!(warnings));
+    }
     if preview || (changed == 0 && added.is_empty()) {
         return Ok(result);
     }
@@ -858,8 +903,12 @@ pub(crate) fn translations_import(s: &mut Session, p: &Value) -> Result<Value, S
         *m = next;
         Ok(Edit::new(json!({})))
     })?;
-    if let (Some(w), Some(o)) = (out.get("warnings"), result.as_object_mut()) {
-        o.insert("warnings".into(), w.clone());
+    if let (Some(w), Some(o)) = (
+        out.get("warnings").and_then(Value::as_array),
+        result.as_object_mut(),
+    ) {
+        warnings.extend(w.iter().filter_map(Value::as_str).map(str::to_string));
+        o.insert("warnings".into(), json!(warnings));
     }
     Ok(result)
 }

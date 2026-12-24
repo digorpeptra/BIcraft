@@ -311,11 +311,54 @@ pub struct ColFmt {
     pub data_type: String,
 }
 
+/// What the first section of a number format writes around the digits: `$#,0.00` and `$0` both
+/// `$`, a named format its name. `None`: it writes no digit of the value.
+pub(crate) fn around(f: &str) -> Option<String> {
+    let (mut out, mut digits, mut quoted, mut esc) = (String::new(), false, false, false);
+    for c in f.chars() {
+        let literal = esc || quoted;
+        match c {
+            _ if esc => esc = false,
+            '\\' => {
+                esc = true;
+                continue;
+            }
+            '"' => {
+                quoted = !quoted;
+                continue;
+            }
+            ';' if !literal => break,
+            _ => {}
+        }
+        match c {
+            '0' | '#' if !literal => digits = true,
+            ',' | '.' if !literal => {}
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    let named = !out.is_empty() && f.trim().chars().all(char::is_alphabetic);
+    (digits || out.is_empty() || named).then_some(out)
+}
+
+/// The text of `n` under a format that writes quoted text and no digit of the value (`"2.0 h"`, a
+/// duration a dynamic format string wrote out): no display unit applies to it.
+fn written_out(n: f64, col: Option<&ColFmt>, loc: &Locale) -> Option<String> {
+    let f = col.map(|c| c.fmt.as_str()).filter(|f| f.contains('"'))?;
+    if around(f).is_some() || bicraft_locale::vb::is_date_format(f) {
+        return None;
+    }
+    crate::chart_pack::gauge::full_format(n, f, loc)
+}
+
 /// A number, Power BI style (`abbrev`: display units for |n| ≥ 1000).
 pub fn fmt_val(n: f64, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> String {
+    if let Some(s) = written_out(n, col, loc) {
+        return s;
+    }
     // scaling commas or literal text (`#,0.0,"K"`, `0 "units"`): the whole format string, as the
-    // Gauge / KPI+ and Waterfall+ labels write it
-    if !abbrev
+    // Gauge / KPI+ and Waterfall+ labels write it; display units scale nothing under 1,000
+    if (!abbrev || n.abs() < 1000.0)
         && let Some(f) = col.map(|c| c.fmt.as_str()).filter(|f| wants_full_format(f))
         && let Some(s) = crate::chart_pack::gauge::full_format(n, f, loc)
     {
@@ -486,6 +529,9 @@ pub fn fmt_label(
     units: Option<f64>,
     precision: Option<usize>,
 ) -> String {
+    if let Some(s) = written_out(n, col, loc) {
+        return s;
+    }
     let p = fmt_parts(col.map_or("", |c| c.fmt.as_str()));
     let Some(prec) = precision.map(|x| x.min(10)) else {
         return match units {
@@ -688,7 +734,11 @@ pub fn fmt_kpi(
     let suf = loc.units.get(i - 1).cloned().unwrap_or_default();
     let (pre, post) = literal_ends(fs);
     let num = loc.number(n / d, min, max.max(min), general || p.group);
-    format!("{pre}{num}{suf}{post}")
+    // the sign before the literal text, as in the other visuals ([`with_cur`]): "-$1.23M"
+    match num.strip_prefix('-').filter(|_| !pre.is_empty()) {
+        Some(rest) => format!("-{pre}{rest}{suf}{post}"),
+        None => format!("{pre}{num}{suf}{post}"),
+    }
 }
 
 fn scaled(n: f64, u: f64, min: usize, max: usize, p: &FmtParts, loc: &Locale) -> String {
@@ -915,8 +965,41 @@ pub fn value_text(x: &Value, format: &str, kind: &str, data_type: &str, culture:
     fmt_cell(x, Some(&cf), &Locale::new(culture), false)
 }
 
+/// The text of a whole number past those a double holds (an identifier of 17 to 19 digits), with all
+/// its digits; `None` for a smaller one, or a format string `FORMAT` refuses.
+fn fmt_big(n: i64, col: Option<&ColFmt>, loc: &Locale) -> Option<String> {
+    use bicraft_locale::{number, vb};
+    if n.unsigned_abs() < 9_000_000_000_000_000 {
+        return None;
+    }
+    let f = col.map_or("", |c| c.fmt.trim());
+    if !f.is_empty() {
+        let s = vb::format(vb::Value::Whole(n), f, loc.culture)?;
+        let own = loc.culture.group;
+        return Some(match loc.group {
+            Some(g) if g != own => s.replace(own, &g.to_string()),
+            _ => s,
+        });
+    }
+    // as a smaller number of the same column is written
+    let int = col.is_some_and(|c| c.kind == "column" && c.data_type.to_ascii_lowercase().contains("int"));
+    match loc.group {
+        Some(g) if !int => {
+            let sign = if n < 0 { "-" } else { "" };
+            Some(format!(
+                "{sign}{}",
+                number::group(&n.unsigned_abs().to_string(), g)
+            ))
+        }
+        _ => Some(n.to_string()),
+    }
+}
+
 /// A data cell as text.
 pub fn fmt_cell(x: &Value, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> String {
+    if !abbrev && let Some(t) = x.as_i64().and_then(|n| fmt_big(n, col, loc)) {
+        return t;
+    }
     match x {
         Value::Null => String::new(),
         Value::Number(n) => n
@@ -1062,15 +1145,8 @@ pub(crate) fn has_time(f: &str) -> bool {
     ) || (!l.ends_with(" date") && (l.contains('h') || l.contains(':')))
 }
 
-/// Whether a UI language tag is French (`fr`, `fr-FR`, `fr_CA`), as BIcraft's visual runtime
-/// reads `host.locale` (`langOf` in `crates/engine/src/visual_runtime/strings.ts`).
-pub fn is_fr(lang: &str) -> bool {
-    let t = lang.trim().to_ascii_lowercase();
-    t == "fr" || t.starts_with("fr-") || t.starts_with("fr_")
-}
-
 /// A date label of BIcraft's custom visuals: milliseconds since 1970-01-01 (the value's own
-/// clock) written with its column's format string in English (en-US) or French (fr-FR), a named
+/// clock) written with its column's format string in the culture of the visuals' language, a named
 /// format as the report's visuals draw it, else a date/time format string by the DAX `FORMAT`
 /// rules. `None` when the format is empty or not a date one, or the date is outside years
 /// 100–9999 (the layout keeps its own text). The TypeScript twin is `dateLabel` in
@@ -1080,7 +1156,7 @@ pub fn date_label(ms: f64, format: &str, lang: &str) -> Option<String> {
     if f.is_empty() || !ms.is_finite() {
         return None;
     }
-    let loc = Locale::new(if is_fr(lang) { "fr-FR" } else { "en-US" });
+    let loc = Locale::new(crate::visual_words::culture_of(lang).name);
     let x = ms / 86_400_000.0 + 25_569.0;
     bicraft_locale::datefmt::DateParts::from_serial(x)?;
     named_date(x, f, &loc).or_else(|| {
@@ -1399,5 +1475,22 @@ mod tests {
         };
         assert_eq!(day("d", &fr), "15/01/2025");
         assert_eq!(day("d", &en), "1/15/2025");
+    }
+
+    /// An identifier of 19 digits in a table or a slicer is written with all of them.
+    #[test]
+    fn a_cell_keeps_the_digits_of_a_large_whole_number() {
+        let en = Locale::new("en-US");
+        let id = Value::from(1_234_567_890_123_456_789i64);
+        let mut c = col("");
+        c.kind = "column".into();
+        c.data_type = "int64".into();
+        assert_eq!(fmt_cell(&id, Some(&c), &en, false), "1234567890123456789");
+        c.fmt = "0".into();
+        assert_eq!(fmt_cell(&id, Some(&c), &en, false), "1234567890123456789");
+        let sum = |f: &str, l: &str| fmt_cell(&id, Some(&col(f)), &Locale::new(l), false);
+        assert_eq!(sum("#,0", "en-US"), "1,234,567,890,123,456,789");
+        assert_eq!(sum("", "de-DE"), "1.234.567.890.123.456.789");
+        assert_eq!(sum("#,0", "de-DE"), "1.234.567.890.123.456.789");
     }
 }

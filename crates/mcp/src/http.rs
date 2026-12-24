@@ -35,7 +35,9 @@
 //! and `/readyz`, a graceful drain ([`HttpServer::drain`]) and the idle close of workspaces
 //! ([`HttpConfig::idle_timeout`]) live in the child modules.
 
+mod embedlists;
 mod files;
+mod keptviews;
 mod logins;
 mod metrics;
 mod ops;
@@ -454,11 +456,13 @@ struct State {
     views: Mutex<HashMap<String, Arc<readview::Views>>>,
     /// The viewer's browser logins.
     logins: Mutex<viewer::Logins>,
-    /// The embed tokens an owner revoked (docs/embedding.md), kept beside the logins when they
+    /// The embed tokens revoked and issued (docs/embedding.md), kept beside the logins when they
     /// are kept on disk.
-    embed_revoked: Mutex<bicraft_auth::embed::RevokedIds>,
-    /// The embed tokens this process issued, for the owners' list (never the tokens).
-    embed_issued: Mutex<bicraft_auth::embed::IssuedTokens>,
+    embed_lists: embedlists::EmbedLists,
+    /// Their folder failed last time (logged once).
+    embed_lists_failed: AtomicBool,
+    /// What each signed-in reader left in a report ([`keptviews`]).
+    kept_views: keptviews::KeptViews,
     /// Viewer event streams open now.
     viewer_streams: AtomicUsize,
     /// The last revision of each workspace's closed sessions ([`State::revision_floor`]).
@@ -485,6 +489,9 @@ pub struct HttpServer {
     /// The thread that reads the API tokens files again when they change
     /// ([`HttpConfig::tokens_poll`]).
     tokens_watch: Option<JoinHandle<()>>,
+    /// The thread that writes what readers left in their reports ([`HttpConfig::logins_dir`]).
+    kept_watch: Option<JoinHandle<()>>,
+    lists_watch: Option<JoinHandle<()>>,
     /// The thread that reads the TLS certificate files again when they change
     /// ([`HttpConfig::tls`], on the [`HttpConfig::tokens_poll`] cadence).
     tls_watch: Option<JoinHandle<()>>,
@@ -568,20 +575,15 @@ impl HttpServer {
         }
         let metrics = metrics::Metrics::new(config.metrics_workspace_label);
         let (logins, logins_error) = viewer::Logins::restore(config.logins_dir.clone());
-        let (embed_revoked, revoked_error) = match &config.logins_dir {
-            Some(d) => match logins::load_revoked(d) {
-                Ok(r) => (r, None),
-                Err(e) => (bicraft_auth::embed::RevokedIds::default(), Some(e)),
-            },
-            None => (bicraft_auth::embed::RevokedIds::default(), None),
-        };
+        let (embed_lists, lists_errors) = embedlists::EmbedLists::restore(config.logins_dir.clone());
         let state = Arc::new(State {
             metrics,
             metrics_stop: AtomicBool::new(false),
             views: Mutex::new(HashMap::new()),
             logins: Mutex::new(logins),
-            embed_revoked: Mutex::new(embed_revoked),
-            embed_issued: Mutex::new(Default::default()),
+            embed_lists,
+            embed_lists_failed: AtomicBool::new(false),
+            kept_views: keptviews::KeptViews::restore(config.logins_dir.as_deref()),
             rate: config.rate_limit.map(ratelimit::Buckets::new),
             failures: config.auth_failure_limit.map(ratelimit::Buckets::new),
             viewer_streams: AtomicUsize::new(0),
@@ -609,13 +611,11 @@ impl HttpServer {
                 &format!("bicraft serve: the kept viewer logins could not be read (starting with none): {e}"),
             );
         }
-        if let Some(e) = revoked_error {
+        for e in lists_errors {
             state.log(
                 "warn",
                 "viewer",
-                &format!(
-                    "bicraft serve: the revoked embed tokens could not be read (starting with none): {e}"
-                ),
+                &format!("bicraft serve: a list of embed tokens could not be read (starting with none): {e}"),
             );
         }
         let tokens_watch = match (&state.config.auth, state.config.tokens_poll) {
@@ -628,6 +628,30 @@ impl HttpServer {
                 )
             }
             _ => None,
+        };
+        let kept_watch = if state.kept_views.on_disk() {
+            let watch_state = Arc::clone(&state);
+            Some(
+                thread::Builder::new()
+                    .name("bicraft-kept".into())
+                    .spawn(move || watch_kept_views(&watch_state))?,
+            )
+        } else {
+            None
+        };
+        let lists_watch = if state.embed_lists.shared() {
+            let watch_state = Arc::clone(&state);
+            Some(
+                thread::Builder::new()
+                    .name("bicraft-embed".into())
+                    .spawn(move || {
+                        every_until_stop(&watch_state, REVOKED_EVERY, || {
+                            viewer::sync_revoked(&watch_state);
+                        })
+                    })?,
+            )
+        } else {
+            None
         };
         let tls_watch = match (&state.config.tls, state.config.tokens_poll) {
             (Some(_), Some(every)) => {
@@ -718,6 +742,8 @@ impl HttpServer {
             metrics_addr,
             metrics_accept,
             tokens_watch,
+            kept_watch,
+            lists_watch,
             tls_watch,
         })
     }
@@ -815,11 +841,44 @@ impl Drop for HttpServer {
         if let Some(t) = self.tokens_watch.take() {
             let _ = t.join();
         }
+        if let Some(t) = self.kept_watch.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.lists_watch.take() {
+            let _ = t.join();
+        }
         if let Some(t) = self.tls_watch.take() {
             let _ = t.join();
         }
     }
 }
+
+/// Writes what readers left in their reports to its folder every [`KEPT_EVERY`] when it changed,
+/// and once more when the server stops. A failure is logged once until a write works again.
+fn watch_kept_views(state: &State) {
+    let mut failed = false;
+    let mut write = || match state.kept_views.flush() {
+        Ok(()) => failed = false,
+        Err(e) => {
+            if !std::mem::replace(&mut failed, true) {
+                state.log(
+                    "warn",
+                    "viewer",
+                    &format!("bicraft serve: readers' kept views could not be written: {e}"),
+                );
+            }
+        }
+    };
+    every_until_stop(state, KEPT_EVERY, &mut write);
+    write();
+}
+
+/// How often [`watch_kept_views`] writes.
+const KEPT_EVERY: Duration = Duration::from_secs(2);
+
+/// How often the tokens other replicas revoked are looked for, to close the frames open on them (a
+/// request is checked against them when it comes).
+const REVOKED_EVERY: Duration = Duration::from_secs(1);
 
 /// Reads the API tokens files again whenever they change, every `every`, until the server
 /// stops: a good file replaces the tokens at once (no restart), a bad one keeps the previous

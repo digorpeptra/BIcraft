@@ -2,8 +2,11 @@
 //! access and no connector, must give `Err` or a table, never a panic, a hang, a stack overflow
 //! or an unbounded allocation. Mirrors the `m_evaluate` cargo-fuzz target (docs/fuzzing.md).
 
-use bicraft_data::m::load_m;
-use bicraft_data::{Error, Limits};
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+
+use bicraft_data::m::{load_m, load_m_with};
+use bicraft_data::{Error, Limits, SourceOptions, arrow, store};
 
 /// The default limits with smaller work and time caps, so that one input stays well within the
 /// sweep's budget in a debug build: a loop that would run 500 million steps or two minutes under
@@ -56,6 +59,9 @@ const SEEDS: &[&str] = &[
     "List.Accumulate({1..100}, 0, (s, x) => s + x)",
     "Table.TransformColumnTypes(#table({\"A\"}, {{\"1\"}, {\"x\"}, {\"2026-01-05\"}}), {{\"A\", Int64.Type}})",
     "Table.PromoteHeaders(Csv.Document(\"a,b\\n1,2\\n3,4\", [Delimiter = \",\", Encoding = 65001]))",
+    "Csv.Document(\"a;b,c\"\"d\n1  2\", [Delimiter = {\",\", \";\"}, CsvStyle = CsvStyle.QuoteAlways, ExtraValues = ExtraValues.List, Columns = 2])",
+    "Table.TransformColumnTypes(Csv.Document(\"13/08/2025 15:43 -03:00 é\n2\", 2, {0, 23}), {{\"Column1\", type datetimezone}})",
+    "Table.AddColumn(Csv.Document(\"é a  1\nb\", null, \"\"), \"P\", each Text.PositionOf([Column1], \"a\", 2, (x, y) => x = y))",
     "#datetime(9999,12,31,23,59,59) + #duration(1000000000,0,0,0)",
     "Date.AddDays(#date(9999,12,31), 9007199254740991)",
     "Text.Length(Text.Repeat(\"x\", 1000000000))",
@@ -216,6 +222,10 @@ const LOCAL_SQL_SEEDS: &[&str] = &[
     "SELECT trim(b), ltrim(b, 'A'), rtrim(b, NULL), replace(b, 'o', 'oo'), instr(b, 'o'), strpos(b, ''), concat(a, b, d, e), sign(c), floor(d), ceil(c), ceiling(a), greatest(a, 1, 300), least(d, 2), max(a, b), min(1, 1.0), typeof(b) FROM t",
     "SELECT date('2024-01-31', '+1 month', 'start of month', 'weekday 0', '-3 days'), time(a, 'unixepoch'), datetime(b, '+9999999999 years'), strftime('%Y %m %d %H %M %S %f %j %w %u %W %U %e %k %l %I %p %P %F %R %T %s %%', '2024-02-29 23:59:59.999'), date_trunc('week', e), year(e), month(e), day(e), strftime(e, '%a %A %b %B %-d %-m %y %-j %g %f %Q') FROM t",
     "SELECT e + INTERVAL 1 MONTH, e - INTERVAL '1 year -3 days 90 minutes', INTERVAL (a) DAY + e, e + INTERVAL 2147483647 YEARS, e + INTERVAL 'x' HOUR, e - e, e + INTERVAL 1 MILLENNIUM - INTERVAL 1 MICROSECOND, INTERVAL '1 day', greatest(a, NULL, 1) FROM t",
+    "SELECT a FROM t UNION SELECT a FROM u INTERSECT ALL SELECT 1 EXCEPT (SELECT 2 UNION ALL SELECT a FROM both) ORDER BY ALL DESC NULLS LAST",
+    "SELECT * EXCLUDE (b), row_number() OVER (ORDER BY a) AS rn FROM t JOIN u USING (a, b) QUALIFY rn < 3 AND count(*) FILTER (a > 0) OVER () > 0",
+    "SELECT count(DISTINCT b COLLATE NOCASE), group_concat(b, '-' ORDER BY a DESC, b) FILTER (WHERE a IS NOT NULL), string_agg(DISTINCT b), min(b COLLATE RTRIM) FROM t GROUP BY b COLLATE NOCASE HAVING b = 'ANN' ORDER BY b COLLATE BINARY",
+    "SELECT e - TIMESTAMP '2024-01-31 10:00:00', -(INTERVAL '1 day 02:30:00.5') * 3, INTERVAL (c) SECOND + INTERVAL '-9999999999 hours', DATE '2024-02-29' - a, (INTERVAL (c) MONTH)::VARCHAR, TIME '10:00' FROM t WHERE e - e < INTERVAL '30 days'",
 ];
 
 #[test]
@@ -230,6 +240,16 @@ fn local_sql_statement() {
         b" ORDER BY ",
         b" LIMIT ",
         b" UNION ALL ",
+        b" UNION ",
+        b" INTERSECT ",
+        b" EXCEPT ",
+        b" COLLATE NOCASE",
+        b" FILTER (WHERE ",
+        b" QUALIFY ",
+        b" EXCLUDE ",
+        b" USING (a)",
+        b"group_concat(",
+        b"TIMESTAMP '2024-01-31'",
         b" JOIN ",
         b" LEFT JOIN ",
         b" ON ",
@@ -456,6 +476,333 @@ fn pdf_read() {
         b"startxref\n",
     ];
     smoke::run("pdf_read", &seeds, dict, 3000, pdf_exercise);
+}
+
+/// An Arrow file or stream (`Arrow.Document`) under small caps. Mirrors the `arrow_read`
+/// cargo-fuzz target.
+fn arrow_exercise(data: &[u8]) {
+    let caps = arrow::Caps {
+        max_rows: 10_000,
+        max_columns: 64,
+        max_bytes: 1 << 20,
+    };
+    if let Ok(b) = arrow::read(data, &caps) {
+        assert!(b.columns.iter().all(|c| c.len() <= caps.max_rows));
+        let _ = arrow::write_stream(&b);
+    }
+}
+
+#[test]
+fn arrow_read() {
+    use arrow::{ArrowType as T, Cell as C, Unit};
+    let columns = [
+        (T::Bool, C::Bool(true)),
+        (
+            T::Int {
+                bits: 8,
+                signed: false,
+            },
+            C::Int(200),
+        ),
+        (
+            T::Int {
+                bits: 64,
+                signed: true,
+            },
+            C::Int(-5),
+        ),
+        (T::Float { bits: 64 }, C::Float(1.5)),
+        (T::Date { millis: false }, C::Date(20_000)),
+        (
+            T::Time {
+                unit: Unit::Milli,
+                bits: 32,
+            },
+            C::Time(1000),
+        ),
+        (
+            T::Timestamp {
+                unit: Unit::Micro,
+                zoned: true,
+            },
+            C::Timestamp(1_700_000_000_000),
+        ),
+        (T::Duration { unit: Unit::Milli }, C::Duration(-9)),
+        (T::Utf8 { large: false }, C::Text("caf\u{e9}".into())),
+        (T::Binary { large: false }, C::Bytes(vec![0, 1, 2])),
+    ];
+    let mut seeds = Vec::new();
+    for (ty, cell) in columns {
+        let batch = arrow::Batch {
+            fields: vec![arrow::Field { name: "c".into(), ty }],
+            columns: vec![vec![cell, C::Null]],
+        };
+        if let Ok(bytes) = arrow::write_stream(&batch) {
+            seeds.push(bytes);
+        }
+    }
+    assert!(seeds.len() >= 6, "{} seeds", seeds.len());
+    smoke::run(
+        "arrow_read",
+        &seeds,
+        &[b"ARROW1", b"\xff\xff\xff\xff"],
+        20_000,
+        arrow_exercise,
+    );
+}
+
+/// BIcraft's data snapshot, as it is and (its body being deflated, a mutated file rarely gets
+/// past the inflater) as the body of a file made right around it. Mirrors the `data_snapshot`
+/// cargo-fuzz target.
+fn snapshot_exercise(data: &[u8]) {
+    let limits = Limits {
+        max_bytes: 4 << 20,
+        max_rows: 100_000,
+        ..Limits::default()
+    };
+    let _ = store::read_snapshot(data, &limits);
+    let packed = miniz_oxide::deflate::compress_to_vec(data, 1);
+    let mut file = b"BICRAFT-DATA\0\0\0\0\x01\0\0\0".to_vec();
+    file.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+    file.extend_from_slice(&packed);
+    let _ = store::read_snapshot(&file, &limits);
+}
+
+#[test]
+fn data_snapshot() {
+    use bicraft_data::{CellValue as V, ColumnData, DataType, TableData};
+    let col = |name: &str, data_type, values| ColumnData {
+        name: name.into(),
+        data_type,
+        values,
+    };
+    let data = TableData::new(vec![
+        col("t", DataType::String, vec![V::Text("a".into()), V::Null]),
+        col(
+            "d",
+            DataType::DateTime,
+            vec![V::DateTime(46_027.5), V::DateTime(-1.0)],
+        ),
+        col("m", DataType::Decimal, vec![V::Decimal(-5), V::Decimal(10_000)]),
+        col("b", DataType::Boolean, vec![V::Bool(true), V::Null]),
+    ])
+    .unwrap();
+    let file = store::write_snapshot(&store::Snapshot {
+        refreshed_at: "2026-10-23T08:00:00Z".into(),
+        producer: "fuzz".into(),
+        notes: vec![("k".into(), "v".into())],
+        tables: vec![store::StoredTable {
+            name: "T".into(),
+            fingerprint: 7,
+            origin: "m".into(),
+            data,
+        }],
+    })
+    .unwrap();
+    // the header is 28 bytes: 16 of magic, the version, the length of the deflated body
+    let body = miniz_oxide::inflate::decompress_to_vec(&file[28..]).unwrap();
+    smoke::run("data_snapshot", &[body, file], &[], 15_000, snapshot_exercise);
+}
+
+/// The queries Get data writes over a local file, by the first frame's kind: the direct loaders
+/// (CSV, Excel, JSON, Parquet) and the evaluator.
+const FILE_QUERIES: &[(&str, &str)] = &[
+    (
+        "f.csv",
+        "let S = Csv.Document(File.Contents(\"@\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]), H = Table.PromoteHeaders(S, [PromoteAllScalars=true]), T = Table.TransformColumnTypes(H, {{\"a\", Int64.Type}, {\"b\", type number}, {\"c\", type date}}) in T",
+    ),
+    (
+        "f.csv",
+        "Csv.Document(File.Contents(\"@\"), [Delimiter=\"||\", Columns=3, Encoding=1200, QuoteStyle=QuoteStyle.None])",
+    ),
+    (
+        "f.json",
+        "let S = Json.Document(File.Contents(\"@\")), T = Table.FromList(S, Splitter.SplitByNothing(), null, null, ExtraValues.Error), E = Table.ExpandRecordColumn(T, \"Column1\", {\"a\", \"b\"}, {\"a\", \"b\"}), C = Table.TransformColumnTypes(E, {{\"a\", Int64.Type}, {\"b\", type text}}) in C",
+    ),
+    (
+        "f.xlsx",
+        "let S = Excel.Workbook(File.Contents(\"@\"), null, true), D = S{[Item=\"S\",Kind=\"Sheet\"]}[Data], H = Table.PromoteHeaders(D, [PromoteAllScalars=true]), T = Table.TransformColumnTypes(H, {{\"a\", Int64.Type}, {\"b\", type text}}) in T",
+    ),
+    ("f.xlsx", "Excel.Workbook(File.Contents(\"@\"), true)"),
+    (
+        "f.parquet",
+        "let S = Parquet.Document(File.Contents(\"@\")), T = Table.TransformColumnTypes(S, {{\"n\", Int64.Type}, {\"t\", type text}}) in T",
+    ),
+    ("f.xml", "Xml.Tables(File.Contents(\"@\"))"),
+    (
+        "f.txt",
+        "Table.FromColumns({Lines.FromBinary(File.Contents(\"@\"), null, null, 1252)})",
+    ),
+];
+
+/// The first frame picks the query, the second is the file; a workbook's file is its parts
+/// (documents), zipped again, so that mutations reach the XML and not the ZIP's CRC check.
+/// Mirrors the `local_files` cargo-fuzz target.
+fn files_exercise(dir: &tempdir::TempDir, data: &[u8]) {
+    let f = smoke::frames(data, 2);
+    let pick = usize::from(f[0].first().copied().unwrap_or(0)) % FILE_QUERIES.len();
+    let (name, query) = FILE_QUERIES[pick];
+    let path = dir.join(name);
+    if name == "f.xlsx" {
+        let mut pkg = bicraft_opc::Package::default();
+        for (n, d) in smoke::docs(f[1]) {
+            pkg.put(&n, d, false);
+        }
+        let Ok(bytes) = pkg.to_bytes() else { return };
+        std::fs::write(&path, bytes).unwrap();
+    } else {
+        std::fs::write(&path, f[1]).unwrap();
+    }
+    let opts = SourceOptions {
+        limits: Limits {
+            max_rows: 100_000,
+            ..limits()
+        },
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    let query = query.replace('@', &path.to_string_lossy());
+    if let Err(Error::LimitExceeded(m)) = load_m_with(&query, &opts)
+        && m == "M evaluation aborted"
+    {
+        panic!("the M evaluator panicked on {query}");
+    }
+}
+
+/// The parts of a small workbook: shared, inline and formula strings, a date style, a table.
+fn workbook() -> Vec<u8> {
+    let part = |n: &str, t: &str| (n.to_string(), t.as_bytes().to_vec());
+    smoke::pack_docs(&[
+        part(
+            "xl/workbook.xml",
+            "<workbook xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><workbookPr/><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+        ),
+        part(
+            "xl/_rels/workbook.xml.rels",
+            "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>",
+        ),
+        part(
+            "xl/sharedStrings.xml",
+            "<sst><si><t>a</t></si><si><r><t>b</t></r></si></sst>",
+        ),
+        part(
+            "xl/styles.xml",
+            "<styleSheet><numFmts><numFmt numFmtId=\"164\" formatCode=\"yyyy-mm-dd\"/></numFmts><cellXfs><xf numFmtId=\"0\"/><xf numFmtId=\"164\"/></cellXfs></styleSheet>",
+        ),
+        part(
+            "xl/worksheets/sheet1.xml",
+            "<worksheet><dimension ref=\"A1:B4\"/><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\"><v>7</v></c><c r=\"B2\" t=\"inlineStr\"><is><t>x</t></is></c></row><row r=\"4\"><c r=\"A4\" s=\"1\"><v>45680.5</v></c><c r=\"B4\" t=\"str\"><v>&amp;y</v></c><c r=\"D4\" t=\"e\"><v>#N/A</v></c></row></sheetData></worksheet>",
+        ),
+    ])
+}
+
+#[test]
+fn local_files() {
+    let dir = tempdir::TempDir::new("data-fuzz-files");
+    let parquet = bicraft_parquet::write::File::new()
+        .column(bicraft_parquet::write::Column::int64(
+            "n",
+            vec![Some(1), None, Some(-3)],
+        ))
+        .column(bicraft_parquet::write::Column::text(
+            "t",
+            vec![Some("a"), Some("b"), None],
+        ))
+        .to_bytes();
+    let utf16: Vec<u8> = "1||2||3\n4||\"5"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let bodies: [&[u8]; 8] = [
+        b"a,b,c\n1,2.5,2026-01-05\n\"2\",\"1,5\",\r\n3,\"x\"\"y\nz\",2026-02-30\n",
+        &utf16,
+        br#"[{"a": 1, "b": "x"}, {"b": null, "a": 2.5e1, "c": [1, {"d": "\u00e9"}]}, {"a": "7"}]"#,
+        &workbook(),
+        &workbook(),
+        &parquet,
+        b"<?xml version=\"1.0\"?><r a=\"1\"><i k=\"x\">1</i><i><j>2</j><![CDATA[t]]></i></r>",
+        b"one\r\ntwo\nthr\xe9e",
+    ];
+    let seeds: Vec<Vec<u8>> = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| smoke::frame(&[&[i as u8], b]))
+        .collect();
+    let dict: &[&[u8]] = &[
+        b"\"",
+        b"\n",
+        b"\r",
+        b",",
+        b"||",
+        b"{",
+        b"[[[[",
+        b"}",
+        b"]",
+        b"1e999",
+        b"<c r=\"XFD1048576\"><v>1</v></c>",
+        b"<row r=\"1048576\">",
+        b"<i>",
+        b"</i>",
+        b"t=\"s\"",
+        b"&#x10FFFF;",
+        b"<![CDATA[",
+        b"PAR1",
+        b"\xff\xfe",
+    ];
+    smoke::run("local_files", &seeds, dict, 1500, |d| files_exercise(&dir, d));
+}
+
+/// Long documents whose reading took a time growing with the square of their size.
+#[test]
+fn long_documents() {
+    let many = |n: usize, f: &dyn Fn(usize) -> String| -> String { (0..n).map(f).collect() };
+    let text = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
+    let inputs = [
+        (
+            "fields of a JSON object",
+            format!(
+                "Json.Document({})",
+                text(&format!(
+                    "{{{}\"z\": 1}}",
+                    many(60_000, &|i| format!("\"k{i}\": 1, "))
+                ))
+            ),
+        ),
+        (
+            "fields of a record",
+            format!("[{} z = 1]", many(60_000, &|i| format!("k{i} = 1, "))),
+        ),
+        (
+            "elements of different names",
+            format!(
+                "Xml.Tables({})",
+                text(&format!(
+                    "<r>{}</r>",
+                    many(40_000, &|i| format!("<k{i}>1</k{i}>"))
+                ))
+            ),
+        ),
+        (
+            "attributes of one element",
+            format!(
+                "Xml.Document({})",
+                text(&format!("<r {}/>", many(100_000, &|i| format!("k{i}='1' "))))
+            ),
+        ),
+        (
+            "headers all alike",
+            format!(
+                "Table.PromoteHeaders(Csv.Document({}))",
+                text(&format!("{}a\n", "a,".repeat(4_000)))
+            ),
+        ),
+    ];
+    for (name, m) in inputs {
+        let t = std::time::Instant::now();
+        let _ = load_m(&m, &Limits::default());
+        let took = t.elapsed();
+        assert!(took.as_secs() < 3, "{name}: {} bytes took {took:.2?}", m.len());
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -834,4 +1181,36 @@ mod smoke {
         b"\"config\"",
         b"\"expression\"",
     ];
+}
+
+/// The token scans of M text that `file.open` and `file.redact` rest on: every range they give is
+/// a piece of the text, whatever the text.
+#[test]
+fn m_scans() {
+    use bicraft_data::m::scan::{comments, is_section, placed, section_members, text_literals};
+    let seeds: Vec<Vec<u8>> = [
+        "[Staging = [Kind = \"x\"]] section S; [Description = \"d\"] shared A = 1; shared #\"B c\" = {1; 2};",
+        "let pwd = \"p\", S = Sql.Database(\"s\" & h, \"d\", [Password = pwd]){[Schema = \"dbo\"]}[Data] /* old */ in S // end",
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    smoke::run(
+        "m_scans",
+        &seeds,
+        &[b"[", b"]", b"{", b"\"", b"section ", b"let ", b" in "],
+        3000,
+        |data| {
+            let text = String::from_utf8_lossy(data);
+            let limits = limits();
+            let _ = (is_section(&text, &limits), comments(&text, &limits));
+            let _ = section_members(&text, &limits);
+            for p in placed(&text, &limits).unwrap_or_default() {
+                assert!(text.get(p.span.0..p.span.1).is_some(), "{p:?}");
+            }
+            if let Ok((lits, _)) = text_literals(&text, &limits) {
+                assert!(lits.iter().all(|l| text.get(l.span.0..l.span.1).is_some()));
+            }
+        },
+    );
 }

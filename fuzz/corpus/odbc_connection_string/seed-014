@@ -1,0 +1,1 @@
+Driver=Vertica;Servername=v;Port=5433;Database=d;SSLMode=require

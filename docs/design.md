@@ -17,7 +17,7 @@ module and its neighbours (below). Source read: DeckCraft `crates/ui-egui/src/` 
 | Element | Value | Use |
 |---|---|---|
 | Amber | `#f2a516` | the accent: tab underline, primary button, selected ring, slider, focus |
-| Dark amber | `#d9820b` | pressed primary, selection ring on white, third logo bar |
+| Dark amber | `#d9820b` | pressed primary, third logo bar (the selection ring on white is a darker `#c87609`) |
 | Teal | `#1f9e8f` | first logo bar; the "live" connection dot |
 | Slate | `#2b3445` | logo square; text on amber fills |
 
@@ -49,8 +49,9 @@ values) except the accent family; the second block is BIcraft's additions for a 
 | `canvas` | `#f0f0f0` | `#1e1e1e` | around the report page and behind the model diagram |
 | `text` | `#242424` | `#eeeeee` | body text, icon ink |
 | `text_dim` | `#5c5c5c` | `#bbbbbb` | secondary text, status bar, unselected list numbers |
-| `text_faint` | `#999999` | `#888888` | hints, disabled labels, shortcuts in menus |
-| `border` | `#d6d6d6` | `#4a4a4a` | field outlines, unselected thumbnail outline |
+| `text_faint` | `#666666` | `#b4b4b4` | hints, counts, shortcuts in menus, names of hidden objects: still 4.5:1 (BIcraft's values, 2026-12-23; DeckCraft's `#999999` / `#888888` are `disabled`) |
+| `disabled` | `#999999` | `#888888` | the text and marks of a greyed control, nothing else |
+| `border` | `#858585` | `#8c8c8c` | field, list and check box outlines, unselected thumbnail outline: 3:1 on the card, the chrome and the hover fill (BIcraft's values, 2026-12-23; DeckCraft's `#d6d6d6` / `#4a4a4a` were 1.4:1) |
 | `separator` | `#e1e1e1` | `#484848` | ribbon group separators, pane rules |
 | `hover` | `#ebebeb` | `#404040` | hovered button / tab / row background |
 | `pressed` | `#dedede` | `#4c4c4c` | pressed button, open menu button |
@@ -74,7 +75,7 @@ DeckCraft: light `accent #d95a1a`, `contextual #c24e14`, `guide #e85d2a`; dark `
 | `accent_pressed` | `#d9820b` | `#d9820b` | primary button pressed |
 | `accent_text` | `#2b3445` | `#2b3445` | text and icons on any accent fill (6.0:1 on amber, 7.1:1 on the dark hover) |
 | `contextual` | `#9a5a00` | `#f5b942` | accent-coloured **text**: contextual tab labels, transient status message, links (5.0:1 on `chrome` light, 8.6:1 dark) |
-| `ring` | `#d9820b` | `#f2a516` | selection ring: selected page thumbnail, selected visual, selected table card, focused field (2.9:1 on white, 7.3:1 on `chrome` dark; always ≥ 2 px) |
+| `ring` | `#c87609` | `#f2a516` | selection ring: selected page thumbnail, selected visual, selected table card, focused field (3.5:1 on white, 3.2:1 on `chrome`, 7.3:1 on `chrome` dark; always ≥ 2 px) |
 | `accent_soft` | amber α 40 | amber α 56 | background of a selected row inside a card (details lists, palette), highlighted relationship halo |
 | `guide` | `#f2a516` | `#f5b942` | reserved (alignment guides when editing comes) |
 
@@ -98,7 +99,7 @@ come with an icon and a word** (never colour alone):
 
 The model diagram's palette (`Pal` in `model_view.rs`, today the viewer's blue-accented colours)
 maps onto the tokens: `bg → canvas`, `surface → card`, `surface2 → hover`, `text`, `muted →
-text_dim`, `faint → text_faint`, `border`, `accent → ring`, `accent_soft`, `err`, `err_soft`,
+text_dim`, `faint → text_faint`, `border → card_border`, `accent → ring`, `accent_soft`, `err`, `err_soft`,
 `shadow`. Type badges keep their own hues (data, not chrome).
 
 The **report page** keeps the report's own colours (theme, page background, wallpaper): the
@@ -232,10 +233,13 @@ under the OS title bar, as DeckCraft on Windows and Linux):
   kept in the prefs.
 - **Ribbon card**: DeckCraft's white card with groups (`widgets::group` + `separator`), each with
   its name centred under it in `text_dim`. Which button is big, small or in a menu, and the order
-  of the groups, is a table per tab (`ribbon_layout.rs`), the most used first: the card scrolls
-  sideways when a tab is wider than the window, so what is out of sight is what is used least.
-  Every tab fits a window 1440 wide in the seven languages, Home and Modeling one 1100 wide in
-  English (`the_ribbon_fits_the_usual_windows`). A button whose work a pane or a dialog does opens
+  of the groups, is a table per tab (`ribbon_layout.rs`), the most used first. When a tab
+  is wider than the window, its groups that can (`Group::fold`: their items open no menu) become one
+  button each, the last first, whose menu shows the group's buttons; if that is not enough the card
+  scrolls sideways, so what is out of sight is what is used least. Every tab fits a window
+  1440 wide in the seven languages, and one from 1000 wide in English, French, German, Spanish
+  and Portuguese
+  (`the_ribbon_fits_the_usual_windows`). A button whose work a pane or a dialog does opens
   it; the parameters form is for the commands that have neither.
   Every command button has its label (EN/FR), icon and a tooltip (one sentence saying what it
   does, in the app's language, then the shortcut; the id too behind the Options' developer
@@ -357,6 +361,8 @@ tooltip) so egui_kittest and AccessKit find it.
 | Tooltip | egui tooltip under `apply` (`card`, `card_border`, radius 8); data-point tooltips: rows as a two-column grid, the highlighted value semibold |
 | Dialog | DeckCraft `dialogs::show`: `egui::Window`, not collapsible, anchored centre, min width 340, `field` rows (label 120, field 180). The body is in `widgets::dialog_body` (it scrolls when the window is low), then `widgets::dialog_footer`: a separator, other actions at the left, and at the right the primary button then Cancel; a manager's plain Close at the same place. A disabled primary button says why on hover. Enter = OK, Escape = Cancel. Every dialog is checked by `crates/ui/src/tests/dialog_footer_ui_tests.rs` |
 | Command palette | DeckCraft `menus::palette`: Ctrl+Shift+P, a 520 × 380 window 90 px from the top, a search field, selectable rows with shortcuts in `text_faint`, ↑ ↓ Enter Escape |
+| Greyed control (new) | says why, in its tooltip and as its description in the accessibility tree: `widgets::Why` (`why`, `why_disabled`, `why_state` for a command's state), on the control or on the greyed part it is in. The UI tests fail on a frame with a greyed control that does not (`tests/greyed.rs`) |
+| Drop-down of names (new) | keeps its width: the name shown is cut to it (`widgets::choice`) |
 | Error bar (new) | card on `err_soft`, radius 8, `warning` icon in `err`, text `err_text` wrapped (at most 120 px high, then it scrolls), close × 20 px |
 | Empty state | logo or icon 32 px, `Heading` line, `text_dim` sub-line, optional primary pill |
 
@@ -484,7 +490,8 @@ Unit (in `crates/ui`, part of `cargo xtask ci`, both platforms):
 
 - **Contrast**: for both themes, `text`, `text_dim` on `chrome` and `card` ≥ 4.5:1; `contextual`,
   `err`, `warn`, `ok` on `chrome` and `card` ≥ 4.5:1; `accent_text` on `accent`, `accent_hover` ≥
-  4.5:1; `ring` on `card` ≥ 2.9:1 (light) and ≥ 3:1 (dark); `text_faint` is exempt (hints).
+  4.5:1, `text_faint` included; `ring` on `card` ≥ 3:1; `disabled` is exempt (greyed controls). The pairs
+  on screen are measured too, in the three themes (`tests/contrast_ui_tests.rs`).
 - **Tokens and `apply`**: light is the default; `Tokens::get` follows `apply`; every egui widget
   state uses token colours (no egui default colour left).
 - **Prefs**: `theme` round-trips; missing, unknown or damaged → light; the toggle saves through a

@@ -24,7 +24,7 @@ fn entry(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, t: &Tokens) -> egu
     if enabled && r.hovered() {
         ui.painter().rect_filled(rect, 4.0, t.hover);
     }
-    let ink = if enabled { t.text } else { t.text_faint };
+    let ink = if enabled { t.text } else { t.disabled };
     icons::paint(
         ui.painter(),
         Rect::from_center_size(egui::pos2(rect.left() + 24.0, rect.center().y), vec2(ICON, ICON)),
@@ -58,7 +58,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     let can = crate::ribbon::state(app, crate::source_settings::LIST);
     let label = l.t("Data source settings", "Paramètres de source de données");
-    if entry(ui, Icon::Server, label, can.is_ok(), &t).clicked() {
+    let r = entry(ui, Icon::Server, label, can.is_ok(), &t);
+    if crate::panes::reason(r, l, &can).clicked() {
         app.close_backstage_now = true;
         crate::source_settings::open(app);
     }

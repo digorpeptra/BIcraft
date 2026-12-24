@@ -14,12 +14,11 @@
 
 use std::rc::Rc;
 
-use super::table::{
-    col, count_or_while, equation, group_rows, index_of, make, nested_join, sorted_rows, sub_table,
-};
+use super::criteria::{Equation, RowEquation};
+use super::table::{col, count_or_while, index_of, make, nested_join, sorted_rows, sub_table};
 use super::{Builtin, arg, b, conv_err, count, func, items, names, opt_number, record, tbl, text};
 use crate::m::eval::{Interp, values_equal};
-use crate::m::value::{Column, Facet, Func, Kind, MType, Native, Record, Res, Table, Value, expr_err};
+use crate::m::value::{Column, Facet, Kind, MType, Record, Res, Table, Value, expr_err};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Table.AddJoinColumn", 5, 5, add_join_column),
@@ -27,6 +26,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Table.AggregateTableColumn", 3, 3, aggregate_table_column),
     b("Table.AlternateRows", 4, 4, alternate_rows),
     b("Table.ApproximateRowCount", 1, 1, approximate_row_count),
+    b("Table.ClearDown", 2, 2, clear_down),
     b("Table.ColumnsOfType", 2, 2, columns_of_type),
     b("Table.CombineColumnsToRecord", 3, 4, combine_columns_to_record),
     b("Table.ContainsAll", 2, 3, contains_all),
@@ -148,100 +148,16 @@ fn add_rank_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 // Row lookups
 // ---------------------------------------------------------------------------------------------
 
-/// Equation criteria of the row lookups: the columns compared (default: the record's fields)
-/// and whether texts compare ignoring case.
-struct RowCriteria {
-    columns: Option<Vec<Rc<str>>>,
-    ignore_case: bool,
-    /// Without columns, whether a row must equal the whole record (`PositionOf`, `Remove…`)
-    /// rather than agree on the record's fields (`Contains…`).
-    whole_row: bool,
-}
-
-fn is_ci(v: &Value) -> bool {
-    matches!(v, Value::Function(f) if matches!(&**f, Func::Native(Native::Comparer { ignore_case: true, .. })))
-}
-
-fn row_criteria(v: &Value, whole_row: bool) -> Res<RowCriteria> {
-    let mut columns = Vec::new();
-    let mut ignore_case = false;
-    let mut add = |x: &Value| -> Res<()> {
-        match x {
-            Value::Text(n) => columns.push(n.clone()),
-            Value::Function(_) => ignore_case |= is_ci(x),
-            other => return conv_err(other, "Text"),
-        }
-        Ok(())
-    };
-    match v {
-        Value::Null => {}
-        Value::List(l) => {
-            for x in l.iter() {
-                match x {
-                    Value::List(inner) => {
-                        for y in inner.iter() {
-                            add(y)?;
-                        }
-                    }
-                    other => add(other)?,
-                }
-            }
-        }
-        other => add(other)?,
-    }
-    Ok(RowCriteria {
-        columns: (!columns.is_empty()).then_some(columns),
-        ignore_case,
-        whole_row,
-    })
-}
-
-fn equal(a: &Value, b: &Value, ci: bool) -> bool {
-    match (a, b) {
-        (Value::Text(x), Value::Text(y)) if ci => x.to_uppercase() == y.to_uppercase(),
-        _ => values_equal(a, b),
-    }
-}
-
-/// Whether `row` of `t` equals the record `rec` under `crit`.
-fn row_matches(t: &Table, row: &[Value], rec: &Record, crit: &RowCriteria) -> Res<bool> {
-    let missing = |n: &str| expr_err(format!("The field '{n}' of the record wasn't found."));
-    match &crit.columns {
-        Some(cols) => {
-            for n in cols {
-                let Some(want) = rec.get(n) else {
-                    return missing(n);
-                };
-                // the row is compared as a record: a missing column is a missing field
-                let Some(c) = t.index(n) else {
-                    return missing(n);
-                };
-                let cell = row.get(c).unwrap_or(&Value::Null);
-                if !equal(cell, want, crit.ignore_case) {
-                    return Ok(false);
-                }
-            }
-        }
-        None => {
-            if crit.whole_row && rec.names.len() != t.columns.len() {
-                return Ok(false);
-            }
-            for (n, want) in rec.names.iter().zip(rec.values.iter()) {
-                let Some(c) = t.index(n) else {
-                    return Ok(false);
-                };
-                if !equal(row.get(c).unwrap_or(&Value::Null), want, crit.ignore_case) {
-                    return Ok(false);
-                }
-            }
-        }
-    }
-    Ok(true)
-}
-
-fn row_matches_any(t: &Table, row: &[Value], recs: &[Rc<Record>], crit: &RowCriteria) -> Res<bool> {
+/// Whether `row` of `t` is one of `recs`, whole rows by default.
+fn row_matches_any(
+    interp: &mut Interp,
+    t: &Table,
+    row: &[Value],
+    recs: &[Rc<Record>],
+    by: &RowEquation,
+) -> Res<bool> {
     for rec in recs {
-        if row_matches(t, row, rec, crit)? {
+        if by.row_is(interp, t, row, rec, true)? {
             return Ok(true);
         }
     }
@@ -255,12 +171,12 @@ fn records_arg(v: &Value) -> Res<Vec<Rc<Record>>> {
 fn contains_rows(interp: &mut Interp, a: &[Value], all: bool) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let recs = records_arg(arg(a, 1))?;
-    let crit = row_criteria(arg(a, 2), false)?;
+    let by = RowEquation::parse(arg(a, 2))?;
     for rec in &recs {
         let mut found = false;
         for row in &t.rows {
             interp.tick(1)?;
-            if row_matches(&t, row, rec, &crit)? {
+            if by.row_is(interp, &t, row, rec, false)? {
                 found = true;
                 break;
             }
@@ -283,11 +199,11 @@ fn contains_any(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 fn position_of_any(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let recs = records_arg(arg(a, 1))?;
-    let crit = row_criteria(arg(a, 3), true)?;
+    let by = RowEquation::parse(arg(a, 3))?;
     let mut hits = Vec::new();
     for (i, row) in t.rows.iter().enumerate() {
         interp.tick(recs.len().max(1) as u64)?;
-        if row_matches_any(&t, row, &recs, &crit)? {
+        if row_matches_any(interp, &t, row, &recs, &by)? {
             hits.push(i);
         }
     }
@@ -297,11 +213,11 @@ fn position_of_any(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 fn remove_matching_rows(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let recs = records_arg(arg(a, 1))?;
-    let crit = row_criteria(arg(a, 2), true)?;
+    let by = RowEquation::parse(arg(a, 2))?;
     let mut keep = Vec::new();
     for (i, row) in t.rows.iter().enumerate() {
         interp.tick(recs.len().max(1) as u64)?;
-        if !row_matches_any(&t, row, &recs, &crit)? {
+        if !row_matches_any(interp, &t, row, &recs, &by)? {
             keep.push(i);
         }
     }
@@ -334,13 +250,13 @@ fn replace_matching_rows(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             _ => return expr_err("Table.ReplaceMatchingRows expects {oldRow, newRow} pairs of records."),
         }
     }
-    let crit = row_criteria(arg(a, 2), true)?;
+    let by = RowEquation::parse(arg(a, 2))?;
     let mut rows = Vec::with_capacity(t.rows.len());
     for row in &t.rows {
         interp.tick(replacements.len().max(1) as u64)?;
         let mut new_row = None;
         for (old, new) in &replacements {
-            if row_matches(&t, row, old, &crit)? {
+            if by.row_is(interp, &t, row, old, true)? {
                 new_row = Some(record_row(new, &t.columns));
                 break;
             }
@@ -401,15 +317,8 @@ fn has_text(interp: &mut Interp, v: &Value, needle: &str, depth: usize) -> Res<b
 
 fn is_distinct(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
-    let (cols, ci) = equation(&t, arg(a, 1))?;
-    let keys: Vec<Vec<&Value>> = t
-        .rows
-        .iter()
-        .map(|r| cols.iter().map(|&c| r.get(c).unwrap_or(&Value::Null)).collect())
-        .collect();
-    Ok(Value::Logical(
-        group_rows(interp, &keys, ci)?.len() == t.rows.len(),
-    ))
+    let n = super::table::distinct_rows(interp, &t, arg(a, 1))?.len();
+    Ok(Value::Logical(n == t.rows.len()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -698,18 +607,84 @@ fn columns_of_type(_: &mut Interp, a: &[Value]) -> Res<Value> {
     ))
 }
 
+/// `Table.TransformColumnNames(table, nameGenerator, [MaxLength, Comparer])`: a name longer than
+/// `MaxLength` is cut, and a name an earlier column has (by `Comparer`) ends with the first number
+/// that makes it new, within `MaxLength`.
 fn transform_column_names(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let f = func(arg(a, 1))?.clone();
+    let option = |n: &str| match arg(a, 2) {
+        Value::Null => Ok(Value::Null),
+        v => Ok(record(v)?.get(n).cloned().unwrap_or(Value::Null)),
+    };
+    let max = match option("MaxLength")? {
+        Value::Null => usize::MAX,
+        v => count(&v)?,
+    };
+    let by = Equation::comparer(&option("Comparer")?)?;
+    let mut taken: Vec<Value> = Vec::with_capacity(t.columns.len());
     let mut cols = t.columns.clone();
     for c in &mut cols {
         interp.tick(1)?;
-        c.name = match interp.call(&f, vec![Value::Text(c.name.clone())])? {
+        let name = match interp.call(&f, vec![Value::Text(c.name.clone())])? {
             Value::Text(n) => n,
             other => return conv_err(&other, "Text"),
         };
+        let cut = |n: usize| -> String {
+            let units: Vec<u16> = name.encode_utf16().take(n).collect();
+            String::from_utf16_lossy(&units)
+        };
+        let mut new = Value::text(cut(max));
+        let mut i = 0usize;
+        while by.find(interp, &taken, &new)?.is_some() {
+            interp.tick(1)?;
+            i = i.saturating_add(1);
+            let number = i.to_string();
+            let Some(room) = max.checked_sub(number.len()) else {
+                return expr_err("MaxLength leaves no room for distinct column names.");
+            };
+            new = Value::text(cut(room) + &number);
+        }
+        c.name = text(&new)?.into();
+        taken.push(new);
     }
     super::table::make_rows(interp, cols, t.rows.clone())
+}
+
+/// `Table.ClearDown(table, columns)`: the listed columns are null in each row that has, in all of
+/// them, the values of the row before it.
+fn clear_down(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    let t = tbl(arg(a, 0))?.clone();
+    let which: Vec<usize> = super::table::key_cols(&t, arg(a, 1))?;
+    let mut rows = Vec::with_capacity(t.rows.len());
+    let mut before: Option<Vec<Value>> = None;
+    for row in &t.rows {
+        interp.tick(1)?;
+        let own: Vec<Value> = which
+            .iter()
+            .map(|&c| row.get(c).cloned().unwrap_or(Value::Null).check())
+            .collect::<Res<_>>()?;
+        let mut row = row.clone();
+        let repeated = before
+            .as_ref()
+            .is_some_and(|b| b.iter().zip(&own).all(|(x, y)| values_equal(x, y)));
+        if repeated {
+            for &c in &which {
+                if let Some(cell) = row.get_mut(c) {
+                    *cell = Value::Null;
+                }
+            }
+        }
+        rows.push(row);
+        before = Some(own);
+    }
+    let mut cols = t.columns.clone();
+    for &c in &which {
+        if let Some(c) = cols.get_mut(c) {
+            c.ty.nullable = true;
+        }
+    }
+    make(interp, cols, rows)
 }
 
 // ---------------------------------------------------------------------------------------------

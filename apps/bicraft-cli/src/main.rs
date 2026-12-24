@@ -68,6 +68,7 @@
 //!                                                           # Kubernetes workspace controller + gateway
 //! bicraft-cli vpax PATH OUT.vpax [--overwrite] [--no-model-bim] [--cache-abf F]  # model.export_vpax
 //! bicraft-cli redact PATH OUT [--data] [--overwrite]      # file.redact: a copy without secrets
+//! bicraft-cli redact PATH --dry-run [--data]              # what would be replaced, and where
 //! bicraft-cli visual new DIR NAME [--role R]... [--format F]... | build DIR [--out F] | pack DIR [--out F]
 //! bicraft-cli visual export NAME... | --all [--out F.pbiviz|DIR]   # visual.export_bicraft_visual
 //!                                                           # visual.scaffold / build / pack (swc, no Node)
@@ -236,9 +237,10 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
                           stored text values too; every written byte checked)
        bicraft-cli visual new DIR NAME [--display-name N] [--guid G] [--author A] [--overwrite]
                           [--role NAME:Grouping|Measure|GroupingOrMeasure]... [--format OBJECT.PROP:bool|color|numeric|text]...
-       bicraft-cli visual build DIR [--out FILE.js]
-       bicraft-cli visual pack DIR [--out FILE.pbiviz]
+       bicraft-cli visual build DIR [--out FILE.js] [--minify] [--source-map]
+       bicraft-cli visual pack DIR [--out FILE.pbiviz] [--minify] [--source-map]
                           (custom visual projects: the TypeScript compiled and bundled with swc, no Node;
+                          --minify: a smaller script; --source-map: the script ends with its source map;
                           pack writes the .pbiviz that visual.import_custom reads: docs/formats/pbiviz.md)
        bicraft-cli visual export NAME... | --all [--out FILE.pbiviz|DIR]
                           (BIcraft's own visuals as .pbiviz files for Desktop's Import a visual from a file
@@ -925,26 +927,30 @@ fn validate_m(args: &[String]) -> Result<u8, Failure> {
     })
 }
 
-/// `bicraft-cli redact PATH OUT [--data] [--overwrite]`: file.redact.
+/// `bicraft-cli redact PATH OUT [--data] [--overwrite]`, `bicraft-cli redact PATH --dry-run
+/// [--data]`: file.redact.
 fn redact(args: &[String]) -> Result<u8, Failure> {
     let mut positional = Vec::new();
-    let (mut data, mut overwrite) = (false, false);
+    let (mut data, mut overwrite, mut dry_run) = (false, false, false);
     for a in args {
         match a.as_str() {
             "--data" => data = true,
+            "--dry-run" => dry_run = true,
             "--overwrite" => overwrite = true,
             other if other.starts_with("--") => return Err(usage(format!("unknown option `{other}`"))),
             other => positional.push(other),
         }
     }
-    let [path, out] = positional.as_slice() else {
-        return Err(usage("redact needs PATH and OUT"));
+    let (path, out) = match positional.as_slice() {
+        [path, out] if !dry_run => (path, Some(out)),
+        [path] if dry_run => (path, None),
+        _ => return Err(usage("redact needs PATH and OUT, or PATH and --dry-run")),
     };
     let mut session = Session::new();
     let v = session
         .execute(
             "file.redact",
-            &json!({"path": path, "out": out, "data": data, "overwrite": overwrite}),
+            &json!({"path": path, "out": out, "data": data, "overwrite": overwrite, "dry_run": dry_run}),
         )
         .map_err(|e| (INVALID, e))?;
     print_json(&v);
@@ -983,8 +989,8 @@ fn vpax(args: &[String]) -> Result<u8, Failure> {
 }
 
 /// `bicraft-cli visual new DIR NAME [--display-name N] [--guid G] [--role R]... [--format F]...
-/// [--overwrite]`, `bicraft-cli visual build DIR [--out F.js]`, `bicraft-cli visual pack DIR [--out
-/// F.pbiviz]`: visual.scaffold, visual.build, visual.pack (custom visual projects, no Node);
+/// [--overwrite]`, `bicraft-cli visual build DIR [--out F.js] [--minify] [--source-map]`,
+/// `bicraft-cli visual pack DIR [--out F.pbiviz] [--minify] [--source-map]`: visual.scaffold, visual.build, visual.pack (custom visual projects, no Node);
 /// `bicraft-cli visual export NAME... | --all [--out F.pbiviz|DIR]`: visual.export_bicraft_visual.
 fn visual(args: &[String]) -> Result<u8, Failure> {
     let (sub, rest) = args
@@ -999,6 +1005,12 @@ fn visual(args: &[String]) -> Result<u8, Failure> {
         match (sub.as_str(), a.as_str()) {
             ("build" | "pack" | "export", "--out") => {
                 params.insert("out".into(), json!(value(&mut it, "--out")?));
+            }
+            ("build" | "pack", "--minify") => {
+                params.insert("minify".into(), json!(true));
+            }
+            ("build" | "pack", "--source-map") => {
+                params.insert("source_map".into(), json!(true));
             }
             ("export", "--all") => all = true,
             ("new", "--display-name") => {

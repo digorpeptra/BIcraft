@@ -1,17 +1,38 @@
 //! The syntax tree of the local SQL subset (docs/formats/local-sql.md): a query is its `WITH`
-//! queries, then `SELECT`s joined by `UNION ALL`, then `ORDER BY`, `LIMIT` and `OFFSET`.
+//! queries, then `SELECT`s joined by `UNION`, `INTERSECT` or `EXCEPT`, then `ORDER BY`, `LIMIT` and `OFFSET`.
 //!
 //! Role: parse sql
 
-/// A query: its `WITH` queries, then one or more `SELECT`s joined by `UNION ALL`, ordered and
+use super::collate::Coll;
+
+/// A query: its `WITH` queries, then one or more `SELECT`s joined by set operators, ordered and
 /// limited as a whole.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
     pub ctes: Vec<Cte>,
     pub parts: Vec<Select>,
+    /// The operator between each part and the next, and whether it keeps duplicates (`ALL`).
+    pub ops: Vec<(SetOp, bool)>,
     pub order: Vec<OrderItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    Intersect,
+    Except,
+}
+
+impl SetOp {
+    pub fn word(self) -> &'static str {
+        match self {
+            SetOp::Union => "UNION",
+            SetOp::Intersect => "INTERSECT",
+            SetOp::Except => "EXCEPT",
+        }
+    }
 }
 
 /// `name [(columns)] AS (query)` of a `WITH`.
@@ -29,13 +50,20 @@ pub struct Select {
     pub from: Option<From>,
     pub filter: Option<Expr>,
     pub group: Vec<Expr>,
+    /// DuckDB's `GROUP BY ALL`.
+    pub group_all: bool,
     pub having: Option<Expr>,
+    /// DuckDB's `QUALIFY`: a condition on the window functions' values.
+    pub qualify: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
-    /// `*`, or `t.*` with the qualifier.
-    Star(Option<String>),
+    /// `*`, or `t.*` with the qualifier, without the columns DuckDB's `EXCLUDE` names.
+    Star {
+        table: Option<String>,
+        exclude: Vec<String>,
+    },
     /// An expression, its alias, and its text as written (SQLite names a column by it).
     Expr {
         expr: Expr,
@@ -54,6 +82,8 @@ pub struct From {
 /// then empty).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableRef {
+    /// The database named before the schema (DuckDB's `database.schema.table`).
+    pub catalog: Option<String>,
     pub schema: Option<String>,
     pub name: String,
     pub alias: Option<String>,
@@ -66,14 +96,20 @@ pub struct Join {
     pub left: bool,
     pub table: TableRef,
     pub on: Expr,
+    /// The columns of `USING (…)`; `on` is then `TRUE`.
+    pub using: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderItem {
     pub expr: Expr,
     pub desc: bool,
+    /// `ASC` is written (DuckDB prints it in a result column's name only then).
+    pub asc: bool,
     /// `NULLS FIRST` (true) or `NULLS LAST` (false); `None` for the dialect's default.
     pub nulls_first: Option<bool>,
+    /// DuckDB's `ORDER BY ALL`: every result column, left to right (`expr` is then `NULL`).
+    pub all: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,7 +219,10 @@ pub enum Expr {
         args: Vec<Expr>,
         star: bool,
         over: Option<Box<Window>>,
+        mods: Option<Box<AggMods>>,
     },
+    /// SQLite's `x COLLATE name`.
+    Collate(Box<Expr>, Coll),
     /// `(query)` as a value.
     Subquery(std::rc::Rc<Query>),
     /// `x [NOT] IN (query)`.
@@ -200,6 +239,22 @@ pub enum Expr {
         amount: Box<Expr>,
         unit: Option<IntervalUnit>,
     },
+}
+
+/// What an aggregate's call says of the values it takes: `f(DISTINCT … ORDER BY …) FILTER
+/// (WHERE …)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggMods {
+    pub distinct: bool,
+    pub order: Vec<OrderItem>,
+    pub filter: Option<Expr>,
+}
+
+impl AggMods {
+    /// The expressions it holds.
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.order.iter().map(|o| &o.expr).chain(&self.filter)
+    }
 }
 
 /// The unit of a DuckDB `INTERVAL amount unit`.

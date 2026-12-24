@@ -15,7 +15,7 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::super::store::{Codes, ColData};
-use super::{Cond, compare, matches, parse_filter};
+use super::{Cond, Texts, compare, matches, parse_filter};
 use crate::Session;
 
 fn splitmix(mut x: u64) -> u64 {
@@ -125,7 +125,7 @@ fn full(cols: &[(&str, Vec<CellValue>)], sort: Option<(&str, bool)>, filter: &Va
                 .iter()
                 .position(|n| n.eq_ignore_ascii_case(&c.column))
                 .unwrap();
-            matches(TextOrder::default(), &r[i], c)
+            matches(&Texts::default(), &r[i], c)
         })
     });
     if let Some((col, desc)) = sort {

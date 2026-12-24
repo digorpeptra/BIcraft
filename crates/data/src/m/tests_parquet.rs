@@ -46,6 +46,54 @@ fn setup(bytes: &[u8]) -> (crate::tempdir::TempDir, SourceOptions, String) {
     (dir, opts, p)
 }
 
+/// A timestamp past the years M has is an error in its cell, however far past: DuckDB writes
+/// `infinity` as the largest one. An Arrow file's too.
+#[test]
+fn a_timestamp_far_out_of_range_is_an_error_in_its_cell() {
+    let at = |v: i64, unit| {
+        File::new()
+            .column(C::int64("At", vec![Some(0), Some(v)]).logical(Logical::Timestamp { utc: false, unit }))
+            .to_bytes()
+    };
+    for (v, unit) in [
+        (i64::MAX, Unit::Micros),
+        (i64::MIN, Unit::Micros),
+        (i64::MAX, Unit::Millis),
+        (253_402_300_800_000, Unit::Millis),
+    ] {
+        let (_dir, opts, p) = setup(&at(v, unit));
+        let file = format!("Parquet.Document(File.Contents(\"{p}\"))");
+        let (d, errors) = super::load_m_counting_errors(&file, &opts).unwrap();
+        assert_eq!(
+            d.column("At").unwrap().values,
+            vec![CellValue::DateTime(25_569.0), CellValue::Null],
+            "{v} {unit:?}"
+        );
+        assert_eq!(errors, [1]);
+        assert_eq!(super::load_m_with(&file, &opts).unwrap().row_count(), 2);
+    }
+    use crate::arrow::{ArrowType, Batch, Cell, Field, Unit as ArrowUnit, write_stream};
+    let bytes = write_stream(&Batch {
+        fields: vec![Field {
+            name: "At".into(),
+            ty: ArrowType::Timestamp {
+                unit: ArrowUnit::Milli,
+                zoned: false,
+            },
+        }],
+        columns: vec![vec![Cell::Timestamp(0), Cell::Timestamp(i64::MAX)]],
+    })
+    .unwrap();
+    let (_dir, opts, p) = setup(&bytes);
+    let file = format!("Arrow.Document(File.Contents(\"{p}\"))");
+    let (d, errors) = super::load_m_counting_errors(&file, &opts).unwrap();
+    assert_eq!(
+        d.column("At").unwrap().values,
+        vec![CellValue::DateTime(25_569.0), CellValue::Null]
+    );
+    assert_eq!(errors, [1]);
+}
+
 fn texts(d: &crate::TableData, col: &str) -> Vec<String> {
     d.column(col)
         .unwrap()

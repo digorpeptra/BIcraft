@@ -5,16 +5,21 @@
 //! layout is in `crates/engine/src/bvis/dumbbell.ts`.
 
 use super::{
-    Axis, Data, Opts, PAD, Units, axis_domain, fit, label_width, lang_in, legend, path, row_extra, scale,
-    text_at, x_axis,
+    Axis, Data, Lines, Opts, PAD, Title, Units, axis_domain, fit, label_width, lang_in, legend, legend_row,
+    names_of, path, plot_back, row_extra, scale, text_at, value_text, x_axis, x_grid,
 };
-use crate::look::{Look, mix};
-use crate::spec::{Prim, TextOpts, clip, dressed, est, fmt_auto, inside, line, local_num, text, unit_text};
+use crate::chart_pack::table::whole;
+use crate::inks::Ink;
+use crate::look::{Look, clip_to, mix};
+use crate::spec::{Prim, TextOpts, dressed, est, inside, line, text, unit_text};
+use serde_json::Value;
 
 /// Most rows drawn.
 pub const MAX_ROWS: usize = 200;
 /// The line joining the two values.
 const LINE: &str = "#A6A6A6";
+/// The roles whose format string writes the values' labels.
+const VALUES: &[&str] = &["start", "end"];
 
 struct Rows<'a> {
     d: &'a Data,
@@ -28,10 +33,25 @@ impl Rows<'_> {
     fn end(&self, i: usize) -> Option<f64> {
         self.d.col("end", 0).and_then(|c| c.num(i))
     }
+    /// Row `i`'s value of `role` as its label: with its own format string, else the fields'.
+    fn label(&self, role: &str, i: usize, tt: &Texts, most: f64) -> Option<String> {
+        let c = self.d.col(role, 0)?;
+        let v = c.num(i)?;
+        let s = c
+            .own_text(i, v, &tt.lang)
+            .unwrap_or_else(|| value_text(self.d, VALUES, v, &tt.lang));
+        Some(unit_text(&tt.l, v, most, &tt.lang, s))
+    }
+    fn start_text(&self, i: usize, tt: &Texts, most: f64) -> Option<String> {
+        self.label("start", i, tt, most)
+    }
+    fn end_text(&self, i: usize, tt: &Texts, most: f64) -> Option<String> {
+        self.label("end", i, tt, most)
+    }
     fn name(&self, i: usize) -> String {
         self.d
             .col("category", 0)
-            .map(|c| clip(&c.label(i), 24))
+            .map(|c| clip_to(&c.label(i), 24))
             .unwrap_or_default()
     }
     fn values(&self) -> Vec<f64> {
@@ -43,21 +63,6 @@ impl Rows<'_> {
     fn unit(&self, i: usize, marks: &[usize], u: &mut Units) {
         let stats = vec![self.start(i).unwrap_or(f64::NAN), self.end(i).unwrap_or(f64::NAN)];
         u.unit(vec![i], stats, marks);
-    }
-    /// A value's label: with the start (else end) measure's format string when it has one
-    /// (`0.0` writes 39.8), else with up to two decimals.
-    fn value_text(&self, v: f64, lang: &str) -> String {
-        let f = ["start", "end"]
-            .iter()
-            .filter_map(|r| self.d.col(r, 0))
-            .map(|c| c.format.as_str())
-            .find(|f| !f.trim().is_empty());
-        if let Some(f) = f
-            && let Some(s) = super::number_text(v, f, lang)
-        {
-            return s;
-        }
-        local_num(&fmt_auto(v), lang)
     }
     fn field(&self, role: &str, def: &str) -> String {
         self.d
@@ -91,7 +96,6 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         line: o.color("colors", "line", &line_def),
         start,
         end,
-        grid: o.color("colors", "grid", k.grid),
     };
     let tl = text_at(o.0, "labels", if slope_mode { k.tick } else { k.value }, k.label);
     let labels = tl.shown(o.flag("labels", "show", true));
@@ -101,7 +105,12 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         y: text_at(o.0, "y", k.tick, k.text),
         g: text_at(o.0, "legend", k.name, k.text),
         lang: lang_in(d).to_string(),
-        axis: o.axis(),
+        axis: o.axis(true),
+        lines: o.lines(&k),
+        xt: o.title("xTitle", "x", &k, names_of(d, &["category"]), false),
+        yt: o.title("yTitle", "y", &k, names_of(d, VALUES), false),
+        below: o.get("legend", "position").and_then(Value::as_str) == Some("Bottom"),
+        first: whole(o.0.get("$legendFirst"), 1_000_000, 0),
     };
     if slope_mode {
         slope(&r, &c, &k, labels, &tt, w, h, out, u);
@@ -111,7 +120,8 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
 }
 
 /// The text settings: the value labels, the category names (`x`), the value scale (`y`), the
-/// legend (the start and end names); and the value axis's card.
+/// legend (the start and end names), the axis titles; the value axis's card, the lines and whether
+/// the legend is below.
 struct Texts {
     l: TextOpts,
     x: TextOpts,
@@ -119,6 +129,13 @@ struct Texts {
     g: TextOpts,
     lang: String,
     axis: Axis,
+    lines: Lines,
+    /// The dumbbell's axis titles (the slope chart has no scale to title).
+    xt: Title,
+    yt: Title,
+    below: bool,
+    /// The legend's first entry, as the reader scrolled it.
+    first: usize,
 }
 
 /// A line joining two points: Minimal's plain line, else a path with round caps.
@@ -129,14 +146,14 @@ fn join(k: &Look, x1: f64, y1: f64, x2: f64, y2: f64, stroke: &str, width: f64) 
     } else {
         path(&[(x1, y1), (x2, y2)], stroke, width)
     }
+    // a line of the data, whatever its colour: high contrast keeps it
+    .inked(Ink::Dash(0))
 }
 
 struct Colors {
     start: String,
     end: String,
     line: String,
-    /// The vertical gridlines.
-    grid: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -161,12 +178,10 @@ fn dumbbell(
     } else {
         0.0
     };
-    let top = if show_g {
-        PAD + 18.0 + (tt.g.set.size - k.name).max(0.0)
-    } else {
-        PAD + 6.0
-    };
-    let bottom = h - PAD - 18.0 - row_extra(k, &tt.y);
+    let row = if show_g { legend_row(k, &tt.g) } else { 0.0 };
+    let foot = h - PAD - if tt.below { row } else { 0.0 };
+    let top = PAD + if show_g && !tt.below { row } else { 6.0 };
+    let bottom = foot - 18.0 - row_extra(k, &tt.y) - tt.yt.h;
     if bottom - top < 8.0 {
         return;
     }
@@ -186,20 +201,30 @@ fn dumbbell(
     };
     let dom = axis_domain(&tt.axis, &r.values(), false);
     let most = dom.lo.abs().max(dom.hi.abs());
-    let tag_text = |v: f64| unit_text(&tt.l, v, most, &tt.lang, r.value_text(v, &tt.lang));
-    let width = |v: f64| est(&tag_text(v), ls) + 2.0 * pad_x;
+    let width = |s: &str| est(s, ls) + 2.0 * pad_x;
+    // each row's two labels, the smaller value's first
+    let tag_texts: Vec<[Option<String>; 2]> = (0..r.n)
+        .map(|i| {
+            let (start, end) = (r.start_text(i, tt, most), r.end_text(i, tt, most));
+            match (r.start(i), r.end(i)) {
+                (Some(a), Some(b)) if a > b => [end, start],
+                (Some(_), Some(_)) => [start, end],
+                (_, None) => [None, start],
+                (None, _) => [None, end],
+            }
+        })
+        .collect();
     // the margins beside the scale: room for the widest smaller value's label on the left and
     // the widest larger one's on the right (at least the look's margin, at most 30% of the plot)
     let (mut w_lo, mut w_hi) = (0.0f64, 0.0f64);
     if labels {
-        for i in 0..r.n {
-            let (lo, hi) = ends(i);
-            w_lo = lo.map_or(w_lo, |v| w_lo.max(width(v)));
-            w_hi = hi.map_or(w_hi, |v| w_hi.max(width(v)));
+        for [lo, hi] in &tag_texts {
+            w_lo = lo.as_deref().map_or(w_lo, |s| w_lo.max(width(s)));
+            w_hi = hi.as_deref().map_or(w_hi, |s| w_hi.max(width(s)));
         }
     }
     let base = 28.0 + (k.value - 10.0) * 3.0 + if k.pills { 10.0 } else { 0.0 };
-    let room = (w - 2.0 * PAD - lw) * 0.3;
+    let room = (w - 2.0 * PAD - tt.xt.h - lw) * 0.3;
     let margin = |wd: f64| {
         if labels {
             base.max((gap + wd + 2.0).min(room))
@@ -207,33 +232,33 @@ fn dumbbell(
             0.0
         }
     };
-    let left = PAD + lw + margin(w_lo);
+    let name_x = PAD + tt.xt.h + lw;
+    let left = name_x + margin(w_lo);
     let right = w - PAD - margin(w_hi);
     if right - left < 8.0 {
         return;
     }
     k.push_card(out, w, h);
     let xs = |v: f64| scale(&dom, left, right, v);
+    plot_back(out, &tt.lines, left, right, top, bottom);
     if tt.axis.gridlines {
-        for t in &dom.ticks {
-            out.push(line(xs(*t), top, xs(*t), bottom, &c.grid, 1.0));
-        }
+        x_grid(out, &tt.lines, &dom, left, right, top, bottom);
     }
     // the value labels: the smaller value on the left of its dot, the larger on the right (on
     // the other side where a margin capped at 30% leaves it no room, left out where neither side
     // has room), moved apart where they would overlap (`spread_boxes`, kept above the axis),
     // those that cannot fit in the plot left out (`fit_inside`)
-    let (lo_x, hi_x) = (PAD + lw, w - 2.0);
+    let (lo_x, hi_x) = (name_x, w - 2.0);
     let mut tags: Vec<Tag> = Vec::new();
     if labels {
-        for i in 0..r.n {
+        for (i, [lo_text, hi_text]) in tag_texts.into_iter().enumerate() {
             let y = top + rh * (i as f64 + 0.5);
             let (lo, hi) = ends(i);
-            for (v, side) in [(lo, 'w'), (hi, 'e')] {
-                let Some(v) = v else {
+            for (v, s, side) in [(lo, lo_text, 'w'), (hi, hi_text, 'e')] {
+                let (Some(v), Some(s)) = (v, s) else {
                     continue;
                 };
-                let (x, wd) = (xs(v), width(v));
+                let (x, wd) = (xs(v), width(&s));
                 let fits_w = x - gap - wd >= lo_x;
                 let fits_e = x + gap + wd <= hi_x;
                 let side = match side {
@@ -248,7 +273,7 @@ fn dumbbell(
                     row: i,
                     x,
                     y,
-                    s: tag_text(v),
+                    s,
                     side,
                 });
             }
@@ -287,13 +312,16 @@ fn dumbbell(
         }
         if let Some(a) = a {
             dots.push(out.len());
-            out.push(k.dot(
-                xs(a),
-                y,
-                rad,
-                r.d.row_color("colors.start", i).unwrap_or(&c.start),
-                1.0,
-            ));
+            out.push(
+                k.dot(
+                    xs(a),
+                    y,
+                    rad,
+                    r.d.row_color("colors.start", i).unwrap_or(&c.start),
+                    1.0,
+                )
+                .inked(Ink::Hollow),
+            );
         }
         if let Some(b) = b {
             dots.push(out.len());
@@ -324,28 +352,42 @@ fn dumbbell(
         if show_x {
             let xs2 = tt.x.set.size;
             let s = names.get(i).map(|s| fit(s, lw - 6.0, xs2)).unwrap_or_default();
-            out.push(dressed(
-                text(PAD + lw - 6.0, y, s, xs2, k.label, "end", 0.0),
-                &tt.x,
-            ));
+            out.push(dressed(text(name_x - 6.0, y, s, xs2, k.label, "end", 0.0), &tt.x));
         }
         // a dot first: it takes the keyboard focus
         dots.extend(marks);
         r.unit(i, &dots, u);
     }
-    x_axis(out, k, &dom, left, right, bottom, w, &tt.y, &tt.lang, "");
+    x_axis(
+        out,
+        k,
+        &tt.lines.axis,
+        &dom,
+        left,
+        right,
+        bottom,
+        w,
+        &tt.y,
+        &tt.lang,
+        "",
+    );
     if show_g {
-        legend(
+        u.legend = legend(
             out,
             k,
             &[
                 (r.field("start", "Start"), c.start.clone()),
                 (r.field("end", "End"), c.end.clone()),
             ],
+            if tt.below { foot } else { PAD },
             w,
             &tt.g,
+            Some(0),
+            tt.first,
         );
     }
+    tt.yt.below(out, k, left, right, foot);
+    tt.xt.beside(out, k, top, bottom);
 }
 
 /// A dumbbell's value label: its row, its dot's centre, its text and its side (`w` or `e`).
@@ -470,9 +512,8 @@ fn slope(
     let ls = tt.l.set.size;
     let dom = axis_domain(&tt.axis, &r.values(), false);
     let most = dom.lo.abs().max(dom.hi.abs());
-    let num_text = |v: f64| unit_text(&tt.l, v, most, &tt.lang, r.value_text(v, &tt.lang));
-    let left_text = |i: usize| r.start(i).map(|v| format!("{} {}", r.name(i), num_text(v)));
-    let right_text = |i: usize| r.end(i).map(|v| format!("{} {}", num_text(v), r.name(i)));
+    let left_text = |i: usize| r.start_text(i, tt, most).map(|s| format!("{} {s}", r.name(i)));
+    let right_text = |i: usize| r.end_text(i, tt, most).map(|s| format!("{s} {}", r.name(i)));
     let lw = if labels {
         let texts: Vec<String> = (0..r.n)
             .flat_map(|i| left_text(i).into_iter().chain(right_text(i)))
@@ -523,14 +564,14 @@ fn slope(
         }
     }
     for (x, role, def) in [(x0, "start", "Start"), (x1, "end", "End")] {
-        let name = clip(&r.field(role, def), 30);
+        let name = clip_to(&r.field(role, def), 30);
         let gs = tt.g.set.size;
         if show_g {
             let cx = inside(x, &name, gs, w);
             let cy = PAD + 7.0 + (gs - k.name).max(0.0) / 2.0;
             out.push(dressed(text(cx, cy, name, gs, k.text, "middle", 0.0), &tt.g));
         }
-        out.push(line(x, top, x, bottom, k.axis, 1.0));
+        out.push(line(x, top, x, bottom, &tt.lines.axis, 1.0));
     }
     let dot_r = if k.minimal() { 4.0 } else { 4.5 };
     for i in 0..r.n {
@@ -542,13 +583,16 @@ fn slope(
         }
         if let Some(a) = a {
             dots.push(out.len());
-            out.push(k.dot(
-                x0,
-                ys(a),
-                dot_r,
-                r.d.row_color("colors.start", i).unwrap_or(&c.start),
-                1.0,
-            ));
+            out.push(
+                k.dot(
+                    x0,
+                    ys(a),
+                    dot_r,
+                    r.d.row_color("colors.start", i).unwrap_or(&c.start),
+                    1.0,
+                )
+                .inked(Ink::Hollow),
+            );
             if let Some(s) = left_text(i).filter(|_| labels)
                 && let Some(y) = at[0].get(i).copied().flatten()
             {

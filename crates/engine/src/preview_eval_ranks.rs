@@ -7,6 +7,7 @@
 
 use std::cmp::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 use bicraft_locale::collation::TextOrder;
 use bicraft_scan::pool;
@@ -26,7 +27,7 @@ const FIRST_TRIED: usize = 4;
 
 /// A value and, for a text, its key in the order of DAX's `<`: ordered by [`compare_ordered`] as
 /// [`sort_cmp`] orders the values.
-type Ordered<'v> = (std::borrow::Cow<'v, V>, Vec<u32>);
+type Ordered<'v> = (std::borrow::Cow<'v, V>, Vec<u8>);
 
 fn ordered(lang: TextOrder, v: std::borrow::Cow<'_, V>) -> Ordered<'_> {
     let key = match v.as_ref() {
@@ -130,34 +131,7 @@ impl Engine<'_, '_> {
         let dv = d.derived.get();
         let end = if last { &dv.ends.1 } else { &dv.ends.0 };
         let lang = self.lang;
-        let find = || {
-            // (code 0 is the blank's)
-            let held = |code: &u32| {
-                *code != 0
-                    && d.values
-                        .get(*code as usize)
-                        .is_some_and(|v| !matches!(v, CellValue::Null))
-            };
-            // ties go by code, as in the ranks
-            let better = |a: &(SortKey, u32), b: &(SortKey, u32)| {
-                let o = compare_keys(&a.0, &b.0).then(a.1.cmp(&b.1));
-                o == if last { Ordering::Greater } else { Ordering::Less }
-            };
-            let best = |all: &mut dyn Iterator<Item = (SortKey, u32)>| {
-                all.reduce(|a, b| if better(&b, &a) { b } else { a })
-            };
-            let block = |b: usize| {
-                let from = b.saturating_mul(BLOCK);
-                best(
-                    &mut (from..from.saturating_add(BLOCK).min(d.values.len()))
-                        .filter_map(|i| u32::try_from(i).ok().filter(held))
-                        .map(|code| (key_of(lang, d, code as usize), code)),
-                )
-            };
-            let blocks = d.values.len().div_ceil(BLOCK);
-            let ends = pool::map(blocks, block).unwrap_or_else(|| (0..blocks).map(block).collect());
-            best(&mut ends.into_iter().flatten()).map(|(_, code)| code)
-        };
+        let find = || end_among(lang, d, last, |_| true);
         match *end.get_or_init(|| (lang, find())) {
             (of, code) if of == lang => code,
             _ => {
@@ -167,6 +141,76 @@ impl Engine<'_, '_> {
             }
         }
     }
+
+    /// Whether the first or last value of some rows of a column is found by comparing the values
+    /// they hold: its ranks are not made yet, and what was compared so far costs less than they
+    /// would. Many small groups of rows of one column end up ranking it, once.
+    pub(super) fn ends_by_comparing(&self, d: &ColData) -> bool {
+        let dv = d.derived.get();
+        let n = d.values.len();
+        n > BLOCK
+            && dv.ranks.get().is_none_or(|r| r.0 != self.lang)
+            && dv.compared.load(Relaxed) < n.saturating_mul(2)
+    }
+
+    /// The codes `held` (ascending) in the order of the column's ranks, as if every value had been
+    /// ranked.
+    pub(super) fn codes_in_order(&self, d: &ColData, held: &[u32]) -> Vec<u32> {
+        d.derived.get().compared.fetch_add(held.len(), Relaxed);
+        let lang = self.lang;
+        let code = |i: usize| held.get(i).copied().unwrap_or(0);
+        sort::ordered(held.len(), |i| key_of(lang, d, code(i) as usize), compare_keys)
+            .into_iter()
+            .map(|i| code(i as usize))
+            .collect()
+    }
+
+    /// The code of the first value (`last`: the last) in the order of the ranks, blanks aside,
+    /// among the `count` codes `held` tells ([`Engine::ends_by_comparing`]); `read`: the rows or
+    /// codes read to know them.
+    pub(super) fn end_code_among(
+        &self,
+        d: &ColData,
+        last: bool,
+        (count, read): (usize, usize),
+        held: impl Fn(u32) -> bool + Sync,
+    ) -> Option<u32> {
+        // (reading a row costs far less than making a value's key)
+        let cost = count.saturating_add(read / 64);
+        d.derived.get().compared.fetch_add(cost, Relaxed);
+        end_among(self.lang, d, last, held)
+    }
+}
+
+/// The code of the first value (`last`: the last) of the codes `held` in the order of a column's
+/// ranks, blanks aside; `None` without any. Each value's key is made once.
+fn end_among(lang: TextOrder, d: &ColData, last: bool, held: impl Fn(u32) -> bool + Sync) -> Option<u32> {
+    // (code 0 is the blank's)
+    let held = |code: &u32| {
+        *code != 0
+            && held(*code)
+            && d.values
+                .get(*code as usize)
+                .is_some_and(|v| !matches!(v, CellValue::Null))
+    };
+    // ties go by code, as in the ranks
+    let better = |a: &(SortKey, u32), b: &(SortKey, u32)| {
+        let o = compare_keys(&a.0, &b.0).then(a.1.cmp(&b.1));
+        o == if last { Ordering::Greater } else { Ordering::Less }
+    };
+    let best =
+        |all: &mut dyn Iterator<Item = (SortKey, u32)>| all.reduce(|a, b| if better(&b, &a) { b } else { a });
+    let block = |b: usize| {
+        let from = b.saturating_mul(BLOCK);
+        best(
+            &mut (from..from.saturating_add(BLOCK).min(d.values.len()))
+                .filter_map(|i| u32::try_from(i).ok().filter(held))
+                .map(|code| (key_of(lang, d, code as usize), code)),
+        )
+    };
+    let blocks = d.values.len().div_ceil(BLOCK);
+    let ends = pool::map(blocks, block).unwrap_or_else(|| (0..blocks).map(block).collect());
+    best(&mut ends.into_iter().flatten()).map(|(_, code)| code)
 }
 
 /// The sort key of code `i`'s value.

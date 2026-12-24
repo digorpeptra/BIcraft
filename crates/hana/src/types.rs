@@ -133,7 +133,8 @@ pub fn refused(code: u8) -> Option<String> {
 }
 
 /// The M type of a column and whether HANA compares its values as M does (folded filters, sorts
-/// and groups). A column BIcraft does not read is `any`.
+/// and groups). A column BIcraft does not read ([`refused`]) is `any`, but for the large objects
+/// of bytes and the spatial values, `binary`.
 pub fn remote(code: u8) -> (RemoteType, bool) {
     use code::*;
     match code {
@@ -146,7 +147,7 @@ pub fn remote(code: u8) -> (RemoteType, bool) {
         CHAR | VARCHAR | NCHAR | NVARCHAR | STRING | NSTRING | SHORTTEXT | ALPHANUM => {
             (RemoteType::Text, false)
         }
-        BINARY | VARBINARY | BSTRING => (RemoteType::Binary, false),
+        BINARY | VARBINARY | BSTRING | BLOB | ST_GEOMETRY | ST_POINT => (RemoteType::Binary, false),
         DATE | DAYDATE => (RemoteType::Date, true),
         TIME | SECONDTIME => (RemoteType::Time, false),
         TIMESTAMP | LONGDATE | SECONDDATE => (RemoteType::DateTime, false),

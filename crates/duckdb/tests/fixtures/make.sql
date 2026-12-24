@@ -593,6 +593,19 @@ COPY (SELECT k, epoch_ns(tn), epoch_us(tz::TIME), date_part('timezone', tz), b::
 SELECT column_name, segment_type, compression, count(*) AS c FROM pragma_storage_info('m') GROUP BY ALL ORDER BY ALL;
 USE memory;
 DETACH f;
+-- gone.duckdb: rows deleted among NULLs, still in the file with their deletions
+RESET force_compression;
+ATTACH 'gone.duckdb' AS f (BLOCK_SIZE 16384);
+CREATE TABLE f.gone AS SELECT
+    CASE WHEN range % 3 = 0 THEN NULL ELSE range END AS n,
+    CASE WHEN range % 4 = 0 THEN NULL ELSE 'text ' || (range % 9) END AS s,
+    CASE WHEN range % 5 = 0 THEN NULL ELSE DATE '2024-01-01' + (range % 300)::INTEGER END AS d,
+    range::INTEGER AS i
+FROM range(3000);
+CHECKPOINT f;
+DELETE FROM f.gone WHERE i % 7 = 2;
+CHECKPOINT f;
+DETACH f;
 -- cpsrc.duckdb.wal: an UPDATE and an INSERT logged for a table t like cpheader's, whose framed
 -- entries the tests copy into a .wal.checkpoint (cpsrc.duckdb itself is not kept). Then
 -- cpheader.duckdb and cptruncate.duckdb: a checkpoint DuckDB stops on purpose, before writing the

@@ -455,3 +455,161 @@ fn reference_parameters_refuse_expressions_at_the_call_site() {
         .is_err()
     );
 }
+
+/// G97: the references of a function are its calls (not a string, not the definition), those of
+/// a parameter its uses in the definition, each at its line and column.
+#[test]
+fn references_of_a_function_and_of_a_parameter() {
+    let mut s = shop();
+    for (id, p) in [
+        (
+            "function.add",
+            json!({"name": "Tax", "expression": "(amount, rate = 0.1) =>\n    amount * rate"}),
+        ),
+        (
+            "function.add",
+            json!({"name": "Net", "expression": "(x) => x - Tax(x)"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "T", "expression": "VAR s = \"Tax(1)\"\nRETURN tax([Total]) + Tax(1, 2)"}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    let rev = s.revision;
+    let r = run(&mut s, "function.references", json!({"name": "TAX"}));
+    let at: Vec<(&str, u64, u64)> = r["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["name"].as_str().unwrap(),
+                x["line"].as_u64().unwrap(),
+                x["column"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(at, [("T", 2, 8), ("T", 2, 23), ("Net", 1, 12)], "{r}");
+    let r = run(
+        &mut s,
+        "function.references",
+        json!({"name": "Tax", "parameter": "rate"}),
+    );
+    assert_eq!(
+        (&r["declared"]["line"], &r["declared"]["column"]),
+        (&json!(1), &json!(10))
+    );
+    assert_eq!(r["count"], 1, "{r}");
+    assert_eq!(r["references"][0]["text"], "amount * rate");
+    assert_eq!(s.revision, rev, "read-only");
+    for bad in [
+        json!({"name": "Nope"}),
+        json!({"name": "Tax", "parameter": "nope"}),
+        json!({}),
+    ] {
+        assert!(s.execute("function.references", &bad).is_err(), "{bad}");
+    }
+}
+
+/// G97: renaming a parameter follows its uses and its `@param` tag, leaves the callers alone,
+/// and is one undo step; a name the body already uses changes nothing.
+#[test]
+fn a_parameter_is_renamed_with_its_doc_comment() {
+    let mut s = shop();
+    run(
+        &mut s,
+        "function.add",
+        json!({"name": "Tax", "expression": "(amount, rate = 0.1) => VAR r = rate RETURN amount * r",
+               "description": "The tax\n@param {NUMERIC} rate - the rate"}),
+    );
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "T", "expression": "Tax([Total], 0.5)"}),
+    );
+    let rename = |to: &str| json!({"name": "tax", "parameter": "RATE", "new_name": to});
+    for bad in ["amount", "r", "a b", "return"] {
+        let before = functions(&s);
+        assert!(
+            s.execute("function.rename_parameter", &rename(bad)).is_err(),
+            "{bad}"
+        );
+        assert_eq!(functions(&s), before);
+    }
+    let r = run(&mut s, "function.rename_parameter", rename("share"));
+    assert_eq!(r["uses_rewritten"], 1, "{r}");
+    let f = &functions(&s)[0];
+    assert_eq!(
+        f["expression"],
+        "(amount, share = 0.1) => VAR r = share RETURN amount * r"
+    );
+    assert_eq!(f["description"], "The tax\n@param {NUMERIC} share - the rate");
+    assert_eq!(value(&mut s, "EVALUATE ROW(\"x\", [T])")["[x]"], 11.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(
+        functions(&s)[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("rate -")
+    );
+}
+
+/// G97: a query's `///` comment is the saved function's description, kept when a later query has
+/// none, and `dax.functions` describes the function with it.
+#[test]
+fn a_doc_comment_is_saved_and_described() {
+    let mut s = shop();
+    let q = |doc: &str, body: &str| json!({"query": format!("DEFINE\n{doc}    FUNCTION Tax = (amount, rate = 0.1) => {body}\nEVALUATE {{Tax(1)}}")});
+    let doc = "    /// The tax\n    /// @param {NUMERIC} rate - the rate\n";
+    run(&mut s, "dax.apply_define", q(doc, "amount * rate"));
+    let described = |s: &Session| functions(s)[0]["description"].clone();
+    assert_eq!(described(&s), "The tax\n@param {NUMERIC} rate - the rate");
+    run(&mut s, "dax.apply_define", q("", "amount * rate * 2"));
+    assert_eq!(described(&s), "The tax\n@param {NUMERIC} rate - the rate");
+    // the comment alone is a change
+    let r = run(
+        &mut s,
+        "dax.apply_define",
+        q("    /// Twice the tax\n", "amount * rate * 2"),
+    );
+    assert_eq!(r["updated"], 1, "{r}");
+    assert_eq!(described(&s), "Twice the tax");
+    let r = run(&mut s, "dax.functions", json!({"query": "tax"}));
+    let f = r["functions"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(f["signature"], "Tax(amount[, rate = 0.1])");
+    assert_eq!(f["description"], "Twice the tax");
+}
+
+/// G97: hidden and captured names, evaluated.
+#[test]
+fn a_hidden_parameter_and_a_captured_name_keep_their_values() {
+    let mut s = shop();
+    for (name, expression) in [
+        ("Hid", "(t) => VAR t = 2 RETURN t"),
+        ("PerRow", "(t) => SUMX(Sales, VAR t = Sales[Amount] RETURN t) + t"),
+        ("Plus", "(x : SCALAR EXPR) => VAR t = 2 RETURN t * 10 + x"),
+        ("CountSales", "() => COUNTROWS(Sales)"),
+        ("Dflt", "(b = a + 1, a) => a * b"),
+    ] {
+        run(
+            &mut s,
+            "function.add",
+            json!({"name": name, "expression": expression}),
+        );
+    }
+    for (call, expected) in [
+        ("Hid(7)", 2.0),
+        ("PerRow(100)", 122.0),
+        ("VAR t = 5 RETURN Plus(t)", 25.0),
+        (
+            "VAR Sales = FILTER(Sales, Sales[Amount] > 6) RETURN CountSales() * 10 + COUNTROWS(Sales)",
+            32.0,
+        ),
+        ("Dflt(, 3)", 12.0),
+    ] {
+        let row = value(&mut s, &format!("EVALUATE ROW(\"x\", {call})"));
+        assert_eq!(row["[x]"].as_f64(), Some(expected), "{call}: {row}");
+    }
+}

@@ -191,6 +191,8 @@ const MAX_PENDING_EVENT: usize = 1 << 20;
 #[derive(Debug, Default)]
 pub struct EventReader {
     buf: Vec<u8>,
+    /// Bytes of `buf` already searched for an event's end.
+    searched: usize,
 }
 
 impl EventReader {
@@ -200,9 +202,16 @@ impl EventReader {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<(String, String)> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(end) = self.buf.windows(2).position(|w| w == b"\n\n") {
-            let block: Vec<u8> = self.buf.drain(..end.saturating_add(2)).collect();
-            let text = String::from_utf8_lossy(&block);
+        let mut start = 0usize;
+        let mut from = self.searched;
+        while let Some(at) = self
+            .buf
+            .get(from..)
+            .and_then(|rest| rest.windows(2).position(|w| w == b"\n\n"))
+        {
+            let end = from.saturating_add(at).saturating_add(2);
+            let text = String::from_utf8_lossy(self.buf.get(start..end).unwrap_or_default());
+            (start, from) = (end, end);
             let mut name = String::from("message");
             let mut data: Vec<&str> = Vec::new();
             for line in text.lines() {
@@ -219,9 +228,12 @@ impl EventReader {
                 out.push((name, data.join("\n")));
             }
         }
+        self.buf.drain(..start.min(self.buf.len()));
         if self.buf.len() > MAX_PENDING_EVENT {
             self.buf.clear();
         }
+        // the last byte may be the first of the two that end an event
+        self.searched = self.buf.len().saturating_sub(1);
         out
     }
 }
@@ -350,7 +362,25 @@ pub fn limit(route: &Route<'_>) -> u64 {
 /// readers").
 pub const WORDS_ID: &str = "bicraft_words";
 pub const WORDS_STATUS_ID: &str = "bicraft_words_status";
+/// Where the control the keyboard reached is said (`bicraft_ui::spoken`).
+pub const WORDS_FOCUS_ID: &str = "bicraft_words_focus";
 pub const WORDS_REPORT_ID: &str = "bicraft_words_report";
+/// The full app's window in words (`bicraft_ui::window_words`).
+pub const WORDS_WINDOW_ID: &str = "bicraft_words_window";
+
+/// The element id of a control of the report in words, from its key (`Operable::key`).
+pub fn words_control_id(key: &str) -> String {
+    format!("{WORDS_ID}/{key}")
+}
+
+/// The element id of a control of the window in words (`bicraft_ui::window_words::Element::id`),
+/// and the control an element id is of.
+pub fn window_control_id(id: &str) -> String {
+    format!("{WORDS_WINDOW_ID}/{id}")
+}
+pub fn window_control(element: &str) -> Option<&str> {
+    element.strip_prefix(WORDS_WINDOW_ID)?.strip_prefix('/')
+}
 
 /// The server's error code for a workspace that is missing, or closed to the caller
 /// (`bicraft_mcp::http::WORKSPACE_NOT_FOUND`).
@@ -487,6 +517,12 @@ pub enum Refusal {
     Unauthorized,
     /// Anything else (the file cannot be opened): an error in the tab.
     Error(String),
+}
+
+/// Whether an answer of `POST …/api/session` may be another in a moment: the server's caps, its
+/// memory, a workspace that starts, a gateway without its server.
+pub fn may_pass(status: u16) -> bool {
+    status == 429 || (500..=599).contains(&status)
 }
 
 /// `POST …/api/session {file}`'s answer.
@@ -734,13 +770,20 @@ mod tests {
             let start = page[..at].rfind('<').unwrap();
             &page[start..at + page[at..].find('>').unwrap()]
         };
-        for id in [WORDS_ID, WORDS_STATUS_ID, WORDS_REPORT_ID] {
+        for id in [
+            WORDS_ID,
+            WORDS_STATUS_ID,
+            WORDS_FOCUS_ID,
+            WORDS_REPORT_ID,
+            WORDS_WINDOW_ID,
+        ] {
             assert!(
                 !tag(id).contains("aria-hidden") && !tag(id).contains("hidden"),
                 "{id}"
             );
         }
         assert!(tag(WORDS_STATUS_ID).contains("aria-live=\"polite\""));
+        assert!(tag(WORDS_FOCUS_ID).contains("aria-live=\"assertive\""));
         let style = page.split_once(&format!("#{WORDS_ID} {{")).unwrap().1;
         let style = style.split_once('}').unwrap().0;
         assert!(

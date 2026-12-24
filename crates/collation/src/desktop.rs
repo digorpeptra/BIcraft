@@ -47,49 +47,10 @@
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
-use crate::linguistic::without_expansion;
 use crate::{Collation, SortKey, Tailoring};
-
-/// Between the key's levels: below every weight.
-const LEVEL: u32 = 0;
 
 fn key(s: &str) -> SortKey {
     Collation::default().sort_key(s)
-}
-
-/// A [`SortKey`] as one vector that compares as [`SortKey::cmp_without_expansions`]: each level's
-/// weights (all above [`LEVEL`]), then [`LEVEL`].
-fn flat_without_expansions(k: &SortKey) -> Vec<u32> {
-    let mut out = Vec::with_capacity(
-        (k.primary.len() * 2)
-            .saturating_add(k.secondary.len())
-            .saturating_add(k.tertiary.len())
-            .saturating_add(k.special.len() * 2)
-            .saturating_add(4),
-    );
-    for &p in &k.primary {
-        // the group (above 0) then the value: two weights per element
-        out.push(u32::try_from(p >> 32).unwrap_or(u32::MAX));
-        out.push(u32::try_from(p & 0xFFFF_FFFF).unwrap_or(u32::MAX));
-    }
-    out.push(LEVEL);
-    out.extend(k.secondary.iter().map(|&s| u32::from(s) + 1));
-    out.push(LEVEL);
-    out.extend(k.tertiary.iter().map(|&t| u32::from(without_expansion(t)) + 1));
-    out.push(LEVEL);
-    if k.primary.is_empty() {
-        // texts made only of word-sort characters: shorter first
-        out.push(
-            u32::try_from(k.special.len())
-                .unwrap_or(u32::MAX)
-                .saturating_add(1),
-        );
-    }
-    for &(position, w) in &k.special {
-        out.push(position.saturating_add(1));
-        out.push(u32::from(w) + 1);
-    }
-    out
 }
 
 /// The weight of an ASCII character that is neither `-`, `'` nor a control character other than
@@ -122,6 +83,20 @@ pub fn is_plain_ascii(s: &str) -> bool {
     })
 }
 
+/// Appends `s` so that the bytes of two texts order as their UTF-16 code units: UTF-8, whose order is
+/// the characters', but for U+E000 to U+FFFF, which come after the characters written in two units.
+fn push_code_units(s: &str, out: &mut Vec<u8>) {
+    let mut from = 0;
+    for (at, c) in s.char_indices() {
+        if ('\u{E000}'..='\u{FFFF}').contains(&c) {
+            out.extend_from_slice(s.as_bytes().get(from..at).unwrap_or_default());
+            out.push(u8::MAX);
+            from = at;
+        }
+    }
+    out.extend_from_slice(s.as_bytes().get(from..).unwrap_or_default());
+}
+
 /// The order of texts in a model's language: every order this module gives is asked of it, so that
 /// no caller orders texts without saying in which language. DAX's `=` does not depend on it ([`equal`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,8 +104,6 @@ pub struct TextOrder {
     collation: Collation,
     /// Plain ASCII texts compare by their characters' [`ascii_weight`]s in this language.
     ascii: bool,
-    /// The model names a language other than en-US.
-    named: bool,
 }
 
 impl Default for TextOrder {
@@ -142,7 +115,6 @@ impl Default for TextOrder {
                 tailoring: Tailoring::None,
             },
             ascii: true,
-            named: false,
         }
     }
 }
@@ -158,13 +130,7 @@ impl TextOrder {
         TextOrder {
             collation: Collation::for_culture(culture),
             ascii: !Tailoring::for_culture(culture).moves_ascii(),
-            named: true,
         }
-    }
-
-    /// The model names no language, or en-US.
-    pub fn is_default(self) -> bool {
-        !self.named
     }
 
     /// True when two texts have the same place in this order exactly when they are [`equal`]:
@@ -179,24 +145,23 @@ impl TextOrder {
         )
     }
 
-    /// The sort key of `s`: comparing two keys orders their texts as a stored column sorts them in
+    /// The sort key of `s`, as bytes: comparing two keys orders their texts as a stored column sorts them in
     /// Desktop, texts with one place under [`TextOrder::compare_without_case`] by the letters
     /// before their ligature, then by their UTF-16 code units. Equal keys mean equal texts. The
     /// order of [`TextOrder::compare`].
-    pub fn sort_key(self, s: &str) -> Vec<u32> {
-        let k = self.collation.sort_key(s);
-        let mut out = flat_without_expansions(&k);
-        out.push(LEVEL);
-        out.extend(k.tertiary.iter().map(|&t| u32::from(t) + 1));
-        out.push(LEVEL);
-        out.extend(s.encode_utf16().map(u32::from));
+    pub fn sort_key(self, s: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.collation.sort_bytes(s, &mut out);
+        push_code_units(s, &mut out);
         out
     }
 
     /// [`TextOrder::sort_key`] without its last two levels: the order of
     /// [`TextOrder::compare_without_case`].
-    pub fn sort_key_without_case(self, s: &str) -> Vec<u32> {
-        flat_without_expansions(&self.collation.sort_key(s))
+    pub fn sort_key_without_case(self, s: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.collation.sort_bytes_without_expansions(s, &mut out);
+        out
     }
 
     /// Orders two texts as a stored column sorts them in Desktop ([`TextOrder::sort_key`]).
@@ -230,42 +195,12 @@ impl TextOrder {
         let w = |c: &u8| ascii_weight(*c);
         Some(x.iter().map(w).cmp(y.iter().map(w)))
     }
-
-    /// The key of `s` in a list of values (the Data view, a slicer, a legend, a matrix's
-    /// columns), texts of equal keys then going by code point: a stored column's order. A model
-    /// in en-US, or without a language, keeps the order BIcraft lists texts in there: by
-    /// lower-case letters, in code point order (G253).
-    pub fn listed_key(self, s: &str) -> ListedKey {
-        if self.named {
-            ListedKey::Language(self.sort_key(s))
-        } else {
-            ListedKey::Lower(s.to_lowercase())
-        }
-    }
-
-    /// Orders two texts of a list by their [`TextOrder::listed_key`]s.
-    pub fn compare_listed(self, a: &str, b: &str) -> Ordering {
-        if self.named {
-            self.compare(a, b)
-        } else {
-            a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
-        }
-    }
-}
-
-/// See [`TextOrder::listed_key`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ListedKey {
-    /// The text in lower case.
-    Lower(String),
-    /// A stored column's sort key.
-    Language(Vec<u32>),
 }
 
 /// The key of `s` under DAX's `=` between texts, in a model of any language: texts it takes for
 /// equal (`apple`, `Apple`; `ß`, `ss`) get equal keys.
-pub fn equality_key(s: &str) -> Vec<u32> {
-    flat_without_expansions(&key(s))
+pub fn equality_key(s: &str) -> Vec<u8> {
+    TextOrder::default().sort_key_without_case(s)
 }
 
 /// DAX's `=` between texts, in a model of any language (Power BI Desktop 2.161.732.0, observed
@@ -283,10 +218,70 @@ mod tests {
     #[test]
     fn a_language_orders_texts_as_the_writer_stores_them() {
         let words = [
-            "", "a", "A", "aa", "AA", "ab", "az", "b", "c", "ch", "cs", "cz", "d", "dz", "dzs", "e", "h",
-            "H", "i", "I", "ı", "İ", "j", "l", "lj", "n", "nj", "nz", "o", "s", "sz", "t", "v", "w", "W",
-            "x", "y", "z", "Z", "zs", "å", "ä", "é", "ñ", "ö", "š", "ü", "þ", "cote", "côte", "coté", "w-x",
-            "wx", "10", "9",
+            "",
+            "a",
+            "A",
+            "aa",
+            "AA",
+            "ab",
+            "az",
+            "b",
+            "c",
+            "ch",
+            "cs",
+            "cz",
+            "d",
+            "dz",
+            "dzs",
+            "e",
+            "h",
+            "H",
+            "i",
+            "I",
+            "ı",
+            "İ",
+            "j",
+            "l",
+            "lj",
+            "n",
+            "nj",
+            "nz",
+            "o",
+            "s",
+            "sz",
+            "t",
+            "v",
+            "w",
+            "W",
+            "x",
+            "y",
+            "z",
+            "Z",
+            "zs",
+            "å",
+            "ä",
+            "é",
+            "ñ",
+            "ö",
+            "š",
+            "ü",
+            "þ",
+            "cote",
+            "côte",
+            "coté",
+            "w-x",
+            "wx",
+            "10",
+            "9",
+            "\u{1}",
+            "\u{2}",
+            "a\u{1}",
+            "\u{E000}",
+            "\u{FFFD}",
+            "𠀀",
+            "😀",
+            "\u{FFFE}",
+            "\u{E0001}",
         ];
         let cultures = [
             "en-US", "fr-FR", "es-ES", "sv-SE", "da-DK", "nb-NO", "pl-PL", "cs-CZ", "sk-SK", "tr-TR",

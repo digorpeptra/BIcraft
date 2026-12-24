@@ -147,7 +147,7 @@ pub fn ui(
         .collect::<Vec<_>>()
         .join("\n");
     let mut out = None;
-    ui.add_enabled_ui(enabled, |ui| {
+    let r = ui.add_enabled_ui(enabled, |ui| {
         egui::Grid::new("bicraft-size-position")
             .num_columns(2)
             .spacing([8.0, 4.0])
@@ -175,7 +175,7 @@ pub fn ui(
                     if entry.0 != of {
                         *entry = (of.clone(), now.clone());
                     }
-                    let mut edit = egui::TextEdit::singleline(&mut entry.1)
+                    let mut edit = crate::text_box::TextEdit::singleline(&mut entry.1)
                         .id_salt(("bicraft-size-field", *field))
                         .char_limit(24)
                         .desired_width(90.0);
@@ -222,6 +222,7 @@ pub fn ui(
         let name = l.t("Lock aspect ratio", "Verrouiller les proportions");
         ui.checkbox(&mut s.lock_aspect, name);
     });
+    crate::panes::reason(r.response, l, st);
     if let Err(why) = st {
         ui.label(
             RichText::new(crate::tr!(

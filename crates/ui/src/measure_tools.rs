@@ -12,7 +12,7 @@ use crate::data_view::{FORMATS, picker};
 use crate::model_view::Sel;
 use crate::ribbon;
 use crate::theme;
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The selected measure: its table, its name and its entry in the snapshot.
 fn selected(app: &App) -> Option<(String, String, Value)> {
@@ -37,8 +37,9 @@ pub fn name_and_table(app: &mut App, ui: &mut Ui) {
     let Some((table, name, _)) = selected(app) else {
         return;
     };
-    let rename = ribbon::state(app, "measure.rename").is_ok();
-    let moves = ribbon::state(app, "measure.move").is_ok();
+    let can_rename = ribbon::state(app, "measure.rename");
+    let rename = can_rename.is_ok();
+    let can_move = ribbon::state(app, "measure.move");
     let tables: Vec<String> = app
         .loaded
         .as_ref()
@@ -59,11 +60,15 @@ pub fn name_and_table(app: &mut App, ui: &mut Ui) {
             let mut text = kept
                 .filter(|(of, _)| *of == name)
                 .map_or_else(|| name.clone(), |(_, text)| text);
-            let r = ui.add_enabled(rename, egui::TextEdit::singleline(&mut text).desired_width(150.0));
+            let r = ui.add_enabled(
+                rename,
+                crate::text_box::TextEdit::singleline(&mut text).desired_width(150.0),
+            );
             r.widget_info(|| {
                 let label = l.t("Measure name", "Nom de la mesure");
                 egui::WidgetInfo::labeled(egui::Role::TextInput, rename, label)
             });
+            let r = r.why_state(l, &can_rename);
             let wanted = text.trim().to_string();
             if r.lost_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -80,7 +85,7 @@ pub fn name_and_table(app: &mut App, ui: &mut Ui) {
             .map(|t| (t.as_str(), t.as_str(), t.as_str()))
             .collect();
         let label = l.t("Home table", "Table d'accueil");
-        to = picker(ui, "home-table", label, &table, &list, moves, l);
+        to = picker(ui, "home-table", label, &table, &list, &can_move, l);
     });
     if let Some(n) = new_name {
         let p = json!({"table": table, "name": name, "new_name": n, "update_report": true});
@@ -101,14 +106,14 @@ pub fn format(app: &mut App, ui: &mut Ui) {
     let Some((table, name, m)) = selected(app) else {
         return;
     };
-    let on = ribbon::state(app, "measure.set").is_ok();
+    let can = ribbon::state(app, "measure.set");
     let now = m.get("format_string").and_then(Value::as_str).unwrap_or("");
     let mut set = None;
     widgets::rows(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(6.0);
         let label = l.t("Format", "Format");
-        set = picker(ui, "measure-format", label, now, FORMATS, on, l);
+        set = picker(ui, "measure-format", label, now, FORMATS, &can, l);
     });
     if let Some(f) = set {
         let f = if f.is_empty() { Value::Null } else { json!(f) };

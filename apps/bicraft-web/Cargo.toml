@@ -21,6 +21,10 @@ bicraft-render.workspace = true
 bicraft-ui.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+# the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Without egui's default fonts: `bicraft-ui` brings the faces (crates/ui/src/fonts.rs).
 egui = { version = "0.38", default-features = false }
@@ -31,11 +35,11 @@ wasm-bindgen = "=0.2.129"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
-    "Window", "Document", "Element", "HtmlCanvasElement", "Location", "Navigator",
+    "Window", "Document", "Element", "Node", "HtmlCanvasElement", "Location", "Navigator",
     "Request", "RequestInit", "RequestCache", "RequestCredentials", "Headers", "Response",
     "EventSource", "MessageEvent", "Event", "EventTarget", "KeyboardEvent", "Storage", "Clipboard",
     "HtmlElement", "HtmlAnchorElement", "HtmlIFrameElement", "Blob", "BlobPropertyBag", "Url",
-    "MediaQueryList", "HtmlInputElement", "File", "FileList", "PageTransitionEvent", "History",
+    "MediaQueryList", "HtmlInputElement", "HtmlSelectElement", "NodeList", "File", "FileList", "PageTransitionEvent", "History",
     "AbortController", "AbortSignal", "ReadableStream", "ReadableStreamDefaultReader",
 ] }
 

@@ -4,8 +4,8 @@
 //! `template.list` and `template.new` (bicraft-engine) read them here; the app's File › New
 //! gallery reads [`list`] and [`thumbnail`] directly, so it shows them with no session open.
 //!
-//! The files live in `assets/templates/<id>/` (`meta.json`, `en.json`, `fr.json`, optional
-//! `<lang>-<variant>.json`, images, `thumb.png`); `build.rs` deflates them into two catalogues
+//! The files live in `templates/<id>/` (`meta.json`, `en.json`, `fr.json`, optional
+//! `<lang>-<variant>.json`, images, `thumb.png`, `thumb-fr.png`); `build.rs` deflates them into two catalogues
 //! embedded here and read on first use: the gallery's (metadata and thumbnails) and the batches'.
 //!
 //! Role: find report (locale)
@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
-/// Each template's `meta.json` and `thumb.png`; in the browser, once its server has given them
+/// Each template's `meta.json` and thumbnails; in the browser, once its server has given them
 /// (`bicraft_parts::TEMPLATES`).
 pub fn packed() -> Option<&'static [u8]> {
     bicraft_parts::embedded!(
@@ -91,6 +91,26 @@ pub fn category_name(id: &str, lang: Lang) -> &str {
         .map_or(id, |c| if lang == Lang::Fr { c.2 } else { c.1 })
 }
 
+/// How `template.new` moves a template's dates to the last complete month (`meta.json` `dates`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Dates {
+    /// By whole months: reports over the last twelve months or a schedule.
+    #[default]
+    Months,
+    /// By whole weeks, so each day keeps its weekday: reports over the last weeks.
+    Weeks,
+    /// By whole years, so each month stays itself and a year to date meets the same months of the
+    /// year before.
+    Years {
+        /// The last date the data is written for, past `as_of`: two whole years end there.
+        until: String,
+        /// The tables whose rows after the last complete month are left out.
+        cut: Vec<String>,
+        /// The tables that move by whole months all the same (dates to come).
+        months: Vec<String>,
+    },
+}
+
 /// One template, in one language.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Template {
@@ -101,6 +121,10 @@ pub struct Template {
     /// The last date its data describes (`2026-11-30`): `template.new` moves the data forward
     /// from it.
     pub as_of: String,
+    pub dates: Dates,
+    /// Text columns that name a quarter (`Lead cohort[Cohort quarter]`: `2026 Q2`), with the
+    /// column that sorts each: they move by whole quarters.
+    pub quarters: Vec<(String, String, String)>,
     pub name: String,
     pub description: String,
     /// Its pages' names, in order.
@@ -214,8 +238,29 @@ pub fn get(id: &str, lang: Lang) -> Option<Template> {
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default()
     };
+    let dates = match v.get("dates") {
+        Some(Value::String(w)) if w == "weeks" => Dates::Weeks,
+        Some(d @ Value::Object(_)) => Dates::Years {
+            until: d.get("until").and_then(Value::as_str).unwrap_or("").to_string(),
+            cut: strings(d.get("cut")),
+            months: strings(d.get("months")),
+        },
+        _ => Dates::Months,
+    };
+    let quarters = v
+        .get("quarters")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|q| {
+            let k = |k: &str| q.get(k).and_then(Value::as_str).map(str::to_string);
+            Some((k("table")?, k("column")?, k("sort")?))
+        })
+        .collect();
     Some(Template {
         id: id.to_string(),
+        dates,
+        quarters,
         category: s("category"),
         as_of: s("as_of"),
         name: l("name"),
@@ -225,9 +270,13 @@ pub fn get(id: &str, lang: Lang) -> Option<Template> {
     })
 }
 
-/// Template `id`'s thumbnail: its first page as a PNG.
-pub fn thumbnail(id: &str) -> Option<Vec<u8>> {
-    read(packed()?, index(), &format!("{id}/thumb.png"))
+/// Template `id`'s thumbnail: its first page in `lang` as a PNG.
+pub fn thumbnail(id: &str, lang: Lang) -> Option<Vec<u8>> {
+    let name = match lang {
+        Lang::En => "thumb.png",
+        Lang::Fr => "thumb-fr.png",
+    };
+    read(packed()?, index(), &format!("{id}/{name}"))
 }
 
 /// Template `id`'s command batch in `lang` (a JSON array of `{command, params}`), or the batch of

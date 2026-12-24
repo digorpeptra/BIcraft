@@ -24,6 +24,7 @@ mod engine_variants;
 mod fake_serve;
 mod font_subset;
 mod geo_bundle;
+mod geo_regions;
 mod heavy;
 mod lang;
 mod layers;
@@ -37,6 +38,10 @@ mod profiles;
 mod rcmp;
 mod sbom;
 mod schema_watch;
+mod temp_dirs;
+#[cfg(test)]
+#[path = "../../testsupport/tempdir.rs"]
+mod tempdir;
 mod templates;
 mod ui_speed;
 mod uilang;
@@ -53,7 +58,8 @@ usage: cargo xtask <command>
 commands:
   ci [lint] [test] [webui] [--no-nextest]
                   the gate (docs/ci.md): lint = fmt --check, conflicts, layers, docs,
-                  module-docs, assets, lang, profiles, clippy -D warnings, fuzz-target check; test = the tests
+                  module-docs, temp-dirs, assets, lang, profiles, clippy -D warnings, fuzz-target check;
+                  test = the tests
                   without the heavy ones
                   (cargo-nextest when installed, else cargo test) and the doctests; webui =
                   wasm32 check.
@@ -79,6 +85,8 @@ commands:
                   the interface's phrases in the catalogue files of crates/ui/lang/: the template,
                   the French, the missing phrases of each language and what it lacks; --check
                   writes nothing (part of ci lint; docs/translating.md)
+  temp-dirs       temporary folders come from the guards that remove them, not from a direct
+                  `temp_dir()` (testsupport/tempdir.rs, bicraft_env::scratch; part of ci lint)
   module-docs [--list]
                   every non-test module has a `//!` first line and a `//! Role:` line in the words
                   of xtask/vocabulary.toml, except xtask/map-undocumented.txt (part of ci lint);
@@ -97,7 +105,7 @@ commands:
                   open-gap counts (--write rewrites them), a new progress-log line when gaps.md changed
                   since the merge base with main (docs/ci.md)
   templates import --from DIR [--from DIR]... | thumbs | gallery | check
-                  the built-in report templates (assets/templates/; docs/templates.md): import
+                  the built-in report templates (crates/templates/templates/; docs/templates.md): import
                   the design batches, render the thumbnails or every English page for the docs
                   gallery, replay and validate every template
   ui-speed --base REV [--runs 3] [--clean]
@@ -148,7 +156,7 @@ commands:
                   synthetic reports of the render oracle (tools/render-oracle/README.md)
   font-subset IN.ttf OUT.ttf CHARS
                   a glyph subset of a TrueType font (the UI's symbol face; docs/design.md)
-  geo-bundle SRC.geojson | --basemap DIR
+  geo-bundle SRC.geojson | --basemap DIR | --regions DIR
                   the country outlines of the offline maps, or the 1:50m layers of the open
                   basemap, from Natural Earth (docs/formats/maps.md)
   dax-corpus [--check]
@@ -214,6 +222,7 @@ fn main() -> ExitCode {
         Some("layers") => cmd_layers(),
         Some("load") => load::cmd(args.get(1..).unwrap_or(&[])),
         Some("map") => codemap::cmd(args.get(1..).unwrap_or(&[])),
+        Some("temp-dirs") => temp_dirs::cmd(),
         Some("module-docs") => codemap::modules::cmd(args.get(1..).unwrap_or(&[])),
         Some("layout-oracle") => oracles::cmd_layout_oracle(args.get(1..).unwrap_or(&[])),
         Some("deny") => deny::cmd(args.get(1..).unwrap_or(&[])),

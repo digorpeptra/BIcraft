@@ -20,7 +20,7 @@ flate2.workspace = true
 serde_json.workspace = true
 
 [build-dependencies]
-# build.rs deflates the files of assets/templates/.
+# build.rs deflates the files of templates/.
 flate2.workspace = true
 
 [lints]

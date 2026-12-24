@@ -24,7 +24,7 @@ the same shell for the ALP and ALPRD reader.
   prints it: a.x, a.f, del.x ALP; rd.x, rd.f ALPRD; the n columns BitPacking; validity
   Uncompressed for the columns with NULLs, Constant for the others.
 - newer.duckdb: storage version 65 (STORAGE_VERSION 'v1.2.0'), one table of one row; the tests
-  patch its version to 69 to see it refused.
+  patch its version to 70 to see it refused.
 - nested.duckdb (added 2026-12-17 by the same shell): table kinds, 2,300 rows in two row groups
   (ROW_GROUP_SIZE 2048) with DuckDB's default compressions: ENUM columns of 3 and of 300 values
   (one- and two-byte indexes), INTERVAL, UUID, TIMESTAMP_NS, INTEGER[], VARCHAR[], INTEGER[][],
@@ -138,3 +138,39 @@ the same shell for the ALP and ALPRD reader.
   with the same shell and the same commands as localsql-answers.json, over localsql.duckdb):
   GREATEST and LEAST over integer columns on rows where they are NULL, and INTERVAL arithmetic
   on dates and timestamps, with the names DuckDB gives such expressions without AS.
+- storage69.duckdb, v2.duckdb, v2.duckdb.wal and localsql2.duckdb (added 2026-12-23 by the official
+  v2.0.1 Linux shell, from the package `duckdb-cli` 2.0.1 on PyPI, MIT licence, from
+  make-v2.0.1.sql; storage version 69, 16 KiB blocks). storage69: the tables of storage65 to
+  storage68. v2 (ROW_GROUP_SIZE 2048, closed without a checkpoint): table k, 2,500 rows with a
+  constant INTERVAL, an INTERVAL with NULLs, TIMESTAMPTZ_NS and a STRUCT; table gap, 8,192 rows whose
+  first two row groups were deleted and are gone, so its row ids start at 4096; schema
+  outside.inside, a sequence, a type, constraints, a macro, a trigger and a view (busy); in the
+  .wal, rows of gap updated, deleted and added, five columns added with defaults, a column retyped
+  and one renamed, the table renamed kept, schema outside.later with table u and view w, a schema, a
+  view and a trigger dropped. DuckDB reads 4,095 rows of kept, sum(i) 25,165,680. localsql2: tables t
+  and mart.u and ten views typed as people type them, made while the file was attached as wh.
+- localsql-queries5.sql and localsql-answers5.json (written by hand and recorded on 2026-12-23 by the
+  v1.5.6 Linux shell from DuckDB's GitHub releases, with the same commands as
+  localsql-answers.json, over localsql.duckdb): comma and CROSS joins, if(), GROUP BY ALL, a FROM
+  before its SELECT and names with their database.
+- gone.duckdb (added 2026-12-23 by the v1.5.6 Linux shell from DuckDB's GitHub releases, from the
+  gone part of make.sql run on its own; storage version 64): 3,000 rows with NULLs in a BIGINT, a
+  VARCHAR and a DATE column, one row in seven then deleted; the file keeps the rows and which are
+  gone. DuckDB counts 2,571 rows, 1,714 of n, 1,928 of s and 2,056 of d.
+- localsql-queries6.sql, localsql-answers6.json, localsql-queries7.sql and localsql-answers7.json
+  (written by hand and recorded on 2026-12-23 by the v1.5.6 Linux shell, from the package
+  `duckdb-cli` 1.5.6 on PyPI, MIT licence, with the same commands as localsql-answers.json, over
+  localsql.duckdb; recording localsql-queries5.sql the same way gave its answers unchanged). 6: set
+  operators, USING, QUALIFY, * EXCLUDE, ORDER BY ALL, and DISTINCT, ORDER BY and FILTER of
+  aggregates with STRING_AGG. 7: INTERVAL values, their arithmetic, order and text, and typed
+  literals.
+- geometry.duckdb, geometry64.duckdb and geometry69.duckdb, each with its .wal, and geometry.csv (added
+  2026-12-23 by the v1.5.6 and v2.0.1 Linux shells, from the package `duckdb-cli` on PyPI, MIT licence,
+  from make-geometry.sql): GEOMETRY columns in DuckDB's three layouts, and the text DuckDB gives for
+  each value.
+- collated.duckdb (added 2026-12-23 by the v1.5.6 Linux shell, from the package `duckdb-cli` on PyPI, from
+  make-collated.sql): a VARCHAR column declared COLLATE NOCASE and one without.
+- localsql-queries8.sql and localsql-answers8.json (written by hand and recorded on 2026-12-23 by the
+  v1.5.6 Linux shell, from the package `duckdb-cli` on PyPI, with the same commands as
+  localsql-answers.json, over localsql.duckdb; recording localsql-queries7.sql the same way gave its
+  answers unchanged): SUM and AVG of values with decimals of several scales, and ROUND's extremes.

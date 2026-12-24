@@ -13,10 +13,13 @@ mod deferred;
 mod extract;
 mod package;
 mod parread;
+#[cfg(test)]
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
 mod text;
 mod zipwrite;
 
-pub use deferred::{ArchiveSource, Deferred, FileSource, ReadSeek, Window};
+pub use deferred::{ArchiveSource, Deferred, FileSource, ReadAt, ReadSeek, Window};
 pub use extract::{
     Entry as ZipEntry, ExtractError, Extracted, ZipLimits, for_each_entry as for_each_zip_entry,
 };
@@ -24,7 +27,7 @@ pub use package::{MAX_PACKAGE_BYTES, MAX_PART_BYTES, Package, Part, ReadLimits};
 pub use parread::fill as read_exact_at;
 pub use text::{
     Encoding, container_text_to_package, container_text_to_project, decode_text, encode_text,
-    is_container_text,
+    is_container_text, xml_fits,
 };
 pub use zipwrite::WriteOptions;
 

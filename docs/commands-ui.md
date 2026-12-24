@@ -24,13 +24,13 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 | Measure (contextual) | Properties, Structure | 2 |
 | Title row |  | 3 |
 | Menu: Page tab |  | 6 |
-| Menu: Visual |  | 18 |
-| Menu: Model object |  | 44 |
+| Menu: Visual |  | 19 |
+| Menu: Model object |  | 47 |
 | Menu: Power Query editor |  | 20 |
 | Problems pane |  | 2 |
 | Properties pane |  | 1 |
 | TMDL view |  | 3 |
-| Format pane |  | 3 |
+| Format pane |  | 5 |
 | Visualizations pane |  | 4 |
 | Filters pane |  | 6 |
 | Bookmarks pane |  | 2 |
@@ -38,8 +38,8 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 | Mobile layout pane |  | 1 |
 | Customize theme window |  | 3 |
 | DAX query view |  | 2 |
-| Palette |  | 113 |
-| **All** | | **358** |
+| Palette |  | 116 |
+| **All** | | **367** |
 
 ## Shortcuts
 
@@ -208,6 +208,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Menu: Visual |  | `visual.expand` | Expand or collapse | `hierarchy` |  | report |
 | Menu: Visual |  | `visual.calculation.add` | New calculation | `calculator` |  | report |
 | Menu: Visual |  | `textbox.set` | Edit text | `edit` |  | report |
+| Menu: Visual |  | `icon.set` | Change icon | `icons` |  | report |
 | Menu: Visual |  | `visual.set_action` | Action | `link` |  | report |
 | Menu: Visual |  | `visual.remove` | Delete visual | `delete` | Delete | report |
 | Menu: Visual |  | `visual.set_sort` | Sort | `sort` |  | report |
@@ -232,6 +233,8 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Menu: Model object |  | `function.add` | New function | `calculator` |  | model |
 | Menu: Model object |  | `function.set` | Edit function | `edit` |  | model |
 | Menu: Model object |  | `function.rename` | Rename function | `rename` |  | model |
+| Menu: Model object |  | `function.references` | Find references | `search` |  | model |
+| Menu: Model object |  | `function.rename_parameter` | Rename parameter | `rename` |  | model |
 | Menu: Model object |  | `function.remove` | Delete function | `delete` |  | model |
 | Menu: Model object |  | `column.rename` | Rename column | `rename` |  | model |
 | Menu: Model object |  | `column.remove` | Delete column | `delete` |  | model |
@@ -253,6 +256,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Menu: Model object |  | `diagram.rename` | Rename layout | `edit` |  | model |
 | Menu: Model object |  | `diagram.remove` | Delete layout | `delete` |  | model |
 | Menu: Model object |  | `diagram.remove_tables` | Remove from layout | `delete` |  | model |
+| Menu: Model object |  | `diagram.set` | Card options | `settings` |  | model |
 | Menu: Model object |  | `role.add` | New role | `lock` |  | model |
 | Menu: Model object |  | `role.set_filter` | Role filter | `filter` |  | model |
 | Menu: Model object |  | `role.remove` | Delete role | `delete` |  | model |
@@ -288,6 +292,8 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | TMDL view |  | `tmdl.apply` | Apply TMDL script | `play` |  | model |
 | TMDL view |  | `tmdl.check` | Preview TMDL script | `compare` |  | model |
 | Problems pane |  | `report.validate` | Validate report | `validate` |  | report |
+| Format pane |  | `page.set_direction` | Reading direction | `align` |  | report |
+| Format pane |  | `report.turn_for_desktop` | Turn for Power BI Desktop | `align` |  | report |
 | Format pane |  | `visual.set_position` | Position and size | `fit-small` |  | report |
 | Visualizations pane |  | `visual.bind` | Add field | `plus` |  | report |
 | Visualizations pane |  | `visual.unbind` | Remove field | `minus` |  | report |
@@ -338,6 +344,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Palette |  | `query.folding` | Query folding indicators (Power Query) | `list` |  | model |
 | Palette |  | `query.check` | Check query output (Power Query) | `check` |  | model |
 | Palette |  | `query.expand_columns` | Nested columns to expand (Power Query) | `layers` |  | model |
+| Palette |  | `query.export_template` | Export a Power Query template | `export` |  | model |
 | Palette |  | `query.steps` | Applied steps | `list` |  | model |
 | Palette |  | `query.apply_step` | Add step | `plus` |  | model |
 | Palette |  | `query.edit_step` | Edit step | `edit` |  | model |
@@ -360,6 +367,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Palette |  | `tmdl.scripts` | TMDL script tabs | `list` |  |  |
 | Palette |  | `tmdl.set_scripts` | Keep TMDL script tabs | `save` |  |  |
 | Palette |  | `sources.list` | Data sources | `server` |  | model |
+| Palette |  | `source.export_pbids` | Export a data source file | `export` |  | model |
 | Palette |  | `env.list` | Environment profiles | `list` |  | model |
 | Palette |  | `parameter.list` | Parameters | `list` |  | model |
 | Palette |  | `diagram.move` | Move table in diagram | `model` |  | model |
@@ -370,6 +378,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Palette |  | `visual.toggle_node` | Collapse or expand an org chart node | `hierarchy` |  | report |
 | Palette |  | `translation.list` | Translations | `list` |  | model |
 | Palette |  | `visual.spec_template` | Chart spec template | `chart` |  |  |
+| Palette |  | `report.contrast` | Check contrast | `contrast` |  |  |
 | Palette |  | `report.rebind` | Re-bind field | `link` |  | report, model |
 | Palette |  | `report.remove_reference` | Clear reference | `minus` |  | report |
 | Palette |  | `visual.fix_query_refs` | Fix queryRefs | `settings` |  | report |
@@ -430,4 +439,4 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 
 The icon names the commands use (kebab-case, drawn in code by the UI; docs/design.md §6). A name the UI does not draw yet falls back to a generic icon until it is added.
 
-`align` (1), `button` (1), `calculator` (6), `calendar` (5), `chart` (16), `check` (8), `chevron-right` (1), `chevron-up` (2), `close` (6), `column` (3), `compare` (5), `copy` (2), `cut` (1), `delete` (28), `duplicate` (1), `edit` (23), `export` (14), `eye` (2), `eye-off` (2), `file` (3), `filter` (5), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (10), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `home` (1), `icons` (2), `image` (3), `import` (5), `info` (8), `language` (3), `layers` (5), `link` (6), `list` (18), `lock` (8), `measure` (9), `minus` (2), `mobile` (2), `model` (4), `move` (1), `open-in-desktop` (1), `page` (6), `palette` (9), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (10), `rename` (11), `save` (3), `save-as` (1), `search` (4), `server` (5), `settings` (13), `shapes` (1), `sort` (5), `table` (9), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)
+`align` (3), `button` (1), `calculator` (6), `calendar` (5), `chart` (16), `check` (8), `chevron-right` (1), `chevron-up` (2), `close` (6), `column` (3), `compare` (5), `contrast` (1), `copy` (2), `cut` (1), `delete` (28), `duplicate` (1), `edit` (23), `export` (16), `eye` (2), `eye-off` (2), `file` (3), `filter` (5), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (10), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `home` (1), `icons` (3), `image` (3), `import` (5), `info` (8), `language` (3), `layers` (5), `link` (6), `list` (18), `lock` (8), `measure` (9), `minus` (2), `mobile` (2), `model` (4), `move` (1), `open-in-desktop` (1), `page` (6), `palette` (9), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (10), `rename` (12), `save` (3), `save-as` (1), `search` (5), `server` (5), `settings` (14), `shapes` (1), `sort` (5), `table` (9), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)

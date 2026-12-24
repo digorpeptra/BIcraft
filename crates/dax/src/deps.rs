@@ -310,6 +310,7 @@ fn references(names: Names<'_>, text: &str, home: Option<&str>, row_context: boo
                 stack.push(lhs);
                 stack.push(rhs);
             }
+            Expr::Chain { operands, .. } => stack.extend(operands.iter()),
             Expr::Tuple { items, .. } => stack.extend(items.iter()),
             Expr::TableCtor { rows, .. } => stack.extend(rows.iter()),
             Expr::Var { bindings, body, .. } => {
@@ -343,6 +344,7 @@ fn variable_names(expr: &Expr) -> HashSet<String> {
                 stack.push(lhs);
                 stack.push(rhs);
             }
+            Expr::Chain { operands, .. } => stack.extend(operands.iter()),
             Expr::Tuple { items, .. } => stack.extend(items.iter()),
             Expr::TableCtor { rows, .. } => stack.extend(rows.iter()),
             _ => {}
@@ -560,6 +562,7 @@ fn uses_context_transition(names: Names<'_>, text: &str, home: &str) -> bool {
                 stack.push(lhs);
                 stack.push(rhs);
             }
+            Expr::Chain { operands, .. } => stack.extend(operands.iter()),
             Expr::Tuple { items, .. } => stack.extend(items.iter()),
             Expr::TableCtor { rows, .. } => stack.extend(rows.iter()),
             Expr::Var { bindings, body, .. } => {

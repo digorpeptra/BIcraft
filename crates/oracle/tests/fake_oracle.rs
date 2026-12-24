@@ -105,6 +105,9 @@ fn objects() -> Reply {
     )
 }
 
+/// A view with large objects, whose values BIcraft does not read.
+const RECENT: &str = "\"SHOP\".\"RECENT\"";
+
 /// The answers of the fake server.
 fn answer(q: &str) -> Reply {
     match q {
@@ -135,6 +138,17 @@ fn answer(q: &str) -> Reply {
                 .map(|i| vec![Some(format!("row {i:0>300}")), Some("7".into())])
                 .collect(),
         },
+        s if s == sql::columns(RECENT) => Reply::rows(
+            &[
+                Col::new("ID", ora::NUMBER),
+                Col::new("DOC", ora::BLOB),
+                Col::new("NOTE", ora::CLOB),
+            ],
+            &[],
+        ),
+        "SELECT \"ID\" FROM \"SHOP\".\"RECENT\"" => {
+            Reply::rows(&[Col::new("ID", ora::NUMBER)], &[&[Some("7")]])
+        }
         "SELECT LOB" => Reply::rows(&[Col::new("ID", ora::NUMBER), Col::new("DOC", ora::CLOB)], &[]),
         "SELECT SPAN" => Reply::rows(&[Col::new("D", ora::INTERVAL_DS)], &[]),
         _ => Reply::error(942, "ORA-00942: table or view does not exist"),
@@ -587,4 +601,22 @@ fn no_raw<T>(v: Vec<T>) -> Vec<T> {
         .filter(|(_, n)| n != "RAW")
         .map(|(x, _)| x)
         .collect()
+}
+
+/// A table with large objects is described, and loads once the text one is removed: the one of
+/// bytes is left out, said. The text one is refused by name, not left out in silence.
+#[test]
+fn a_table_with_large_objects_loads_its_other_columns() {
+    let srv = fake::start(script()).unwrap();
+    let load = |body: &str| {
+        let m = format!(
+            "let T = Oracle.Database(\"{}\"){{[Schema=\"SHOP\",Item=\"RECENT\"]}}[Data] in {body}",
+            srv.server(false)
+        );
+        load_m_with(&m, &options(&connector()))
+    };
+    let t = load("Table.RemoveColumns(T, {\"NOTE\"})").unwrap();
+    assert_eq!((t.row_count(), t.left_out()), (1, &["DOC".to_string()][..]));
+    assert_eq!(t.columns().len(), 1);
+    assert!(load("Table.SelectColumns(T, {\"ID\", \"NOTE\"})").is_err());
 }

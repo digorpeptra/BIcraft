@@ -147,3 +147,15 @@ fn hdfs_refusals_are_errors_with_their_reason() {
     assert!(e.contains("WebHDFS"), "{e}");
     assert_eq!(srv.seen().len(), before);
 }
+
+/// A folder's listing loads as it is: the contents and the attributes are left out, unread.
+#[test]
+fn a_listing_loads_without_its_contents() {
+    let srv = fake::start_hdfs().unwrap();
+    let t = load(&format!("Hdfs.Files(\"{}\")", srv.url("/data/sales"))).unwrap();
+    assert_eq!(t.row_count(), 3);
+    let mut left: Vec<&str> = t.left_out().iter().map(String::as_str).collect();
+    left.sort_unstable();
+    assert_eq!(left, ["Attributes", "Content"]);
+    assert!(reads(&srv).is_empty());
+}

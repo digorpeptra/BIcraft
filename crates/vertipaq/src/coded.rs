@@ -831,7 +831,7 @@ impl Hasher for Fx {
 
 /// The hasher of keys that are already hashes.
 #[derive(Default)]
-struct Prehashed(u64);
+pub(crate) struct Prehashed(u64);
 
 impl Hasher for Prehashed {
     fn write(&mut self, bytes: &[u8]) {

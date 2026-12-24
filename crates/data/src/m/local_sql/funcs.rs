@@ -18,7 +18,7 @@ use super::val::{IntTy, VRes, Val, int64, pow10, sqlite_prefix};
 /// input).
 pub(crate) const MAX_TEXT_BYTES: usize = 1 << 24;
 
-fn too_long<T>() -> VRes<T> {
+pub(crate) fn too_long<T>() -> VRes<T> {
     Err(format!(
         "BIcraft's SQL subset stops at texts longer than {MAX_TEXT_BYTES} bytes."
     ))
@@ -259,7 +259,8 @@ fn digits(s: &str, n: usize) -> Option<(i64, &str)> {
     Some((head.parse().ok()?, s.get(n..)?))
 }
 
-/// `HH:MM[:SS[.fff]]` at the start of `s`: milliseconds into the day, and the rest.
+/// `HH:MM[:SS[.fff]]` at the start of `s`: milliseconds into the day, and the rest. The digits after
+/// the third round the milliseconds, up to 999; hour 24 is only midnight, the next day's.
 fn sqlite_clock(s: &str) -> Option<(i64, &str)> {
     let (h, s) = digits(s, 2)?;
     let (m, mut s) = digits(s.strip_prefix(':')?, 2)?;
@@ -270,17 +271,18 @@ fn sqlite_clock(s: &str) -> Option<(i64, &str)> {
         s = r;
         if let Some(r) = s.strip_prefix('.') {
             let n = r.bytes().take_while(u8::is_ascii_digit).count();
-            let (f, r) = digits(r, n.min(3))?;
+            let (f, _) = digits(r, n.min(3))?;
+            let up = matches!(r.as_bytes().get(3), Some(b'5'..=b'9'));
             ms = match n {
                 1 => f * 100,
                 2 => f * 10,
-                3 => f,
-                _ => return None,
+                _ => (f + i64::from(up)).min(999),
             };
-            s = r;
+            s = r.get(n..)?;
         }
     }
-    (h <= 23 && m <= 59 && sec <= 59).then_some((((h * 60 + m) * 60 + sec) * 1000 + ms, s))
+    let at = ((h * 60 + m) * 60 + sec) * 1000 + ms;
+    ((h <= 23 && m <= 59 && sec <= 59) || at == MS_PER_DAY && h == 24).then_some((at, s))
 }
 
 /// `YYYY-MM-DD` at the start of `s` (a day up to 31 in any month, carried into the next as
@@ -301,12 +303,15 @@ fn sqlite_text_time(s: &str) -> VRes<Option<i64>> {
         return Err("BIcraft's SQL subset does not read the time value 'now' (the time it runs).".into());
     }
     let (ms, rest) = if let Some((days, r)) = sqlite_day(t) {
-        match r.strip_prefix(['T', ' ']) {
-            Some(c) => match sqlite_clock(c) {
+        // any number of blanks and `T`s before the time, which may be missing
+        let clock = r.trim_start_matches(['T', ' ', '\t', '\n', '\r']);
+        if clock.len() == r.len() || clock.is_empty() {
+            (days * MS_PER_DAY, clock)
+        } else {
+            match sqlite_clock(clock) {
                 Some((ms, r)) => (days * MS_PER_DAY + ms, r),
                 None => return Ok(None),
-            },
-            None => (days * MS_PER_DAY, r),
+            }
         }
     } else if let Some((ms, r)) = sqlite_clock(t) {
         (days_from_civil(2000, 1, 1) * MS_PER_DAY + ms, r)
@@ -316,7 +321,7 @@ fn sqlite_text_time(s: &str) -> VRes<Option<i64>> {
         }
         return Ok(None);
     };
-    if rest.starts_with(['Z', 'z', '+', '-']) {
+    if rest.trim_start().starts_with(['Z', 'z', '+', '-']) {
         return Err(format!(
             "BIcraft's SQL subset does not read the time zone of '{s}'."
         ));
@@ -505,26 +510,11 @@ fn duck_moment(v: &Val) -> VRes<Option<Moment>> {
     }))
 }
 
-/// A DATE or TIMESTAMP plus (or minus, `sub`) `n` times an interval of `per` months, days and
-/// microseconds, as DuckDB adds one (`Interval::Add`): the months first, the day clipped to the
+/// A DATE or TIMESTAMP plus (or minus, `sub`) an interval of months, days and microseconds, as DuckDB adds one (`Interval::Add`): the months first, the day clipped to the
 /// new month's last; then the days; then the microseconds' whole days, and their rest added to
 /// the time of day, carrying into the date. A TIMESTAMP; an infinite one stays as it is.
-pub(crate) fn duck_shift(base: &Val, n: i128, per: [i64; 3], sub: bool) -> VRes<Val> {
-    let range = || "An INTERVAL is out of range.".to_string();
-    let part = |k: i64| -> VRes<i64> {
-        let x = i128::from(k).checked_mul(n).ok_or_else(range)?;
-        let x = if sub {
-            x.checked_neg().ok_or_else(range)?
-        } else {
-            x
-        };
-        i64::try_from(x).map_err(|_| range())
-    };
-    let (months, days, micros) = (part(per[0])?, part(per[1])?, part(per[2])?);
-    // DuckDB keeps months and days in 32 bits
-    if i32::try_from(months).is_err() || i32::try_from(days).is_err() {
-        return Err(range());
-    }
+fn duck_shift(base: &Val, by: [i64; 3], sub: bool) -> VRes<Val> {
+    let [months, days, micros] = if sub { times(by, -1)? } else { by };
     let (mut date, mut time) = match base {
         Val::Date(d) => (i64::from(*d), 0),
         Val::Ts(us) => (us.div_euclid(US_PER_DAY), us.rem_euclid(US_PER_DAY)),
@@ -560,21 +550,170 @@ pub(crate) fn duck_shift(base: &Val, n: i128, per: [i64; 3], sub: bool) -> VRes<
         .ok_or_else(out)
 }
 
-/// The months, days and microseconds of DuckDB's `INTERVAL 'text'`, for text of whole amounts
-/// each followed by its unit (`'1 month 2 days'`, `'-90 minutes'`); `None` for other text.
+/// An interval's parts within the widths DuckDB keeps them in: months and days in 32 bits,
+/// microseconds in 64.
+fn span(parts: [Option<i128>; 3]) -> VRes<[i64; 3]> {
+    let range = || "An INTERVAL is out of range.".to_string();
+    let [months, days, us] = parts;
+    let small = |x: Option<i128>| x.and_then(|x| i32::try_from(x).ok()).map(i64::from);
+    Ok([
+        small(months).ok_or_else(range)?,
+        small(days).ok_or_else(range)?,
+        us.and_then(|x| i64::try_from(x).ok()).ok_or_else(range)?,
+    ])
+}
+
+fn times(x: [i64; 3], n: i128) -> VRes<[i64; 3]> {
+    span(x.map(|k| i128::from(k).checked_mul(n)))
+}
+
+/// DuckDB's `INTERVAL amount unit`: the amount as a DOUBLE, its fraction dropped but for seconds
+/// and milliseconds, which are rounded to the microsecond.
+pub(crate) fn duck_interval(amount: &Val, unit: IntervalUnit) -> VRes<Val> {
+    if amount.is_null() {
+        return Ok(Val::Null);
+    }
+    let bad = || {
+        format!(
+            "An INTERVAL amount is not a number: a {} value.",
+            amount.type_name(super::Dialect::Duckdb)
+        )
+    };
+    let Val::Real(x) = super::val::cast(amount, "DOUBLE", &[], super::Dialect::Duckdb)? else {
+        return Err(bad());
+    };
+    let per = unit.span();
+    let whole = |x: f64| (x.is_finite() && x.abs() < 1.0e19).then_some(x as i128);
+    let n = if unit.duck_function().1 == "DOUBLE" {
+        let us = whole((x * per[2] as f64).round_ties_even());
+        return Ok(Val::Interval(span([Some(0), Some(0), us])?));
+    } else {
+        whole(x.trunc()).ok_or("An INTERVAL is out of range.")?
+    };
+    Ok(Val::Interval(times(per, n)?))
+}
+
+/// DuckDB's arithmetic on dates, timestamps and intervals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Calendar {
+    /// A DATE or TIMESTAMP plus, or minus (`true`), an INTERVAL: a TIMESTAMP.
+    Shift(bool),
+    /// The time between two of them: whole days (BIGINT) for two DATEs, else an INTERVAL of days
+    /// and a time.
+    Between,
+    /// Two INTERVALs added, or subtracted (`true`), part by part.
+    Spans(bool),
+    /// An INTERVAL times an integer.
+    Times,
+    /// A DATE plus, or minus (`true`), an integer of days: a DATE.
+    Days(bool),
+}
+
+pub(crate) fn duck_calendar(op: Calendar, a: &Val, b: &Val) -> VRes<Val> {
+    let instant = |x: &Val| match x {
+        Val::Date(d) => i128::from(*d).checked_mul(i128::from(US_PER_DAY)),
+        Val::Ts(us) => Some(i128::from(*us)),
+        _ => None,
+    };
+    let unlike = || {
+        Err(format!(
+            "BIcraft's SQL subset does not run this arithmetic on {} and {} values.",
+            a.type_name(super::Dialect::Duckdb),
+            b.type_name(super::Dialect::Duckdb)
+        ))
+    };
+    Ok(match (op, a, b) {
+        (_, Val::Null, _) | (_, _, Val::Null) => Val::Null,
+        (Calendar::Shift(sub), x, Val::Interval(by)) => duck_shift(x, *by, sub)?,
+        (Calendar::Between, Val::Date(x), Val::Date(y)) => {
+            Val::Int(i128::from(*x) - i128::from(*y), IntTy::I64, false)
+        }
+        (Calendar::Between, x, y) => {
+            let (Some(x), Some(y)) = (instant(x), instant(y)) else {
+                return unlike();
+            };
+            let (us, day) = (x - y, i128::from(US_PER_DAY));
+            Val::Interval(span([Some(0), Some(us / day), Some(us % day)])?)
+        }
+        (Calendar::Spans(sub), Val::Interval(x), Val::Interval(y)) => {
+            let part = |i: usize| {
+                let (x, y) = (x.get(i).copied()?, y.get(i).copied()?);
+                Some(i128::from(x) + i128::from(y) * if sub { -1 } else { 1 })
+            };
+            Val::Interval(span([part(0), part(1), part(2)])?)
+        }
+        (Calendar::Times, Val::Interval(x), Val::Int(n, ..)) => Val::Interval(times(*x, *n)?),
+        // DuckDB adds an INTEGER, not a wider type, to a DATE
+        (Calendar::Days(sub), Val::Date(d), Val::Int(n, t, _)) if t.bits < 32 || *t == IntTy::I32 => {
+            let n = if sub { -*n } else { *n };
+            match i32::try_from(i128::from(*d) + n) {
+                Ok(d) if d.unsigned_abs() < i32::MAX.unsigned_abs() => Val::Date(d),
+                _ => return Err("A DATE is out of range.".into()),
+            }
+        }
+        _ => return unlike(),
+    })
+}
+
+/// The months, days and microseconds of DuckDB's `INTERVAL 'text'`: amounts each followed by their
+/// unit (`'1 month 2 days'`, `'-90 minutes'`), then a time (`'1 day 02:30:00'`); a fraction only
+/// of days or shorter units, and only when it is a whole number of microseconds. `None` for other
+/// text.
 pub(crate) fn interval_text(text: &str) -> Option<[i64; 3]> {
-    let mut words = text.split_whitespace();
-    let mut total = [0i64; 3];
+    let mut words = text.split_whitespace().peekable();
+    let mut total = [0i128; 3];
     let mut any = false;
     while let Some(amount) = words.next() {
-        let n: i64 = amount.parse().ok()?;
-        let unit = IntervalUnit::from_word(words.next()?)?;
-        for (t, k) in total.iter_mut().zip(unit.span()) {
-            *t = t.checked_add(n.checked_mul(k)?)?;
-        }
         any = true;
+        let (negative, digits) = match amount.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, amount),
+        };
+        let sign = if negative { -1 } else { 1 };
+        let whole = |s: &str| {
+            (!s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| s.parse::<i128>().ok())
+                .flatten()
+        };
+        let (n, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
+        // the fraction of `unit` microseconds
+        let part = |unit: i128| {
+            let scale = 10i128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+            let us = whole(fraction)?.checked_mul(unit)?;
+            (us % scale == 0).then_some(us / scale)
+        };
+        if n.contains(':') {
+            if words.peek().is_some() {
+                return None;
+            }
+            let p: Vec<&str> = n.split(':').collect();
+            let [h, m, s] = p.as_slice() else { return None };
+            let (h, m, s) = (whole(h)?, whole(m)?, whole(s)?);
+            if m > 59 || s > 59 {
+                return None;
+            }
+            total[2] += sign * (((h * 60 + m) * 60 + s) * 1_000_000 + part(1_000_000)?);
+            break;
+        }
+        let unit = IntervalUnit::from_word(words.next()?)?;
+        let per = unit.span();
+        let n = whole(n)?;
+        for (t, k) in total.iter_mut().zip(per) {
+            *t += sign * n * i128::from(k);
+        }
+        if digits.contains('.') {
+            let us = match unit {
+                IntervalUnit::Day => US_PER_DAY,
+                _ if per[0] == 0 && per[1] == 0 => per[2],
+                _ => return None,
+            };
+            total[2] += sign * part(i128::from(us))?;
+        }
     }
-    any.then_some(total)
+    if !any {
+        return None;
+    }
+    span(total.map(Some)).ok()
 }
 
 /// DuckDB's `year`, `month` or `day` (`part` 0, 1 or 2) of a DATE or TIMESTAMP, as BIGINT.

@@ -208,15 +208,26 @@ pub fn remote_type(os_type: &str) -> Option<RemoteType> {
     })
 }
 
-/// A column of `os_type` (comparable: false, so no comparison folds into the SQL).
+/// A column of `os_type` (comparable: false, so no comparison folds into the SQL). One of a type
+/// BIcraft does not read ([`unread`]) is `any`, a `binary` field `binary`: both are listed, and a
+/// query that leaves them out runs.
 pub fn column(name: &str, os_type: &str) -> RemoteColumn {
     RemoteColumn {
         name: name.to_string(),
-        ty: remote_type(os_type).unwrap_or(RemoteType::Any),
+        ty: remote_type(os_type).unwrap_or(if os_type.trim().eq_ignore_ascii_case("binary") {
+            RemoteType::Binary
+        } else {
+            RemoteType::Any
+        }),
         comparable: false,
         padded_text: false,
         binary_collation: None,
     }
+}
+
+/// Whether BIcraft does not read the values of a column of [`column`].
+pub fn unread(c: &RemoteColumn) -> bool {
+    matches!(c.ty, RemoteType::Any | RemoteType::Binary)
 }
 
 fn num<T: std::str::FromStr>(s: &str, len: usize) -> Option<T> {
@@ -338,6 +349,13 @@ pub fn value(ty: RemoteType, os_type: &str, v: &Value) -> Result<RemoteValue, St
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_binary_field_is_typed_so_that_a_load_leaves_it_out() {
+        let c = column("photo", "binary");
+        assert_eq!(c.ty, RemoteType::Binary);
+        assert!(unread(&c) && !unread(&column("n", "long")));
+    }
 
     #[test]
     fn pages_and_errors() {

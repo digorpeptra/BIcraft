@@ -24,6 +24,7 @@ use bicraft_dax::ast::Expr;
 use bicraft_locale::{Locale, parse, vb};
 
 use super::super::Fail;
+use super::super::whole::{self, Round};
 use super::{Engine, Scope, V, arg, currency, dax_error, need, num, text_of, unsupported, ymd};
 
 /// Longest text a function builds.
@@ -462,8 +463,13 @@ impl Engine<'_, '_> {
                 } as f64))
             }
             "TRUNC" | "ROUNDUP" | "ROUNDDOWN" => {
-                let x = num(&self.scalar(need(args, 0, up)?, s)?)?.unwrap_or(0.0);
+                let v = self.scalar(need(args, 0, up)?, s)?;
+                let x = num(&v)?.unwrap_or(0.0);
                 let d = self.count_arg(args, 1, 0, s)?.clamp(-15, 15) as i32;
+                if let V::Whole(n) = v {
+                    let how = if up == "ROUNDUP" { Round::Up } else { Round::Down };
+                    return Ok(V::whole_result(whole::round(n, d, how)));
+                }
                 let p = 10f64.powi(d);
                 let y = x * p;
                 let r = match up {
@@ -498,10 +504,17 @@ impl Engine<'_, '_> {
                 }
             }
             "MOD" => {
-                let a = num(&self.scalar(need(args, 0, up)?, s)?)?.unwrap_or(0.0);
-                let b = num(&self.scalar(need(args, 1, up)?, s)?)?.unwrap_or(0.0);
+                let av = self.scalar(need(args, 0, up)?, s)?;
+                let bv = self.scalar(need(args, 1, up)?, s)?;
+                let (a, b) = (num(&av)?.unwrap_or(0.0), num(&bv)?.unwrap_or(0.0));
                 if b == 0.0 {
                     return dax_error("MOD(): division by zero");
+                }
+                if let Some((x, y)) = self.whole_args(&av, &bv, args, s) {
+                    let (x, y) = (i128::from(x), i128::from(y));
+                    let r = x.checked_rem(y).unwrap_or(0);
+                    let over = r != 0 && (r < 0) != (y < 0);
+                    return Ok(V::whole_result(if over { r.saturating_add(y) } else { r }));
                 }
                 // The result has the sign of the divisor.
                 Ok(V::Num(a - b * (a / b).floor()))
@@ -538,6 +551,7 @@ pub(super) fn format_value(v: &V, f: &str, loc: &Locale) -> Option<String> {
         V::Bool(b) => vb::Value::Bool(*b),
         V::Cur(n) => vb::Value::Number(currency::to_f64(*n)),
         V::Num(x) => vb::Value::Number(*x),
+        V::Whole(n) => vb::Value::Whole(*n),
         V::Date(x) => vb::Value::Date(*x),
     };
     vb::format(value, f, loc)

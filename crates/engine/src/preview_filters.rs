@@ -22,6 +22,7 @@ use std::hash::{Hash, Hasher};
 use bicraft_report::{Page, Report, Visual};
 use serde_json::Value;
 
+use super::whole;
 use crate::visual_props::{Lit, parse_lit};
 
 /// Most filter conditions applied to one visual.
@@ -57,6 +58,8 @@ pub(super) enum Operand {
 pub(super) enum Val {
     Null,
     Num(f64),
+    /// A whole number a double may not hold ([`super::whole`]).
+    Whole(i64),
     Text(String),
     Bool(bool),
     Date(f64),
@@ -181,10 +184,19 @@ pub(crate) fn slicer_self_filter(v: &Visual) -> Option<&Value> {
         .find_map(|e| e.get("properties")?.get("selfFilter")?.get("filter"))
 }
 
+/// A number of a result or of a command as a condition's literal.
+pub(super) fn number_val(n: &serde_json::Number) -> Option<Val> {
+    match n.as_i64() {
+        Some(i) if !whole::is_small(i) => Some(Val::Whole(i)),
+        _ => n.as_f64().map(Val::Num),
+    }
+}
+
 fn val_json(v: &Val) -> Value {
     match v {
         Val::Null => Value::Null,
         Val::Num(x) => super::num_json(*x),
+        Val::Whole(n) => Value::from(*n),
         Val::Text(t) => Value::String(t.clone()),
         Val::Bool(b) => Value::Bool(*b),
         Val::Date(x) => super::ole_to_iso(*x).map_or(Value::Null, Value::String),
@@ -757,6 +769,7 @@ impl Parser {
             Lit::Null => Val::Null,
             Lit::Bool(b) => Val::Bool(b),
             Lit::Num(n, _) => Val::Num(n),
+            Lit::Whole(n) => Val::Whole(n),
             Lit::Text(t) => Val::Text(t),
             Lit::Date(d) => Val::Date(parse_date(&d).ok_or_else(|| format!("an unreadable date `{d}`"))?),
             Lit::Other(o) => return Err(format!("an unsupported literal `{o}`")),
@@ -1021,6 +1034,7 @@ fn val_text(v: &Val) -> String {
         Val::Null => "(Blank)".into(),
         Val::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => format!("{}", *n as i64),
         Val::Num(n) => n.to_string(),
+        Val::Whole(n) => n.to_string(),
         Val::Text(t) => t.chars().take(200).collect(),
         Val::Bool(b) => if *b { "True" } else { "False" }.into(),
         Val::Date(d) => iso_day(*d),

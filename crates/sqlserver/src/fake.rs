@@ -20,6 +20,7 @@ use crate::wire::utf16;
 /// The test CA that signed the fake server's certificate.
 pub const CA_PEM: &[u8] = include_bytes!("../testdata/ca.pem");
 const CERT_PEM: &[u8] = include_bytes!("../testdata/server.pem");
+const V1_PEM: &[u8] = include_bytes!("../testdata/self_signed_v1.pem");
 const KEY_PEM: &[u8] = include_bytes!("../testdata/server.key");
 
 /// The answer to a batch: a token stream (without `DONE`, added after it), or `None` for
@@ -59,6 +60,8 @@ pub struct Script {
     /// The `PRELOGIN` encryption answer (`ENCRYPT_ON` by default); `ENCRYPT_OFF`: a server that
     /// does not force encryption, answering what the client asks (all, the login only or no TLS).
     pub encryption: u8,
+    /// Show a self-signed X.509 version 1 certificate, as a SQL Server given none.
+    pub self_signed: bool,
     pub answer: Answer,
 }
 
@@ -72,6 +75,7 @@ impl Script {
             close_after: None,
             silent_checks: false,
             encryption: ENCRYPT_ON,
+            self_signed: false,
             answer,
         }
     }
@@ -116,7 +120,8 @@ fn other(e: impl std::fmt::Display) -> io::Error {
 
 /// Starts a server with `script` on an ephemeral port of 127.0.0.1.
 pub fn start(script: Script) -> io::Result<FakeServer> {
-    let tls = bicraft_data::wire::fake::server_config(CERT_PEM, KEY_PEM, true)?;
+    let cert = if script.self_signed { V1_PEM } else { CERT_PEM };
+    let tls = bicraft_data::wire::fake::server_config(cert, KEY_PEM, true)?;
     let l = bicraft_data::wire::fake::listen(script, tls, serve)?;
     Ok(FakeServer {
         port: l.port,

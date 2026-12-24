@@ -387,7 +387,12 @@ fn english_strings_match_desktop_in_english() {
         "Total by Region and Category"
     );
     let fr = UiLanguage::parse("fr-FR").unwrap().snapshot_json();
-    for key in ["empty_visual", "no_filters_applied", "open_in_desktop"] {
+    for key in [
+        "empty_visual",
+        "no_filters_applied",
+        "open_in_desktop",
+        "negatives_not_drawn",
+    ] {
         assert_ne!(st[key], fr["strings"][key], "{key}");
     }
     // every language has the two new phrases

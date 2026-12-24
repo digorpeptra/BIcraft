@@ -442,7 +442,8 @@ pub(crate) fn stream(
     let pr = prepare(s, p)?;
     let opts = pr.opts(&pr.text);
     match bicraft_data::m::load_m_streamed_counting(&pr.text, &opts, sink) {
-        // a connector's structured columns, which a load leaves out, show as `[Record]`…
+        // the columns a load leaves out (binary, a connector's structured ones) show as
+        // `[Binary]`, `[Record]`…
         Ok((columns, _)) if !columns.left_out().is_empty() => Ok(None),
         Ok((columns, rows)) => Ok(Some(Streamed {
             kind: pr.kind,
@@ -601,7 +602,8 @@ pub(crate) fn evaluate_explained(
     let structured = format!(
         "let\n    {STEP} =\n{text}\nin\n    Table.TransformColumns({}, {{}}, (v) => \
          if v is table then \"[Table]\" else if v is record then \"[Record]\" else if v is list \
-         then \"[List]\" else if v is function then \"[Function]\" else v)",
+         then \"[List]\" else if v is function then \"[Function]\" else if v is binary then \
+         \"[Binary]\" else v)",
         rows(STEP)
     );
     let load = |m: &str| -> Result<(TableData, Vec<usize>), bicraft_data::Error> {
@@ -616,15 +618,17 @@ pub(crate) fn evaluate_explained(
     let one = format!(
         "let\n    {STEP} =\n{text}\nin\n    if {STEP} is table then error \"a table\" else \
          #table({{\"Value\"}}, {{{{if {STEP} is record then \"[Record]\" else if {STEP} is list \
-         then \"[List]\" else if {STEP} is function then \"[Function]\" else {STEP}}}}})"
+         then \"[List]\" else if {STEP} is function then \"[Function]\" else if {STEP} is binary then \
+         \"[Binary]\" else {STEP}}}}})"
     );
     let as_value = opt_bool(p, "scalar")?.unwrap_or(false);
     let mut scalar = false;
-    // a connector's structured columns (OData navigation, complex, collection, duration),
-    // which a load leaves out, show as `[Record]`… too
+    // the columns a load leaves out (binary, a connector's structured ones) show as `[Binary]`,
+    // `[Record]`… too, unless their values cannot be read (a large object): the others show then
     let tables = match load(&wrapped) {
         Ok(d) if d.0.left_out().is_empty() => Ok(d),
-        _ => load(&structured),
+        Ok(d) => load(&structured).or(Ok(d)),
+        Err(_) => load(&structured),
     };
     // a sort the query's rows cannot take (no such column, values that do not compare): said,
     // not answered with the rows unsorted

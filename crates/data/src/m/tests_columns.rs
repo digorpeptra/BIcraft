@@ -7,7 +7,10 @@
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::connect::{Arg, ConnectError, ConnectErrorKind, Connector, Connectors, Source};
+use crate::connect::{
+    Arg, ConnectError, ConnectErrorKind, Connector, Connectors, NavEntry, RemoteColumn, RemoteQuery,
+    RemoteRows, RemoteType, RemoteValue, Source,
+};
 use crate::tempdir::TempDir;
 
 /// Tiny deterministic PRNG (xorshift64*).
@@ -229,6 +232,8 @@ const DATES: &[&str] = &[
     "31.12.2026",
     "Jan 5, 2026",
     "12:30",
+    "31/12/2026 10:30 +02:00",
+    "5 de janeiro de 2026",
     "1.02:03:04",
     "1899-12-30",
     "0100-01-01",
@@ -415,6 +420,119 @@ fn scalar(r: &mut Rng, cols: &[String], depth: usize) -> String {
     }
 }
 
+/// Row functions with a `try` read or caught, lists, records and functions of the query, of two
+/// expressions `$a` and `$b`.
+const SHAPES: &[&str] = &[
+    "try $a catch (e) => e[Message]",
+    "try $a catch () => $b",
+    "try $a catch (e) => e[Reason] & Text.From($b)",
+    "let t = try $a in if t[HasError] then t[Error][Message] else t[Value]",
+    "(try $a)[Value]?",
+    "try $a",
+    "let t = try $a in if t[HasError] then $b else t[Value]",
+    "let t = try $a in if t[HasError]? then t[Error][Reason] else t[Error]?",
+    "try (try $a)[Error][Message] otherwise $b",
+    "try Nested(1, $a) otherwise $b",
+    "try Plus($b, $a) otherwise $a",
+    "try (try $a)[Value] otherwise $b",
+    "try List.Count({$a, $b}) otherwise 0",
+    "List.Max({$a, $b})",
+    "List.Sum({$a, $b, 1})",
+    "Text.Combine({Text.From($a), Text.From($b)}, \"-\")",
+    "Text.Combine(List.RemoveNulls({try Text.From($a) otherwise null, \"z\"}), \"/\")",
+    "List.Transform({$a, $b, 1}, (x) => try x + Param otherwise x)",
+    "{$a, $b, {null}}",
+    "[p = $a, q = $b, s = p]",
+    "[p = $a, q = p][q]",
+    "[p = 1, p = $a]",
+    "Twice($a)",
+    "Twice(Later) + Nested($b, 2)",
+    "Down(3) & $a",
+    "Text.Split(Text.From($a), \"0\"){0}?",
+    "Text.Split(Text.From($a), \"0\"){1}",
+    "List.Accumulate({1..4}, $a, (s, x) => s + x)",
+    "Record.FieldValues([p = $a, q = $b]){1}",
+    "if $a = null then error \"none\" else {$b}",
+    "($a as text) & \"x\"",
+    "Value.Type($a)",
+    "#datetimezone(2026, 1, 5, 0, 0, 0, 1, 0)",
+    "Number.From(\"123456789012345678\")",
+    "(let Param = $a in {Param, Later})",
+    "List.First({$a, $b, error \"later\"}, null)",
+];
+
+/// A generated value of a row function of one of the [`SHAPES`].
+fn carried(r: &mut Rng, cols: &[String]) -> String {
+    let (a, b) = (scalar(r, cols, 2), scalar(r, cols, 1));
+    r.pick(SHAPES).replace("$a", &a).replace("$b", &b)
+}
+
+/// The names the [`SHAPES`] read.
+const NAMES: &str = "Param = 2, Label = \"a\", Later = 1 + 2, \
+     Twice = (x) => if x = null then Label else x * Param, \
+     Nested = (x, n as number, optional z) => Twice(x) + n, \
+     Plus = (x as nullable number, n as text) => Text.From(x) & n, \
+     Down = (n) => if n <= 0 then \"\" else \"d\" & @Down(n - 1)";
+
+/// Each of the [`SHAPES`] over values of every kind, each of its two expressions raising an error for
+/// some rows.
+#[test]
+fn row_functions_of_every_shape_are_the_evaluators() {
+    let rows: Vec<String> = (0..VALUES.len() * 3)
+        .map(|i| {
+            format!(
+                "{{{}, {}}}",
+                VALUES[i % VALUES.len()],
+                VALUES[(i * 7 + i / 25) % VALUES.len()]
+            )
+        })
+        .collect();
+    let table = format!("#table({{\"a\", \"b\"}}, {{{}}})", rows.join(", "));
+    for shape in SHAPES {
+        for (a, b) in [
+            ("[a]", "[b]"),
+            ("([a] + 1)", "[b]"),
+            ("([a] & \"x\")", "([b] * 2)"),
+        ] {
+            let each = shape.replace("$a", a).replace("$b", b);
+            same(
+                &format!("let {NAMES}, Out = Table.AddColumn({table}, \"x\", each {each}) in Out"),
+                &culture("en-US"),
+            );
+        }
+    }
+}
+
+/// A name whose value has metadata (G331) read by a row function of either form: the values are the
+/// evaluator's, and so is the metadata of what it gives.
+#[test]
+fn names_with_metadata_are_the_evaluators() {
+    let names = "k = 5 meta [a = 1], l = {1, 2 meta [b = 2]} meta [c = 3], r = [p = 7 meta [d = 4]]";
+    let table = "#table({\"x\"}, List.Transform({1..200}, each {_}))";
+    for each in [
+        "[x] + k",
+        "List.Contains(l, [x])",
+        "List.Sum({[x], k})",
+        "if List.Count(List.Select(l, (i) => i = [x])) > 0 then k else [x]",
+        "Text.From(List.Last(l)) & Text.From([x])",
+        "Record.Field(r, \"p\") + [x]",
+        "List.Reverse(l)",
+        "k",
+    ] {
+        same(
+            &format!("let {names} in Table.AddColumn({table}, \"y\", each {each})"),
+            &culture("en-US"),
+        );
+        same(
+            &format!(
+                "let {names}, T = Table.AddColumn({table}, \"y\", each {each}), Y = T{{3}}[y] in \
+                 {{Value.Metadata(Y), Value.Metadata(if Y is list then List.First(Y) else Y)}}"
+            ),
+            &culture("en-US"),
+        );
+    }
+}
+
 const KINDS: &[&str] = &[
     "number",
     "text",
@@ -490,9 +608,14 @@ impl Query {
                 let when = condition(r, &self.cols, 2);
                 format!("Table.SelectRows({prev}, each {when} or [{c}] <> \"zz\")")
             }
+            7 if r.chance(30) => format!("Table.SelectRows({prev}, each {})", carried(r, &self.cols)),
             7 => format!("Table.SelectRows({prev}, each {})", condition(r, &self.cols, 2)),
             8..=10 => {
-                let e = scalar(r, &self.cols, 3);
+                let e = if r.chance(35) {
+                    carried(r, &self.cols)
+                } else {
+                    scalar(r, &self.cols, 3)
+                };
                 self.cols.push(new.clone());
                 let ty = r.pick(&["", "", ", type number", ", type text", ", Int64.Type"]);
                 format!("Table.AddColumn({prev}, \"{new}\", each {e}{ty})")
@@ -511,6 +634,7 @@ impl Query {
                                     "Text.Clean",
                                 ])
                                 .to_string(),
+                            1 => format!("each {}", carried(r, &[])),
                             _ => format!("each {}", scalar(r, &[], 2)),
                         };
                         let ty = r.pick(&["", ", type text", ", type number"]);
@@ -547,7 +671,16 @@ impl Query {
                     format!("\"{c}\", \"{}\"", self.col(r))
                 };
                 let of = self.col(r);
-                let agg = |r: &mut Rng| match r.below(14) {
+                let agg = |r: &mut Rng| match r.below(24) {
+                    12 => format!("each List.Sum(List.Transform([{of}], each _ * 2))"),
+                    13 => format!("each List.Sum([{of}]) - List.Min([{of}])"),
+                    14 => format!("each List.First([{of}])"),
+                    15 => format!("each Table.SelectRows(_, each [{of}] <> null){{0}}?"),
+                    16 => format!("each List.Sum(Table.SelectRows(_, each [{of}] > 1)[{of}])"),
+                    17 => format!("each try List.Sum([{of}]) otherwise [{c}]{{0}}"),
+                    18 => format!("(t) => Text.Combine(List.Transform(t[{of}], Text.From), Label)"),
+                    19 => format!("each List.Distinct([{of}])"),
+                    20 => format!("each if Table.RowCount(_) > 1 then List.Median([{of}]) else Later"),
                     0 => "each Table.RowCount(_)".to_string(),
                     1 => format!("each List.Sum([{of}])"),
                     2 => format!("each List.Max([{of}])"),
@@ -573,6 +706,7 @@ impl Query {
                     "",
                     "",
                     ", GroupKind.Local",
+                    ", GroupKind.Local, Comparer.OrdinalIgnoreCase",
                     ", GroupKind.Global, Comparer.OrdinalIgnoreCase",
                 ]);
                 self.cols = vec![c.clone(), "g1".into(), "g2".into()];
@@ -615,6 +749,9 @@ impl Query {
                         self.col(r)
                     ),
                     1 => format!("Table.FirstN(Table.Sort({prev}, {{{{\"{c}\", {order}}}}}), 9)"),
+                    _ if r.chance(40) => {
+                        format!("Table.Distinct({prev}, {{\"{c}\", Comparer.OrdinalIgnoreCase}})")
+                    }
                     _ => format!("Table.Distinct({prev}, {{\"{c}\"}})"),
                 }
             }
@@ -679,6 +816,16 @@ impl Query {
                     "Splitter.SplitTextByPositions({0, 2, 3})",
                     "Splitter.SplitTextByLengths({1, 2})",
                     "Splitter.SplitTextByEachDelimiter({\"0\"})",
+                    "Splitter.SplitTextByEachDelimiter({\"0\", \"1\"}, QuoteStyle.Csv, true)",
+                    "Splitter.SplitTextByAnyDelimiter({\"01\", \"-\"}, QuoteStyle.Csv, true)",
+                    "Splitter.SplitTextByPositions({0, 2, 3}, true)",
+                    "Splitter.SplitTextByLengths({1, 2}, true)",
+                    "Splitter.SplitTextByRanges({{0, 2}, {1, 9}})",
+                    "Splitter.SplitTextByRepeatedLengths(3)",
+                    "Splitter.SplitTextByRepeatedLengths(3, true)",
+                    "Splitter.SplitTextByWhitespace(QuoteStyle.Csv)",
+                    "Splitter.SplitTextByCharacterTransition({\"0\"..\"9\"}, {\"-\", \".\", \"a\"..\"z\"})",
+                    "Splitter.SplitTextByCharacterTransition({\"0\"..\"9\"}, each _ = \"-\")",
                     "each {_, 1}",
                 ]);
                 let to = r.pick(&[
@@ -701,6 +848,11 @@ impl Query {
                     "Combiner.CombineTextByDelimiter(\"-\")",
                     "Combiner.CombineTextByDelimiter(\"a\", QuoteStyle.Csv)",
                     "each List.Count(_)",
+                    "each Text.Combine(List.Transform(_, Text.From), Label)",
+                    "(x) => x{0} & x{1}",
+                    "each _",
+                    "List.First",
+                    "Combiner.CombineTextByEachDelimiter({\"+\"})",
                 ]);
                 self.cols.retain(|x| x != c && *x != d);
                 self.cols.push(new.into());
@@ -734,8 +886,9 @@ impl Query {
 
     fn text(&self, data: &str, other: &str) -> String {
         let mut out = format!(
-            "let\n  Other = Table.PromoteHeaders(Csv.Document({})),\n  Param = 2,\n  Label = \"a\",\n  \
-             Keep = List.Buffer({{\"a\", \"é\", 1, 100, -0.25, null, #date(2026, 1, 5), true}}),\n",
+            "let\n  Other = Table.PromoteHeaders(Csv.Document({})),\n  \
+             Keep = List.Buffer({{\"a\", \"é\", 1, 100, -0.25, null, #date(2026, 1, 5), true}}),\n  \
+             {NAMES},\n",
             quoted(other)
         );
         for (i, s) in self.steps.iter().enumerate() {
@@ -744,7 +897,7 @@ impl Query {
         }
         // named by a row function before it is evaluated
         out.push_str(&format!(
-            "  Later = 1 + 2,\n  LateKeep = {{\"b\", 7}}\nin\n  S{}",
+            "  LateKeep = {{\"b\", 7}}\nin\n  S{}",
             self.steps.len() - 1
         ));
         out
@@ -786,7 +939,82 @@ fn generated_steps_give_the_same_table_by_columns_and_by_rows() {
     assert!(stopped < 400, "{stopped} queries stopped");
 }
 
-/// A model takes most of the columns of these tables straight as codes, whatever their type: the
+/// The forms of `Csv.Document` its columns are not sliced for, a comparer of the query's own,
+/// `Text.Proper` in Turkish and a change to `datetimezone` at a local offset (G108): the same by
+/// columns and by rows; and each form of `Csv.Document` against another way to write it.
+#[test]
+fn generated_csv_forms_give_the_same_table_by_columns_and_by_rows() {
+    let (mut tables, mut stopped) = (0, 0);
+    for seed in 1..=400u64 {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let (width, rows) = (3 + r.below(3), r.below(40));
+        let mut data = csv(&mut r, width, rows);
+        // quotes, breaks and blanks anywhere
+        for _ in 0..r.below(6) {
+            let at = r.below(data.len());
+            if data.is_char_boundary(at) {
+                data.insert_str(at, r.pick(&["\"", "\r", " ", ",", "\"\"", "\t", ";"]));
+            }
+        }
+        let quote = r.pick(&["QuoteStyle.Csv", "QuoteStyle.None"]);
+        let extra = r.pick(&["ExtraValues.List", "ExtraValues.Ignore", "ExtraValues.Error"]);
+        let form = r.pick(&[
+            "Delimiter = {\",\", \";\"}",
+            "Delimiter = \"\"",
+            "Delimiter = {0, 2, 5}",
+            "CsvStyle = CsvStyle.QuoteAlways",
+            "Delimiter = \",\"",
+        ]);
+        let opts = SourceOptions {
+            clock_local_offset_minutes: Some(-90),
+            ..culture(r.pick(&["en-US", "fr-FR", "tr-TR"]))
+        };
+        let names = (1..=width)
+            .map(|i| format!("\"c{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "let D = {}, S = Csv.Document(D, [{form}, Columns = {{{names}}}, QuoteStyle = {quote}, ExtraValues = {extra}]), \
+             Same = (x, y) => Text.Lower(x) = Text.Lower(y), \
+             T = Table.TransformColumnTypes(S, {{{{\"c1\", type datetimezone}}}}), \
+             A = Table.AddColumn(T, \"has\", each Text.Contains([c2], \"A\", Same)), \
+             B = Table.AddColumn(A, \"at\", each Text.PositionOf([c2], \"1\", Occurrence.Last, Same)), \
+             P = Table.TransformColumns(B, {{{{\"c2\", Text.Proper}}}}) in P",
+            quoted(&data)
+        );
+        if same(&query, &opts).value.starts_with("table") {
+            tables += 1;
+        } else {
+            stopped += 1;
+        }
+        // one delimiter in a list, and positions split line by line
+        let one = |delimiter: &str| {
+            format!(
+                "Csv.Document({}, [Delimiter = {delimiter}, Columns = {width}, QuoteStyle = {quote}])",
+                quoted(&data)
+            )
+        };
+        let (listed, alone) = (
+            run(&one("{\",\"}"), &opts, false),
+            run(&one("\",\""), &opts, false),
+        );
+        assert_eq!(listed.value, alone.value, "seed {seed}");
+        let cut = format!(
+            "Table.FromRows(List.Transform(Lines.FromText({}), Splitter.SplitTextByPositions({{0, 2, 5}})), 3)",
+            quoted(&data)
+        );
+        let fixed = format!(
+            "Csv.Document({}, [Delimiter = {{0, 2, 5}}, QuoteStyle = QuoteStyle.None])",
+            quoted(&data)
+        );
+        let (fixed, cut) = (run(&fixed, &opts, false), run(&cut, &opts, false));
+        assert_eq!(fixed.value, cut.value, "seed {seed}");
+    }
+    assert!(tables > stopped, "{stopped} queries stopped");
+}
+
+/// A model takes most of the columns of these tables straight as codes or as one machine number a
+/// row, whatever their type: the
 /// comparisons of this file are not between two runs of the general path.
 #[test]
 fn columns_held_as_cells_are_loaded_as_codes() {
@@ -806,7 +1034,7 @@ fn columns_held_as_cells_are_loaded_as_codes() {
         let columns = to_chunk(&t, true, true)?.into_columns();
         Ok(columns
             .into_iter()
-            .map(|c| (c.name, c.data_type, matches!(c.values, crate::Values::Coded(_))))
+            .map(|c| (c.name, c.data_type, !matches!(c.values, crate::Values::Cells(_))))
             .collect::<Vec<_>>())
     })
     .unwrap();
@@ -965,6 +1193,95 @@ fn reshaped_tables_are_the_evaluators() {
     }
 }
 
+/// Runs of rows, and keys whatever their case, over values of every kind.
+#[test]
+fn runs_and_keys_whatever_their_case_are_the_evaluators() {
+    let keys = [
+        "\"a\"",
+        "\"A\"",
+        "\"straße\"",
+        "\"STRASSE\"",
+        "\"ı\"",
+        "\"I\"",
+        "null",
+        "null",
+        "0",
+        "-0.0",
+        "#nan",
+        "#nan",
+        "1",
+        "Currency.From(1)",
+        "true",
+        "#date(2026, 1, 5)",
+        "#datetime(2026, 1, 5, 0, 0, 0)",
+        "\"\"",
+        "\"B\"",
+        "\"b\"",
+    ];
+    let rows: Vec<String> = (0..keys.len() * 4)
+        .map(|i| format!("{{{}, {i}}}", keys[(i / 2 + i / 40 * 3) % keys.len()]))
+        .collect();
+    for rows in [rows.join(", "), String::new()] {
+        for step in [
+            "Table.Group(T, {\"k\"}, {{\"n\", each List.Sum([i])}, {\"all\", each _}}, GroupKind.Local)",
+            "Table.Group(T, {\"k\"}, {{\"n\", each List.Sum([i])}}, GroupKind.Local, Comparer.OrdinalIgnoreCase)",
+            "Table.Group(T, {\"k\"}, {{\"n\", each List.Sum([i])}}, GroupKind.Global, Comparer.OrdinalIgnoreCase)",
+            "Table.Group(T, \"k\", {{\"n\", each List.Sum([i])}}, GroupKind.Local, (x, y) => Number.From(x <> y))",
+            "Table.Distinct(T, {\"k\", Comparer.OrdinalIgnoreCase})",
+        ] {
+            same(
+                &format!("let T = #table({{\"k\", \"i\"}}, {{{rows}}}), Out = {step} in Out"),
+                &culture("en-US"),
+            );
+        }
+    }
+}
+
+/// What a worker may not do is the evaluator's: a clock, a random number, a file, a query's step not
+/// read yet, a limit. A `try` in the function would hide the worker's failure.
+#[test]
+fn a_worker_leaves_what_it_has_not_to_the_evaluator() {
+    let dir = TempDir::new("workers");
+    let mut opts = culture("en-US");
+    opts.file_roots = vec![dir.to_path_buf()];
+    opts.clock_utc_ms = Some(3_976_214_400_000);
+    opts.clock_local_offset_minutes = Some(60);
+    for each in [
+        "each try {DateTime.LocalNow(), [i]} otherwise 0",
+        "each try {Date.IsInCurrentYear(#date(2026, 1, 1)), [i]} otherwise 0",
+        "each try {List.Random(1, 7), [i]} catch (e) => 0",
+        "each try {Number.Random(), [i]} otherwise 0",
+        "each List.Count(Nest) + [i]",
+        "each try {File.Contents(\"none.csv\"), [i]} catch (e) => e[Message]",
+        "each try {if [i] > 40 then Late else 0} catch (e) => e[Message]",
+        "each try {if [i] > 40 then Broken else 0} catch (e) => e[Message]",
+        "each try {#shared[Late]?, [i]} catch (e) => e[Message]",
+        "each try {Later{0}, Table.RowCount(Whole), [i]} catch (e) => e[Message]",
+        "each try {Deep(if [i] = 50 then 300 else [i])} catch (e) => e[Message]",
+    ] {
+        let step = format!(
+            "Late = 7, Nest = List.Accumulate({{1..15000}}, {{}}, (s, x) => {{s}}), Later = {{Late}}, Whole = Table.FirstN(T, 3), Broken = error \"broken\", \
+             Deep = (n) => if n <= 0 then 0 else 1 + @Deep(n - 1), Out = Table.AddColumn(T, \"x\", {each})"
+        );
+        let got = same(&numbered(100, &step), &opts);
+        assert!(got.value.starts_with("table"), "{each}: {:.300}", got.value);
+    }
+    let mut opts = culture("en-US");
+    let sums = numbered(200, "Out = Table.AddColumn(T, \"x\", each List.Sum({[i], 1, 2}))");
+    let whole = same(&sums, &opts).steps;
+    for part in [whole - 1, whole / 2] {
+        opts.limits.max_steps = part;
+        assert!(same_but_steps(&sums, &opts).starts_with("stopped"));
+    }
+    opts.limits.max_steps = whole;
+    assert!(same(&sums, &opts).value.starts_with("table"));
+    opts.limits.max_eval_depth = 12;
+    same_but_steps(
+        &numbered(30, "Out = Table.AddColumn(T, \"x\", each {{{{{{{{[i]}}}}}}}})"),
+        &opts,
+    );
+}
+
 /// Names a function's `let`s bind: one inside hides one outside from its own expressions only, and
 /// a cycle is the evaluator's error.
 #[test]
@@ -1046,6 +1363,13 @@ fn aggregations_of_every_kind_of_values_are_the_same() {
         );
         same(&query, &culture("en-US"));
     }
+    // a group's table that holds the tables of a join
+    let nested = "let T = #table({\"k\", \"i\"}, List.Transform({1..40}, each {Number.Mod(_, 7), _})), \
+         N = Table.NestedJoin(T, \"k\", Table.FirstN(T, 9), \"k\", \"n\") in \
+         Table.Group(N, {\"k\"}, {{\"a\", each Table.RowCount(Table.SelectRows(_, each Table.RowCount([n]) > 1))}, \
+         {\"b\", each List.Sum([i]) - List.Min([i])}, {\"c\", each List.First([n]) = null}})";
+    let got = same(nested, &culture("en-US"));
+    assert!(got.value.starts_with("table"), "{}", got.value);
 }
 
 #[test]
@@ -1213,4 +1537,185 @@ fn a_file_loads_the_same_whatever_its_encoding_and_quotes() {
         opts.file_roots = vec![dir.to_path_buf()];
         same(&query, &opts);
     }
+}
+
+/// A connector's one table, `R(rows, chunk)`: values of every kind, a chunk of rows at a time.
+struct Handing;
+
+impl Connector for Handing {
+    fn name(&self) -> &'static str {
+        "sql"
+    }
+    fn handles(&self, function: &str) -> bool {
+        function == "Sql.Database"
+    }
+    fn open(&self, _: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        let number = |i: usize| match args.get(i) {
+            Some(Arg::Text(t)) => t.parse().unwrap(),
+            _ => 0,
+        };
+        Ok(Box::new(HandedRows(number(0), number(1))))
+    }
+}
+
+struct HandedRows(usize, usize);
+
+impl HandedRows {
+    fn row(i: usize) -> Vec<RemoteValue> {
+        let date = |day| RemoteValue::Date {
+            year: 2026,
+            month: 1,
+            day,
+        };
+        let mixed = match i % 9 {
+            0 => RemoteValue::Null,
+            1 => RemoteValue::Logical(true),
+            2 => RemoteValue::Int(123_456_789_012_345_678),
+            3 => RemoteValue::Decimal("1.10".into()),
+            // no such number or day: errors in the cells
+            4 => RemoteValue::Decimal("x".into()),
+            5 => date(77),
+            6 => RemoteValue::Binary(vec![1, 2]),
+            7 => RemoteValue::List(vec![RemoteValue::Int(1), RemoteValue::Null]),
+            _ => RemoteValue::Record(vec![("a".into(), date(3))]),
+        };
+        vec![
+            RemoteValue::Int(i as i64),
+            RemoteValue::Text(format!("t{}", i % 5)),
+            mixed,
+        ]
+    }
+}
+
+impl Source for HandedRows {
+    fn lookup(&mut self, _: &[String], _: &str, _: Option<&str>) -> Result<Option<NavEntry>, ConnectError> {
+        Ok(None)
+    }
+    fn list(&mut self, _: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        Ok(Vec::new())
+    }
+    fn columns(&mut self, _: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
+        let one = |(name, ty): (&str, RemoteType)| RemoteColumn {
+            name: name.into(),
+            ty,
+            comparable: true,
+            padded_text: false,
+            binary_collation: None,
+        };
+        Ok([
+            ("i", RemoteType::Int64),
+            ("t", RemoteType::Text),
+            ("v", RemoteType::Any),
+        ]
+        .map(one)
+        .to_vec())
+    }
+    fn fetch(&mut self, _: &RemoteQuery, _: usize) -> Result<RemoteRows, ConnectError> {
+        Ok(RemoteRows {
+            columns: self.columns(&[])?,
+            rows: (0..self.0).map(Self::row).collect(),
+        })
+    }
+    fn fetch_chunked(
+        &mut self,
+        _: &RemoteQuery,
+        _: usize,
+        chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        let columns = self.columns(&[])?;
+        for from in (0..self.0.max(1)).step_by(self.1.max(1)) {
+            chunk(RemoteRows {
+                columns: columns.clone(),
+                rows: (from..self.0.min(from + self.1)).map(Self::row).collect(),
+            })?;
+        }
+        Ok(())
+    }
+    fn root_is_table(&self) -> bool {
+        true
+    }
+}
+
+/// The rows of a connector and of a Parquet file are the evaluator's, whether they are written into
+/// columns or not: a few and many, in chunks of any size.
+#[test]
+fn rows_of_sources_are_the_evaluators() {
+    let mut opts = culture("en-US");
+    opts.connectors = Connectors::new();
+    opts.connectors.push(Arc::new(Handing));
+    for (rows, chunk) in [(0, 7), (5, 2), (19, 100), (20, 6), (90, 13)] {
+        let source = format!("Sql.Database(\"{rows}\", \"{chunk}\")");
+        let got = same(&format!("Table.Skip({source}, 0)"), &opts);
+        assert!(got.value.contains(&format!("{rows} rows")), "{:.300}", got.value);
+        let step = "Table.AddColumn(Table.SelectRows(S, each [i] <> 3), \"x\", each [t] & \"!\")";
+        same(&format!("let S = {source} in {step}"), &opts);
+    }
+    let dir = TempDir::new("rows");
+    opts.file_roots = vec![dir.to_path_buf()];
+    let bytes = |n: usize| {
+        use bicraft_parquet::write::{Column as C, File, Logical};
+        let int = |i: usize| (!i.is_multiple_of(5)).then_some(i as i64);
+        File::new()
+            .group_rows(17)
+            .column(C::int64("i", (0..n).map(int).collect()))
+            .column(C::text(
+                "t",
+                (0..n).map(|i| (!i.is_multiple_of(7)).then_some("é")).collect(),
+            ))
+            // the last days are past year 9999: errors in their cells
+            .column(C::int32("d", (0..n).map(|i| Some(i as i32 * 60_000)).collect()).logical(Logical::Date))
+            .to_bytes()
+    };
+    for n in [3, 19, 20, 75] {
+        let path = dir.join(format!("{n}.parquet"));
+        std::fs::write(&path, bytes(n)).unwrap();
+        let file = path.to_string_lossy().replace('"', "\"\"");
+        let got = same(&format!("Parquet.Document(File.Contents(\"{file}\"))"), &opts);
+        assert!(got.value.starts_with("table"), "{:.300}", got.value);
+    }
+}
+
+/// `Table.FromRecords` of many records gives the row evaluator's table: records whose names are in
+/// another order, more or fewer of them, a missing field with each way to take it, values of every kind.
+#[test]
+fn many_records_make_the_evaluators_table() {
+    let mut r = Rng(0x5a5a_1234_9876_0001);
+    let mut stopped = 0;
+    for _ in 0..60 {
+        let odd = r.below(3) == 0;
+        let record = |r: &mut Rng| {
+            let mut fields: Vec<String> = ["a", "b", "c"]
+                .iter()
+                .map(|n| {
+                    let v = ["1", "2.5", "\"x\"", "null", "#date(2024, 1, 2)", "{1, 2}", "true"];
+                    format!("{n} = {}", v[r.below(v.len())])
+                })
+                .collect();
+            if r.below(4) == 0 {
+                fields.reverse();
+            }
+            if r.below(5) == 0 {
+                fields.insert(0, "d = 9".into());
+            }
+            if odd && r.below(20) == 0 {
+                fields.pop();
+            }
+            format!("[{}]", fields.join(", "))
+        };
+        let records: Vec<String> = (0..25 + r.below(30)).map(|_| record(&mut r)).collect();
+        let columns = [
+            "",
+            ", null, MissingField.UseNull",
+            ", {\"c\", \"a\"}, MissingField.UseNull",
+            ", {\"b\", \"z\"}",
+        ];
+        let query = format!(
+            "Table.TransformColumns(Table.FromRecords({{{}}}{}), {{}}, each if _ is list then List.Count(_) else _)",
+            records.join(", "),
+            columns[r.below(columns.len())]
+        );
+        let got = same(&query, &SourceOptions::default());
+        stopped += usize::from(!got.value.starts_with("table"));
+    }
+    assert!((5..40).contains(&stopped), "{stopped} queries stopped");
 }

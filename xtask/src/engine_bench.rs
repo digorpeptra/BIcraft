@@ -1893,8 +1893,7 @@ mod tests {
     /// `check` fails on a size folder whose answers differ from the reference, not on times.
     #[test]
     fn check_counts_answers_that_differ() {
-        let dir = std::env::temp_dir().join(format!("engine-bench-check-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::tempdir::TempDir::new("engine-bench-check");
         let size = dir.join("r1m");
         std::fs::create_dir_all(&size).unwrap();
         let d = json!({"rows": 1_000_000, "queries": [{"id": "Q01", "results": [{"rows": [[1.0]]}]}]});
@@ -1908,6 +1907,5 @@ mod tests {
         let (report, bad) = check(&dir, "bicraft.json").unwrap();
         assert_eq!(bad, 1);
         assert!(report.contains("Q01: DIFFERENT"), "{report}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -440,11 +440,8 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("bicraft-rcmp-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tmp(name: &str) -> crate::tempdir::TempDir {
+        crate::tempdir::TempDir::new(&format!("xtask-rcmp-{name}"))
     }
 
     #[test]

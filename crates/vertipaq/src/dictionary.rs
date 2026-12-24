@@ -329,10 +329,14 @@ fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Ve
             offset: 0,
             message: format!("string at page {} offset {}: {m}", h.page, h.offset),
         })?;
+        let (len, string) = match units {
+            Units::Ascii(s) => (s.len(), s),
+            Units::Utf16(u) => (u.len(), String::from_utf16_lossy(&u)),
+        };
         budget = budget
-            .checked_sub(units.len())
+            .checked_sub(len)
             .ok_or_else(|| Error::LimitExceeded("decoded strings exceed the input bound".into()))?;
-        strings.push(String::from_utf16_lossy(&units));
+        strings.push(string);
     }
     let store = StringStore {
         string_count,
@@ -344,6 +348,12 @@ fn read_strings(c: &mut Cursor<'_>, input_len: usize) -> Result<(StringStore, Ve
     Ok((store, strings))
 }
 
+/// A decoded string.
+enum Units {
+    Ascii(String),
+    Utf16(Vec<u16>),
+}
+
 /// UTF-16 code units of the string starting at `offset` on `page`; `next` is the offset of
 /// the following string on the same page.
 fn decode_string(
@@ -351,21 +361,20 @@ fn decode_string(
     page: &PageData<'_>,
     offset: u32,
     next: Option<u32>,
-) -> Result<Vec<u16>, &'static str> {
-    match (&info.store, &page.code) {
+) -> Result<Units, &'static str> {
+    let units = match (&info.store, &page.code) {
         (PageStore::Uncompressed { .. }, _) => {
             let start = (offset as usize)
                 .checked_mul(2)
                 .filter(|&s| s <= page.buffer.len())
                 .ok_or("character offset past the used characters")?;
             let rest = page.buffer.get(start..).unwrap_or(&[]);
-            Ok(rest
-                .as_chunks::<2>()
+            rest.as_chunks::<2>()
                 .0
                 .iter()
                 .map(|b| u16::from_le_bytes(*b))
                 .take_while(|&u| u != 0)
-                .collect())
+                .collect()
         }
         (
             PageStore::Compressed {
@@ -375,7 +384,12 @@ fn decode_string(
         ) => {
             let end = next.unwrap_or(*total_bits);
             let bytes = code.decode(page.buffer, u64::from(offset), u64::from(end))?;
-            Ok(match charset {
+            if *charset == Some(0) && bytes.is_ascii() {
+                return String::from_utf8(bytes)
+                    .map(Units::Ascii)
+                    .map_err(|_| "not a text");
+            }
+            match charset {
                 Some(cs) => bytes
                     .iter()
                     .map(|&b| (u16::from(*cs) << 8) | u16::from(b))
@@ -386,8 +400,9 @@ fn decode_string(
                     .iter()
                     .map(|b| u16::from_le_bytes(*b))
                     .collect(),
-            })
+            }
         }
-        (PageStore::Compressed { .. }, None) => Err("compressed page without a code"),
-    }
+        (PageStore::Compressed { .. }, None) => return Err("compressed page without a code"),
+    };
+    Ok(Units::Utf16(units))
 }

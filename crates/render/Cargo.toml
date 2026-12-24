@@ -30,6 +30,7 @@ zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
 gif = { version = "0.14", default-features = false, features = ["std"] }
 image-webp = "0.2"
 bicraft-locale.workspace = true
+bicraft-parts.workspace = true
 
 # The render times of the browser build (wasm32, where `std::time::Instant` panics): the version
 # eframe already pulls in.

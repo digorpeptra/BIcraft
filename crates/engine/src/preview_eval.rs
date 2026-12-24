@@ -49,6 +49,7 @@ use super::currency::{self, Kind};
 use super::dq::codes::Mix;
 use super::filters::{CmpOp, Cond, Item, Operand, TextOp, TopN, Val};
 use super::store::{ColData, Key, Miss};
+use super::whole;
 use super::{
     Agg, Ctx, Fail, Grid, MAX_HOPS, Out, Query, agg_label, agg_of_pbir, as_num, data_type_name, number_order,
     unsupported,
@@ -198,7 +199,10 @@ fn storage_engine() -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum V {
     Blank,
+    /// A decimal number, or a whole one below [`whole::FROM`].
     Num(f64),
+    /// A whole number a double may not hold ([`V::whole`] makes it, from [`whole::FROM`] on).
+    Whole(i64),
     /// Currency (fixed decimal): 1/10 000 units.
     Cur(i64),
     /// Days since 1899-12-30.
@@ -208,10 +212,53 @@ pub(super) enum V {
 }
 
 impl V {
+    /// The whole number `n`.
+    fn whole(n: i64) -> V {
+        if whole::is_small(n) {
+            V::Num(n as f64)
+        } else {
+            V::Whole(n)
+        }
+    }
+
+    /// A result of whole numbers: past 64 bits, the nearest double (docs/gaps-open.md, G286).
+    fn whole_result(n: i128) -> V {
+        i64::try_from(n).map_or(V::Num(n as f64), V::whole)
+    }
+
+    /// The whole number it is, or may be: a small one may be a decimal number without a fraction.
+    fn as_whole(&self) -> Option<i64> {
+        match self {
+            V::Whole(n) => Some(*n),
+            V::Num(x) => whole::of_f64(*x),
+            V::Bool(b) => Some(i64::from(*b)),
+            _ => None,
+        }
+    }
+
+    /// The whole number of a double without a fraction, of a function whose results are whole.
+    fn whole_of(x: f64) -> V {
+        // (2^63 is a double, the most a whole number holds is not)
+        if whole::is_past(x) && x.abs() < 9_223_372_036_854_775_808.0 {
+            V::whole(x as i64)
+        } else {
+            V::Num(x)
+        }
+    }
+
+    /// A number literal; `None` for a text that is none.
+    fn literal(text: &str) -> Option<V> {
+        let x: f64 = text.parse().ok()?;
+        Some(match whole::is_past(x).then(|| text.parse().ok()).flatten() {
+            Some(n) => V::whole(n),
+            None => V::Num(x),
+        })
+    }
+
     fn of_cell(c: &CellValue) -> V {
         match c {
             CellValue::Null => V::Blank,
-            CellValue::Int(n) => V::Num(*n as f64),
+            CellValue::Int(n) => V::whole(*n),
             CellValue::Real(x) => V::Num(*x),
             CellValue::Decimal(n) => V::Cur(*n),
             CellValue::DateTime(x) => V::Date(*x),
@@ -224,6 +271,7 @@ impl V {
         match self {
             V::Blank => CellValue::Null,
             V::Num(x) => CellValue::Real(*x),
+            V::Whole(n) => CellValue::Int(*n),
             V::Cur(n) => CellValue::Decimal(*n),
             V::Date(x) => CellValue::DateTime(*x),
             V::Text(s) => CellValue::Text(s.clone()),
@@ -276,6 +324,7 @@ fn num(v: &V) -> Result<Option<f64>, Fail> {
     match v {
         V::Blank => Ok(None),
         V::Num(x) | V::Date(x) => Ok(Some(*x)),
+        V::Whole(n) => Ok(Some(*n as f64)),
         V::Cur(n) => Ok(Some(currency::to_f64(*n))),
         V::Bool(b) => Ok(Some(if *b { 1.0 } else { 0.0 })),
         // A number, else a date or a time (`"2024-01-15" + 0` is 45306, `"14:30" + 0` 0.604…;
@@ -290,6 +339,15 @@ fn num(v: &V) -> Result<Option<f64>, Fail> {
     }
 }
 
+/// The whole number a double may not hold that `v` is, or that its text writes.
+fn big_whole(v: &V) -> Option<i64> {
+    match v {
+        V::Whole(n) => Some(*n),
+        V::Text(t) => t.trim().parse().ok().filter(|n| !whole::is_small(*n)),
+        _ => None,
+    }
+}
+
 /// A value as a condition: text converts when it is empty (FALSE) or names a truth value
 /// (`"TRUE"`, `"false"`; Desktop 2.159).
 fn truth(v: &V) -> Result<bool, Fail> {
@@ -297,7 +355,7 @@ fn truth(v: &V) -> Result<bool, Fail> {
         V::Blank => Ok(false),
         V::Bool(b) => Ok(*b),
         V::Num(x) | V::Date(x) => Ok(*x != 0.0),
-        V::Cur(n) => Ok(*n != 0),
+        V::Cur(n) | V::Whole(n) => Ok(*n != 0),
         V::Text(t) if t.is_empty() || t.eq_ignore_ascii_case("false") => Ok(false),
         V::Text(t) if t.eq_ignore_ascii_case("true") => Ok(true),
         V::Text(_) => dax_error("cannot convert a text value to True/False"),
@@ -308,25 +366,35 @@ fn truth(v: &V) -> Result<bool, Fail> {
 /// model's culture; en-US: ASCII case only) take the first spelling met. Desktop 2.161.732.0 gave
 /// `{"apple", "Apple"}` back as `apple` twice (docs/formats/export-data.md).
 fn one_spelling(rows: &mut [Vec<V>], i: usize, keys: &bicraft_vertipaq::system::TextStorage) {
+    let texts = rows.iter_mut().filter_map(|r| match r.get_mut(i) {
+        Some(V::Text(t)) => Some(t),
+        _ => None,
+    });
+    spell_once(texts, keys);
+}
+
+/// Gives the `texts` of a column that are equal under `keys` the first spelling met
+/// ([`one_spelling`]).
+fn spell_once<'t>(texts: impl Iterator<Item = &'t mut String>, keys: &bicraft_vertipaq::system::TextStorage) {
     let mut first: HashMap<bicraft_vertipaq::system::EquivalenceKey, String> = HashMap::new();
-    for r in rows {
-        if let Some(V::Text(t)) = r.get_mut(i) {
-            let s = first.entry(keys.equivalence_key(t)).or_insert_with(|| t.clone());
-            if s != t {
-                t.clone_from(s);
-            }
+    for t in texts {
+        let s = first.entry(keys.equivalence_key(t)).or_insert_with(|| t.clone());
+        if s != t {
+            t.clone_from(s);
         }
     }
 }
 
-/// A value as text, as DAX converts it (`&`, text functions): numbers with up to 15 significant
-/// digits, dates in the culture's general date format (`3/5/2024`, `3/5/2024 2:30:00 PM`,
-/// `2:30:00 PM` for a time alone), `TRUE`/`FALSE` (Desktop 2.159).
+/// A value as text, as DAX converts it (`&`, text functions): decimal numbers with up to 15
+/// significant digits, whole ones with all theirs, dates in the culture's general date format
+/// (`3/5/2024`, `3/5/2024 2:30:00 PM`, `2:30:00 PM` for a time alone), `TRUE`/`FALSE` (Desktop
+/// 2.159).
 fn text_of(v: &V) -> String {
     match v {
         V::Blank => String::new(),
         V::Cur(n) => math::number_text(currency::to_f64(*n)),
         V::Num(x) => math::number_text(*x),
+        V::Whole(n) => n.to_string(),
         V::Date(x) => {
             text::format_value(v, "General Date", convert_locale()).unwrap_or_else(|| math::number_text(*x))
         }
@@ -350,6 +418,8 @@ fn compare_vals(lang: TextOrder, a: &V, b: &V) -> Result<Ordering, Fail> {
         (Blank, Bool(y)) => false.cmp(y),
         (Text(_), _) | (_, Text(_)) => return dax_error("cannot compare a text value with a number"),
         (Bool(_), _) | (_, Bool(_)) => return dax_error("cannot compare True/False with a number"),
+        // (beside a decimal number, a whole one is compared as a double)
+        (Whole(x), Whole(y)) => x.cmp(y),
         _ => {
             let x = num(a)?.unwrap_or(0.0);
             let y = num(b)?.unwrap_or(0.0);
@@ -363,11 +433,22 @@ fn equal_vals(a: &V, b: &V) -> Result<bool, Fail> {
     Ok(compare_vals(TextOrder::default(), a, b)? == Ordering::Equal)
 }
 
+/// What tells apart two numbers of one double in a sort ([`whole::Place`]).
+fn tie(v: &V) -> i64 {
+    match v {
+        V::Whole(n) => *n,
+        V::Num(x) => whole::place_f64(*x).1,
+        _ => 0,
+    }
+}
+
 /// The order a sort gives two values: [`compare_vals`]'s, with NaN before the other numbers
-/// ([`number_order`]).
+/// ([`number_order`]), and whole numbers in their own order between decimal ones.
 fn order_vals(lang: TextOrder, a: &V, b: &V) -> Result<Ordering, Fail> {
     let nan = |v: &V| matches!(v, V::Num(x) | V::Date(x) if x.is_nan());
-    Ok(compare_vals(lang, a, b)?.then_with(|| nan(b).cmp(&nan(a))))
+    Ok(compare_vals(lang, a, b)?
+        .then_with(|| nan(b).cmp(&nan(a)))
+        .then_with(|| tie(a).cmp(&tie(b))))
 }
 
 /// Whether DAX's `a op b` holds as the evaluator's operators compute it (`op` one of `=`, `==`,
@@ -422,6 +503,7 @@ fn kind_of(v: &V) -> Option<(f64, Kind)> {
         V::Blank => Some((0.0, Kind::Int)),
         V::Bool(b) => Some((f64::from(u8::from(*b)), Kind::Int)),
         V::Num(x) => Some((*x, Kind::of_value(*x))),
+        V::Whole(n) => Some((*n as f64, Kind::Int)),
         V::Cur(n) => Some((currency::to_f64(*n), Kind::Currency)),
         V::Date(_) | V::Text(_) => None,
     }
@@ -460,10 +542,65 @@ fn currency_arith(op: &str, a: &V, b: &V) -> Result<Option<V>, Fail> {
     }
 }
 
-fn arith(op: &str, a: &V, b: &V) -> Result<V, Fail> {
+/// `a op b` on whole numbers, when both may be ones and a double may not give it: `+`, `-` and `*`
+/// of two whole numbers are whole
+/// (<https://learn.microsoft.com/power-bi/connect-data/desktop-data-types>, implicit
+/// conversions). `None`: the double's result.
+fn whole_arith(op: &str, a: &V, b: &V) -> Option<i128> {
+    let (x, y) = match (a, b, op) {
+        (V::Blank, V::Blank, _) => return None,
+        // BLANK * x is blank
+        (V::Blank, y, "+" | "-") => (0, y.as_whole()?),
+        (x, V::Blank, "+" | "-") => (x.as_whole()?, 0),
+        (x, y, _) => (x.as_whole()?, y.as_whole()?),
+    };
+    let (x, y) = (i128::from(x), i128::from(y));
+    // (64 bits by 64 bits: within 128)
+    let r = match op {
+        "+" => x.checked_add(y)?,
+        "-" => x.checked_sub(y)?,
+        "*" => x.checked_mul(y)?,
+        _ => return None,
+    };
+    let held = |v: &V| !matches!(v, V::Whole(_));
+    let past = i64::try_from(r).map_or(true, |n| !whole::is_small(n));
+    (past || !held(a) || !held(b)).then_some(r)
+}
+
+/// Whether the operands of an operator are whole numbers, where their values leave it open:
+/// `is(left)` tells for one side by its expression (`None`: not known). Not known, a number is
+/// whole beside a whole number a double may not hold, else decimal.
+pub(super) fn whole_operands(a: &V, b: &V, mut is: impl FnMut(bool) -> Option<bool>) -> bool {
+    let sure = matches!(a, V::Whole(_)) || matches!(b, V::Whole(_));
+    let mut side = |v: &V, left: bool| match v {
+        V::Num(_) => is(left).unwrap_or(sure),
+        _ => true,
+    };
+    side(a, true) && side(b, false)
+}
+
+/// `a op b`; `is`: see [`whole_operands`].
+pub(super) fn arith(op: &str, a: &V, b: &V, is: impl FnMut(bool) -> Option<bool>) -> Result<V, Fail> {
     if let Some(v) = currency_arith(op, a, b)? {
         return Ok(v);
     }
+    let v = double_arith(op, a, b)?;
+    let near = |v: &V| match v {
+        V::Whole(_) => true,
+        V::Num(x) => whole::is_past(*x),
+        _ => false,
+    };
+    if (near(&v) || matches!(a, V::Whole(_)) || matches!(b, V::Whole(_)))
+        && let Some(n) = whole_arith(op, a, b)
+        && whole_operands(a, b, is)
+    {
+        return Ok(V::whole_result(n));
+    }
+    Ok(v)
+}
+
+/// `a op b` with numbers as doubles.
+fn double_arith(op: &str, a: &V, b: &V) -> Result<V, Fail> {
     // A date plus a number, or a date minus anything, is a date (the difference of two dates is
     // an interval counted from 1899-12-30); a number minus a date is a number (Desktop 2.159).
     let date = matches!(a, V::Date(_)) || (op == "+" && matches!(b, V::Date(_)));
@@ -505,12 +642,85 @@ fn divide(a: &V, b: &V) -> Result<Option<V>, Fail> {
 }
 
 /// `-v`.
-fn negate(v: &V) -> Result<V, Fail> {
+pub(super) fn negate(v: &V) -> Result<V, Fail> {
     match (num(v)?, v) {
         (None, _) => Ok(V::Blank),
         (_, V::Cur(n)) => n.checked_neg().map_or_else(overflow, |m| Ok(V::Cur(m))),
+        (_, V::Whole(n)) => Ok(V::whole_result(-i128::from(*n))),
         (Some(x), _) => Ok(V::Num(-x)),
     }
+}
+
+/// `MIN(a, b)` (`least`) or `MAX(a, b)`; `whole`: both as whole numbers, when they are and a double
+/// may not hold one ([`Engine::whole_args`]).
+fn least_or_greatest(least: bool, a: &V, b: &V, whole: Option<(i64, i64)>) -> Result<V, Fail> {
+    if a.is_blank() && b.is_blank() {
+        return Ok(V::Blank);
+    }
+    if let (V::Cur(x), V::Cur(y)) = (a, b) {
+        return Ok(V::Cur(if least { *x.min(y) } else { *x.max(y) }));
+    }
+    let (x, y) = (num(a)?.unwrap_or(0.0), num(b)?.unwrap_or(0.0));
+    if let Some((x, y)) = whole {
+        return Ok(V::whole(if least { x.min(y) } else { x.max(y) }));
+    }
+    Ok(V::Num(if least { x.min(y) } else { x.max(y) }))
+}
+
+/// `ABS(v)`, `INT(v)` or `SIGN(v)`, as `up` says; ABS and INT of Currency stay Currency.
+pub(super) fn abs_int_sign(up: &str, v: &V) -> Result<V, Fail> {
+    match v {
+        V::Cur(n) if up != "SIGN" => {
+            let r = if up == "ABS" {
+                n.checked_abs()
+            } else {
+                n.checked_sub(n.rem_euclid(10_000))
+            };
+            r.map_or_else(overflow, |m| Ok(V::Cur(m)))
+        }
+        V::Whole(n) if up != "SIGN" => Ok(V::whole_result(match up {
+            "ABS" => i128::from(n.unsigned_abs()),
+            _ => i128::from(*n),
+        })),
+        v => match num(v)? {
+            None => Ok(V::Blank),
+            Some(x) => Ok(match up {
+                "ABS" => V::Num(x.abs()),
+                "INT" => V::whole_of(x.floor()),
+                _ => V::Num(x.signum() * f64::from(u8::from(x != 0.0))),
+            }),
+        },
+    }
+}
+
+/// `ROUND(v, digits)`.
+pub(super) fn round(v: &V, digits: &V) -> Result<V, Fail> {
+    let x = num(v)?;
+    let d = num(digits)?.unwrap_or(0.0);
+    let Some(x) = x else {
+        return Ok(V::Num(0.0));
+    };
+    let d = d.clamp(-15.0, 15.0).trunc() as i32;
+    if let V::Cur(n) = v {
+        // Currency stays Currency: round the scaled integer.
+        if d >= 4 {
+            return Ok(V::Cur(*n));
+        }
+        // d in -15..=3: one unit of the result is 10^(4 - d) units of Currency
+        let unit = 10i128.pow(4u32.saturating_add_signed(-d));
+        return match currency::div_round(i128::from(*n), unit)
+            .and_then(|q| i128::from(q).checked_mul(unit))
+            .and_then(|r| i64::try_from(r).ok())
+        {
+            Some(r) => Ok(V::Cur(r)),
+            None => overflow(),
+        };
+    }
+    if let V::Whole(n) = v {
+        return Ok(V::whole_result(whole::round(*n, d, whole::Round::Half)));
+    }
+    let p = 10f64.powi(d);
+    Ok(V::Num((x * p).round() / p))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -848,9 +1058,9 @@ fn reads_data(e: &Expr, env: &Env, depth: usize) -> bool {
         Expr::Unary { operand, .. } => reads_data(operand, env, d),
         Expr::Binary { lhs, rhs, .. } => reads_data(lhs, env, d) || reads_data(rhs, env, d),
         Expr::Call { args, .. } => args.iter().flatten().any(|a| reads_data(a, env, d)),
-        Expr::TableCtor { rows: items, .. } | Expr::Tuple { items, .. } => {
-            items.iter().any(|a| reads_data(a, env, d))
-        }
+        Expr::TableCtor { rows: items, .. }
+        | Expr::Tuple { items, .. }
+        | Expr::Chain { operands: items, .. } => items.iter().any(|a| reads_data(a, env, d)),
         // a nested `VAR` (BIcraft's reading: taken as reading data)
         Expr::Column { .. } | Expr::Var { .. } => true,
     }
@@ -888,6 +1098,9 @@ enum FKind {
     /// The rows a filter over a fact table keeps of the table at this place of its expanded table
     /// (0: the fact itself), as the filters that select them (`preview_eval_factrows.rs`).
     Fact(Arc<factrows::FactRows>, usize),
+    /// The rows where a condition on `cols`, several columns of the table, holds: one of the filters
+    /// a [`FKind::Fact`] is made of, never one of a context's own.
+    Cond(Arc<factrows::CondRows>),
 }
 
 /// [`FKind::Link`]: the rows of `to` the filter's table reached through `hops` when the filter
@@ -944,6 +1157,18 @@ impl FCtx {
     }
 }
 
+/// Which filters narrow the rows of a table that the candidates of a grouping come from
+/// ([`Engine::combos`]).
+#[derive(Clone, Copy)]
+enum Narrowed {
+    /// Every filter that reaches it.
+    All,
+    /// Those on its own columns.
+    Own,
+    /// Those on its own columns when it is joined one-to-one to another table, else all.
+    OwnWithPartner,
+}
+
 #[derive(Clone, Copy)]
 struct Scope<'s> {
     fc: &'s FCtx,
@@ -997,6 +1222,8 @@ struct TabInfo {
     date_table: bool,
     /// Its rows are imported: the table is not DirectQuery ([`Engine::imported_col`]).
     imported: bool,
+    /// A `TABLE` of the query being evaluated, not of the model ([`query_tables`]).
+    query: bool,
 }
 
 #[derive(Clone)]
@@ -1271,14 +1498,16 @@ fn is_table_function(name: &str) -> bool {
 }
 
 /// The place of `x` among the values `RANKX` ranks among ([`Engine::rank_values`]).
-fn rank_among(ranked: &storage::Ranked, x: f64, asc: bool, dense: bool) -> V {
-    let among = if dense { &ranked.1 } else { &ranked.0 };
-    let better = if asc {
-        among.partition_point(|y| *y < x)
-    } else {
-        among.len().saturating_sub(among.partition_point(|y| *y <= x))
-    };
-    V::Num(better as f64 + 1.0)
+fn rank_among(ranked: &storage::Ranked, x: whole::Place, asc: bool, dense: bool) -> V {
+    V::Num(ranked.better(x, asc, dense) as f64 + 1.0)
+}
+
+/// The place of a value among numbers (blank: 0), as `RANKX` ranks it.
+fn place_of(v: &V) -> Result<whole::Place, Fail> {
+    Ok(match v {
+        V::Whole(n) => whole::place(*n),
+        _ => whole::place_f64(num(v)?.unwrap_or(0.0)),
+    })
 }
 
 fn keyword(e: &Expr) -> Option<String> {
@@ -1485,6 +1714,7 @@ impl Registry {
                 unique_col: None,
                 date_table,
                 imported: !crate::storage_mode::is_direct_query(model, t),
+                query: false,
             });
         }
         let mut rels = Vec::new();
@@ -1664,19 +1894,23 @@ impl<'c, 'a> Engine<'c, 'a> {
         }
     }
 
-    /// The value of the column `[name]` an iterator added (no lineage), from the innermost row
-    /// context that has a column of that name; `None` when that is a model column (or none).
+    /// The value of the column `[name]` an iterator added (no lineage) or of a query's own table
+    /// ([`query_tables`]), from the innermost row context that has a column of that name; `None`
+    /// when that is a model column (or none).
     fn ext_value(&self, name: &str, rc: &[RowB]) -> Option<V> {
         for b in rc.iter().rev() {
             match b {
-                RowB::Row { table, .. } => {
-                    let own = self.table_cols(*table).iter().any(|c| {
-                        self.cols
-                            .get(*c)
-                            .is_some_and(|i| i.name.eq_ignore_ascii_case(name))
-                    });
-                    if own {
-                        return None;
+                RowB::Row { table, row } => {
+                    let t = self.tabs.get(*table);
+                    let own = t
+                        .into_iter()
+                        .flat_map(|t| &t.cols)
+                        .find_map(|c| self.cols.get(*c).filter(|i| i.name.eq_ignore_ascii_case(name)));
+                    if let Some(c) = own {
+                        // a query's own table: its column, even where a measure has its name
+                        let d = c.data.as_ref().filter(|_| t.is_some_and(|t| t.query))?;
+                        let code = d.codes.get(*row as usize).unwrap_or(0);
+                        return Some(d.values.get(code as usize).map_or(V::Blank, V::of_cell));
                     }
                 }
                 RowB::Tuple { cols, vals } => {
@@ -2412,6 +2646,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                 Ok(m)
             }
             FKind::Fact(k, i) => Ok(self.fact_mask(k, *i)?.as_ref().clone()),
+            FKind::Cond(k) => Ok(self.cond_mask(k)?.as_ref().clone()),
         }
     }
 
@@ -2929,7 +3164,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                         t.name.clone(),
                         m.name.clone(),
                         m.expression.clone(),
-                        (m.format_string.clone(), calc::measure_format_expr(m)),
+                        (m.format_string.clone(), calc::measure_format_expr(self.model, m)),
                     )
                 })
         };
@@ -3087,6 +3322,9 @@ impl<'c, 'a> Engine<'c, 'a> {
                     self.keep_ref(table, name, None, c);
                     Ok(c)
                 }
+                None if self.repeated_column(t, name) => {
+                    unsupported(format!("table '{t}' has several columns named [{name}]"))
+                }
                 None => unsupported(format!("unknown column '{t}'[{name}]")),
             },
             None => {
@@ -3162,9 +3400,9 @@ impl<'c, 'a> Engine<'c, 'a> {
         }
         let s = s.deeper()?;
         match e {
-            Expr::Number { text, .. } => match text.parse::<f64>() {
-                Ok(x) => Ok(V::Num(x)),
-                Err(_) => unsupported(format!("number `{text}`")),
+            Expr::Number { text, .. } => match V::literal(text) {
+                Some(v) => Ok(v),
+                None => unsupported(format!("number `{text}`")),
             },
             Expr::Str { value, .. } => Ok(V::Text(value.clone())),
             Expr::Bool { value, .. } => Ok(V::Bool(*value)),
@@ -3244,13 +3482,44 @@ impl<'c, 'a> Engine<'c, 'a> {
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => self.binary(op, lhs, rhs, &s),
+            Expr::Chain { operands, ops, .. } => {
+                let mut rest = operands.iter();
+                let mut v = match rest.next() {
+                    Some(x) => self.scalar(x, &s)?,
+                    None => V::Blank,
+                };
+                // whether the first `told` operands make a whole number, as `is_whole` tells it of
+                // the tree this stands for; asked only when a double may not hold the result
+                let (mut told, mut so_far) = (0usize, Some(true));
+                for (i, (op, x)) in ops.iter().zip(rest).enumerate() {
+                    let b = self.scalar(x, &s)?;
+                    v = arith(op, &v, &b, |left| {
+                        if !left {
+                            return self.is_whole(x, s.rc);
+                        }
+                        while told <= i {
+                            let of = self.is_whole(operands.get(told)?, s.rc);
+                            let divided = told.checked_sub(1).and_then(|k| ops.get(k)) == Some(&"/");
+                            so_far = match (so_far, of) {
+                                _ if divided => Some(false),
+                                (Some(false), _) | (_, Some(false)) => Some(false),
+                                (Some(true), Some(true)) => Some(true),
+                                _ => None,
+                            };
+                            told = told.saturating_add(1);
+                        }
+                        so_far
+                    })?;
+                }
+                Ok(v)
+            }
             Expr::Var { bindings, body, .. } => {
                 let mut env = s.env.clone();
                 for b in bindings {
                     let val = {
                         let inner = Scope { env: &env, ..s };
                         if self.is_table_expr(&b.value, &env) {
-                            Bind::T(self.table(&b.value, &inner)?)
+                            self.table_bind(&b.value, &inner)?
                         } else {
                             self.scalar_bind(&b.value, &inner)?
                         }
@@ -3356,7 +3625,9 @@ impl<'c, 'a> Engine<'c, 'a> {
             _ => {
                 let a = self.scalar(lhs, s)?;
                 let b = self.scalar(rhs, s)?;
-                arith(op, &a, &b)
+                arith(op, &a, &b, |left| {
+                    self.is_whole(if left { lhs } else { rhs }, s.rc)
+                })
             }
         }
     }
@@ -3455,11 +3726,11 @@ impl<'c, 'a> Engine<'c, 'a> {
                 let t = self.table(need(args, 0, &up)?, s)?;
                 let body = need(args, 1, &up)?;
                 let t = self.level_view_of(t, &[body])?;
-                if let Some(v) = self.iterate_by_codes(&up, &t, body, s)? {
+                if let Some(v) = self.iterate_by_codes(&up, &t, need(args, 0, &up)?, body, s)? {
                     return Ok(v);
                 }
                 let vals = self.each(&t, body, s)?;
-                iterate_agg(self.lang, &up, vals)
+                self.iterate_agg(&up, vals, need(args, 0, &up)?, body)
             }
             "RANKX" => self.rankx(args, s),
             "CONCATENATEX" => self.concatenatex(args, s),
@@ -3608,62 +3879,17 @@ impl<'c, 'a> Engine<'c, 'a> {
             "MIN" | "MAX" => {
                 let a = self.scalar(need(args, 0, &up)?, s)?;
                 let b = self.scalar(need(args, 1, &up)?, s)?;
-                if a.is_blank() && b.is_blank() {
-                    return Ok(V::Blank);
-                }
-                if let (V::Cur(x), V::Cur(y)) = (&a, &b) {
-                    return Ok(V::Cur(if up == "MIN" { *x.min(y) } else { *x.max(y) }));
-                }
-                let (x, y) = (num(&a)?.unwrap_or(0.0), num(&b)?.unwrap_or(0.0));
-                Ok(V::Num(if up == "MIN" { x.min(y) } else { x.max(y) }))
+                let whole = self.whole_args(&a, &b, args, s);
+                least_or_greatest(up == "MIN", &a, &b, whole)
             }
-            "ABS" | "INT" | "SIGN" => match self.scalar(need(args, 0, &up)?, s)? {
-                // ABS and INT of Currency stay Currency.
-                V::Cur(n) if up != "SIGN" => {
-                    let r = if up == "ABS" {
-                        n.checked_abs()
-                    } else {
-                        n.checked_sub(n.rem_euclid(10_000))
-                    };
-                    r.map_or_else(overflow, |m| Ok(V::Cur(m)))
-                }
-                v => match num(&v)? {
-                    None => Ok(V::Blank),
-                    Some(x) => Ok(V::Num(match up.as_str() {
-                        "ABS" => x.abs(),
-                        "INT" => x.floor(),
-                        _ => x.signum() * f64::from(u8::from(x != 0.0)),
-                    })),
-                },
-            },
+            "ABS" | "INT" | "SIGN" => abs_int_sign(&up, &self.scalar(need(args, 0, &up)?, s)?),
             "ROUND" => {
                 let v = self.scalar(need(args, 0, &up)?, s)?;
-                let x = num(&v)?;
-                let d = match arg(args, 1) {
-                    Some(d) => num(&self.scalar(d, s)?)?.unwrap_or(0.0),
-                    None => 0.0,
+                let digits = match arg(args, 1) {
+                    Some(d) => self.scalar(d, s)?,
+                    None => V::Blank,
                 };
-                let Some(x) = x else {
-                    return Ok(V::Num(0.0));
-                };
-                let d = d.clamp(-15.0, 15.0).trunc() as i32;
-                if let V::Cur(n) = v {
-                    // Currency stays Currency: round the scaled integer.
-                    if d >= 4 {
-                        return Ok(V::Cur(n));
-                    }
-                    // d in -15..=3: one unit of the result is 10^(4 - d) units of Currency
-                    let unit = 10i128.pow(4u32.saturating_add_signed(-d));
-                    return match currency::div_round(i128::from(n), unit)
-                        .and_then(|q| i128::from(q).checked_mul(unit))
-                        .and_then(|r| i64::try_from(r).ok())
-                    {
-                        Some(r) => Ok(V::Cur(r)),
-                        None => overflow(),
-                    };
-                }
-                let p = 10f64.powi(d);
-                Ok(V::Num((x * p).round() / p))
+                round(&v, &digits)
             }
             "DATE" => {
                 // Arguments are rounded half away from zero; years 0–49 are 2000–2049, 50–99 are
@@ -3757,6 +3983,20 @@ impl<'c, 'a> Engine<'c, 'a> {
             }
             _ => unsupported(format!("{up}() is not evaluated by the preview")),
         }
+    }
+
+    /// The values `a` and `b` of the first two arguments of a function as whole numbers (blank: 0),
+    /// when a double may not hold one of them and the other is whole too.
+    fn whole_args(&mut self, a: &V, b: &V, args: &[Option<Expr>], s: &Scope) -> Option<(i64, i64)> {
+        if !matches!(a, V::Whole(_)) && !matches!(b, V::Whole(_)) {
+            return None;
+        }
+        let of = |v: &V| if v.is_blank() { Some(0) } else { v.as_whole() };
+        let both = (of(a)?, of(b)?);
+        whole_operands(a, b, |left| {
+            arg(args, usize::from(!left)).and_then(|e| self.is_whole(e, s.rc))
+        })
+        .then_some(both)
     }
 
     fn day_arg(&mut self, e: &Expr, s: &Scope) -> Result<Option<i64>, Fail> {
@@ -3992,9 +4232,9 @@ impl<'c, 'a> Engine<'c, 'a> {
             Some("DENSE") => true,
             Some(other) => return unsupported(format!("RANKX ties `{other}`")),
         };
-        let x = num(&v)?.unwrap_or(0.0);
+        let x = place_of(&v)?;
         if let Some(r) = ranked
-            && !x.is_nan()
+            && !x.0.is_nan()
         {
             return Ok(rank_among(&r, x, asc, dense));
         }
@@ -4004,9 +4244,9 @@ impl<'c, 'a> Engine<'c, 'a> {
         } else {
             vals
         };
-        let mut better: Vec<f64> = Vec::new();
+        let mut better: Vec<whole::Place> = Vec::new();
         for w in &vals {
-            let y = num(w)?.unwrap_or(0.0);
+            let y = place_of(w)?;
             if (asc && y < x) || (!asc && y > x) {
                 better.push(y);
             }
@@ -4135,6 +4375,13 @@ impl<'c, 'a> Engine<'c, 'a> {
             Agg::CountBlank => blank_or(counts.first().copied().unwrap_or(0)),
             Agg::Distinct => blank_or(counts.iter().filter(|n| **n > 0).count() as u64),
             Agg::DistinctNoBlank => blank_or(counts.iter().skip(1).filter(|n| **n > 0).count() as u64),
+            Agg::Min | Agg::Max if self.ends_by_comparing(d) => {
+                let held = |code: u32| counts.get(code as usize).is_some_and(|n| *n > 0);
+                let met = counts.iter().skip(1).filter(|n| **n > 0).count();
+                self.end_code_among(d, agg == Agg::Max, (met, counts.len()), held)
+                    .and_then(|code| d.values.get(code as usize))
+                    .map_or(V::Blank, V::of_cell)
+            }
             Agg::Min | Agg::Max => {
                 let ranks = self.ranks(c)?;
                 let mut best: Option<(u32, usize)> = None;
@@ -4151,66 +4398,27 @@ impl<'c, 'a> Engine<'c, 'a> {
                 best.and_then(|(_, code)| d.values.get(code))
                     .map_or(V::Blank, V::of_cell)
             }
-            Agg::Sum | Agg::Avg | Agg::StdDev | Agg::StdDevP | Agg::Median if d.kinds().0 => {
-                currency_aggregate(agg, &d.values, counts)?
-            }
             Agg::Sum | Agg::Avg | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP | Agg::Median => {
-                let nums = self.nums(c)?;
-                let mut items: Vec<(f64, u64)> = Vec::new();
-                for (code, n) in counts.iter().enumerate() {
-                    if *n > 0
-                        && let Some(x) = nums.get(code).copied().flatten()
-                    {
-                        items.push((x, *n));
-                    }
-                }
-                let count: u64 = items.iter().map(|(_, n)| *n).sum();
-                if count == 0 {
-                    return Ok(V::Blank);
-                }
-                let total: f64 = items.iter().map(|(x, n)| x * *n as f64).sum();
-                let nf = count as f64;
-                match agg {
-                    Agg::Sum => V::Num(total),
-                    Agg::Avg => V::Num(total / nf),
-                    Agg::Median => {
-                        items.sort_by(|a, b| number_order(a.0, b.0));
-                        let nth = |k: u64| {
-                            let mut seen = 0u64;
-                            for (x, n) in &items {
-                                seen = seen.saturating_add(*n);
-                                if seen > k {
-                                    return *x;
-                                }
-                            }
-                            items.last().map_or(0.0, |p| p.0)
-                        };
-                        if count % 2 == 1 {
-                            V::Num(nth(count / 2))
-                        } else {
-                            V::Num((nth(count / 2 - 1) + nth(count / 2)) / 2.0)
-                        }
-                    }
-                    _ => {
-                        let population = matches!(agg, Agg::StdDevP | Agg::VarP);
-                        if count < if population { 1 } else { 2 } {
-                            return Ok(V::Blank);
-                        }
-                        let mean = total / nf;
-                        let ss: f64 = items
-                            .iter()
-                            .map(|(x, n)| (x - mean) * (x - mean) * *n as f64)
-                            .sum();
-                        let var = ss / if population { nf } else { nf - 1.0 };
-                        V::Num(if matches!(agg, Agg::StdDev | Agg::StdDevP) {
-                            var.sqrt()
-                        } else {
-                            var
-                        })
-                    }
-                }
+                let nums = self.spread_nums(agg, c, d)?;
+                let held = counts.iter().enumerate().filter(|(_, n)| **n > 0);
+                let held = held.filter_map(|(code, n)| Some((u32::try_from(code).ok()?, *n)));
+                spread(agg, d, nums.as_deref().map(Vec::as_slice), held)?
             }
         })
+    }
+
+    /// The numbers [`spread`] reads for `agg` over the column `c`; `None`: it adds Currency.
+    #[allow(clippy::type_complexity)]
+    fn spread_nums(
+        &mut self,
+        agg: Agg,
+        c: ColId,
+        d: &ColData,
+    ) -> Result<Option<Arc<Vec<Option<f64>>>>, Fail> {
+        if d.kinds().0 && !matches!(agg, Agg::Var | Agg::VarP) {
+            return Ok(None);
+        }
+        self.nums(c).map(Some)
     }
 
     // --- CALCULATE --------------------------------------------------------------------------
@@ -4481,6 +4689,7 @@ impl<'c, 'a> Engine<'c, 'a> {
         // FILTER(…)`, in the context it is defined in)
         let lazy_filters = match e {
             Expr::Name { name, .. } => match s.env.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                Some((_, Bind::L(l))) if l.fact.is_some() => l.fact_filters(s.fc),
                 Some((_, Bind::L(l))) if l.cell.get().is_none() => {
                     let l = Rc::clone(l);
                     let fc = FCtx::default();
@@ -4592,6 +4801,11 @@ impl<'c, 'a> Engine<'c, 'a> {
                 self.predicate_cols(lhs, out, d)?;
                 self.predicate_cols(rhs, out, d)?;
             }
+            Expr::Chain { operands, .. } => {
+                for x in operands {
+                    self.predicate_cols(x, out, d)?;
+                }
+            }
             Expr::Call { name, args, .. } => {
                 // aggregations inside the predicate are evaluated in the outer filter context
                 let up = name.to_ascii_uppercase();
@@ -4685,7 +4899,14 @@ impl<'c, 'a> Engine<'c, 'a> {
 
     /// The rows of `t` where `pred` is true.
     fn filter_tab(&mut self, t: &Tab, pred: &Expr, s: &Scope) -> Result<Tab, Fail> {
-        self.with_parts(pred, s, |eng| eng.rows_kept(t, pred, s))
+        if let Some(pred) = self.row_vars(pred, t)? {
+            return self.filter_tab(t, &pred, s);
+        }
+        let rows = once::Rows::of(t);
+        if let Some((env, body)) = self.free_vars(pred, s, &rows) {
+            return self.filter_tab(t, body, &Scope { env: &env, ..*s });
+        }
+        self.with_parts(pred, s, &rows, |eng| eng.rows_kept(t, pred, s))
     }
 
     fn rows_kept(&mut self, t: &Tab, pred: &Expr, s: &Scope) -> Result<Tab, Fail> {
@@ -4781,7 +5002,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                     let val = {
                         let inner = Scope { env: &env, ..s };
                         if self.is_table_expr(&b.value, &env) {
-                            Bind::T(self.table(&b.value, &inner)?)
+                            self.table_bind(&b.value, &inner)?
                         } else {
                             self.scalar_bind(&b.value, &inner)?
                         }
@@ -4805,7 +5026,8 @@ impl<'c, 'a> Engine<'c, 'a> {
                 if matches!(t, Tab::Tuples { levels: Some(_), .. }) {
                     // the rows of a SUMMARIZE with ROLLUP keep their levels, with the columns
                     // the condition reads (`preview_eval_levels.rs`)
-                    let keep = self.with_parts(pred, s, |eng| eng.each(&t, pred, s))?;
+                    let rows = once::Rows::of(&t);
+                    let keep = self.with_parts(pred, s, &rows, |eng| eng.each(&t, pred, s))?;
                     let mut picked = Vec::new();
                     for (i, k) in keep.iter().enumerate() {
                         if truth(k)? {
@@ -5267,6 +5489,67 @@ fn agg_function(up: &str, n: usize) -> Option<Agg> {
     })
 }
 
+impl Engine<'_, '_> {
+    /// [`iterate_agg`] of the values of `body` over `src`, whole numbers added as such.
+    fn iterate_agg(&mut self, f: &str, vals: Vec<V>, src: &Expr, body: &Expr) -> Result<V, Fail> {
+        let lang = self.lang;
+        iterate_typed(lang, f, vals, || {
+            self.iterated_type(src, body) == Some(DataType::Int64)
+        })
+    }
+
+    /// `SUMX` or `AVERAGEX` of the values of `body` over `src`, each counted for some rows, when
+    /// they are whole numbers; `None`: decimal ones.
+    fn whole_iterated<'v>(
+        &mut self,
+        f: &str,
+        vals: impl Iterator<Item = (&'v V, u64)> + Clone,
+        src: &Expr,
+        body: &Expr,
+    ) -> Option<V> {
+        whole_iterated(f, vals, || self.iterated_type(src, body) == Some(DataType::Int64))
+    }
+}
+
+/// [`Engine::iterate_agg`], `whole` saying whether the values are whole numbers when they do not.
+fn iterate_typed(lang: TextOrder, f: &str, vals: Vec<V>, whole: impl FnOnce() -> bool) -> Result<V, Fail> {
+    // (what a double may not add: rare, and found while adding)
+    let past = matches!(f, "SUMX" | "AVERAGEX")
+        && whole::is_past(
+            vals.iter()
+                .map(|v| match v {
+                    V::Num(x) => x.abs(),
+                    V::Whole(n) => (*n as f64).abs(),
+                    _ => 0.0,
+                })
+                .sum(),
+        );
+    if past && let Some(v) = whole_iterated(f, vals.iter().map(|v| (v, 1)), whole) {
+        return Ok(v);
+    }
+    iterate_agg(lang, f, vals)
+}
+
+/// [`Engine::whole_iterated`], `whole` as in [`iterate_typed`].
+fn whole_iterated<'v>(
+    f: &str,
+    vals: impl Iterator<Item = (&'v V, u64)> + Clone,
+    whole: impl FnOnce() -> bool,
+) -> Option<V> {
+    let (sum, sure) = whole_sum(vals.clone())?;
+    if !sure && !whole() {
+        return None;
+    }
+    Some(if f == "AVERAGEX" {
+        let n = vals
+            .filter(|(v, _)| !v.is_blank())
+            .fold(0u64, |n, (_, k)| n.saturating_add(k));
+        V::Num(sum as f64 / n as f64)
+    } else {
+        V::whole_result(sum)
+    })
+}
+
 fn iterate_agg(lang: TextOrder, f: &str, vals: Vec<V>) -> Result<V, Fail> {
     let present: Vec<V> = vals.into_iter().filter(|v| !v.is_blank()).collect();
     // the engine refuses booleans there (Desktop 2.160)
@@ -5332,20 +5615,157 @@ fn iterate_agg(lang: TextOrder, f: &str, vals: Vec<V>) -> Result<V, Fail> {
     }
 }
 
-/// `SUM`, `AVERAGE`, `MEDIAN`, `STDEV.S` of a Currency column (`counts[code]` visible rows per
-/// value): Currency results, exact sums, rounded half away from zero to 4 decimals as the engine
-/// does. `VAR.S` is a double and takes the double path.
-fn currency_aggregate(agg: Agg, values: &[CellValue], counts: &[u64]) -> Result<V, Fail> {
-    let mut items: Vec<(i64, u64)> = Vec::new();
-    for (code, n) in counts.iter().enumerate() {
-        if *n == 0 {
+/// `SUM`, `AVERAGE` or `MEDIAN` of a whole-number column (`items`: the values met and the
+/// rows of each)
+/// whose values add up past what a double holds: the sum is exact and whole, the average is that sum
+/// divided as doubles, and the median is a value of the column or, between two, a decimal number
+/// (<https://learn.microsoft.com/dax/convert-function-dax>: `MEDIAN` of an integer column gives an
+/// integer or a double).
+fn whole_aggregate(agg: Agg, mut items: Vec<(i64, u64)>) -> V {
+    let count = items.iter().map(|(_, n)| *n).fold(0, u64::saturating_add);
+    if count == 0 {
+        return V::Blank;
+    }
+    if agg == Agg::Median {
+        items.sort_unstable();
+        return whole_median(&items, count);
+    }
+    let total = items
+        .iter()
+        .map(|(x, n)| i128::from(*x).saturating_mul(i128::from(*n)))
+        .fold(0i128, i128::saturating_add);
+    if agg == Agg::Avg {
+        V::Num(total as f64 / count as f64)
+    } else {
+        V::whole_result(total)
+    }
+}
+
+/// The median of sorted whole numbers, each counted for some rows (`count` in all).
+fn whole_median(items: &[(i64, u64)], count: u64) -> V {
+    let nth = |k: u64| {
+        let mut seen = 0u64;
+        for (x, n) in items {
+            seen = seen.saturating_add(*n);
+            if seen > k {
+                return *x;
+            }
+        }
+        items.last().map_or(0, |p| p.0)
+    };
+    let hi = nth(count / 2);
+    if count % 2 == 1 {
+        return V::whole(hi);
+    }
+    let lo = nth((count / 2).saturating_sub(1));
+    V::Num((i128::from(lo) + i128::from(hi)) as f64 / 2.0)
+}
+
+/// The sum of whole numbers (blanks aside), each counted for some rows, and whether one of them is
+/// surely whole; `None` when some value is not one.
+fn whole_sum<'v>(vals: impl Iterator<Item = (&'v V, u64)>) -> Option<(i128, bool)> {
+    let (mut sum, mut sure) = (0i128, false);
+    for (v, n) in vals {
+        if v.is_blank() {
             continue;
         }
-        match values.get(code) {
-            Some(CellValue::Decimal(x)) => items.push((*x, *n)),
+        sum = sum.saturating_add(i128::from(v.as_whole()?).saturating_mul(i128::from(n)));
+        sure |= matches!(v, V::Whole(_));
+    }
+    Some((sum, sure))
+}
+
+/// A sum, average, median, standard deviation or variance of a column from the codes met,
+/// ascending, and the rows of each: over `nums`, its values by code, or over Currency without them.
+fn spread(
+    agg: Agg,
+    d: &ColData,
+    nums: Option<&[Option<f64>]>,
+    held: impl Iterator<Item = (u32, u64)>,
+) -> Result<V, Fail> {
+    let Some(nums) = nums else {
+        return currency_aggregate(agg, &d.values, held);
+    };
+    let held: Vec<(u32, u64)> = held.collect();
+    let mut items: Vec<(f64, u64)> = held
+        .iter()
+        .filter_map(|(code, n)| Some((nums.get(*code as usize).copied().flatten()?, *n)))
+        .collect();
+    let count: u64 = items.iter().map(|(_, n)| *n).sum();
+    if count == 0 {
+        return Ok(V::Blank);
+    }
+    let total: f64 = items.iter().map(|(x, n)| x * *n as f64).sum();
+    if matches!(agg, Agg::Sum | Agg::Avg | Agg::Median)
+        && d.kinds().2
+        && whole::is_past(items.iter().map(|(x, n)| x.abs() * *n as f64).sum())
+    {
+        let whole = held
+            .iter()
+            .filter_map(|(code, n)| match d.values.get(*code as usize) {
+                Some(CellValue::Int(x)) => Some((*x, *n)),
+                _ => None,
+            })
+            .collect();
+        return Ok(whole_aggregate(agg, whole));
+    }
+    let nf = count as f64;
+    Ok(match agg {
+        Agg::Sum => V::Num(total),
+        Agg::Avg => V::Num(total / nf),
+        Agg::Median => {
+            items.sort_by(|a, b| number_order(a.0, b.0));
+            let nth = |k: u64| {
+                let mut seen = 0u64;
+                for (x, n) in &items {
+                    seen = seen.saturating_add(*n);
+                    if seen > k {
+                        return *x;
+                    }
+                }
+                items.last().map_or(0.0, |p| p.0)
+            };
+            if count % 2 == 1 {
+                V::Num(nth(count / 2))
+            } else {
+                V::Num((nth(count / 2 - 1) + nth(count / 2)) / 2.0)
+            }
+        }
+        _ => {
+            let population = matches!(agg, Agg::StdDevP | Agg::VarP);
+            if count < if population { 1 } else { 2 } {
+                return Ok(V::Blank);
+            }
+            let mean = total / nf;
+            let ss: f64 = items
+                .iter()
+                .map(|(x, n)| (x - mean) * (x - mean) * *n as f64)
+                .sum();
+            let var = ss / if population { nf } else { nf - 1.0 };
+            V::Num(if matches!(agg, Agg::StdDev | Agg::StdDevP) {
+                var.sqrt()
+            } else {
+                var
+            })
+        }
+    })
+}
+
+/// `SUM`, `AVERAGE`, `MEDIAN`, `STDEV.S` of a Currency column (`held`: the codes met
+/// and the visible rows of each): Currency results, exact sums, rounded half away from zero to 4 decimals as the engine
+/// does. `VAR.S` is a double and takes the double path.
+fn currency_aggregate(
+    agg: Agg,
+    values: &[CellValue],
+    held: impl Iterator<Item = (u32, u64)>,
+) -> Result<V, Fail> {
+    let mut items: Vec<(i64, u64)> = Vec::new();
+    for (code, n) in held {
+        match values.get(code as usize) {
+            Some(CellValue::Decimal(x)) => items.push((*x, n)),
             Some(CellValue::Null) | None => {}
             Some(other) => match as_num(other).and_then(currency::from_f64) {
-                Some(x) => items.push((x, *n)),
+                Some(x) => items.push((x, n)),
                 None => return overflow(),
             },
         }
@@ -5408,6 +5828,7 @@ fn val_v(v: &Val) -> V {
     match v {
         Val::Null => V::Blank,
         Val::Num(x) => V::Num(*x),
+        Val::Whole(n) => V::whole(*n),
         Val::Text(t) => V::Text(t.clone()),
         Val::Bool(b) => V::Bool(*b),
         Val::Date(x) => V::Date(*x),
@@ -5649,11 +6070,14 @@ pub(super) fn out_v(o: &Out) -> V {
 impl Engine<'_, '_> {
     /// The candidate rows of a visual or `SUMMARIZECOLUMNS` (codes of `groups`): the existing
     /// combinations of each table's group columns among the rows visible in `fc` (plus the
-    /// table's blank row when visible), crossed between tables. With `own_table`, a table's
+    /// table's blank row when visible), crossed between tables. With [`Narrowed::Own`], a table's
     /// rows are narrowed only by the filters on its own columns, as the engine builds the
     /// candidates of `SUMMARIZECOLUMNS` (Desktop 2.160: a filter on `Region` does not narrow
-    /// `Sales[Product]`).
-    fn combos(&mut self, fc: &FCtx, groups: &[ColId], own_table: bool) -> Result<Combos, Fail> {
+    /// `Sales[Product]`). So are, with [`Narrowed::OwnWithPartner`], those of a table joined
+    /// one-to-one to another: a filter on the other does not keep its blank row for the rows it
+    /// leaves without a partner, whose values show there all the same (the measured rule of
+    /// [`Engine::propagate_codes`]).
+    fn combos(&mut self, fc: &FCtx, groups: &[ColId], narrowed: Narrowed) -> Result<Combos, Fail> {
         let mut by_table: Vec<(TabId, Vec<usize>)> = Vec::new();
         for (gi, c) in groups.iter().enumerate() {
             let t = self.col_table(*c)?;
@@ -5666,7 +6090,13 @@ impl Engine<'_, '_> {
         candidates.push(&[]);
         for (t, gis) in &by_table {
             let cols: Vec<ColId> = gis.iter().filter_map(|g| groups.get(*g).copied()).collect();
-            let own = own_table.then(|| fc.on_table(*t));
+            let partner = |r: &Rel| r.active && r.from_one && r.to_one && (r.from_t == *t || r.to_t == *t);
+            let own = match narrowed {
+                Narrowed::All => false,
+                Narrowed::Own => true,
+                Narrowed::OwnWithPartner => self.rels.iter().any(partner),
+            };
+            let own = own.then(|| fc.on_table(*t));
             let fc = own.as_ref().unwrap_or(fc);
             let tuples = match self.store.is_some() {
                 true => self.combos_storage(fc, *t, &cols)?,
@@ -5712,6 +6142,21 @@ impl Engine<'_, '_> {
             candidates = next;
         }
         Ok(candidates)
+    }
+
+    /// `list` run while the combinations of a grouping are listed; `valued`: for values, which the facts
+    /// matching no row of a table whose blank row View as hides still have, under blank (Desktop 2.160,
+    /// [`TabInfo::hidden_blank`]).
+    fn listing<T>(
+        &mut self,
+        valued: bool,
+        list: impl FnOnce(&mut Self) -> Result<T, Fail>,
+    ) -> Result<T, Fail> {
+        let shown = self.show_hidden_blank;
+        self.show_hidden_blank = shown || valued;
+        let r = list(self);
+        self.show_hidden_blank = shown;
+        r
     }
 
     /// The existing combinations of `cols` (columns of `t`) among its rows visible in `fc`, in
@@ -6158,7 +6603,13 @@ pub(super) fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, wide: bool)
     if wide {
         eng.max_candidates = max_column_candidates();
     }
-    let candidates = eng.combos(&base, &groups, false)?;
+    // (without a value, no candidate is dropped after)
+    let valued = fields.iter().take(shown).any(|f| !matches!(f, Field::Group(_)));
+    let narrowed = match valued {
+        true => Narrowed::OwnWithPartner,
+        false => Narrowed::All,
+    };
+    let candidates = eng.listing(valued, |eng| eng.combos(&base, &groups, narrowed))?;
     let values = fields.iter().filter_map(Field::item);
     eng.read_dates_first(values, &base, &groups, &candidates)?;
     let is_group: Vec<bool> = fields.iter().map(|f| matches!(f, Field::Group(_))).collect();
@@ -6361,6 +6812,10 @@ fn kept_as_columns(
                         V::Blank => None,
                         V::Num(x) => Some(*x),
                         V::Cur(n) => Some(currency::to_f64(*n)),
+                        V::Whole(n) => {
+                            kept.push_whole(*n);
+                            continue;
+                        }
                         _ => return Ok(None),
                     });
                 }
@@ -6489,6 +6944,40 @@ pub(super) fn totals(ctx: &mut Ctx<'_>, v: &Visual, filters: &[Item]) -> Result<
     values_in(ctx, &fields, filters)
 }
 
+/// Whether the values of each of `fields` are whole numbers, by its type; `None`: not known.
+pub(super) fn whole_fields(ctx: &mut Ctx<'_>, fields: &[FieldRef]) -> Vec<Option<bool>> {
+    let mut eng = Engine::new(ctx);
+    let whole = |t: DataType| matches!(t, DataType::Int64 | DataType::Boolean);
+    let of = |eng: &mut Engine<'_, '_>, table: &str, column: &str| {
+        let c = eng.col_id(table, column)?;
+        eng.col_type(c).map(whole)
+    };
+    fields
+        .iter()
+        .map(|f| match f {
+            FieldRef::Column { table, column } => of(&mut eng, table, column),
+            FieldRef::Aggregation {
+                table,
+                column,
+                function,
+            } => match agg_of_pbir(function)? {
+                Agg::Sum | Agg::Min | Agg::Max => of(&mut eng, table, column),
+                Agg::CountRows | Agg::Count | Agg::CountBlank | Agg::Distinct | Agg::DistinctNoBlank => {
+                    Some(true)
+                }
+                _ => Some(false),
+            },
+            FieldRef::Measure { table, measure } => {
+                let def = eng
+                    .measure_def(Some(table), measure)
+                    .or_else(|| eng.measure_def(None, measure))?;
+                eng.static_type(def.expr.as_ref()?, 0).map(whole)
+            }
+            FieldRef::Other { .. } => None,
+        })
+        .collect()
+}
+
 /// Each of `fields` evaluated in the visual's outer filter context (`filters`) without
 /// grouping (a column is blank): the grand totals, and the values a whole-visual conditional
 /// format (a title, a background) reads.
@@ -6537,6 +7026,9 @@ pub(super) fn values_in(ctx: &mut Ctx<'_>, fields: &[FieldRef], filters: &[Item]
 #[path = "preview_eval_first.rs"]
 pub(super) mod first;
 
+#[path = "preview_eval_formats.rs"]
+pub(super) mod formats;
+
 #[path = "preview_eval_struct.rs"]
 pub(crate) mod structural;
 
@@ -6562,6 +7054,9 @@ mod topn;
 
 #[path = "dax_query.rs"]
 pub(crate) mod query;
+
+#[path = "preview_eval_query_tables.rs"]
+mod query_tables;
 
 #[path = "preview_eval_nameof.rs"]
 mod nameof;
@@ -6605,6 +7100,12 @@ mod cross;
 #[path = "preview_eval_factrows.rs"]
 mod factrows;
 
+#[path = "preview_eval_rowmeasure.rs"]
+mod rowmeasure;
+
+#[path = "preview_eval_groupcodes.rs"]
+mod groupcodes;
+
 #[path = "preview_eval_ranks.rs"]
 mod ranks;
 
@@ -6633,6 +7134,14 @@ mod storage_tests;
 mod factrows_tests;
 
 #[cfg(test)]
+#[path = "preview_eval_same_tests.rs"]
+mod same_tests;
+
+#[cfg(test)]
+#[path = "preview_eval_whole_tests.rs"]
+mod whole_tests;
+
+#[cfg(test)]
 #[path = "preview_eval_storage_fuzz.rs"]
 mod storage_fuzz;
 
@@ -6654,6 +7163,14 @@ mod mem_tests;
 #[cfg(test)]
 #[path = "preview_eval_topn_tests.rs"]
 mod topn_tests;
+
+#[cfg(test)]
+#[path = "preview_eval_spread_tests.rs"]
+mod spread_tests;
+
+#[cfg(test)]
+#[path = "preview_eval_blocks_tests.rs"]
+mod blocks_tests;
 
 #[cfg(test)]
 #[path = "preview_eval_iterx_tests.rs"]

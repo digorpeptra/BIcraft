@@ -1,6 +1,7 @@
 //! The scroll bar of a visual whose items overflow it (#35): a table's or matrix's rows, a
 //! multi-row card's cards, a chart's categories (column, bar, line, area, combo charts, a
-//! waterfall's steps) or its small multiples (by rows of panels), a slicer's items, laid as a
+//! waterfall's steps, a funnel's stages) or its small multiples (by rows of panels), the entries of
+//! its legend, a slicer's items, laid as a
 //! widget over the drawn page, down or sideways as the renderer drew it. Its thumb drags, a click on its track pages towards the click, the mouse wheel over
 //! the visual scrolls its items (the page when they are at their end; a sideways bar takes the
 //! sideways wheel and Shift with the wheel, and the plain wheel when the visual has no bar down),
@@ -13,9 +14,13 @@
 //! screen, which shows an older one while the page is drawn again; the thumb is drawn at it at
 //! once ([`follow`]). The renderer's hit map says where each scroll bar is
 //! (`scroll_view` regions, `bicraft_render::hits::scroll_view`).
+//!
+//! An organization chart's tree larger than its visual has a bar along each side it overflows, and
+//! is also dragged itself where a drag moves no visual (Reading view, focus mode); a button over
+//! the one the renderer draws takes it back to its start (`tree_reset` regions).
 //! Role: navigate visual (ui)
 
-use egui::{Color32, Key, Modifiers, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{Color32, Id, Key, Modifiers, Pos2, Rect, Sense, Ui, Vec2};
 use serde_json::Value;
 
 use crate::App;
@@ -37,6 +42,8 @@ struct Area {
     unit: String,
     /// The bar runs sideways.
     across: bool,
+    /// A sideways bar in a visual that reads from right to left: the first item is at its right.
+    reversed: bool,
     /// The visual's items and their bar (where the wheel scrolls), in report pixels.
     area: Rect,
     /// The first item at the reader's position ([`App::scroll`]: the image can still show an
@@ -60,6 +67,17 @@ struct Area {
 }
 
 impl Area {
+    /// The scroll bar of a chart's legend, beside the chart's own: it scrolls under the pointer
+    /// and with its own focus, the chart's under the rest of the visual and with its focus.
+    fn of_legend(&self) -> bool {
+        self.unit == "entries"
+    }
+
+    /// A bar of an organization chart's tree: its items are steps.
+    fn of_tree(&self) -> bool {
+        self.unit == "tree"
+    }
+
     /// The first item shown after scrolling `by` steps of [`Area::per`] items (negative: up) from
     /// item `from`, within the items given.
     fn scrolled(&self, from: usize, by: i64) -> usize {
@@ -80,7 +98,11 @@ impl Area {
 
     /// The track's length the thumb does not take, and the steps beyond the view it stands for.
     fn free(&self) -> (f32, usize) {
-        let beyond = self.all.max(self.count).saturating_sub(self.shown);
+        let beyond = if self.of_legend() {
+            self.last
+        } else {
+            self.all.max(self.count).saturating_sub(self.shown)
+        };
         ((self.track.1 - self.thumb_len).max(0.0), beyond.max(1))
     }
 
@@ -88,7 +110,8 @@ impl Area {
     /// (`bicraft_render::hits::ScrollView::thumb_at`).
     fn thumb_at(&self) -> f32 {
         let (free, beyond) = self.free();
-        self.track.0 + (free * (self.first as f32 / beyond as f32)).clamp(0.0, free)
+        let past = (free * (self.first as f32 / beyond as f32)).clamp(0.0, free);
+        self.track.0 + if self.reversed { free - past } else { past }
     }
 
     /// The part of the strip from `at`, `len` long, along the bar (report pixels).
@@ -104,6 +127,15 @@ impl Area {
     /// The scroll bar's accessible name: what scrolls and the items in view.
     fn label(&self, l: Lang, name: Option<&str>) -> String {
         let all = self.all.max(self.count);
+        if self.of_tree() {
+            // its steps are no items: how far it is moved
+            let what = if self.across {
+                l.t("Move the tree sideways", "Déplacer l'arbre sur le côté")
+            } else {
+                l.t("Move the tree up or down", "Déplacer l'arbre de haut en bas")
+            };
+            return format!("{what} {} %", self.first * 100 / self.last.max(1));
+        }
         let named;
         let what = match self.unit.as_str() {
             // a slicer's bar is named after the slicer (`name`, its name on the canvas)
@@ -123,6 +155,19 @@ impl Area {
                 "Scroll the categories: categories",
                 "Faire défiler les catégories : catégories",
             ),
+            // a legend is named after its visual, which can have another bar
+            "entries" => match name {
+                Some(n) => {
+                    named = crate::tr!(
+                        l,
+                        "Scroll the legend of {n}: entries",
+                        "Faire défiler la légende de {n} : entrées",
+                        n
+                    );
+                    named.as_str()
+                }
+                None => l.t("Scroll the legend: entries", "Faire défiler la légende : entrées"),
+            },
             "multiples" => l.t(
                 "Scroll the small multiples: small multiples",
                 "Faire défiler les multiples : multiples",
@@ -181,8 +226,13 @@ fn areas(app: &App) -> Vec<Area> {
                     count(m, "count"),
                     count(m, "per").max(1),
                 );
-                let held = app.scroll.get(&key).copied().unwrap_or(0);
-                let mut last = count.saturating_sub(shown).div_ceil(per).saturating_mul(per);
+                // not moved yet: a tree opens on its root (`start`), the others on their first item
+                let held = app.scroll.get(&key).copied().unwrap_or(self::count(m, "start"));
+                let mut last = match m.get("last") {
+                    // a legend: its entries in view change with their names' widths
+                    Some(_) => self::count(m, "last"),
+                    None => count.saturating_sub(shown).div_ceil(per).saturating_mul(per),
+                };
                 if app.rows.waits_for_first(&h.visual) {
                     // its scroll range is not known yet: the position held stays
                     last = last.max(held);
@@ -196,6 +246,7 @@ fn areas(app: &App) -> Vec<Area> {
                         .unwrap_or("rows")
                         .to_string(),
                     across: m.get("across").and_then(Value::as_bool).unwrap_or(false),
+                    reversed: m.get("reversed").and_then(Value::as_bool).unwrap_or(false),
                     area,
                     first: held.min(last) / per * per,
                     last,
@@ -271,6 +322,110 @@ fn follow(app: &App, ui: &Ui, page_rect: Rect, zoom: f32, a: &Area) {
     painter.image(texture.id(), screen(thumb(to)), uv(thumb(from)), Color32::WHITE);
 }
 
+fn bar_id(ui: &Ui, key: &str, k: usize) -> Id {
+    ui.scope_id().with(("bicraft-visual-scroll", key, k))
+}
+
+/// Lays the button that takes a moved tree back to its start over the one the renderer drew.
+/// Returns whether the pointer is on it.
+fn tree_reset(app: &mut App, ui: &Ui, bars: &[Area], to_screen: &dyn Fn(Rect) -> Rect) -> bool {
+    let Some((_, Ok(img))) = app.shown.as_ref() else {
+        return false;
+    };
+    let buttons: Vec<(String, Rect)> = img
+        .hits
+        .iter()
+        .take(bicraft_render::hits::MAX_HITS)
+        .filter(|h| {
+            matches!(&h.action, HitAction::Menu(m) if m.get("kind").and_then(Value::as_str) == Some("tree_reset"))
+        })
+        .map(|h| (h.visual.clone(), to_screen(rect_of(h))))
+        .collect();
+    let mut on = false;
+    let label = app.lang.t("Back to the start", "Revenir au début");
+    for (visual, rect) in buttons {
+        let id = ui.scope_id().with(("bicraft-tree-reset", &visual));
+        let resp = ui.interact(rect, id, Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        if resp.has_focus() {
+            focus_ring(ui, rect);
+        }
+        if resp.hovered() {
+            on = true;
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            let had = resp.has_focus();
+            for (k, a) in bars.iter().enumerate().filter(|(_, a)| a.visual == visual) {
+                app.scroll.remove(&a.key);
+                if had {
+                    // the button goes: the keyboard goes on from the tree's bar
+                    ui.memory_mut(|m| m.request_focus(bar_id(ui, &a.key, k)));
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+    on
+}
+
+/// Moves a tree under a drag that starts on it, where a drag moves no visual: in Reading view and
+/// focus mode. Returns whether one is moving.
+fn tree_drag(app: &mut App, ui: &Ui, bars: &[Area], zoom: f32, to_screen: &dyn Fn(Rect) -> Rect) -> bool {
+    if !crate::focus::active(app) && crate::canvas::editable(app) {
+        return false;
+    }
+    let mut on = false;
+    let mut last: Option<&str> = None;
+    for a in bars.iter().filter(|a| a.of_tree()) {
+        // the bars of a visual follow each other
+        if last == Some(a.visual.as_str()) {
+            continue;
+        }
+        last = Some(&a.visual);
+        let own = || bars.iter().filter(|b| b.visual == a.visual && b.of_tree());
+        let id = ui.scope_id().with(("bicraft-tree-drag", &a.visual));
+        let (pressed, down, pos) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.latest_pos(),
+            )
+        });
+        if pressed
+            && let Some(p) = pos
+            && ui.rect_contains_pointer(to_screen(a.area))
+        {
+            let from: Vec<usize> = own().map(|b| b.first).collect();
+            ui.data_mut(|d| d.insert_temp(id, (from, p)));
+        }
+        let Some((from, origin)) = ui.data(|d| d.get_temp::<(Vec<usize>, Pos2)>(id)) else {
+            continue;
+        };
+        if !down {
+            ui.data_mut(|d| d.remove::<(Vec<usize>, Pos2)>(id));
+            continue;
+        }
+        if !ui.input(|i| i.pointer.is_decidedly_dragging()) {
+            continue;
+        }
+        on = true;
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        let by = pos.unwrap_or(origin) - origin;
+        for (b, from) in own().zip(from) {
+            // the tree follows the pointer: what is ahead comes in as it moves back
+            let along = if b.across { by.x } else { by.y };
+            let back = if b.reversed { along } else { -along };
+            let to = b.scrolled(from, (back / (b.step * zoom).max(1e-3)).round() as i64);
+            if to != b.first {
+                app.scroll.insert(b.key.clone(), to);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    on
+}
+
 /// Lays the scroll bars of the page's overflowing visuals over the page (`page_rect` on screen at
 /// `zoom`) and scrolls the one used. Returns whether the pointer is on one.
 pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
@@ -279,21 +434,28 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
     let focused_visual = crate::visual_focus::focused(app, ui.ctx());
     let all = areas(app);
     // a visual with a bar down: its sideways bar leaves the plain wheel and Page Up / Down to it
-    let has_down = |v: &str| all.iter().any(|a| !a.across && a.visual == v);
-    // a slicer's scroll bar is named after the slicer
-    let names = if all.iter().any(|a| a.unit == "items") {
+    let has_down = |v: &str| all.iter().any(|a| !a.across && !a.of_legend() && a.visual == v);
+    // over a legend that scrolls, the wheel is the legend's
+    let over_legend: Vec<&str> = all
+        .iter()
+        .filter(|a| a.of_legend() && ui.rect_contains_pointer(to_screen(a.area)))
+        .map(|a| a.visual.as_str())
+        .collect();
+    // a slicer's and a legend's scroll bars are named after their visual
+    let names = if all.iter().any(|a| a.unit == "items" || a.of_legend()) {
         crate::visual_focus::order(app)
             .map(|(_, s)| s)
             .unwrap_or_default()
     } else {
         Vec::new()
     };
-    let mut on = false;
+    let mut on = tree_reset(app, ui, &all, &to_screen);
+    on |= tree_drag(app, ui, &all, zoom, &to_screen);
     for (k, a) in all.iter().enumerate() {
         let start = a.first;
         let mut a = a.clone();
         let screen = to_screen(a.bar);
-        let id = ui.scope_id().with(("bicraft-visual-scroll", &a.key, k));
+        let id = bar_id(ui, &a.key, k);
         let resp = ui.interact(screen, id, Sense::click_and_drag());
         let name = names
             .iter()
@@ -315,7 +477,11 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
                 egui::accesskit::Orientation::Vertical
             });
         });
-        let (back, forth) = if a.across {
+        // in a visual read from right to left, what moves right along the bar goes back
+        let ahead: i8 = if a.reversed { -1 } else { 1 };
+        let (back, forth) = if a.reversed {
+            (Key::ArrowRight, Key::ArrowLeft)
+        } else if a.across {
             (Key::ArrowLeft, Key::ArrowRight)
         } else {
             (Key::ArrowUp, Key::ArrowDown)
@@ -346,7 +512,9 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
                 };
                 a.first = a.scrolled(a.first, by);
             }
-        } else if focused_visual.as_deref() == Some(a.visual.as_str()) && (!a.across || !has_down(&a.visual))
+        } else if focused_visual.as_deref() == Some(a.visual.as_str())
+            && !a.of_legend()
+            && (!a.across || !has_down(&a.visual))
         {
             // the visual itself has the focus: Page Up / Page Down scroll it (its arrows move it)
             for key in presses(ui, &[Key::PageUp, Key::PageDown]) {
@@ -370,7 +538,8 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             // steps beyond the view) px
             let (free, beyond) = a.free();
             let steps = beyond.div_ceil(a.per.max(1)) as f64;
-            let by = f64::from(along(p.to_vec2()) - origin) * steps / f64::from((free * zoom).max(1.0));
+            let by = f64::from(along(p.to_vec2()) - origin) * f64::from(ahead) * steps
+                / f64::from((free * zoom).max(1.0));
             a.first = a.scrolled(from, by.round() as i64);
         } else if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
@@ -379,19 +548,21 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             let top = along(screen.min.to_vec2()) + a.thumb_at() * zoom;
             let at = along(p.to_vec2());
             if at < top {
-                a.first = a.scrolled(a.first, -a.page());
+                a.first = a.scrolled(a.first, -a.page() * i64::from(ahead));
             } else if at > top + a.thumb_len * zoom {
-                a.first = a.scrolled(a.first, a.page());
+                a.first = a.scrolled(a.first, a.page() * i64::from(ahead));
             }
         }
         let dragging = resp.dragged();
         on |= resp.on_hover_text(&label).hovered() || dragging;
         // the mouse wheel over the visual: along the bar; a sideways bar also takes the plain
         // wheel when the visual has no bar down (Shift with the wheel scrolls sideways in egui)
-        if ui.rect_contains_pointer(to_screen(a.area)) {
+        if ui.rect_contains_pointer(to_screen(a.area))
+            && (a.of_legend() || !over_legend.contains(&a.visual.as_str()))
+        {
             let d = ui.input(|i| i.smooth_scroll_delta());
-            let delta = if a.across && (d.x != 0.0 || has_down(&a.visual)) {
-                d.x
+            let delta = if a.across && (d.x != 0.0 || (has_down(&a.visual) && !a.of_legend())) {
+                d.x * f32::from(ahead)
             } else {
                 d.y
             };

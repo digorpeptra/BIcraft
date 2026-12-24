@@ -9,7 +9,7 @@
 "use strict";
 
 import { Card, Group, Slice, card, color, group } from "./formatting";
-import { pick } from "./strings";
+import { word } from "./strings";
 
 /** What a property holds: a switch, a colour, a text size, a font family, display units or decimal places. */
 type Kind = "bool" | "color" | "size" | "family" | "units" | "decimals";
@@ -175,18 +175,18 @@ function switched(uid: string, name: string, show: boolean, groups: Group[]): Ca
  * (`labels`, `x`, `y`, `xTitle`, `yTitle`, `legend`); an element left out has no card or group.
  */
 export function textCards(locale: string, shown: { [part: string]: TextShown }): Card[] {
-    const L = (en: string, fr: string) => pick(locale, { en, fr });
-    const font = L("Font", "Police");
-    const ink = L("Color", "Couleur");
-    const units = L("Display units", "Unités d'affichage");
-    const decimals = L("Value decimal places", "Décimales des valeurs");
-    const auto = L("Auto", "Auto");
+    const L = (text: string) => word(locale, text);
+    const font = L("Font");
+    const ink = L("Color");
+    const units = L("Display units");
+    const decimals = L("Value decimal places");
+    const auto = L("Auto");
     const cards: Card[] = [];
     const lb = shown.labels;
     if (lb) {
-        cards.push(switched("labels", L("Data labels", "Étiquettes de données"), lb.show, [
+        cards.push(switched("labels", L("Data labels"), lb.show, [
             // labels that are not numbers (names) take no display units or decimals
-            group("labels_values", L("Values", "Valeurs"), [fontRow("labels", "", font, lb), color("labels", "color", ink, lb.color)].concat(
+            group("labels_values", L("Values"), [fontRow("labels", "", font, lb), color("labels", "color", ink, lb.color)].concat(
                 lb.numbers === false ? [] : [unitsRow("labels", units, lb.units || 0), decimalsRow("labels", decimals, lb.decimals, auto)],
             )),
         ]));
@@ -200,20 +200,20 @@ export function textCards(locale: string, shown: { [part: string]: TextShown }):
         if (numbers) {
             values.push(unitsRow(uid, units, t.units || 0), decimalsRow(uid, decimals, t.decimals, auto));
         }
-        const groups: Group[] = [group(`${uid}_values`, L("Values", "Valeurs"), values)];
+        const groups: Group[] = [group(`${uid}_values`, L("Values"), values)];
         const tt = shown[title];
         if (tt) {
-            const s: any = { uid: `${uid}_showAxisTitle`, displayName: L("Title", "Titre"), control: { type: "ToggleSwitch", properties: { descriptor: desc(uid, "showAxisTitle"), value: tt.show } } };
-            groups.push(group(`${uid}_title`, L("Title", "Titre"), [s, fontRow(uid, "title", font, tt), color(uid, "titleColor", ink, tt.color)]));
+            const s: any = { uid: `${uid}_showAxisTitle`, displayName: L("Title"), control: { type: "ToggleSwitch", properties: { descriptor: desc(uid, "showAxisTitle"), value: tt.show } } };
+            groups.push(group(`${uid}_title`, L("Title"), [s, fontRow(uid, "title", font, tt), color(uid, "titleColor", ink, tt.color)]));
         }
         cards.push(switched(uid, name, t.show, groups));
     };
-    axis("categoryAxis", L("X axis", "Axe X"), "x", "xTitle", false);
-    axis("valueAxis", L("Y axis", "Axe Y"), "y", "yTitle", true);
+    axis("categoryAxis", L("X axis"), "x", "xTitle", false);
+    axis("valueAxis", L("Y axis"), "y", "yTitle", true);
     const lg = shown.legend;
     if (lg) {
-        cards.push(switched("legend", L("Legend", "Légende"), lg.show, [
-            group("legend_text", L("Text", "Texte"), [fontRow("legend", "", font, lg), color("legend", "labelColor", ink, lg.color)]),
+        cards.push(switched("legend", L("Legend"), lg.show, [
+            group("legend_text", L("Text"), [fontRow("legend", "", font, lg), color("legend", "labelColor", ink, lg.color)]),
         ]));
     }
     return cards;

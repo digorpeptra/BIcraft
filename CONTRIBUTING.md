@@ -12,8 +12,8 @@ the rules that keep BIcraft safe to run on hostile files and clean to distribute
   no NASM on Windows (the crate's prebuilt objects). The SQLite tests also use real SQLite as an
   oracle through the `rusqlite` dev-dependency, which compiles SQLite's bundled source; BIcraft
   itself does not link SQLite.
-- **Linux:** a change must build and pass its tests on Linux as well as on Windows. On Windows,
-  use WSL (an Ubuntu distro with `cargo` installed) and run `cargo xtask wsl ci`.
+- **Windows and Linux:** a change must build and pass its tests on both. Run the checks below on
+  the system you have; GitHub's runners run them on the other one.
 - **Build output:** if your checkout lives in a synced folder (OneDrive, Dropbox…), set
   `CARGO_TARGET_DIR` to a folder outside it, so build artifacts are not synced.
 
@@ -27,11 +27,11 @@ cargo test -p bicraft-dax some_test_name     # one test
 ## Checks
 
 ```bash
-cargo xtask ci        # fmt --check, layers, docs, assets, lang, profiles, clippy -D warnings, tests, doctests, wasm check
+cargo xtask ci        # fmt --check, layers, docs, temp-dirs, assets, lang, profiles, clippy -D warnings, tests, doctests, wasm check
 cargo xtask ci lint   # one group: lint, test or webui (the GitHub jobs run them side by side)
 cargo xtask heavy     # the nightly path: heavy tests and long fuzz loops (docs/ci.md)
-cargo xtask wsl ci    # the same inside WSL Ubuntu (target dir ~/target/bicraft); runs locally on Linux
 cargo xtask layers    # the layering check alone
+cargo xtask temp-dirs # tests take their temporary folders from testsupport/tempdir.rs, which removes them
 cargo xtask docs      # no Desktop timing in committed Markdown; licenses/ up to date
 cargo xtask lang      # the interface's phrases in crates/ui/lang/ (after changing one); --check in the gate
 cargo xtask assets    # every file under assets/, the bundled fonts and the UI's icons in ATTRIBUTION.md; no stray script

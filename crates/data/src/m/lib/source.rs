@@ -7,14 +7,14 @@ use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::misc::{binary, decode};
+use super::misc::{Split, binary, decode, positions};
 use super::{Builtin, arg, b, conv_err, names, opt_number};
 use crate::csvscan::{self, Dialect, Quoting, Rec, Scan, Stop};
 use crate::m::cols::{Cells, Col, Rows, moved, span};
 use crate::m::convert::CultureInfo;
 use crate::m::eval::Interp;
 use crate::m::lib::table::{make, promote_all};
-use crate::m::value::{Column, MError, MType, Res, Value, err, expr_err, fatal, unsupported};
+use crate::m::value::{Column, MError, MType, Native, Res, Value, err, expr_err, fatal, unsupported};
 use crate::m::xml::{self, Event};
 
 pub(crate) static FUNCS: &[Builtin] = &[
@@ -42,17 +42,119 @@ pub(crate) fn source_text(interp: &Interp, v: &Value, encoding: Option<f64>) -> 
 // ---------------------------------------------------------------------------
 // CSV.
 
-/// Splits CSV text into records. With `quotes` (QuoteStyle.Csv) a quoted field
-/// may contain delimiters and line breaks; otherwise line breaks always end a
-/// record but quotes still group delimiters within a line.
-/// With `max`, only the first `max` records (the first rows are wanted, `eval::prefix`).
-fn csv_records(
+/// Where the fields of a record end.
+enum Fields {
+    /// At any of these texts, the first of the list that is there.
+    Delimiters(Vec<Rc<str>>),
+    /// At a run of white space.
+    Whitespace,
+    /// Before the characters at these positions ([`Native::SplitByPositions`]).
+    Positions(Native),
+}
+
+impl Fields {
+    /// The `delimiter` argument of `Csv.Document`.
+    fn of(interp: &Interp, v: &Value) -> Res<Self> {
+        Ok(match v {
+            Value::Null => Self::Delimiters(vec![",".into()]),
+            Value::Text(t) if t.is_empty() => Self::Whitespace,
+            Value::Text(t) => Self::Delimiters(vec![Rc::clone(t)]),
+            Value::List(l) => match l.first() {
+                Some(Value::Number(_)) => {
+                    // a field per position in every record
+                    crate::m::lib::table::column_count_arg(interp, &Value::num(l.len() as f64))?;
+                    Self::Positions(Native::SplitByPositions(Rc::new(positions(v)?), false))
+                }
+                Some(_) => {
+                    let texts = names(v)?;
+                    if texts.iter().any(|t| t.is_empty()) {
+                        return expr_err("A delimiter in a list can't be an empty text.");
+                    }
+                    Self::Delimiters(texts)
+                }
+                None => return expr_err("The list of delimiters is empty."),
+            },
+            other => return conv_err(other, "Text"),
+        })
+    }
+
+    /// The only delimiter, when there is one.
+    fn delimiter(&self) -> Option<&str> {
+        match self {
+            Self::Delimiters(ds) => match ds.as_slice() {
+                [d] => Some(d),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The text after the delimiter `rest` starts with.
+    fn after<'t>(&self, rest: &'t str) -> Option<&'t str> {
+        match self {
+            Self::Delimiters(ds) => ds.iter().find_map(|d| rest.strip_prefix(&**d)),
+            Self::Whitespace => {
+                let space = |c: char| c.is_whitespace() && c != '\r' && c != '\n';
+                rest.starts_with(space).then(|| rest.trim_start_matches(space))
+            }
+            Self::Positions(_) => None,
+        }
+    }
+}
+
+/// How `Csv.Document` reads records.
+struct CsvRules {
+    fields: Fields,
+    /// `QuoteStyle.Csv`: a line break inside quotes does not end a record.
+    quotes_span_lines: bool,
+    /// `CsvStyle.QuoteAlways`: a quote opens a quoted part anywhere in a field.
+    quote_anywhere: bool,
+}
+
+/// The records of a text of fixed positions. The quotes stay in the fields and count as characters;
+/// with `QuoteStyle.Csv` a line break after an odd number of them does not end the record.
+fn fixed_records(
     interp: &mut Interp,
     t: &str,
-    delim: &str,
+    at: &Native,
     quotes_span_lines: bool,
     max: Option<usize>,
 ) -> Res<Vec<Vec<String>>> {
+    let Some(split) = Split::of(at) else {
+        return Ok(Vec::new());
+    };
+    let mut rows = Vec::new();
+    let mut rest = t;
+    while !rest.is_empty() && max.is_none_or(|m| rows.len() < m) {
+        let mut quoted = false;
+        let end = rest.find(|c| {
+            quoted ^= c == '"' && quotes_span_lines;
+            !quoted && matches!(c, '\r' | '\n')
+        });
+        let (line, after) = rest.split_at(end.unwrap_or(rest.len()));
+        rest = after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix(['\r', '\n']))
+            .unwrap_or("");
+        let row = split.parts(line);
+        interp.tick(split.steps(line).saturating_add(1 + (row.len() / 16) as u64))?;
+        if let Some(longest) = row.iter().map(String::len).max() {
+            interp.check_text(longest)?;
+        }
+        rows.push(row);
+        interp.check_rows(rows.len())?;
+    }
+    Ok(rows)
+}
+
+/// Splits CSV text into records. A quoted field may contain delimiters, and line breaks too with
+/// `QuoteStyle.Csv`; otherwise line breaks always end a record.
+/// With `max`, only the first `max` records (the first rows are wanted, `eval::prefix`).
+fn csv_records(interp: &mut Interp, t: &str, rules: &CsvRules, max: Option<usize>) -> Res<Vec<Vec<String>>> {
+    let quotes_span_lines = rules.quotes_span_lines;
+    if let Fields::Positions(at) = &rules.fields {
+        return fixed_records(interp, t, at, quotes_span_lines, max);
+    }
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
@@ -60,7 +162,7 @@ fn csv_records(
     let mut field_start = true;
     let mut row_has_content = false;
     while !rest.is_empty() {
-        if field_start && rest.starts_with('"') {
+        if (field_start || rules.quote_anywhere) && rest.starts_with('"') {
             let mut body = rest.get(1..).unwrap_or("");
             loop {
                 let stop = if quotes_span_lines {
@@ -100,9 +202,9 @@ fn csv_records(
             row_has_content = true;
             continue;
         }
-        if !delim.is_empty() && rest.starts_with(delim) {
+        if let Some(after) = rules.fields.after(rest) {
             row.push(std::mem::take(&mut field));
-            rest = rest.get(delim.len()..).unwrap_or("");
+            rest = after;
             field_start = true;
             row_has_content = true;
             continue;
@@ -151,8 +253,7 @@ fn first_records(
     interp: &mut Interp,
     bin: &Rc<crate::m::value::Bin>,
     encoding: Option<f64>,
-    delim: &str,
-    quotes: bool,
+    rules: &CsvRules,
     n: usize,
 ) -> Res<Vec<Vec<String>>> {
     let max = interp.limits.max_bytes;
@@ -171,12 +272,12 @@ fn first_records(
             }
             if whole {
                 let text = decode(&bytes, encoding)?;
-                return csv_records(interp, &text, delim, quotes, Some(n));
+                return csv_records(interp, &text, rules, Some(n));
             }
             let cut = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
             let text = decode(bytes.get(..cut).unwrap_or_default(), encoding)?;
             // one record more than wanted: the last one may be cut inside a quoted line break
-            let mut records = csv_records(interp, &text, delim, quotes, Some(n.saturating_add(1)))?;
+            let mut records = csv_records(interp, &text, rules, Some(n.saturating_add(1)))?;
             if records.len() > n {
                 records.truncate(n);
                 return Ok(records);
@@ -188,7 +289,7 @@ fn first_records(
         }
     }
     let src = source_text(interp, &Value::Binary(Rc::clone(bin)), encoding)?;
-    csv_records(interp, &src, delim, quotes, Some(n))
+    csv_records(interp, &src, rules, Some(n))
 }
 
 fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -197,6 +298,7 @@ fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let mut extra = opt_number(arg(a, 3))?;
     let mut encoding = opt_number(arg(a, 4))?;
     let mut quote_style = 1.0;
+    let mut quote_anywhere = false;
     if let Value::Record(r) = arg(a, 1) {
         columns = r.get("Columns").cloned().unwrap_or(Value::Null);
         delimiter = r.get("Delimiter").cloned().unwrap_or(Value::Null);
@@ -209,36 +311,42 @@ fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         if let Some(q) = r.get("QuoteStyle") {
             quote_style = opt_number(q)?.unwrap_or(1.0);
         }
-        if let Some(Value::Number(n)) = r.get("CsvStyle")
-            && n.f() != 0.0
-        {
-            return unsupported("`Csv.Document` with `CsvStyle.QuoteAlways`");
+        if let Some(s) = r.get("CsvStyle") {
+            quote_anywhere = match opt_number(s)? {
+                None => false,
+                Some(n) if n == 0.0 || n == 1.0 => n == 1.0,
+                Some(n) => return expr_err(format!("The value {n} is not a CsvStyle.")),
+            };
         }
     }
-    let delim = match &delimiter {
-        Value::Null => ",".to_string(),
-        Value::Text(t) => t.to_string(),
-        other => return conv_err(other, "Text"),
+    let rules = CsvRules {
+        fields: Fields::of(interp, &delimiter)?,
+        quotes_span_lines: quote_style == 1.0,
+        quote_anywhere,
     };
     let max = interp.row_hint.take();
     let records = match (max, arg(a, 0)) {
         (Some(n), Value::Binary(bin)) if bin.file_path().is_some() => {
-            first_records(interp, bin, encoding, &delim, quote_style == 1.0, n)?
+            first_records(interp, bin, encoding, &rules, n)?
         }
         (_, v) => {
             let mut src = source_text(interp, v, encoding)?;
-            if max.is_none() && !interp.by_rows {
-                let quoting = if quote_style == 1.0 {
+            if max.is_none()
+                && !interp.by_rows
+                && !quote_anywhere
+                && let Some(delim) = rules.fields.delimiter()
+            {
+                let quoting = if rules.quotes_span_lines {
                     Quoting::MCsv
                 } else {
                     Quoting::MNone
                 };
-                match csv_columns(interp, src, &delim, quoting, &columns, extra)? {
+                match csv_columns(interp, src, delim, quoting, &columns, extra)? {
                     Ok(table) => return Ok(table),
                     Err(text) => src = text,
                 }
             }
-            csv_records(interp, &src, &delim, quote_style == 1.0, max)?
+            csv_records(interp, &src, &rules, max)?
         }
     };
     let cols = csv_header(interp, &columns, records.first().map_or(0, Vec::len))?;
@@ -248,34 +356,34 @@ fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         interp.tick(1)?;
         let mut row: Vec<Value> = Vec::with_capacity(w);
         let n = r.len();
-        for f in r.into_iter().take(w) {
-            row.push(Value::text(f));
+        let mut fields = r.into_iter().map(Value::text);
+        if let (Some(0), Some(last)) = (extra.map(|e| e as i64), w.checked_sub(1))
+            && n > last
+        {
+            // `ExtraValues.List`: the last column holds a list of the fields from there on
+            row.extend(fields.by_ref().take(last));
+            row.push(Value::list(fields.collect()));
+        } else {
+            row.extend(fields.take(w));
         }
-        if n > w {
-            match extra.map(|e| e as i64) {
-                Some(1) => {
-                    let e = Value::Error(Rc::new(MError {
-                        reason: "Expression.Error".into(),
-                        message: format!(
-                            "There were more columns in the result than expected (row {}).",
-                            i + 1
-                        ),
-                        detail: Value::Null,
-                        parameters: Value::Null,
-                        code: Value::Null,
-                        view: false,
-                    }));
-                    if let Some(last) = row.last_mut() {
-                        *last = e;
-                    }
-                }
-                Some(0) => {
-                    return unsupported("`Csv.Document` with `ExtraValues.List`");
-                }
-                _ => {}
+        if n > w && extra.map(|e| e as i64) == Some(1) {
+            let e = Value::Error(Rc::new(MError {
+                reason: "Expression.Error".into(),
+                message: format!(
+                    "There were more columns in the result than expected (row {}).",
+                    i + 1
+                ),
+                detail: Value::Null,
+                parameters: Value::Null,
+                code: Value::Null,
+                view: false,
+                described: false,
+            }));
+            if let Some(last) = row.last_mut() {
+                *last = e;
             }
         }
-        // Missing fields of a short record are empty texts.
+        // Missing fields of a short record are empty texts, as in Desktop (`tests_desktop`).
         row.resize(w, Value::text(""));
         rows.push(row);
     }
@@ -1221,6 +1329,21 @@ impl<'a> Walker<'a> {
         let st = &mut self.st;
         // a cell is in progress from its start tag to its end tag
         loop {
+            if let Src::Text(l) = &mut self.src
+                && let Some(c) = l.plain_cell()
+            {
+                (st.row, st.col) = (c.row, c.col);
+                st.any_cell = true;
+                (st.in_cell, st.in_v) = (false, false);
+                st.ctype.clear();
+                st.ctype.push_str(c.ctype.unwrap_or("n"));
+                st.style = c.style.unwrap_or(0);
+                st.has_val = true;
+                st.val.clear();
+                st.val.push_str(c.val);
+                st.inline.clear();
+                return Some(st.cell());
+            }
             let tok = match &mut self.src {
                 Src::Text(l) => l.next_tok(),
                 Src::Stream(s) => s.next_tok(),
@@ -1351,9 +1474,10 @@ pub(crate) fn cell_value(c: &CellRef<'_>, book: (&[Rc<str>], &[bool], i64), cult
             parameters: Value::Null,
             code: Value::Null,
             view: false,
+            described: false,
         })),
         ("d", Some(v)) => match crate::m::convert::datetime_from_text(v, culture) {
-            Some((ms, _)) => Value::DateTime(ms),
+            Some((t, _)) => Value::DateTime(t),
             None => Value::text(v),
         },
         (_, Some(v)) => match v.trim().parse::<f64>() {
@@ -1366,8 +1490,8 @@ pub(crate) fn cell_value(c: &CellRef<'_>, book: (&[Rc<str>], &[bool], i64), cult
                     0.0
                 };
                 let days = n + shift as f64 + phantom;
-                match crate::m::convert::ole_ms(days) {
-                    Some(ms) if days >= 1.0 || ms >= 0 => Value::DateTime(ms),
+                match crate::m::convert::ole_ticks(days) {
+                    Some(t) if days >= 1.0 || t >= 0 => Value::DateTime(t),
                     _ => Value::num(n),
                 }
             }

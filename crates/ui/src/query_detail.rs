@@ -122,6 +122,7 @@ pub fn kind_text(r: &Value, l: Lang) -> String {
         }
         "sums" => l.t("Several sums", "Plusieurs sommes").to_string(),
         "terms" => l.t("Sum of products", "Somme de produits").to_string(),
+        "iterate" => l.t("Row iterator", "Itérateur de lignes").to_string(),
         "group" => l.t("Combinations", "Combinaisons").to_string(),
         "values" => l.t("Distinct values", "Valeurs distinctes").to_string(),
         "rows" => l.t("Visible rows", "Lignes visibles").to_string(),

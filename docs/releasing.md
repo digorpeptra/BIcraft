@@ -38,11 +38,13 @@ What it does:
 
 | Step | Windows archive | Linux archive |
 |---|---|---|
-| Build | `cargo build --profile dist --locked -p bicraft-cli --bin bicraft-cli -p bicraft-desktop --bin bicraft --target x86_64-pc-windows-msvc`, C runtime linked statically (`-C target-feature=+crt-static` for that target only), icon and version resources required (`BICRAFT_REQUIRE_WINRES=1`) | the same two binaries for `x86_64-unknown-linux-gnu`, inside WSL Ubuntu: xtask runs `cargo xtask dist --only linux` there through the `xtask wsl` mechanism, with the Linux-side target dir `~/target/bicraft` (or `$BICRAFT_WSL_TARGET_DIR`, read on the Windows side; `~/` means the WSL home) |
+| Build | `cargo build --profile dist --locked -p bicraft-cli --bin bicraft-cli -p bicraft-desktop --bin bicraft --target x86_64-pc-windows-msvc`, C runtime linked statically (`-C target-feature=+crt-static` for that target only), icon and version resources required (`BICRAFT_REQUIRE_WINRES=1`) | the same two binaries for `x86_64-unknown-linux-gnu`, on Linux; on Windows with WSL, xtask runs `cargo xtask dist --only linux` there through the `xtask wsl` mechanism, with the Linux-side target dir `~/target/bicraft` (or `$BICRAFT_WSL_TARGET_DIR`, read on the Windows side; `~/` means the WSL home) |
 | Package | `bicraft-<version>-windows-x64.zip` | `bicraft-<version>-linux-x64.tar.gz` and `bicraft-<version>-x86_64.AppImage` (below) |
-| Smoke test | extracted with Windows' own `tar.exe` | extracted with `tar` in WSL; the AppImage run with `--appimage-extract-and-run`, its bundled libraries, and its window when `Xvfb` and Mesa are installed |
+| Smoke test | extracted with Windows' own `tar.exe` | extracted with `tar`; the AppImage run with `--appimage-extract-and-run`, its bundled libraries, and its window when `Xvfb` and Mesa are installed |
 
-On Linux, `cargo xtask dist` builds the Linux archive only (the Windows binaries need MSVC). On a
+On Linux, `cargo xtask dist` builds the Linux archive only (the Windows binaries need MSVC). On
+Windows it builds both when WSL is there, and `--only windows` needs no WSL; the Linux archive of a
+release comes from the workflow's Linux runner ([below](#github-release-workflow)). On a
 Mac it builds the macOS archive of that Mac's architecture (`--only macos`: `aarch64-apple-darwin`
 on Apple silicon, `x86_64-apple-darwin` on Intel). The maintainers have no Mac, and Apple's SDK
 licence rules out building macOS binaries on other hardware, so the macOS archives are built only
@@ -129,12 +131,18 @@ folder, or System Settings › Privacy & Security › Open Anyway).
 
 Common to all:
 
-- **Visuals.** BIcraft's fourteen Power BI visuals as `.pbiviz` files (ROADMAP M12.5), written
+- **Visuals.** BIcraft's seventeen Power BI visuals as `.pbiviz` files (ROADMAP M12.5), written
   by the release `bicraft-cli visual export --all` while the archive is made, for Desktop's
   Import a visual from a file and for organizational visuals; their README lists them and says
   where their TypeScript sources are in this repository (`crates/engine/src/spec_visual/`,
   `bvis/`, `chart_pack/`, `visual_runtime/`). Not published on the Microsoft Marketplace
   (AppSource) or the Microsoft Store, by the maintainers' decision of 2026-11-23.
+- **The visuals on their own.** With the Linux archive, `dist` also writes each visual next to it as
+  `BIcraft-<Name>.pbiviz` (`BIcraft-Venn.pbiviz`), the same bytes as in the archives, and
+  `BIcraft-visuals.zip`, all of them with the two licence files. The names carry no version, so the links of
+  [visuals.md](visuals.md) (`releases/latest/download/<file>`) lead to the latest release. The
+  bytes do not depend on the system, so one run writes them. They work once `release.yml`
+  attaches the `.pbiviz` files (G289).
 - **Licences and notices.** `LICENSE-MIT`, `LICENSE-APACHE` and `NOTICE` are BIcraft's license
   and required notices; `THIRD_PARTY_NOTICES.md` describes the data bundled in the binaries
   (this repository's file) and `licenses/` holds their license files (XPress9 port, fonts, PBIR
@@ -154,7 +162,7 @@ Archives are byte-stable for the same inputs: entries in a fixed order, timestam
 ## Checksums
 
 `SHA256SUMS` sits next to the archives, one `<sha256>  <file>` line per archive of the version
-(the format of `sha256sum`). It is rewritten after each `dist` run from the archives present.
+and per download of the visuals (the format of `sha256sum`). It is rewritten after each `dist` run from the archives present.
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS                                   # Linux
@@ -243,8 +251,8 @@ notes from that section. Figures there are BIcraft's own, never Desktop's.
 
 ## Version and commit
 
-`apps/bicraft-cli/build.rs` reads the commit from `.git` (no `git` process; inside WSL, git
-refuses a checkout on `/mnt/c` owned by another user) and `bicraft-cli --version` prints
+`apps/bicraft-cli/build.rs` reads the commit from `.git` (no `git` process: git refuses a
+checkout owned by another user, as in a container) and `bicraft-cli --version` prints
 `bicraft-cli 0.2.0 (commit 0123456789ab)`. `BICRAFT_GIT_COMMIT` overrides it, for a build from a
 source archive; without `.git` and the variable the line is `bicraft-cli 0.2.0`. The desktop app
 prints `bicraft 0.2.0`. The MCP `serverInfo` is `bicraft` with the plain version.
@@ -274,14 +282,14 @@ fresh Windows may lack.
 dynamically, as DeckCraft's do. `dist` reads the highest `GLIBC_x.y` symbol version the binaries
 name and writes it into the archive's README as the oldest glibc they run on; musl-based
 distributions (Alpine) are not supported. The release workflow builds on Ubuntu 22.04 (glibc
-2.35); a local `dist` in a newer WSL Ubuntu needs that Ubuntu's glibc or close to it (single
+2.35); a local `dist` on a newer Ubuntu needs that Ubuntu's glibc or close to it (single
 precision math such as `atan2f` and `acosf` got new symbol versions in glibc 2.43, and the linker
 binds the newest one). Until 2026-11-27 the Linux archive held only a static musl CLI; the
 container image still builds its own static musl `bicraft-cli` ([kubernetes.md](kubernetes.md)).
 
 The desktop app needs a graphical session at run time: Wayland or X11 with libxkbcommon, and a
 Vulkan or OpenGL (EGL) driver, which it loads when it starts; any desktop distribution has them.
-It has been built and its offscreen render checked in WSL Ubuntu (the smoke test above), but not
+It has been built and its offscreen render checked on Ubuntu (the smoke test above), but not
 yet run in a full Linux desktop session.
 
 ## Not done

@@ -15,23 +15,29 @@
 //! privacy firewall as a file. A WAL-mode database has the committed frames of its `-wal` file
 //! applied, so the rows are those SQLite would read.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
-use bicraft_sqlite::{Affinity, ColumnInfo, Database, Error as SqlError};
+use bicraft_sqlite::{Affinity, ColumnInfo, Database, Error as SqlError, Generated, TableInfo};
 
+use crate::m::local_sql::ast::TableRef;
+use crate::m::local_sql::collate::Coll;
 use crate::m::local_sql::exec::{
     Catalog, ColMeta, Fam, Found, Rel, TableKey, ViewDef, run_query as run_sql, run_view, to_table,
 };
 use crate::m::local_sql::val::{self, Val};
 use crate::m::local_sql::{Dialect, parse, parse_view};
 
-use super::files::{file_contents, file_to_stream};
+use super::files::{database_companion, database_contents, file_to_stream};
 use super::misc::binary;
-use super::table::{col, make};
+use super::table::{col, make, make_rows};
 use super::{Builtin, arg, b, conv_err};
+use crate::m::cols::{Cell, Joined, Rows};
 use crate::m::odbc_drivers::{self, Family, Param, Reach, Statement, Target};
 use crate::m::sources::{duckdb_file_of, is_duckdb_driver, is_sqlite_driver, sqlite_file_of};
-use crate::m::value::{Facet, Flow, Kind, LazyTable, MType, Num, Res, Table, Value, err, fatal, unsupported};
+use crate::m::value::{
+    Facet, Flow, Kind, LazyTable, MType, Num, Res, Stored, Table, Value, err, fatal, unsupported,
+};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Odbc.DataSource", 1, 2, odbc_data_source),
@@ -235,13 +241,13 @@ fn check_options(function: &str, v: &Value, allowed: &[&str]) -> Res<()> {
 /// The database at `path`, with its WAL's committed frames applied.
 fn open(interp: &mut crate::m::eval::Interp, path: &str) -> Res<Database> {
     let (full, _) = file_to_stream(interp, path)?;
-    let bytes = binary(&file_contents(interp, &[Value::text(path)])?)?;
+    let bytes = binary(&database_contents(interp, path)?)?;
     if !bytes.starts_with(b"SQLite format 3\0") {
         return err("DataFormat.Error", format!("'{path}' is not a SQLite database."));
     }
     // read and write versions 2: a WAL-mode database (fileformat2 §1.3.3)
     let wal_mode = bytes.get(18) == Some(&2) || bytes.get(19) == Some(&2);
-    let mut image = bytes.to_vec();
+    let mut image = Rc::try_unwrap(bytes).unwrap_or_else(|b| (*b).clone());
     if wal_mode {
         let mut wal = full.clone().into_os_string();
         wal.push("-wal");
@@ -250,18 +256,7 @@ fn open(interp: &mut crate::m::eval::Interp, path: &str) -> Res<Database> {
         interp.mark_source(crate::stamp::SourceKind::File, &wal);
         if std::fs::metadata(&wal).is_ok_and(|m| m.is_file() && m.len() > 0) {
             let shown = wal.to_string_lossy().to_string();
-            let (wal, len) = file_to_stream(interp, &shown)?;
-            if len > interp.limits.max_bytes as u64 {
-                return fatal(crate::Error::LimitExceeded(format!(
-                    "file `{shown}` is larger than {} bytes",
-                    interp.limits.max_bytes
-                )));
-            }
-            interp.tick(len / 64)?;
-            let log = match std::fs::read(&wal) {
-                Ok(b) => b,
-                Err(e) => return err("DataSource.Error", format!("Could not read file '{shown}': {e}.")),
-            };
+            let log = binary(&database_companion(interp, &shown)?)?;
             image = match bicraft_sqlite::apply_wal(&image, &log) {
                 Ok(i) => i,
                 Err(e) => {
@@ -273,6 +268,9 @@ fn open(interp: &mut crate::m::eval::Interp, path: &str) -> Res<Database> {
             };
         }
     }
+    if !wal_mode {
+        image = roll_back(interp, &full, image)?;
+    }
     match Database::open(image) {
         Ok(db) => Ok(db),
         Err(e) => err(
@@ -282,11 +280,38 @@ fn open(interp: &mut crate::m::eval::Interp, path: &str) -> Res<Database> {
     }
 }
 
+/// The database image without the changes of a transaction that never committed, when its
+/// `-journal` still stands next to the file (SQLite undoes it the next time it opens the file).
+fn roll_back(interp: &mut crate::m::eval::Interp, full: &std::path::Path, image: Vec<u8>) -> Res<Vec<u8>> {
+    let mut journal = full.as_os_str().to_owned();
+    journal.push("-journal");
+    let journal = std::path::PathBuf::from(journal);
+    // stamped even when missing, so a journal that appears later is not hidden by the cache
+    interp.mark_source(crate::stamp::SourceKind::File, &journal);
+    if !std::fs::metadata(&journal).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Ok(image);
+    }
+    let shown = journal.to_string_lossy().to_string();
+    let bytes = binary(&database_companion(interp, &shown)?)?;
+    match bicraft_sqlite::apply_journal(&image, &bytes) {
+        Ok(None) => Ok(image),
+        Ok(Some(image)) => Ok(image),
+        Err(e @ SqlError::Unsupported(_)) => err(
+            "DataSource.Error",
+            format!("BIcraft does not undo '{shown}': {e}. Open the database in SQLite once, then refresh."),
+        ),
+        Err(e) => err(
+            "DataFormat.Error",
+            format!("The rollback journal '{shown}' is {e}."),
+        ),
+    }
+}
+
 /// The M type of a column, from its declared type (docs/formats/sqlite.md, *Types*): INTEGER
 /// affinity `Int64.Type`, REAL `number`, TEXT `text`, a declared BLOB `binary`, NUMERIC
 /// `number`; no declared type, or a date, time or boolean name, `any` (SQLite keeps those as text,
 /// numbers or both, so the values stay as stored).
-fn m_type(c: &ColumnInfo) -> MType {
+pub(in crate::m) fn m_type(c: &ColumnInfo) -> MType {
     let decl = c.decl_type.to_ascii_uppercase();
     match c.affinity {
         Affinity::Integer => MType::facet(Kind::Number, Facet::Int64),
@@ -295,6 +320,8 @@ fn m_type(c: &ColumnInfo) -> MType {
         Affinity::Blob if decl.is_empty() => MType::any(),
         Affinity::Blob => MType::prim(Kind::Binary),
         Affinity::Numeric if ["DATE", "TIME", "BOOL"].iter().any(|w| decl.contains(w)) => MType::any(),
+        // a STRICT table's type for any value (https://www.sqlite.org/stricttables.html)
+        Affinity::Numeric if decl == "ANY" => MType::any(),
         Affinity::Numeric => MType::prim(Kind::Number),
     }
 }
@@ -335,19 +362,29 @@ fn read_err<T>(table: &str, e: SqlError) -> Res<T> {
     }
 }
 
-/// A table's rows and columns, typed by its declared columns, for the SQL evaluator.
-fn read_rel(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> Res<Rel> {
+/// The columns of table `name` and an iterator over its rows.
+fn table_rows<'d>(db: &'d Database, name: &str) -> Res<(Vec<ColumnInfo>, bicraft_sqlite::Rows<'d>)> {
     let Some(info) = db.table(name) else {
         return err(
             "DataSource.Error",
             format!("The SQLite database has no table `{name}`."),
         );
     };
-    let rows_iter = match db.rows(name) {
-        Ok(r) => r,
-        Err(e) => return read_err(name, e),
-    };
-    let width = info.columns.len() as u64;
+    match db.rows(name) {
+        Ok(rows) => Ok((info.columns.clone(), rows)),
+        Err(e) => read_err(name, e),
+    }
+}
+
+/// Whether some of a table's columns are computed when it is read.
+fn computed(columns: &[ColumnInfo]) -> bool {
+    columns.iter().any(|c| c.generated == Some(Generated::Virtual))
+}
+
+/// A table's rows and columns, typed by its declared columns, for the SQL evaluator.
+fn read_rel(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> Res<Rel> {
+    let (columns, rows_iter) = table_rows(db, name)?;
+    let width = columns.len() as u64;
     let mut rows = Vec::new();
     for row in rows_iter {
         let row = match row {
@@ -357,11 +394,20 @@ fn read_rel(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> R
         interp.check_rows(rows.len().saturating_add(1))?;
         interp.tick(width.max(1))?;
         let mut values: Vec<Val> = row.values.into_iter().map(sql_value).collect();
-        values.resize(info.columns.len(), Val::Null);
+        values.resize(columns.len(), Val::Null);
         rows.push(values);
     }
-    let cols = info
-        .columns
+    let cols = metas(&columns);
+    let rel = Rel { cols, rows };
+    match db.table(name) {
+        Some(info) if computed(&columns) => Ok(compute(interp, info, rel)?.0),
+        _ => Ok(rel),
+    }
+}
+
+/// The columns as the SQL evaluator sees them.
+fn metas(columns: &[ColumnInfo]) -> Vec<ColMeta> {
+    columns
         .iter()
         .map(|c| ColMeta {
             name: Rc::from(c.name.as_str()),
@@ -371,27 +417,180 @@ fn read_rel(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> R
             fam: Fam::Any,
             int: None,
             unnamed: None,
+            coll: c
+                .collation
+                .as_deref()
+                .map(|n| Coll::named(n).unwrap_or(Coll::Unknown)),
+            merged: false,
         })
-        .collect();
-    Ok(Rel { cols, rows })
+        .collect()
 }
 
-/// A table's rows as an M table, typed by its declared columns.
+/// Stored rows of a table with its `VIRTUAL` columns computed, and those that are not ([`compute`]).
+pub(in crate::m) fn computed_rows(
+    interp: &mut crate::m::eval::Interp,
+    info: &TableInfo,
+    rows: Vec<Vec<Val>>,
+) -> Res<(Rel, Vec<usize>)> {
+    let cols = metas(&info.columns);
+    compute(interp, info, Rel { cols, rows })
+}
+
+/// A table's rows as an M table, typed by its declared columns: the one [`read_rel`]'s rows make
+/// (`local_sql::exec::to_table`), each value written into its column as it is read.
 fn read_table(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> Res<Rc<Table>> {
-    let rel = read_rel(interp, db, name)?;
-    to_table(interp, rel)
+    use bicraft_sqlite::Value as S;
+    let (columns, rows_iter) = table_rows(db, name)?;
+    if computed(&columns) {
+        let rel = read_rel(interp, db, name)?;
+        return to_table(interp, rel);
+    }
+    let width = columns.len();
+    let steps = width.max(1) as u64;
+    let mut cols: Vec<Joined> = columns.iter().map(|_| Joined::default()).collect();
+    let mut rows = 0usize;
+    for row in rows_iter {
+        let row = match row {
+            Ok(r) => r,
+            Err(e) => return read_err(name, e),
+        };
+        rows += 1;
+        interp.check_rows(rows)?;
+        interp.tick(steps)?;
+        let mut values = row.values.into_iter();
+        for col in &mut cols {
+            match values.next().unwrap_or(S::Null) {
+                S::Null => col.push_cell(&Cell::Null),
+                S::Integer(i) => col.push_int(i),
+                S::Real(x) => col.push_cell(&Cell::Double(x)),
+                S::Text(t) => col.push_cell(&Cell::Text(Cow::Owned(t))),
+                S::Blob(b) => col.push(&Value::bytes(b)),
+            }
+        }
+    }
+    // the rows' steps as a table
+    interp.tick(steps.saturating_mul(rows as u64))?;
+    let columns = columns
+        .iter()
+        .map(|c| col(Rc::from(c.name.as_str()), m_type(c)))
+        .collect();
+    match make_rows(interp, columns, Rows::of_joined(rows, cols))? {
+        Value::Table(t) => Ok(t),
+        other => conv_err(&other, "Table"),
+    }
 }
 
 /// The tables and views of a SQLite file, as the SQL evaluator reads them.
 struct SqliteCatalog(Rc<Database>);
+
+/// A table's rows under the name a generated column's statement reads them by.
+struct Computed(Rel);
+
+impl Catalog for Computed {
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
+    }
+
+    fn find(&self, t: &TableRef, _scope: Option<&str>) -> Res<Found> {
+        Ok(Found::Table(TableKey {
+            schema: "main".into(),
+            name: t.name.clone(),
+        }))
+    }
+
+    fn read(&self, _: &mut crate::m::eval::Interp, _: &TableKey) -> Res<Rel> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Fills the `VIRTUAL` generated columns of `info`'s rows, which SQLite computes when it reads
+/// them (<https://www.sqlite.org/gencol.html>), with BIcraft's SQL subset: each after those its
+/// expression reads. A column whose expression, or the value it gives for one of these rows, is outside
+/// the subset has error cells naming why in every row: these columns are given beside the rows.
+fn compute(interp: &mut crate::m::eval::Interp, info: &TableInfo, mut rel: Rel) -> Res<(Rel, Vec<usize>)> {
+    let mut refused = Vec::new();
+    let mut left: Vec<(usize, &ColumnInfo)> = info
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.generated == Some(Generated::Virtual))
+        .collect();
+    while !left.is_empty() {
+        let before = left.len();
+        let mut waiting = Vec::new();
+        for (at, c) in left.iter().copied() {
+            let sql = c.expression.as_deref().unwrap_or("NULL");
+            let q = parse(&format!("SELECT ({sql}) AS v FROM t"), Dialect::Sqlite);
+            let reads_one_left = |q: &crate::m::local_sql::ast::Query| {
+                left.iter()
+                    .any(|(i, o)| *i != at && crate::m::local_sql::collate::names_column(q, &o.name))
+            };
+            let out = match q {
+                Ok(q) if reads_one_left(&q) => {
+                    waiting.push((at, c));
+                    continue;
+                }
+                Ok(q) => run_sql(interp, &Computed(rel.clone()), &q),
+                Err(e) => unsupported(e.to_string()),
+            };
+            let values: Vec<Val> = match out {
+                Ok(out) => out
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| r.into_iter().next())
+                    .collect(),
+                Err(Flow::Fatal(e)) if !matches!(e, crate::Error::UnsupportedSource(_)) => {
+                    return Err(Flow::Fatal(e));
+                }
+                Err(e) => {
+                    let why = match e {
+                        Flow::Fatal(e) => e.to_string(),
+                        Flow::Err(e) => e.message.to_string(),
+                    };
+                    refused.push(at);
+                    vec![not_computed(&c.name, &why); rel.rows.len()]
+                }
+            };
+            for (row, v) in rel.rows.iter_mut().zip(values) {
+                if let Some(cell) = row.get_mut(at) {
+                    *cell = val::sqlite_column_affinity(v, affinity_letter(c.affinity))
+                        .unwrap_or_else(|why| not_computed(&c.name, &why));
+                }
+            }
+        }
+        // columns that read each other: SQLite refuses them, so no file SQLite wrote has them
+        if waiting.len() == before {
+            for (at, c) in waiting {
+                for row in &mut rel.rows {
+                    if let Some(cell) = row.get_mut(at) {
+                        *cell = not_computed(&c.name, "it reads itself");
+                    }
+                }
+            }
+            break;
+        }
+        left = waiting;
+    }
+    Ok((rel, refused))
+}
+
+/// The cell of a generated column BIcraft does not compute: an error saying why.
+fn not_computed(column: &str, why: &str) -> Val {
+    let message = format!("BIcraft does not compute the generated column `{column}`: {why}.");
+    match err::<Value>("DataSource.Error", message) {
+        Err(Flow::Err(e)) => Val::Other(Value::Error(e), "unreadable"),
+        _ => Val::Null,
+    }
+}
 
 impl Catalog for SqliteCatalog {
     fn dialect(&self) -> Dialect {
         Dialect::Sqlite
     }
 
-    fn find(&self, schema: Option<&str>, name: &str, _scope: Option<&str>) -> Res<Found> {
-        if let Some(s) = schema
+    fn find(&self, t: &TableRef, _scope: Option<&str>) -> Res<Found> {
+        let name = t.name.as_str();
+        if let Some(s) = t.schema.as_deref()
             && !s.eq_ignore_ascii_case("main")
         {
             return unsupported(format!(
@@ -427,18 +626,6 @@ impl Catalog for SqliteCatalog {
     }
 
     fn read(&self, interp: &mut crate::m::eval::Interp, key: &TableKey) -> Res<Rel> {
-        // a declared collation would change how text compares, sorts and groups
-        if self
-            .0
-            .table(&key.name)
-            .is_some_and(|t| t.sql.to_ascii_uppercase().contains("COLLATE"))
-        {
-            return unsupported(format!(
-                "BIcraft's SQL subset does not run SQL over the SQLite table `{}`, which declares \
-                 a collation (COLLATE)",
-                key.name
-            ));
-        }
         read_rel(interp, &self.0, &key.name)
     }
 }
@@ -565,9 +752,12 @@ pub(super) fn mapped_source(
 
 fn lazy(db: &Rc<Database>, table: String) -> Value {
     let db = Rc::clone(db);
-    Value::Lazy(Rc::new(LazyTable::new(Box::new(move |interp| {
-        read_table(interp, &db, &table)
-    }))))
+    let stored = Stored::Sqlite {
+        db: Rc::clone(&db),
+        name: table.clone(),
+    };
+    let make = Box::new(move |interp: &mut crate::m::eval::Interp| read_table(interp, &db, &table));
+    Value::Lazy(Rc::new(LazyTable::of(stored, make)))
 }
 
 /// `Odbc.Query(connectionString, query, options)` with a SQLite driver: runs the statement with

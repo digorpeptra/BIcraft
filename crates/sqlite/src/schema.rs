@@ -45,6 +45,11 @@ pub struct ColumnInfo {
     /// rows report the rowid instead.
     pub rowid_alias: bool,
     pub generated: Option<Generated>,
+    /// A generated column's expression, as written between its parentheses. A `VIRTUAL` column is
+    /// not stored: its rows read as NULL here, for the caller to compute.
+    pub expression: Option<String>,
+    /// The `COLLATE` the column declares, as written.
+    pub collation: Option<String>,
     /// The `DEFAULT` value, when it is a literal (after the column's type affinity is applied).
     /// Records written before an `ALTER TABLE ... ADD COLUMN` lack the column and read as this.
     pub default: Option<Value>,
@@ -57,7 +62,8 @@ pub struct TableInfo {
     pub root_page: u32,
     pub sql: String,
     pub kind: TableKind,
-    /// Declared columns, in order. Empty for virtual tables and unparseable statements.
+    /// Declared columns, in order. Empty for unparseable statements and for virtual tables, but for
+    /// a full-text table whose rows [`crate::Database::rows`] reads.
     pub columns: Vec<ColumnInfo>,
     /// Why the `CREATE TABLE` statement could not be parsed, if it could not.
     pub parse_error: Option<String>,
@@ -82,6 +88,18 @@ impl TableInfo {
         }
         info.sql = sql;
         info
+    }
+
+    /// The columns of a full-text table (FTS3, FTS4 or FTS5) that keeps its rows in its
+    /// `<name>_content` table, one stored column per declared one after the row's id: given to a
+    /// virtual table whose module and options say so; any other has none.
+    pub(crate) fn full_text_columns(&self) -> Vec<ColumnInfo> {
+        module_columns(&self.sql).unwrap_or_default()
+    }
+
+    /// The layout of a full-text table's content rows.
+    pub(crate) fn content_layout(&self) -> RowLayout {
+        self.layout_with((0..self.columns.len()).map(|i| Some(i + 1)).collect())
     }
 
     /// The column names, in declaration order.
@@ -569,6 +587,71 @@ fn is_kw_in(tok: Option<&Tok>, list: &[&str]) -> bool {
     matches!(tok, Some(Tok::Ident { text, quoted: false }) if list.iter().any(|k| text.eq_ignore_ascii_case(k)))
 }
 
+/// The columns a `CREATE VIRTUAL TABLE … USING fts3|fts4|fts5(…)` declares, when its options leave
+/// the rows as given in its own content table (<https://www.sqlite.org/fts5.html>,
+/// <https://www.sqlite.org/fts3.html>): `content`, `compress` and options not known here do not.
+fn module_columns(sql: &str) -> Option<Vec<ColumnInfo>> {
+    const HARMLESS: [&str; 8] = [
+        "tokenize",
+        "prefix",
+        "columnsize",
+        "detail",
+        "matchinfo",
+        "order",
+        "notindexed",
+        "tokendata",
+    ];
+    if sql.len() > MAX_SQL_LEN {
+        return None;
+    }
+    let toks = tokenize(sql).ok()?;
+    let mut c = Cursor { toks: &toks, pos: 0 };
+    while !c.at_kw("USING") {
+        c.peek()?;
+        c.bump();
+    }
+    c.bump();
+    let module = c.name().ok()?.to_ascii_lowercase();
+    if !matches!(module.as_str(), "fts3" | "fts4" | "fts5") {
+        return None;
+    }
+    let mut columns = Vec::new();
+    if c.eat_punct('(') {
+        while !c.at_punct(')') {
+            let name = c.name().ok()?;
+            let option = c.eat_punct('=');
+            if option && !HARMLESS.iter().any(|h| h.eq_ignore_ascii_case(&name)) {
+                return None;
+            }
+            // the option's value, or what follows a column's name (`UNINDEXED`, a type)
+            while !c.at_punct(',') && !c.at_punct(')') {
+                c.peek()?;
+                if c.at_punct('(') {
+                    c.skip_group().ok()?;
+                } else {
+                    c.bump();
+                }
+            }
+            if !option {
+                columns.push(ColumnInfo {
+                    name,
+                    decl_type: String::new(),
+                    affinity: Affinity::Blob,
+                    primary_key: false,
+                    rowid_alias: false,
+                    generated: None,
+                    expression: None,
+                    collation: None,
+                    default: None,
+                });
+            }
+            let _ = c.eat_punct(',');
+        }
+    }
+    // FTS3 and FTS4 name a column `content` when none is given
+    (!columns.is_empty()).then_some(columns)
+}
+
 fn parse_create_table(sql: &str) -> Result<Parsed, String> {
     if sql.len() > MAX_SQL_LEN {
         return Err(format!("statement longer than {MAX_SQL_LEN} bytes"));
@@ -758,6 +841,7 @@ fn skip_to_def_end(c: &mut Cursor<'_>) -> Result<(), String> {
 fn column_def(c: &mut Cursor<'_>, sql: &str, extras: &mut TableExtras) -> Result<(ColumnInfo, bool), String> {
     let name = c.name()?;
     // Type name: identifiers up to a constraint keyword, then an optional (n) or (n, m).
+    let from = c.pos;
     let mut span: Option<(usize, usize)> = None;
     while let Some(t) = c.toks.get(c.pos) {
         let is_type_word = matches!(t.tok, Tok::Ident { .. } | Tok::Str(_))
@@ -778,7 +862,13 @@ fn column_def(c: &mut Cursor<'_>, sql: &str, extras: &mut TableExtras) -> Result
             s.1 = last.end;
         }
     }
-    let decl_type = span.and_then(|(s, e)| sql.get(s..e)).unwrap_or("").to_string();
+    let mut decl_type = span.and_then(|(s, e)| sql.get(s..e)).unwrap_or("").to_string();
+    // a type of one quoted word is that word (`[Id] [INTEGER] PRIMARY KEY` is the rowid)
+    if let Some([one]) = c.toks.get(from..c.pos)
+        && let Tok::Ident { text, quoted: true } | Tok::Str(text) = &one.tok
+    {
+        decl_type.clone_from(text);
+    }
     let mut col = ColumnInfo {
         name,
         affinity: affinity(&decl_type),
@@ -786,6 +876,8 @@ fn column_def(c: &mut Cursor<'_>, sql: &str, extras: &mut TableExtras) -> Result
         primary_key: false,
         rowid_alias: false,
         generated: None,
+        expression: None,
+        collation: None,
         default: None,
     };
     let mut desc = false;
@@ -823,10 +915,19 @@ fn column_def(c: &mut Cursor<'_>, sql: &str, extras: &mut TableExtras) -> Result
         } else if c.eat_kw("AUTOINCREMENT") {
             extras.autoincrement = true;
         } else if c.eat_kw("DEFAULT") {
-            col.default = default_literal(c)?.map(|v| apply_affinity(v, col.affinity));
+            col.default = default_literal(c, 0)?.map(|v| apply_affinity(v, col.affinity));
+        } else if c.eat_kw("SET") {
+            // `ON DELETE SET DEFAULT` of a foreign key
+            c.bump();
         } else if c.eat_kw("AS") {
             if c.at_punct('(') {
+                let open = c.toks.get(c.pos).map(|t| t.end);
                 c.skip_group()?;
+                let close = c.toks.get(c.pos.saturating_sub(1)).map(|t| t.start);
+                col.expression = open
+                    .zip(close)
+                    .and_then(|(from, to)| sql.get(from..to))
+                    .map(str::to_string);
             }
             col.generated = Some(if c.eat_kw("STORED") {
                 Generated::Stored
@@ -840,62 +941,89 @@ fn column_def(c: &mut Cursor<'_>, sql: &str, extras: &mut TableExtras) -> Result
             c.bump();
         }
     }
+    col.collation.clone_from(&collation);
     extras.collations.push(collation);
     Ok((col, desc))
 }
 
-/// Parse the expression after DEFAULT; returns the value when it is a literal.
-fn default_literal(c: &mut Cursor<'_>) -> Result<Option<Value>, String> {
+/// Deepest parentheses and signs read before a default's literal.
+const MAX_DEFAULT_DEPTH: usize = 32;
+
+/// Parse the expression after DEFAULT; returns the value when it is a literal, in any parentheses and
+/// after any sign (SQLite adds a column to a table that has rows only with such a default).
+fn default_literal(c: &mut Cursor<'_>, depth: usize) -> Result<Option<Value>, String> {
     if c.at_punct('(') {
-        // `DEFAULT (literal)`: look inside; anything else is an expression we do not evaluate.
         let start = c.pos;
         c.skip_group()?;
         let inner = c.toks.get(start + 1..c.pos.saturating_sub(1)).unwrap_or(&[]);
         let mut sub = Cursor { toks: inner, pos: 0 };
-        let v = literal(&mut sub);
-        return Ok(if sub.pos == inner.len() { v } else { None });
+        // a word in parentheses would be a column, which a default cannot read
+        if depth >= MAX_DEFAULT_DEPTH || matches!(sub.peek(), Some(t) if word(t)) {
+            return Ok(None);
+        }
+        let v = default_literal(&mut sub, depth + 1)?;
+        return Ok(v.filter(|_| sub.pos == inner.len()));
     }
-    let v = literal(c);
+    let signed = c.pos;
+    if c.eat_punct('+') || c.eat_punct('-') {
+        let negative = c.toks.get(signed).is_some_and(|t| t.tok == Tok::Punct('-'));
+        // the lowest integer has no positive one
+        if negative
+            && let Some(Tok::Num(s)) = c.peek()
+            && let Ok(i) = format!("-{}", s.replace('_', "")).parse()
+        {
+            c.pos += 1;
+            return Ok(Some(Value::Integer(i)));
+        }
+        if depth >= MAX_DEFAULT_DEPTH {
+            return Ok(None);
+        }
+        return Ok(match default_literal(c, depth + 1)? {
+            Some(Value::Integer(i)) if negative => {
+                Some(i.checked_neg().map_or(Value::Real(-(i as f64)), Value::Integer))
+            }
+            Some(Value::Real(r)) if negative => Some(Value::Real(-r)),
+            v @ Some(Value::Integer(_) | Value::Real(_)) => v,
+            _ => None,
+        });
+    }
+    let Some(t) = c.peek().cloned() else {
+        return Ok(None);
+    };
+    let v = match t {
+        Tok::Num(s) => parse_number(&s),
+        Tok::Str(s) => Some(Value::Text(s)),
+        Tok::Blob(b) => Some(Value::Blob(b)),
+        Tok::Ident { text, quoted: false } if text.eq_ignore_ascii_case("NULL") => Some(Value::Null),
+        Tok::Ident { text, quoted: false } if text.eq_ignore_ascii_case("TRUE") => Some(Value::Integer(1)),
+        Tok::Ident { text, quoted: false } if text.eq_ignore_ascii_case("FALSE") => Some(Value::Integer(0)),
+        // the time a row is added
+        Tok::Ident { text, quoted: false }
+            if ["CURRENT_TIME", "CURRENT_DATE", "CURRENT_TIMESTAMP"]
+                .iter()
+                .any(|w| text.eq_ignore_ascii_case(w)) =>
+        {
+            None
+        }
+        // a word, quoted or not, is its text
+        Tok::Ident { text, .. } => Some(Value::Text(text)),
+        _ => None,
+    };
+    if v.is_some() {
+        c.pos += 1;
+    }
     Ok(v)
 }
 
-fn literal(c: &mut Cursor<'_>) -> Option<Value> {
-    let negative = if c.eat_punct('-') {
-        true
-    } else {
-        let _ = c.eat_punct('+');
-        false
-    };
-    let t = c.peek()?.clone();
-    let v = match t {
-        Tok::Num(s) => {
-            let v = parse_number(&s)?;
-            match (v, negative) {
-                (Value::Integer(i), true) => i
-                    .checked_neg()
-                    .map(Value::Integer)
-                    .unwrap_or(Value::Real(-(i as f64))),
-                (Value::Real(r), true) => Value::Real(-r),
-                (v, _) => v,
-            }
-        }
-        Tok::Str(s) if !negative => Value::Text(s),
-        Tok::Blob(b) if !negative => Value::Blob(b),
-        Tok::Ident { text, quoted: false } if !negative => {
-            if text.eq_ignore_ascii_case("NULL") {
-                Value::Null
-            } else if text.eq_ignore_ascii_case("TRUE") {
-                Value::Integer(1)
-            } else if text.eq_ignore_ascii_case("FALSE") {
-                Value::Integer(0)
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
-    c.pos += 1;
-    Some(v)
+/// Whether `t` is a name, not a constant's keyword.
+fn word(t: &Tok) -> bool {
+    match t {
+        Tok::Ident { quoted: true, .. } => true,
+        Tok::Ident { text, .. } => !["NULL", "TRUE", "FALSE"]
+            .iter()
+            .any(|w| text.eq_ignore_ascii_case(w)),
+        _ => false,
+    }
 }
 
 fn parse_number(s: &str) -> Option<Value> {
@@ -984,6 +1112,54 @@ mod tests {
         let p = parse_create_table("CREATE TABLE t(id INTEGER PRIMARY KEY, v) WITHOUT ROWID").unwrap();
         assert_eq!(p.kind, TableKind::WithoutRowid);
         assert!(!p.columns[0].rowid_alias);
+        // a type written between quotes is the word (checked with SQLite 3.55.0)
+        for ty in ["[INTEGER]", "\"integer\"", "`INTEGER`", "'INTEGER'"] {
+            let c = &cols(&format!("CREATE TABLE t([id] {ty} PRIMARY KEY, v)"))[0];
+            assert!(c.rowid_alias, "{ty}");
+        }
+        for ty in ["\"INT\"", "\"INTEGER\" (5)", "[INTEGER] foo", "[INTEGER ]"] {
+            let c = &cols(&format!("CREATE TABLE t([id] {ty} PRIMARY KEY, v)"))[0];
+            assert!(!c.rowid_alias, "{ty}");
+        }
+    }
+
+    /// The defaults SQLite 3.55.0 gives the rows older than a column added with each.
+    #[test]
+    fn a_default_is_any_constant_sqlite_takes() {
+        let of = |ty: &str, default: &str| {
+            let sql = format!("CREATE TABLE t(a INTEGER PRIMARY KEY, b {ty} DEFAULT {default})");
+            cols(&sql)[1].default.clone()
+        };
+        let text = |t: &str| Some(Value::Text(t.into()));
+        for (default, value) in [
+            ("\"x\"", text("x")),
+            ("standard", text("standard")),
+            ("[y z]", text("y z")),
+            ("((0))", text("0")),
+            ("(-(3))", text("-3")),
+            ("+7", text("7")),
+            ("('a')", text("a")),
+            ("NULL", Some(Value::Null)),
+            // a column's name, the time, an operation
+            ("(\"q\")", None),
+            ("CURRENT_DATE", None),
+            ("(1 + 1)", None),
+        ] {
+            assert_eq!(of("TEXT", default), value, "{default}");
+        }
+        for (default, value) in [
+            ("5 REFERENCES p(id) ON DELETE SET DEFAULT", 5),
+            ("-9223372036854775808", i64::MIN),
+            ("-0x10", -16),
+            ("true", 1),
+            ("(TRUE)", 1),
+        ] {
+            assert_eq!(of("INTEGER", default), Some(Value::Integer(value)), "{default}");
+        }
+        assert_eq!(
+            of("INTEGER", &format!("{}1{}", "(".repeat(5_000), ")".repeat(5_000))),
+            None
+        );
     }
 
     #[test]
@@ -999,6 +1175,12 @@ mod tests {
         assert_eq!(c[4].default, None);
         assert_eq!(c[5].generated, Some(Generated::Stored));
         assert_eq!(c[6].generated, Some(Generated::Virtual));
+        assert_eq!(c[5].expression.as_deref(), Some("a+1"));
+        assert_eq!(c[0].expression, None);
+        let c = cols("CREATE TABLE t(a TEXT COLLATE NOCASE, b AS (upper(a) || ')') VIRTUAL, c TEXT)");
+        assert_eq!(c[0].collation.as_deref(), Some("NOCASE"));
+        assert_eq!(c[1].expression.as_deref(), Some("upper(a) || ')'"));
+        assert_eq!(c[2].collation, None);
     }
 
     #[test]

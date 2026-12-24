@@ -1,5 +1,6 @@
 use bicraft_model::{Column, DataType, Measure, SemanticModel, Table};
 
+use crate::ast::Expr;
 use crate::{Context, Severity, validate};
 
 fn model() -> SemanticModel {
@@ -175,16 +176,143 @@ fn checks_arity_and_flags_unknown_functions() {
 
 #[test]
 fn without_a_model_only_syntax_and_arity_are_checked() {
-    let v = validate("SUM(Whatever[Anything])", &Context::default());
-    assert!(v.valid);
-    assert!(v.diagnostics.is_empty());
+    for text in [
+        "SUM(Whatever[Anything])",
+        "CALCULATE([Total], Whatever[Anything] = \"x\")",
+        "CALCULATE([Total], Whatever[Day].[Year] = 2026, KEEPFILTERS(Whatever[A] > 1))",
+    ] {
+        let v = validate(text, &Context::default());
+        assert!(v.valid, "{text}: {:?}", v.diagnostics);
+        assert!(v.diagnostics.is_empty());
+    }
+}
+
+/// Many problems in one text are placed as one problem is.
+#[test]
+fn every_problem_has_its_line_and_column() {
+    let m = model();
+    let text: String = (0..40)
+        .map(|i| format!("{}\"é\" & [Nope {i}] &\n", " ".repeat(i % 5)))
+        .collect::<String>()
+        + "1";
+    let v = validate(
+        &text,
+        &Context {
+            model: Some(&m),
+            table: None,
+        },
+    );
+    assert_eq!(v.diagnostics.len(), 40);
+    for (i, d) in v.diagnostics.iter().enumerate() {
+        assert_eq!((d.line, d.column), (i + 1, i % 5 + 7), "{d:?}");
+    }
+}
+
+/// Chains nested in each other's first operand: few levels of parentheses, a tree of thousands.
+#[test]
+fn nested_chains_do_not_overflow_the_stack() {
+    for levels in [20usize, 60, 120] {
+        let mut text = String::from("1");
+        for i in 0..levels {
+            text = format!("({text}{})", "+1".repeat(126 - (levels - i)));
+        }
+        assert_eq!(codes(&text), ["too-deep"], "{levels} levels");
+        // chains long enough to be flat nodes still count, one per level of parentheses
+        let mut text = String::from("1");
+        for _ in 0..levels {
+            text = format!("({text}{})", "+1".repeat(200));
+        }
+        let deep = levels > crate::MAX_DEPTH;
+        assert_eq!(codes(&text).is_empty(), !deep, "{levels} levels of flat chains");
+    }
+    // within the limit: accepted
+    let fine = format!("(({})*2)+1", vec!["1"; 200].join("+"));
+    assert!(codes(&fine).is_empty());
+}
+
+/// A text or a condition of many pieces is no nesting: long texts (an SVG, an HTML card) are
+/// built of hundreds of them.
+#[test]
+fn long_chains_of_associative_operators_are_accepted() {
+    for (op, piece) in [("&", "\"x\""), ("&&", "TRUE"), ("||", "1 = 2")] {
+        for n in [100, 129, 1000, 20_000] {
+            let text = vec![piece; n].join(op);
+            assert!(codes(&text).is_empty(), "{n} pieces joined by {op}");
+        }
+    }
+    // the pieces keep their order, and each its place in the text
+    let text = (0..1000)
+        .map(|i| format!("\"{i}\""))
+        .collect::<Vec<_>>()
+        .join(" & ");
+    let expr = crate::parse_expression(&text).0.unwrap();
+    let (mut pieces, mut stack) = (Vec::new(), vec![&expr]);
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            e => pieces.push(&text[e.span().start..e.span().end]),
+        }
+    }
+    assert_eq!(pieces.join(" & "), text);
+    assert_eq!(expr.span().end, text.len());
+}
+
+/// A sum or a product of thousands of operands is no nesting either; it keeps its order, since
+/// regrouping would change its rounding.
+#[test]
+fn long_sums_and_products_are_accepted() {
+    for op in ["+", " - ", "*", "/"] {
+        for n in [100, 129, 250, 5_000, 100_000] {
+            let text = vec!["1"; n].join(op);
+            assert!(codes(&text).is_empty(), "{n} operands joined by {op}");
+        }
+    }
+    let text = (0..1000)
+        .map(|i| format!("{i} * 2"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let Some(Expr::Chain { operands, ops, span }) = crate::parse_expression(&text).0 else {
+        panic!("not one node");
+    };
+    let pieces: Vec<&str> = operands
+        .iter()
+        .map(|e| &text[e.span().start..e.span().end])
+        .collect();
+    assert_eq!(pieces.join(" + "), text);
+    assert_eq!((ops.len() + 1, span.end), (operands.len(), text.len()));
+}
+
+/// What a check finds in an operand does not depend on how many operands follow it.
+#[test]
+fn long_sums_are_checked_like_short_ones() {
+    let m = model();
+    let ctx = Context {
+        model: Some(&m),
+        table: None,
+    };
+    for bad in ["[Nope]", "\"x\"", "Sales[Nope]", "NOPE(1)", "SUMM"] {
+        let found = |n: usize| -> Vec<(&'static str, usize)> {
+            let text = format!("1 + {bad}{}", " + 1".repeat(n));
+            validate(&text, &ctx)
+                .diagnostics
+                .iter()
+                .map(|d| (d.code, d.span.start))
+                .collect()
+        };
+        assert!(!found(3).is_empty(), "{bad}");
+        assert_eq!(found(3), found(5_000), "{bad}");
+    }
 }
 
 #[test]
 fn hostile_input_does_not_overflow_the_stack() {
     let deep = format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000));
     assert_eq!(codes(&deep), ["too-deep"]);
-    let long_chain = vec!["1"; 100_000].join("+");
+    // comparisons have no flat form
+    let long_chain = vec!["1"; 100_000].join("=");
     assert_eq!(codes(&long_chain), ["too-deep"]);
     // `- ` with a space: `--` would start a comment.
     let negations = format!("{}1", "- ".repeat(100_000));

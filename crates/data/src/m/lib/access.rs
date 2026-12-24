@@ -94,11 +94,13 @@ fn m_value(v: bicraft_access::Value) -> Res<Value> {
             Some(d) => Value::dec(d),
             None => return error_cell("DataFormat.Error", "An Access decimal is out of range."),
         },
-        A::DateTime(ms) => match crate::m::eval::in_range(Value::DateTime(ms)) {
-            Ok(v) => v,
-            Err(Flow::Err(e)) => Value::Error(e),
-            Err(f) => return Err(f),
-        },
+        A::DateTime(ms) => {
+            match crate::m::eval::in_range(Value::DateTime(ms.saturating_mul(crate::m::eval::TICKS_PER_MS))) {
+                Ok(v) => v,
+                Err(Flow::Err(e)) => Value::Error(e),
+                Err(f) => return Err(f),
+            }
+        }
         // written as `Guid.From` writes GUIDs
         A::Guid(g) => {
             let hex: String = g.iter().map(|b| format!("{b:02x}")).collect();

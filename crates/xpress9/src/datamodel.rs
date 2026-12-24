@@ -151,18 +151,69 @@ pub fn detect_layout(part: &[u8]) -> Result<Layout, Error> {
     }
 }
 
-fn read_u32_at(part: &[u8], offset: usize) -> Result<u32, Error> {
-    part.get(offset..)
-        .and_then(|s| s.first_chunk::<4>())
-        .map(|w| u32::from_le_bytes(*w))
-        .ok_or(Error::Framing("truncated chunk header"))
+/// Reads the bytes of a part at an offset, all of them inside the part.
+pub(crate) type ReadPart<'r> = &'r mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>;
+
+/// `N` bytes at `at` of a part of `len` bytes; past its end, the framing error `past`.
+fn head_at<const N: usize>(
+    len: usize,
+    read: ReadPart<'_>,
+    at: usize,
+    past: &'static str,
+) -> Result<[u8; N], Error> {
+    let mut bytes = [0u8; N];
+    if at.checked_add(N).is_none_or(|end| end > len) {
+        return Err(Error::Framing(past));
+    }
+    read(at, &mut bytes)?;
+    Ok(bytes)
 }
 
-fn read_u64_at(part: &[u8], offset: usize) -> Result<u64, Error> {
-    part.get(offset..)
-        .and_then(|s| s.first_chunk::<8>())
-        .map(|w| u64::from_le_bytes(*w))
-        .ok_or(Error::Framing("truncated multithreaded header"))
+fn read_u64_at(len: usize, read: ReadPart<'_>, at: usize) -> Result<u64, Error> {
+    head_at(len, read, at, "truncated multithreaded header").map(u64::from_le_bytes)
+}
+
+/// A chunk located in the part, without its bytes.
+pub(crate) struct ChunkAt {
+    /// Where its envelope is.
+    offset: usize,
+    pub session: usize,
+    pub uncompressed_size: u32,
+    pub payload: std::ops::Range<usize>,
+}
+
+fn read_chunk(
+    len: usize,
+    read: ReadPart<'_>,
+    offset: usize,
+    session: usize,
+) -> Result<(ChunkAt, usize), Error> {
+    let envelope: [u8; CHUNK_HEADER_SIZE] = head_at(len, read, offset, "truncated chunk header")?;
+    let sizes = u64::from_le_bytes(envelope);
+    let (uncompressed_size, compressed_size) = (sizes as u32, (sizes >> 32) as u32);
+    let start = offset + CHUNK_HEADER_SIZE;
+    let end = start
+        .checked_add(compressed_size as usize)
+        .ok_or(Error::Framing("chunk size overflow"))?;
+    if end > len {
+        return Err(Error::Framing("chunk extends past the end of the part"));
+    }
+    let chunk = ChunkAt {
+        offset,
+        session,
+        uncompressed_size,
+        payload: start..end,
+    };
+    Ok((chunk, end))
+}
+
+/// The framing of a part: its chunks, located.
+pub(crate) struct Framing {
+    pub layout: Layout,
+    header: Option<MultiThreadedHeader>,
+    pub chunks: Vec<ChunkAt>,
+    sessions: usize,
+    trailing_bytes: usize,
 }
 
 /// A chunk located in the part: (envelope offset, uncompressed size, payload).
@@ -171,27 +222,6 @@ struct RawChunk<'a> {
     session: usize,
     uncompressed_size: u32,
     payload: &'a [u8],
-}
-
-fn read_chunk(part: &[u8], offset: usize, session: usize) -> Result<(RawChunk<'_>, usize), Error> {
-    let uncompressed_size = read_u32_at(part, offset)?;
-    let compressed_size = read_u32_at(part, offset + 4)?;
-    let start = offset + CHUNK_HEADER_SIZE;
-    let end = start
-        .checked_add(compressed_size as usize)
-        .ok_or(Error::Framing("chunk size overflow"))?;
-    let payload = part
-        .get(start..end)
-        .ok_or(Error::Framing("chunk extends past the end of the part"))?;
-    Ok((
-        RawChunk {
-            offset,
-            session,
-            uncompressed_size,
-            payload,
-        },
-        end,
-    ))
 }
 
 pub(crate) struct Parsed<'a> {
@@ -203,10 +233,37 @@ pub(crate) struct Parsed<'a> {
 }
 
 pub(crate) fn parse(part: &[u8]) -> Result<Parsed<'_>, Error> {
-    let layout = detect_layout(part)?;
+    let outside = || Error::Internal("a read outside the part");
+    let f = framing(part.len(), &mut |at, buf| {
+        let bytes = at.checked_add(buf.len()).and_then(|end| part.get(at..end));
+        buf.copy_from_slice(bytes.ok_or_else(outside)?);
+        Ok(())
+    })?;
+    let chunk = |c: ChunkAt| {
+        Ok(RawChunk {
+            offset: c.offset,
+            session: c.session,
+            uncompressed_size: c.uncompressed_size,
+            payload: part.get(c.payload).ok_or_else(outside)?,
+        })
+    };
+    Ok(Parsed {
+        layout: f.layout,
+        header: f.header,
+        chunks: f.chunks.into_iter().map(chunk).collect::<Result<_, Error>>()?,
+        sessions: f.sessions,
+        trailing_bytes: f.trailing_bytes,
+    })
+}
+
+/// Locates the chunks of a part of `len` bytes, reading its first bytes and the chunks' envelopes.
+pub(crate) fn framing(len: usize, read: ReadPart<'_>) -> Result<Framing, Error> {
+    let mut head = vec![0u8; len.min(BANNER_SIZE)];
+    read(0, &mut head)?;
+    let layout = detect_layout(&head)?;
     let mut chunks = Vec::new();
     match layout {
-        Layout::Uncompressed => Ok(Parsed {
+        Layout::Uncompressed => Ok(Framing {
             layout,
             header: None,
             chunks,
@@ -215,12 +272,12 @@ pub(crate) fn parse(part: &[u8]) -> Result<Parsed<'_>, Error> {
         }),
         Layout::SingleThreaded => {
             let mut offset = BANNER_SIZE;
-            while offset < part.len() {
-                let (chunk, end) = read_chunk(part, offset, 0)?;
+            while offset < len {
+                let (chunk, end) = read_chunk(len, read, offset, 0)?;
                 chunks.push(chunk);
                 offset = end;
             }
-            Ok(Parsed {
+            Ok(Framing {
                 layout,
                 header: None,
                 chunks,
@@ -231,15 +288,15 @@ pub(crate) fn parse(part: &[u8]) -> Result<Parsed<'_>, Error> {
         Layout::MultiThreaded => {
             let base = BANNER_SIZE;
             let header = MultiThreadedHeader {
-                main_chunks_per_thread: read_u64_at(part, base)?,
-                prefix_chunks_per_thread: read_u64_at(part, base + 8)?,
-                prefix_thread_count: read_u64_at(part, base + 16)?,
-                main_thread_count: read_u64_at(part, base + 24)?,
-                chunk_uncompressed_size: read_u64_at(part, base + 32)?,
+                main_chunks_per_thread: read_u64_at(len, read, base)?,
+                prefix_chunks_per_thread: read_u64_at(len, read, base + 8)?,
+                prefix_thread_count: read_u64_at(len, read, base + 16)?,
+                main_thread_count: read_u64_at(len, read, base + 24)?,
+                chunk_uncompressed_size: read_u64_at(len, read, base + 32)?,
             };
             let mut offset = base + MULTITHREADED_HEADER_SIZE;
             // every chunk takes at least 8 bytes, which bounds the counts before any loop runs
-            let max_chunks = (part.len() / CHUNK_HEADER_SIZE) as u64;
+            let max_chunks = (len / CHUNK_HEADER_SIZE) as u64;
             let groups = [
                 (header.prefix_thread_count, header.prefix_chunks_per_thread),
                 (header.main_thread_count, header.main_chunks_per_thread),
@@ -266,19 +323,19 @@ pub(crate) fn parse(part: &[u8]) -> Result<Parsed<'_>, Error> {
                 }
                 for _ in 0..threads {
                     for _ in 0..per_thread {
-                        let (chunk, end) = read_chunk(part, offset, session)?;
+                        let (chunk, end) = read_chunk(len, read, offset, session)?;
                         chunks.push(chunk);
                         offset = end;
                     }
                     session += 1;
                 }
             }
-            Ok(Parsed {
+            Ok(Framing {
                 layout,
                 header: Some(header),
                 chunks,
                 sessions: session,
-                trailing_bytes: part.len() - offset,
+                trailing_bytes: len - offset,
             })
         }
     }
@@ -623,8 +680,6 @@ pub fn compress_with_plan(abf: &[u8], plan: &FramingPlan) -> Result<Vec<u8>, Err
         return Err(Error::BadArgument("chunk size out of range (1 byte to 2 MiB)"));
     }
     let mut out = Vec::new();
-    out.try_reserve(BANNER_SIZE + abf.len() / 4)
-        .map_err(|_| Error::LimitExceeded(abf.len()))?;
     out.extend_from_slice(&plan.banner);
     if abf.is_empty() {
         return Ok(out);
@@ -646,6 +701,11 @@ pub fn compress_with_plan(abf: &[u8], plan: &FramingPlan) -> Result<Vec<u8>, Err
             }
             let payloads = compress_chunks_parallel(abf, &plan, seed)?;
             let mut block_index: u32 = 0;
+            let more = payloads
+                .iter()
+                .fold(0usize, |n, p| n.saturating_add(CHUNK_HEADER_SIZE + p.len()));
+            out.try_reserve_exact(more)
+                .map_err(|_| Error::LimitExceeded(more))?;
             for (chunk, mut payload) in abf.chunks(plan.chunk_size).zip(payloads) {
                 renumber_blocks(&mut payload, &mut block_index)?;
                 push_chunk(&mut out, chunk.len(), &payload)?;

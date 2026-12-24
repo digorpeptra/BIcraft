@@ -635,6 +635,7 @@ pub(crate) fn visual_add_sparkline(s: &mut Session, p: &Value) -> Result<Value, 
     // leaves it out (the schema's default, the whole sparkline)
     let calc_to = apply_to(p)?.unwrap_or_else(|| Some("Point".into()));
     let (model, r) = parts(s)?;
+    let keys = crate::datasrc::member_keys(model);
     let mut warnings = Vec::new();
     let measure = y_axis(model, y, summ, &mut warnings)?;
     let x = x_axis(model, x, &mut warnings)?;
@@ -684,7 +685,7 @@ pub(crate) fn visual_add_sparkline(s: &mut Session, p: &Value) -> Result<Value, 
     sync(&mut nv);
     let qr = query_ref_at(&nv, at).ok_or("internal: the sparkline is not in the visual's query")?;
     let mut changes = vec![format!("sparkline {qr} added")];
-    apply_ops(&mut nv, &style_ops(p, &qr)?, false, &mut changes)?;
+    apply_ops(&mut nv, &style_ops(p, &qr)?, &keys, false, &mut changes)?;
     *v = nv;
     let out = result(&page, v, at, Some(qr), changes, warnings);
     s.report_dirty = true;
@@ -722,6 +723,7 @@ pub(crate) fn visual_edit_sparkline(s: &mut Session, p: &Value) -> Result<Value,
         return Err("nothing to change: give y, summarization, x or a look parameter".into());
     }
     let (model, r) = parts(s)?;
+    let keys = crate::datasrc::member_keys(model);
     let mut warnings = Vec::new();
     let (page, v) = visual_mut(r, page, visual)?;
     let positions = sparkline_positions(v);
@@ -784,7 +786,7 @@ pub(crate) fn visual_edit_sparkline(s: &mut Session, p: &Value) -> Result<Value,
             spark.groupings.first().map(field_text).unwrap_or_default()
         ));
     }
-    apply_ops(&mut nv, &style_ops(p, &qr)?, false, &mut changes)?;
+    apply_ops(&mut nv, &style_ops(p, &qr)?, &keys, false, &mut changes)?;
     if changes.is_empty() {
         return Err("the sparkline is already like that".into());
     }

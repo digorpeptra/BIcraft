@@ -24,6 +24,7 @@ use crate::column::{CellValue, EncodingKind, LogicalType, StorageType};
 use crate::idf::NULL_DATA_ID;
 use crate::{DEFAULT_MAX_ROWS, Error};
 
+pub(crate) use dictionary::on_threads;
 pub use huffman::limited_code_lengths;
 
 /// Default rows per segment (`SegmentMapStorage.RecordsPerSegment`): 2^20, the Power BI
@@ -132,7 +133,20 @@ pub struct EncodedColumn {
     pub dictionary: Option<Vec<u8>>,
     /// Value encoding with [`EncodeOptions::build_hidx`] only.
     pub hidx: Option<Vec<u8>>,
+    /// The data id given to each distinct value, in the order of [`CodedColumn::distinct`] (the
+    /// blank first); empty for a RowNumber column.
+    pub ids: Vec<u32>,
     pub stats: ColumnStats,
+}
+
+/// Runs a task for every number below the first argument, in any order and on any threads, and
+/// returns when all are done; `false` when one of them did not finish.
+pub type Runner<'r> = &'r (dyn Fn(usize, &(dyn Fn(usize) + Sync)) -> bool + Sync);
+
+/// A [`Runner`] on the calling thread.
+fn in_turn(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+    (0..n).for_each(task);
+    true
 }
 
 /// What the metadata rows (`ColumnStorage`, `DictionaryStorage`, `SegmentMapStorage`,
@@ -256,10 +270,21 @@ pub fn encode_coded(
     logical_type: LogicalType,
     options: &EncodeOptions,
 ) -> Result<EncodedColumn, Error> {
+    encode_coded_on(values, logical_type, options, &in_turn)
+}
+
+/// [`encode_coded`] with the segments encoded on `run`: the same bytes whatever it does.
+pub fn encode_coded_on(
+    values: &CodedColumn,
+    logical_type: LogicalType,
+    options: &EncodeOptions,
+    run: Runner<'_>,
+) -> Result<EncodedColumn, Error> {
     check_common(values.len() as u64, options)?;
     let assigned = ids::assign(values, logical_type, options)?;
     let value_encoded = assigned.kind == EncodingKind::Value;
-    let (idf, idfmeta, segs) = segments::encode_hybrid(&assigned.ids, value_encoded, options)?;
+    let (idf, idfmeta, segs) =
+        segments::encode_hybrid(values.codes(), &assigned.by_code, value_encoded, options, run)?;
     // A hash-encoded column holding only blanks has no `.dictionary` (engine-written:
     // `DictionaryStorage.StorageFileID` 0).
     let only_blanks = assigned.kind == EncodingKind::Hash && assigned.distinct == 0 && !values.is_empty();
@@ -269,12 +294,13 @@ pub fn encode_coded(
         None => None,
     };
     let hidx = if value_encoded && options.build_hidx {
-        Some(hidx::write(&assigned.ids)?)
+        Some(hidx::write(&assigned.sorted, segs.iter().any(|s| s.has_nulls))?)
     } else {
         None
     };
     let stats = column_stats(
         &assigned,
+        values.len() as u64,
         logical_type,
         &dictionary,
         hidx.is_some(),
@@ -286,6 +312,7 @@ pub fn encode_coded(
         idfmeta,
         dictionary: dictionary.map(|d| d.bytes),
         hidx,
+        ids: assigned.by_code,
         stats,
     })
 }
@@ -340,6 +367,7 @@ pub fn encode_row_number_from(
         idfmeta,
         dictionary: None,
         hidx: None,
+        ids: Vec::new(),
         stats,
     })
 }
@@ -425,22 +453,22 @@ fn string_dictionary_size(d: &dictionary::Written) -> Option<u64> {
 
 fn column_stats(
     a: &ids::Assigned,
+    rows: u64,
     logical: LogicalType,
     dictionary: &Option<dictionary::Written>,
     has_hidx: bool,
     segments: Vec<SegmentStatsOut>,
     options: &EncodeOptions,
 ) -> ColumnStats {
-    let rows = a.ids.len() as u64;
     let mut min = u32::MAX;
     let mut max = 0u32;
     let mut has_nulls = false;
-    for &id in &a.ids {
-        if id == NULL_DATA_ID {
-            has_nulls = true;
-        } else {
-            min = min.min(id);
-            max = max.max(id);
+    for s in &segments {
+        has_nulls |= s.has_nulls;
+        // (the blank id: a segment without values)
+        if s.max_data_id != NULL_DATA_ID {
+            min = min.min(s.min_data_id);
+            max = max.max(s.max_data_id);
         }
     }
     let (min, max, id_range) = if min > max {

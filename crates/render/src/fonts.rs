@@ -49,7 +49,8 @@ pub static NOTO_EMOJI: &[u8] = include_bytes!("../fonts/NotoEmoji-Regular-subset
 /// of Carlito, which has Calibri's advance widths, made by `cargo xtask font-subset carlito`
 /// and renamed "BIcraft Metric Sans" as Carlito's Reserved Font Name requires. Text asking for
 /// Calibri takes these faces when no Calibri (or Carlito) face is installed, so it keeps
-/// Calibri's widths ([`METRIC_TWINS`]).
+/// Calibri's widths ([`METRIC_TWINS`]). The browser app asks its server for each when a text needs
+/// it ([`FaceSource::Part`]).
 pub static CARLITO_REGULAR: &[u8] = include_bytes!("../fonts/carlito/Carlito-Regular-subset.ttf");
 pub static CARLITO_BOLD: &[u8] = include_bytes!("../fonts/carlito/Carlito-Bold-subset.ttf");
 pub static CARLITO_ITALIC: &[u8] = include_bytes!("../fonts/carlito/Carlito-Italic-subset.ttf");
@@ -120,6 +121,9 @@ const MAX_LINE_CHARS: usize = 20_000;
 #[derive(Debug, Clone)]
 enum FaceSource {
     Bundled(&'static [u8]),
+    /// A face the browser app's server gives (`bicraft_parts`): until it is here, the text takes the
+    /// next face of its chain.
+    Part(&'static str),
     File(PathBuf, u32),
 }
 
@@ -137,7 +141,7 @@ impl FaceEntry {
     /// The file and the face's index in it (`None`: a bundled face).
     pub fn file(&self) -> Option<(&Path, u32)> {
         match &self.source {
-            FaceSource::Bundled(_) => None,
+            FaceSource::Bundled(_) | FaceSource::Part(_) => None,
             FaceSource::File(p, i) => Some((p, *i)),
         }
     }
@@ -593,6 +597,9 @@ pub struct FontBook {
     fallback: Option<Arc<Fallback>>,
     found: RefCell<Vec<(String, Option<Arc<LoadedFace>>)>>,
     found_at: std::cell::Cell<u64>,
+    /// The answers there were for the app's parts when text was last shaped (`None`: no face of
+    /// the book is one, [`FaceSource::Part`]).
+    parts_at: std::cell::Cell<Option<usize>>,
     /// Characters drawn as a box because no face has them (see [`FontBook::missing_glyphs`]).
     missing: RefCell<std::collections::BTreeSet<char>>,
     /// Whether a real DIN face is present (else Segoe UI stands in, see [`DIN_STAND_IN`]).
@@ -685,6 +692,22 @@ impl std::fmt::Debug for FontBook {
     }
 }
 
+/// The faces with Calibri's widths, their weight and whether they are italic; the bytes are not in
+/// the browser's module.
+fn calibri_faces() -> [(FaceSource, u16, bool); 4] {
+    let [regular, bold, italic, bold_italic] = bicraft_parts::CALIBRI_FACES;
+    let source = |part: &'static str, bytes: Option<&'static [u8]>| {
+        bytes.map_or(FaceSource::Part(part), FaceSource::Bundled)
+    };
+    let here = |bytes: &'static [u8]| (!cfg!(target_arch = "wasm32")).then_some(bytes);
+    [
+        (source(regular, here(CARLITO_REGULAR)), 400, false),
+        (source(bold, here(CARLITO_BOLD)), 700, false),
+        (source(italic, here(CARLITO_ITALIC)), 400, true),
+        (source(bold_italic, here(CARLITO_BOLD_ITALIC)), 700, true),
+    ]
+}
+
 fn bundled() -> Vec<FaceEntry> {
     [
         (SELAWIK_REGULAR, 400),
@@ -693,19 +716,18 @@ fn bundled() -> Vec<FaceEntry> {
         (SELAWIK_LIGHT, 300),
     ]
     .into_iter()
-    .map(|(b, w)| ("selawik", b, w, false))
-    .chain([
-        (METRIC_SANS, CARLITO_REGULAR, 400, false),
-        (METRIC_SANS, CARLITO_BOLD, 700, false),
-        (METRIC_SANS, CARLITO_ITALIC, 400, true),
-        (METRIC_SANS, CARLITO_BOLD_ITALIC, 700, true),
-    ])
-    .chain(BUNDLED_FALLBACKS.iter().map(|(f, b, w)| (*f, *b, *w, false)))
-    .map(|(f, b, w, italic)| FaceEntry {
+    .map(|(b, w)| ("selawik", FaceSource::Bundled(b), w, false))
+    .chain(calibri_faces().map(|(s, w, italic)| (METRIC_SANS, s, w, italic)))
+    .chain(
+        BUNDLED_FALLBACKS
+            .iter()
+            .map(|(f, b, w)| (*f, FaceSource::Bundled(b), *w, false)),
+    )
+    .map(|(f, source, w, italic)| FaceEntry {
         families: vec![f.into()],
         weight: w,
         italic,
-        source: FaceSource::Bundled(b),
+        source,
     })
     .collect()
 }
@@ -1095,8 +1117,10 @@ impl FontBook {
     /// A book of these faces, in this order.
     fn from_entries(all: Vec<FaceEntry>) -> Self {
         let din = all.iter().any(|e| e.families.iter().any(|f| f == "din"));
+        let parts = all.iter().any(|e| matches!(e.source, FaceSource::Part(_)));
         Self {
             din,
+            parts_at: std::cell::Cell::new(parts.then(bicraft_parts::answered)),
             entries: Arc::new(all),
             loaded: RefCell::new(HashMap::new()),
             resolved: RefCell::new(HashMap::new()),
@@ -1126,6 +1150,16 @@ impl FontBook {
                 self.found.borrow_mut().clear();
                 self.missing.borrow_mut().clear();
             }
+        }
+    }
+
+    /// Forgets the lines shaped before one of the app's parts was answered.
+    fn follow_parts(&self) {
+        let Some(then) = self.parts_at.get() else { return };
+        let now = bicraft_parts::answered();
+        if then != now {
+            self.parts_at.set(Some(now));
+            self.shapes.borrow_mut().clear();
         }
     }
 
@@ -1168,6 +1202,8 @@ impl FontBook {
         let e = self.entries.get(i)?;
         let lf = match &e.source {
             FaceSource::Bundled(b) => LoadedFace::new(Arc::new(b.to_vec()), 0),
+            // not remembered as missing: it may come
+            FaceSource::Part(name) => LoadedFace::new(Arc::new(bicraft_parts::get(name)?.to_vec()), 0),
             FaceSource::File(p, idx) => {
                 let ok = std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_FONT_FILE);
                 if ok {
@@ -1276,9 +1312,17 @@ impl FontBook {
         font.italic
             && self
                 .chain(font)
-                .first()
-                .and_then(|i| self.entries.get(*i))
+                .into_iter()
+                .find(|i| !self.awaited(*i))
+                .and_then(|i| self.entries.get(i))
                 .is_some_and(|e| !e.italic)
+    }
+
+    /// Whether face `i` is one the browser app's server has not given.
+    fn awaited(&self, i: usize) -> bool {
+        self.entries
+            .get(i)
+            .is_some_and(|e| matches!(e.source, FaceSource::Part(name) if bicraft_parts::get(name).is_none()))
     }
 
     /// The primary face of a font, loaded (the first face of its chain that loads).
@@ -1308,6 +1352,7 @@ impl FontBook {
     /// `text` on one line, shaped and positioned in ems (cached per font and text).
     fn shaped(&self, font: &Font, text: &str) -> Arc<Shaped> {
         self.follow_fallback();
+        self.follow_parts();
         let cacheable = text.len() <= MAX_CACHED_TEXT;
         let key = (font.family.clone(), font.weight, font.italic, text.to_string());
         if cacheable && let Some(s) = self.shapes.borrow().get(&key) {
@@ -1691,6 +1736,39 @@ mod tests {
         // other families keep their chain: Segoe UI text never takes Carlito
         let seg = b.measure(&Font::new("Segoe UI", 14.0), text);
         assert!((seg - advance_sum(SELAWIK_REGULAR, text, 14.0)).abs() < 1e-3);
+    }
+
+    /// The browser app: Calibri text is drawn at once with the next face, and with Calibri's widths
+    /// once the server has given the face; a face nothing uses is not asked for.
+    #[test]
+    fn calibri_text_waits_for_its_face_in_the_next_one() {
+        const FACE: &str = "a-face-for-calibri";
+        const OTHER: &str = "a-face-nothing-uses";
+        let mut all = bundled();
+        all.retain(|e| !e.families.iter().any(|f| f == METRIC_SANS));
+        for (name, weight) in [(FACE, 400), (OTHER, 700)] {
+            all.push(FaceEntry {
+                families: vec![METRIC_SANS.into()],
+                weight,
+                italic: true,
+                source: FaceSource::Part(name),
+            });
+        }
+        let b = FontBook::from_entries(all);
+        let text = "Total Sales 2024 (€) — Région";
+        let segoe = b.measure(&Font::new("Segoe UI", 14.0).italic(true), text);
+        assert_eq!(bicraft_parts::asked(FACE), None, "Segoe UI text asks for nothing");
+        let calibri = Font::new("Calibri", 14.0).italic(true);
+        assert!((b.measure(&calibri, text) - segoe).abs() < 1e-3);
+        assert!(b.missing(&calibri, text).is_empty());
+        assert!(b.needs_oblique(&calibri), "the next face is upright");
+        assert_eq!(bicraft_parts::asked(FACE), Some(bicraft_parts::State::Loading));
+        bicraft_parts::provide(FACE, Some(CARLITO_ITALIC.to_vec()));
+        let want = FontBook::bundled_only().measure(&calibri, text);
+        assert!((b.measure(&calibri, text) - want).abs() < 1e-3);
+        assert!((want - segoe).abs() > 1.0);
+        assert!(!b.needs_oblique(&calibri), "its own italic");
+        assert_eq!(bicraft_parts::asked(OTHER), None);
     }
 
     #[test]

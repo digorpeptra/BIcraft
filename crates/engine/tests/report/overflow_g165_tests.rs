@@ -59,12 +59,9 @@ fn label_number(t: &str) -> Option<f64> {
 
 #[test]
 fn text_categories_scroll_where_desktop_scrolls_them() {
-    // each chart of the corpus on its own page: about as many K… categories drawn as Desktop
-    // showed before scrolling (lines too: they scroll past the least category width as columns
-    // do), and the value axis topped by the label Desktop drew (every category read). Within one
-    // category: BIcraft's plots are a few pixels wider than Desktop's (G227); the count at
-    // Desktop's own plot lengths is `fluent_2_bands_show_every_category_that_fits_as_desktop_did`
-    // (crates/render/src/axes.rs)
+    // each chart of the corpus on its own page: as many K… categories drawn as Desktop showed before
+    // scrolling (lines too: they scroll past the least category width as columns do), and the value
+    // axis topped by the label Desktop drew (every category read)
     let c = corpus();
     let cases = c["categorical"].as_array().unwrap();
     let mut s = Session::new();
@@ -111,7 +108,7 @@ fn text_categories_scroll_where_desktop_scrolls_them() {
             .filter_map(|t| label_number(t))
             .fold(f64::MIN, f64::max);
         let want_top = x["value_top"].as_f64().unwrap();
-        if shown.abs_diff(n(x, "shown")) > 1 || shown >= n(x, "categories") || top != want_top {
+        if shown != n(x, "shown") || top != want_top {
             wrong.push(format!(
                 "{} of {} categories, {} wide: {shown} shown (Desktop {}), value axis to {top} (Desktop {want_top})",
                 x["type"],

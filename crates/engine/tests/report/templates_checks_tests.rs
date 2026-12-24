@@ -1,0 +1,448 @@
+//! What a reader sees on the built-in report templates' pages (docs/templates.md, gap G153):
+//! every text reads on its fill and is whole, tables show their rows, bars start at zero, the
+//! totals agree with a second way of computing them, and the figures stay comparable whatever
+//! the date a report is created.
+
+use serde_json::{Value, json};
+
+use crate::tempdir::TempDir;
+use bicraft_engine::Session;
+use bicraft_templates::Lang;
+
+/// Days a report may be created on: the month after the templates' own data, and once their
+/// dates have moved across a year's end, to the middle of the year, and to its last month.
+const DAYS: [&str; 5] = [
+    "2026-12-10",
+    "2027-01-10",
+    "2027-02-10",
+    "2027-06-10",
+    "2027-12-10",
+];
+
+fn run(s: &mut Session, id: &str, params: Value) -> Value {
+    s.execute(id, &params)
+        .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
+}
+
+fn new(id: &str, lang: &str, day: &str) -> Session {
+    let mut s = Session::new();
+    run(
+        &mut s,
+        "template.new",
+        json!({"id": id, "lang": lang, "as_of": day}),
+    );
+    s
+}
+
+/// The rows of `EVALUATE query`.
+fn rows(s: &mut Session, query: &str) -> Vec<Value> {
+    let r = run(s, "dax.evaluate", json!({"query": format!("EVALUATE {query}")}));
+    r["results"][0]["rows"].as_array().unwrap().clone()
+}
+
+/// The value of a scalar expression.
+fn value(s: &mut Session, expr: &str) -> f64 {
+    rows(s, &format!("ROW(\"v\", {expr})"))[0]["[v]"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("{expr}: no number"))
+}
+
+/// The WCAG contrast ratio of two colours.
+fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let lum = |c: [u8; 3]| {
+        let f = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+    };
+    let (a, b) = (lum(a), lum(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn hex(c: &str) -> [u8; 3] {
+    let at = |i: usize| u8::from_str_radix(&c[i..i + 2], 16).unwrap();
+    [at(1), at(3), at(5)]
+}
+
+/// Each text of the pages of template `id`, drawn at `day`: on 4.5:1 at least against the colour
+/// that fills most of its box, and not cut by an edge. Returns what fails.
+fn unreadable(id: &str, lang: &str, day: &str, tmp: &TempDir) -> Vec<String> {
+    let mut s = new(id, lang, day);
+    let pages = s.report.as_ref().unwrap().pages.len();
+    let mut bad = Vec::new();
+    for page in 0..pages {
+        let png = tmp.path().join(format!("{id}-{lang}-{day}-{page}.png"));
+        let r = run(
+            &mut s,
+            "report.render",
+            json!({"page": page, "out": png, "system_fonts": false, "badges": false,
+                   "text_dump": true, "as_of": day}),
+        );
+        let pm = tiny_skia::Pixmap::decode_png(&std::fs::read(&png).unwrap()).unwrap();
+        let dump: Value =
+            serde_json::from_slice(&std::fs::read(png.with_extension("json")).unwrap()).unwrap();
+        let texts = r["pages"][0]["texts"]
+            .as_array()
+            .or_else(|| dump["texts"].as_array())
+            .unwrap();
+        assert!(texts.len() > 20, "{id} {lang} page {page}: {} texts", texts.len());
+        for t in texts {
+            let text = t["t"].as_str().unwrap();
+            // a legend's mark is no text; #777777 is the renderer's own grey on the axes of a
+            // scatter chart and a funnel (gap G146)
+            if !text.chars().any(char::is_alphanumeric) || t["color"] == "#777777" {
+                continue;
+            }
+            let what = format!("{id} {lang} {day} page {page}: `{text}`");
+            if t["clipped"] == true {
+                bad.push(format!("{what} is cut"));
+            }
+            let n = |k: &str| t[k].as_f64().unwrap();
+            let (x, y) = (n("x").max(0.0) as u32, n("y").max(0.0) as u32);
+            let (w, h) = (n("w") as u32, n("h") as u32);
+            let mut seen: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+            for py in y..(y + h).min(pm.height()) {
+                for px in x..(x + w).min(pm.width()) {
+                    let c = pm.pixel(px, py).unwrap().demultiply();
+                    *seen.entry([c.red(), c.green(), c.blue()]).or_default() += 1;
+                }
+            }
+            let Some((fill, _)) = seen.into_iter().max_by_key(|(_, n)| *n) else {
+                continue;
+            };
+            let ratio = contrast(hex(t["color"].as_str().unwrap()), fill);
+            if ratio < 4.5 {
+                bad.push(format!("{what} {} on {fill:?}: {ratio:.2}", t["color"]));
+            }
+        }
+    }
+    bad
+}
+
+#[test]
+fn every_text_reads_on_its_fill_and_is_whole() {
+    let tmp = TempDir::new("templates-read");
+    let mut bad = Vec::new();
+    for id in bicraft_templates::ids() {
+        let own = bicraft_templates::get(&id, Lang::En).unwrap().as_of;
+        for lang in ["en", "fr"] {
+            bad.extend(unreadable(&id, lang, &own, &tmp));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The texts drawn on page `page` of template `id` at its own date.
+fn texts(id: &str, lang: &str, page: usize) -> Vec<String> {
+    let own = bicraft_templates::get(id, Lang::En).unwrap().as_of;
+    let mut s = new(id, lang, &own);
+    let r = run(
+        &mut s,
+        "report.render",
+        json!({"page": page, "system_fonts": false, "text_dump": true, "as_of": own}),
+    );
+    r["pages"][0]["texts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["t"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn tables_show_all_their_rows() {
+    // each table's last row, lost below the edge when the Fluent 2 base theme puts its band of
+    // buttons over the table
+    for (id, lang, page, last) in [
+        ("finance-pnl", "en", 0, "Depreciation"),
+        ("finance-pnl", "fr", 0, "Amortissements"),
+        ("people-analytics", "en", 0, "People and admin"),
+        ("marketing-campaigns", "en", 0, "Customer story videos"),
+        ("supply-chain", "en", 1, "S-08 Hydraulics"),
+        ("retail", "en", 1, "Graz Hyper"),
+    ] {
+        let t = texts(id, lang, page);
+        assert!(t.iter().any(|x| x == last), "{id} {lang}: no `{last}` in {t:?}");
+        assert!(
+            !t.iter().any(|x| x.starts_with("Filt") && x.contains('(')),
+            "{id} {lang}: a table with a band of buttons"
+        );
+    }
+}
+
+/// The number a literal of the report's JSON holds (`0.6D`), or the measure it names.
+fn bound(s: &mut Session, v: &Value) -> Option<f64> {
+    let e = v.get("expr")?;
+    if let Some(l) = e.pointer("/Literal/Value").and_then(Value::as_str) {
+        return l.trim_end_matches(['D', 'L', 'M']).parse().ok();
+    }
+    let m = e.pointer("/Measure/Property").and_then(Value::as_str)?;
+    Some(value(s, &format!("[{m}]")))
+}
+
+#[test]
+fn the_keyboard_meets_a_page_from_its_title_down() {
+    for id in bicraft_templates::ids() {
+        let own = bicraft_templates::get(&id, Lang::En).unwrap().as_of;
+        let s = new(&id, "en", &own);
+        for page in &s.report.as_ref().unwrap().pages {
+            let what = format!("{id}, {}", page.display_name);
+            let mut order: Vec<_> = page
+                .visuals
+                .iter()
+                .map(|v| (v.position.tab_order, v.position.y, v))
+                .collect();
+            order.sort_by_key(|(tab, ..)| *tab);
+            let mut tabs: Vec<_> = order.iter().map(|(tab, ..)| tab.unwrap()).collect();
+            tabs.dedup();
+            assert_eq!(
+                tabs.len(),
+                page.visuals.len(),
+                "{what}: two visuals share a place"
+            );
+            // the title or the pages beside it come first, the note or the last row of charts last
+            assert!(order[0].1 < 100.0, "{what} starts at y {}", order[0].1);
+            assert!(order.last().unwrap().1 > 400.0, "{what} ends at the top");
+            // a button that is an image or a list of pages says what it is
+            for (_, _, v) in &order {
+                let kind = v.visual_type.as_deref().unwrap_or("");
+                if ["pageNavigator", "image"].contains(&kind) {
+                    let text = serde_json::to_string(&v.visual_extra).unwrap();
+                    assert!(text.contains("altText"), "{what}: a {kind} without a name");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bars_start_at_zero() {
+    let mut bars = 0;
+    for id in bicraft_templates::ids() {
+        let own = bicraft_templates::get(&id, Lang::En).unwrap().as_of;
+        let mut s = new(&id, "en", &own);
+        let visuals: Vec<(String, String, Value)> = s
+            .report
+            .as_ref()
+            .unwrap()
+            .pages
+            .iter()
+            .flat_map(|p| p.visuals.iter())
+            .map(|v| {
+                (
+                    v.name.clone(),
+                    v.visual_type.clone().unwrap_or_default(),
+                    serde_json::to_value(&v.visual_extra).unwrap(),
+                )
+            })
+            .filter(|(_, t, _)| {
+                t.ends_with("BarChart") || t.ends_with("ColumnChart") || t == "barChart" || t == "columnChart"
+            })
+            .collect();
+        for (name, kind, extra) in visuals {
+            bars += 1;
+            let starts: Vec<Value> = extra
+                .pointer("/objects/valueAxis")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|o| o.pointer("/properties/start").cloned())
+                .collect();
+            for start in starts {
+                let from = bound(&mut s, &start).unwrap_or(0.0);
+                assert!(from <= 0.0, "{id}: {kind} {name} starts at {from}");
+            }
+        }
+    }
+    assert!(bars > 40, "{bars} bar and column charts read");
+}
+
+#[test]
+fn totals_agree_with_a_second_way_of_computing_them() {
+    for (id, a, b) in [
+        ("retail", "[Revenue]", "SUMX(Store, [Revenue])"),
+        (
+            "retail",
+            "[Gross margin %]",
+            "1 - DIVIDE(SUM(Sales[Cost amount]), SUM(Sales[Sales amount]))",
+        ),
+        (
+            "finance-pnl",
+            "[Net result]",
+            "SUMX(VALUES(Account[Account group]), [Actual])",
+        ),
+        ("finance-pnl", "[Net result]", "[Revenue] - [Operating cost]"),
+        ("charity", "[Income]", "SUMX('Income source', [Income])"),
+        (
+            "charity",
+            "[Income]",
+            "SUMX('Income source', [Restricted]) + SUMX('Income source', [Unrestricted])",
+        ),
+        (
+            "supply-chain",
+            "1",
+            "CALCULATE([Class A] + [Class B] + [Class C], 'ABC metric'[Order] = 2)",
+        ),
+        ("energy", "[Cost]", "SUMX(Site, [Electricity cost] + [Gas cost])"),
+        (
+            "energy",
+            "[Energy YTD]",
+            "SUMX(FILTER(Daily, YEAR(Daily[Date]) = YEAR(MAXX(ALL(Daily), Daily[Date]))), \
+             Daily[Electricity MWh] + Daily[Gas MWh])",
+        ),
+        ("support", "[Tickets]", "SUMX(Agent, [Tickets])"),
+        (
+            "cash-flow",
+            "[Cash today]",
+            "MAX(Settings[Opening balance]) + SUMX(FILTER('Cash flow', NOT 'Cash flow'[Forecast]), 'Cash flow'[Amount])",
+        ),
+        ("cash-flow", "[Owed]", "SUMX('Age band', [Owed])"),
+        (
+            "cash-flow",
+            "[Next 13 weeks]",
+            "SUMX('Cash line', [Next 13 weeks])",
+        ),
+        ("marketing-campaigns", "[Spend YTD]", "SUMX(Channel, [Spend YTD])"),
+    ] {
+        let mut s = new(id, "en", "2026-12-10");
+        let (x, y) = (value(&mut s, a), value(&mut s, b));
+        assert!((x - y).abs() <= x.abs() * 1e-9, "{id}: {a} = {x}, {b} = {y}");
+    }
+}
+
+/// The months (`year * 12 + month`) that hold rows of `table[column]`.
+fn months(s: &mut Session, table: &str, column: &str) -> Vec<i64> {
+    let q = format!(
+        "SELECTCOLUMNS(SUMMARIZE('{table}', '{table}'[{column}]), \
+         \"m\", YEAR('{table}'[{column}]) * 12 + MONTH('{table}'[{column}]) - 1)"
+    );
+    let mut m: Vec<i64> = rows(s, &q).iter().filter_map(|r| r["[m]"].as_i64()).collect();
+    m.sort_unstable();
+    m.dedup();
+    m
+}
+
+#[test]
+fn a_year_to_date_meets_the_same_months_of_the_year_before() {
+    for (id, table, column) in [
+        ("retail", "Sales", "Date"),
+        ("energy", "Daily", "Date"),
+        ("finance-pnl", "Actuals", "Date"),
+        ("marketing-campaigns", "Performance", "Month"),
+    ] {
+        for day in DAYS {
+            let mut s = new(id, "en", day);
+            let m = months(&mut s, table, column);
+            let last = *m.last().unwrap();
+            let today: Vec<i64> = day.split('-').map(|x| x.parse().unwrap()).collect();
+            assert_eq!(last, today[0] * 12 + today[1] - 2, "{id} {day}: the last month");
+            for x in (last - last % 12)..=last {
+                assert!(
+                    m.contains(&x) && m.contains(&(x - 12)),
+                    "{id} {day}: {x} in {m:?}"
+                );
+            }
+        }
+    }
+    // the budget covers the whole of the year under way
+    for day in DAYS {
+        let mut s = new("finance-pnl", "en", day);
+        let year = months(&mut s, "Actuals", "Date").last().unwrap() / 12;
+        let budget = months(&mut s, "Budget", "Date");
+        assert!(
+            (0..12).all(|m| budget.contains(&(year * 12 + m))),
+            "{day}: {budget:?}"
+        );
+    }
+}
+
+#[test]
+fn each_month_keeps_its_season_in_a_year_to_date() {
+    for day in DAYS {
+        let mut s = new("energy", "en", day);
+        let cold = value(&mut s, "CALCULATE([Degree days], 'Date'[MonthNo] = 1)");
+        let mild = value(&mut s, "CALCULATE([Degree days] + 0, 'Date'[MonthNo] = 7)");
+        assert!(cold > 10.0 * mild, "{day}: January {cold}, July {mild}");
+    }
+}
+
+#[test]
+fn weekly_templates_keep_their_weekdays() {
+    let weekdays = |id: &str, table: &str, day: &str| {
+        let mut s = new(id, "en", day);
+        rows(
+            &mut s,
+            &format!(
+                "GROUPBY(SELECTCOLUMNS('{table}', \"w\", WEEKDAY('{table}'[Date], 2)), [w], \
+                 \"n\", COUNTX(CURRENTGROUP(), 1))"
+            ),
+        )
+        .iter()
+        .map(|r| (r["[w]"].as_i64().unwrap(), r["[n]"].as_i64().unwrap()))
+        .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    for (id, table) in [("plant", "Production"), ("care", "Visit"), ("support", "Ticket")] {
+        let own = weekdays(id, table, DAYS[0]);
+        for day in DAYS {
+            assert_eq!(weekdays(id, table, day), own, "{id} {day}");
+        }
+    }
+    // a plant that stops at the weekend
+    assert!(!weekdays("plant", "Production", DAYS[2]).contains_key(&6));
+}
+
+#[test]
+fn cohort_quarters_follow_the_data_with_their_colours() {
+    for lang in ["en", "fr"] {
+        for day in DAYS {
+            let mut s = new("marketing-campaigns", lang, day);
+            let last = *months(&mut s, "Performance", "Month").last().unwrap();
+            let quarters = rows(
+                &mut s,
+                "SUMMARIZE('Lead cohort', 'Lead cohort'[Cohort quarter], 'Lead cohort'[Cohort quarter no])",
+            );
+            let report = serde_json::to_string(&s.report.as_ref().unwrap().pages).unwrap();
+            let mut newest = 0;
+            for q in &quarters {
+                let name = q["Lead cohort[Cohort quarter]"].as_str().unwrap();
+                let no = q["Lead cohort[Cohort quarter no]"].as_i64().unwrap();
+                assert!(name.starts_with(&(no / 10).to_string()), "{name} {no}");
+                assert!(name.ends_with(&(no % 10).to_string()), "{name} {no}");
+                assert!(report.contains(name), "{day}: no colour for {name}");
+                newest = newest.max(no / 10 * 12 + no % 10 * 3 - 1);
+            }
+            assert_eq!(quarters.len(), 4);
+            // the newest cohort has five to seven months behind it, as its curve shows
+            assert!((5..=7).contains(&(last - newest)), "{day}: {last} {newest}");
+        }
+    }
+}
+
+#[test]
+fn every_table_says_what_to_put_in_it() {
+    for id in bicraft_templates::ids() {
+        let texts = |lang: &str| -> Vec<(String, String)> {
+            let s = new(&id, lang, "2026-12-10");
+            s.model
+                .as_ref()
+                .unwrap()
+                .tables
+                .iter()
+                .map(|t| (t.name.clone(), t.description.clone().unwrap_or_default()))
+                .collect()
+        };
+        let (en, fr) = (texts("en"), texts("fr"));
+        assert_eq!(en.len(), fr.len(), "{id}");
+        for ((table, e), (_, f)) in en.iter().zip(&fr) {
+            assert!(
+                !e.is_empty() && !f.is_empty() && e != f,
+                "{id}, {table}: `{e}` `{f}`"
+            );
+        }
+    }
+}

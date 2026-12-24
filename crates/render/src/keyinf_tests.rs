@@ -200,3 +200,41 @@ fn a_click_on_an_influencer_drills_into_it() {
     let t = all_text(&draw(&second));
     assert!(t.contains("Score tends to be higher when Region is North"), "{t}");
 }
+
+#[test]
+fn counts_ring_each_bubble_by_its_share_of_the_rows() {
+    // North holds 300 of the 1,200 rows, the slope all of them
+    let ink = |counts: bool, kind: &str| {
+        let mut e = estimate();
+        e["influencers"][0]["share"] = json!(0.25);
+        e["influencers"][1]["share"] = json!(1.0);
+        let ki = json!({"analysis": "key_influencers", "target": 0, "explain_by": [1, 2], "goal": "increase",
+                        "mode": "estimate", "counts": counts, "count_type": kind, "estimate": e});
+        let img = run(&page(visual(ki)));
+        let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+        // the dark pixels right of the texts, by their height over the panel's grey top edge
+        let w = pm.width() as usize;
+        let dark: Vec<usize> = pm
+            .pixels()
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                (180..500).contains(&(i % w)) && p.red() < 0x40 && p.green() < 0x40 && p.blue() < 0x40
+            })
+            .map(|(i, _)| i / w)
+            .collect();
+        // the lowest ring ends 32 px under its bubble's centre, the two centres are 64 px apart:
+        // 64 px of height up from there are the second bubble's, the 64 above them the first's
+        let last = dark.iter().max().copied().unwrap_or(0);
+        let of = |lo: usize, hi: usize| dark.iter().filter(|y| (lo..hi).contains(&(last - **y))).count();
+        [of(64, 128), of(0, 64)]
+    };
+    let (absolute, relative) = (ink(true, "absolute"), ink(true, "relative"));
+    // without counts, the bubble's own number at most
+    assert!(ink(false, "absolute")[1] < 40, "no ring without counts");
+    let [a, b] = absolute.map(|n| n as f64);
+    assert!(b > 300.0, "a whole ring is drawn ({b})");
+    assert!((a / b - 0.25).abs() < 0.05, "a quarter of the ring: {a} of {b}");
+    // against the largest influencer, which holds every row here, the shares are the same
+    assert_eq!(relative, absolute);
+}

@@ -9,8 +9,12 @@
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
 
+#[path = "http_viewer/access.rs"]
+mod access;
 #[path = "http_viewer/embed.rs"]
 mod embed;
+#[path = "http_viewer/kept.rs"]
+mod kept;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -465,6 +469,44 @@ fn a_views_tooltip_page_is_drawn_in_its_own_colours() {
     };
     assert_eq!(png.body, draw(false).png);
     assert_ne!(png.body, draw(true).png);
+}
+
+/// Two interactions of one view at the same time, as a browser sends a slicer's click and a page
+/// tab's: both hold.
+#[test]
+fn a_views_interactions_at_the_same_time_all_hold() {
+    let t = tokens();
+    let dir = workspace("viewer-interact-turns");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    let rd = bearer(&t.reader);
+    let (slicer, card_name) = shop(a, &t.editor);
+    let p = page(a, &rd);
+    let snap = state(a, &rd, &p);
+    let pages: Vec<Value> = snap["report"]["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].clone())
+        .collect();
+    let all = card(a, &rd, &p, &card_name);
+    for turn in 0..40 {
+        let toggle = json!({"action": "slicer_toggle", "page": "Main", "visual": slicer, "value": "Toys"});
+        let go = json!({"action": "page", "page": pages[turn % 2]});
+        std::thread::scope(|s| {
+            for action in [&toggle, &go] {
+                let (rd, p) = (&rd, &p);
+                s.spawn(move || {
+                    let r = interact(a, rd, p, action);
+                    assert_eq!(r.status, 200, "{}", r.text());
+                });
+            }
+        });
+        let snap = state(a, &rd, &p);
+        assert_eq!(snap["report"]["active_page"], pages[turn % 2], "turn {turn}");
+        let filtered = card(a, &rd, &p, &card_name) != all;
+        assert_eq!(filtered, turn % 2 == 0, "turn {turn}");
+    }
 }
 
 #[test]

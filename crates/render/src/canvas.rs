@@ -14,6 +14,7 @@ use tiny_skia::{
 };
 
 use crate::fonts::{Font, FontBook, VecGlyph};
+use crate::inks;
 
 thread_local! {
     /// The vector operations a canvas created on this thread records at most (0: none).
@@ -256,6 +257,12 @@ impl Rgb {
         Rgb(m(self.0, other.0), m(self.1, other.1), m(self.2, other.2))
     }
 
+    /// The WCAG contrast ratio with `other`.
+    pub fn contrast(self, other: Rgb) -> f32 {
+        let (a, b) = (self.lum(), other.lum());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
     /// WCAG relative luminance.
     pub fn lum(self) -> f32 {
         let c = |x: u8| {
@@ -431,6 +438,14 @@ pub struct TextRun {
 /// Most text runs a canvas records.
 const MAX_TEXT_RUNS: usize = 100_000;
 
+/// Where a canvas puts the x its callers draw at: `x` itself, moved by `dx`, or mirrored
+/// (`dx - x`) in a visual that reads from right to left ([`Canvas::set_mirrored`]).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Place {
+    flip: bool,
+    dx: f32,
+}
+
 /// A drawing surface in logical (report) pixels.
 pub struct Canvas {
     pub pm: Pixmap,
@@ -440,8 +455,14 @@ pub struct Canvas {
     pub h: f32,
     /// The text drawn on this canvas (and on canvases composited into it).
     pub texts: Vec<TextRun>,
+    /// The series whose labels lie inside their bars with less than 4.5:1 of contrast, each with
+    /// its lowest ratio ([`Canvas::label_on`]).
+    pub faint: Vec<(String, f32)>,
     /// The hit regions recorded on this canvas (and on canvases composited into it).
     pub hits: Vec<crate::hits::Hit>,
+    /// The plot areas recorded on this canvas (and on canvases composited into it), which the
+    /// hits' `stop` numbers.
+    pub plots: Vec<crate::hover::Plot>,
     /// The bottom of the plot a cartesian chart drew on this canvas (above its category
     /// labels), for the small multiples' rules.
     pub plot_bottom: Option<f32>,
@@ -455,6 +476,9 @@ pub struct Canvas {
     backdrop: Option<Pixmap>,
     /// The LCD filter (tests compare it with others).
     lcd_taps: [u32; 5],
+    place: Place,
+    /// The boxes (device pixels) of the marks high contrast hatched, which a text keeps clear of.
+    hatched: Vec<Rect>,
 }
 
 /// Largest coverage mask of one subpixel run (bytes, 3 per device pixel): a larger run is drawn
@@ -472,6 +496,20 @@ fn finite(x: f32) -> f32 {
 }
 
 impl Canvas {
+    /// Notes a label of `series` written in `ink` inside a bar filled with `fill`, when a reader
+    /// may not tell them apart (WCAG 2.1, 1.4.3: 4.5:1).
+    pub fn label_on(&mut self, series: &str, ink: Rgb, fill: Rgb) {
+        let ratio = ink.contrast(fill);
+        if ratio < 4.5 {
+            self.faint_label(series, ratio);
+        }
+    }
+    fn faint_label(&mut self, series: &str, ratio: f32) {
+        match self.faint.iter_mut().find(|f| f.0 == series) {
+            Some(f) => f.1 = f.1.min(ratio),
+            None => self.faint.push((series.to_string(), ratio)),
+        }
+    }
     /// A transparent canvas of `w`×`h` logical pixels; `None` when too large or empty.
     pub fn new(w: f32, h: f32, scale: f32) -> Option<Canvas> {
         let pw = (finite(w) * scale).ceil().max(1.0);
@@ -486,7 +524,9 @@ impl Canvas {
             w: finite(w).max(0.0),
             h: finite(h).max(0.0),
             texts: Vec::new(),
+            faint: Vec::new(),
             hits: Vec::new(),
+            plots: Vec::new(),
             plot_bottom: None,
             rec: RefCell::new(match VECTOR.with(Cell::get) {
                 0 => None,
@@ -498,7 +538,65 @@ impl Canvas {
             lcd: false,
             backdrop: None,
             lcd_taps: LCD_FILTER,
+            place: Place::default(),
+            hatched: Vec::new(),
         })
+    }
+
+    /// Turns the drawing for a visual that reads from right to left (docs/right-to-left.md), or
+    /// back: from then on everything is drawn, and every hit recorded, as in a mirror along the
+    /// canvas's width, except that texts and images keep their own direction inside the mirrored
+    /// place they take (a text's start is at its right, a slanted one leans the other way). The
+    /// layers made from this canvas are turned too ([`Canvas::layer`]). A visual is drawn with
+    /// the same code either way.
+    pub fn set_mirrored(&mut self, on: bool) {
+        self.place = if on {
+            Place {
+                flip: true,
+                dx: self.axis() as f32 / self.scale.max(1e-6),
+            }
+        } else {
+            Place::default()
+        };
+    }
+
+    /// Draws what keeps its own direction in a turned visual (an arrow icon, a tick) in the box
+    /// from `x`, `w` wide, at the mirrored place of that box.
+    pub(crate) fn upright(&mut self, x: f32, w: f32, draw: impl FnOnce(&mut Canvas)) {
+        let before = self.place;
+        if before.flip {
+            self.place = Place {
+                flip: false,
+                dx: before.dx - 2.0 * finite(x) - finite(w),
+            };
+        }
+        draw(self);
+        self.place = before;
+    }
+
+    /// The canvas's width in whole device pixels: a mirror along it keeps whole pixels whole.
+    fn axis(&self) -> i64 {
+        (self.w * self.scale).round() as i64
+    }
+
+    /// Runs `draw` on the canvas's own pixels, for a place already worked out.
+    fn placed<R>(&mut self, draw: impl FnOnce(&mut Canvas) -> R) -> R {
+        let before = std::mem::take(&mut self.place);
+        let out = draw(self);
+        self.place = before;
+        out
+    }
+
+    /// The left edge, in device pixels, of a layer `w` wide drawn at `x`.
+    fn layer_px(&self, x: f32, w: f32) -> i64 {
+        let s = self.scale;
+        if self.place.flip {
+            (self.place.dx * s).round() as i64
+                - (finite(x) * s).round() as i64
+                - (finite(w).max(0.0) * s).round() as i64
+        } else {
+            (finite(x + self.place.dx) * s).round() as i64
+        }
     }
 
     /// Turns subpixel (LCD, RGB horizontal stripes) antialiasing of upright text on or off (off
@@ -519,6 +617,7 @@ impl Canvas {
     /// layer is drawn).
     pub fn layer(&self, x: f32, y: f32, w: f32, h: f32) -> Option<Canvas> {
         let mut c = Canvas::new(w, h, self.scale)?;
+        c.set_mirrored(self.place.flip);
         if !self.lcd {
             return Some(c);
         }
@@ -532,7 +631,7 @@ impl Canvas {
             return Some(c);
         };
         // the offset `draw` uses
-        let px = (finite(x) * self.scale).round() as i64;
+        let px = self.layer_px(x, w);
         let py = (finite(y) * self.scale).round() as i64;
         let (pw, ph) = (i64::from(self.pm.width()), i64::from(self.pm.height()));
         let src = self.pm.pixels();
@@ -584,7 +683,18 @@ impl Canvas {
     }
 
     fn tf(&self) -> Transform {
-        Transform::from_scale(self.scale, self.scale)
+        let s = Transform::from_scale(self.scale, self.scale);
+        if self.place == Place::default() {
+            s
+        } else {
+            s.pre_concat(self.placing())
+        }
+    }
+
+    /// From the x callers draw at to the canvas's ([`Place`]).
+    fn placing(&self) -> Transform {
+        let sx = if self.place.flip { -1.0 } else { 1.0 };
+        Transform::from_row(sx, 0.0, 0.0, 1.0, self.place.dx, 0.0)
     }
 
     /// Whether this canvas records vector operations.
@@ -657,7 +767,7 @@ impl Canvas {
             self.push(
                 Op::Fill {
                     path: path.clone(),
-                    tf,
+                    tf: self.placing().pre_concat(tf),
                     color,
                     alpha: alpha.clamp(0.0, 1.0),
                 },
@@ -667,6 +777,9 @@ impl Canvas {
     }
 
     pub fn fill(&mut self, c: Rgb, alpha: f32) {
+        if self.place != Place::default() {
+            return self.placed(|cv| cv.fill(c, alpha));
+        }
         if let Some(r) = self.rec.borrow_mut().as_mut() {
             // a fill replaces every pixel: what was recorded before is covered
             r.ops.clear();
@@ -691,6 +804,9 @@ impl Canvas {
             return;
         }
         if let Some(r) = Rect::from_xywh(finite(x), finite(y), finite(w).max(0.01), finite(h).max(0.01)) {
+            if high_contrast_on() && inks::fill_mark(self, &PathBuilder::from_rect(r), c, alpha) {
+                return;
+            }
             if self.recording() {
                 self.push_fill(&PathBuilder::from_rect(r), Transform::identity(), c, alpha);
             }
@@ -715,9 +831,7 @@ impl Canvas {
         if let Some((c, a)) = fill
             && a > 0.0
         {
-            self.push_fill(&path, Transform::identity(), c, a);
-            self.pm
-                .fill_path(&path, &c.paint(a), FillRule::Winding, self.tf(), None);
+            self.fill_path(&path, c, a);
         }
         if let Some((c, wd, dash)) = stroke {
             self.stroke_path(&path, c, 1.0, wd, dash, false);
@@ -762,7 +876,7 @@ impl Canvas {
             self.push(
                 Op::Stroke {
                     path: path.clone(),
-                    tf,
+                    tf: self.placing().pre_concat(tf),
                     color: color.shown(),
                     alpha: alpha.clamp(0.0, 1.0),
                     width,
@@ -801,19 +915,25 @@ impl Canvas {
 
     pub fn polyline(&mut self, pts: &[(f32, f32)], c: Rgb, alpha: f32, width: f32, dash: Dash) {
         if let Some(p) = poly(pts, false) {
-            self.stroke_path(&p, c, alpha, width, dash, true);
+            self.stroke(&p, c, alpha, width, dash);
         }
     }
 
     pub fn polygon(&mut self, pts: &[(f32, f32)], c: Rgb, alpha: f32) {
         if let Some(p) = poly(pts, true) {
-            self.push_fill(&p, Transform::identity(), c, alpha);
-            self.pm
-                .fill_path(&p, &c.paint(alpha), FillRule::Winding, self.tf(), None);
+            self.fill_path(&p, c, alpha);
         }
     }
 
+    /// Fills `p`; in high contrast a data colour's own hatching ([`crate::inks`]).
     pub fn fill_path(&mut self, p: &tiny_skia::Path, c: Rgb, alpha: f32) {
+        if !inks::fill_mark(self, p, c, alpha) {
+            self.fill_plain(p, c, alpha);
+        }
+    }
+
+    /// Fills `p` in one colour, whatever it stands for.
+    pub(crate) fn fill_plain(&mut self, p: &tiny_skia::Path, c: Rgb, alpha: f32) {
         self.push_fill(p, Transform::identity(), c, alpha);
         self.pm
             .fill_path(p, &c.paint(alpha), FillRule::Winding, self.tf(), None);
@@ -843,7 +963,7 @@ impl Canvas {
             self.push(
                 Op::Gradient {
                     path: p.clone(),
-                    tf: Transform::identity(),
+                    tf: self.placing(),
                     top,
                     bottom,
                     y0,
@@ -891,8 +1011,39 @@ impl Canvas {
         );
     }
 
+    /// Strokes `p`; in high contrast a series' line with its own dash ([`crate::inks`]).
     pub fn stroke(&mut self, p: &tiny_skia::Path, c: Rgb, alpha: f32, width: f32, dash: Dash) {
+        if !inks::line_mark(self, p, c, alpha, width, dash) {
+            self.stroke_round(p, c, alpha, width, dash);
+        }
+    }
+
+    /// Strokes `p` with round caps and joins, whatever its colour stands for.
+    pub(crate) fn stroke_round(&mut self, p: &tiny_skia::Path, c: Rgb, alpha: f32, width: f32, dash: Dash) {
         self.stroke_path(p, c, alpha, width, dash, true);
+    }
+
+    /// Strokes `p` with butt caps, whatever its colour stands for.
+    pub(crate) fn stroke_plain(&mut self, p: &tiny_skia::Path, c: Rgb, alpha: f32, width: f32, dash: Dash) {
+        self.stroke_path(p, c, alpha, width, dash, false);
+    }
+
+    /// The canvas's corners in the pixels callers draw at.
+    pub(crate) fn corners(&self) -> [(f64, f64); 4] {
+        let x = |x: f32| {
+            f64::from(if self.place.flip {
+                self.place.dx - x
+            } else {
+                x - self.place.dx
+            })
+        };
+        let (x0, x1, y1) = (x(0.0), x(self.w), f64::from(self.h));
+        [(x0, 0.0), (x1, 0.0), (x1, y1), (x0, y1)]
+    }
+
+    /// Notes a mark drawn hatched, which a text over it keeps clear of.
+    pub(crate) fn note_hatched(&mut self, p: &tiny_skia::Path) {
+        self.hatched.extend(p.bounds().transform(self.tf()));
     }
 
     pub fn stroke_tf(&mut self, p: &tiny_skia::Path, c: Rgb, width: f32, t: Transform) {
@@ -908,6 +1059,11 @@ impl Canvas {
     }
 
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, fill: Option<(Rgb, f32)>, stroke: Option<(Rgb, f32)>) {
+        if let Some((c, a)) = fill
+            && inks::point_mark(self, (finite(cx), finite(cy)), finite(r).max(0.05), c, a)
+        {
+            return;
+        }
         let Some(p) = PathBuilder::from_circle(finite(cx), finite(cy), finite(r).max(0.05)) else {
             return;
         };
@@ -923,6 +1079,22 @@ impl Canvas {
     pub fn text(&mut self, fonts: &FontBook, t: &Text<'_>, x: f32, y: f32) -> f32 {
         if t.text.is_empty() || t.alpha <= 0.0 {
             return 0.0;
+        }
+        let Place { flip, dx } = self.place;
+        if flip {
+            let mirrored = Text {
+                anchor: match t.anchor {
+                    Anchor::Start => Anchor::End,
+                    Anchor::Middle => Anchor::Middle,
+                    Anchor::End => Anchor::Start,
+                },
+                rotate: -t.rotate,
+                ..t.clone()
+            };
+            return self.placed(|cv| cv.text(fonts, &mirrored, dx - finite(x), y));
+        }
+        if dx != 0.0 {
+            return self.placed(|cv| cv.text(fonts, t, finite(x) + dx, y));
         }
         // upright raster text is hinted at the device size (vertical hinting: stems and
         // x-heights on whole rows); rotated text keeps the unhinted outlines, and so does the
@@ -953,6 +1125,7 @@ impl Canvas {
         }
         // high contrast: the text's colour mapped, then black or white by what it lands on
         let color = if high_contrast_on() {
+            self.clear_hatching(base, width, asc, desc);
             self.contrast_text(t.color, base, width, asc, desc)
         } else {
             t.color
@@ -1020,6 +1193,45 @@ impl Canvas {
             self.pm.fill_rect(r, &paint, base, None);
         }
         width
+    }
+
+    /// Clears the page under a run of text (laid out as for [`Canvas::contrast_text`]) that lands on
+    /// a hatching, on which no colour reads; a solid mark beside it stays.
+    fn clear_hatching(&mut self, base: Transform, width: f32, asc: f32, desc: f32) {
+        let Some(plate) = Rect::from_xywh(-2.0, -asc, finite(width) + 4.0, finite(asc + desc)) else {
+            return;
+        };
+        let under = plate.transform(base);
+        let on = |h: &Rect| under.is_some_and(|b| b.intersect(h).is_some());
+        if !self.hatched.iter().any(on) {
+            return;
+        }
+        let (mut light, mut seen) = (0u32, 0u32);
+        for i in 0..24u8 {
+            for j in 0..8u8 {
+                let mut pt = [tiny_skia::Point::from_xy(
+                    width * (f32::from(i) + 0.5) / 24.0,
+                    (asc + desc) * (f32::from(j) + 0.5) / 8.0 - asc,
+                )];
+                base.map_points(&mut pt);
+                let [p] = pt;
+                if p.x >= 0.0 && p.y >= 0.0 {
+                    seen += 1;
+                    light += self.pm.pixel(p.x as u32, p.y as u32).map_or(0, |p| {
+                        let p = p.demultiply();
+                        u32::from(p.alpha() >= 128 && Rgb(p.red(), p.green(), p.blue()).lum() > 0.3)
+                    });
+                }
+            }
+        }
+        // on a solid mark the text takes black
+        if light * 100 > seen * 92 {
+            return;
+        }
+        let s = 1.0 / self.scale.max(0.01);
+        // from the device back to the canvas's own pixels, which `fill_path_tf` takes
+        let local = Transform::from_scale(s, s).pre_concat(base);
+        self.fill_path_tf(&PathBuilder::from_rect(plate), Rgb::WHITE, 1.0, local);
     }
 
     /// The high-contrast colour of text `c` laid out at device transform `base` (`width` wide,
@@ -1276,13 +1488,24 @@ impl Canvas {
         if let Some(h) = h
             && self.hits.len() < crate::hits::MAX_HITS
         {
-            self.hits.push(h);
+            let Place { flip, dx } = self.place;
+            self.hits.push(match (flip, dx != 0.0) {
+                (true, _) => h.mirrored(dx),
+                (false, true) => h.moved(dx, 0.0),
+                (false, false) => h,
+            });
         }
+    }
+
+    /// Records a plot area, where the drawing puts it.
+    pub(crate) fn plot(&mut self, p: crate::hover::Plot) {
+        let Place { flip, dx } = self.place;
+        self.plots.push(if flip { p.mirrored(dx) } else { p });
     }
 
     /// Composites `other` at logical position (`x`, `y`) with `opacity`.
     pub fn draw(&mut self, other: &Canvas, x: f32, y: f32, opacity: f32) {
-        let px = (finite(x) * self.scale).round() as i32;
+        let px = self.layer_px(x, other.w) as i32;
         let py = (finite(y) * self.scale).round() as i32;
         if self.recording()
             && opacity > 0.0
@@ -1327,6 +1550,10 @@ impl Canvas {
                 alpha: r.alpha * opacity.min(1.0),
                 ..r.clone()
             }));
+            let base = crate::hover::absorb(&mut self.plots, &other.plots, (ox, oy), (cw, ch));
+            for (series, ratio) in &other.faint {
+                self.faint_label(series, *ratio);
+            }
             let room = crate::hits::MAX_HITS.saturating_sub(self.hits.len());
             self.hits.extend(
                 other
@@ -1337,7 +1564,11 @@ impl Canvas {
                         x < other.w && y < other.h && x + w > 0.0 && y + hh > 0.0
                     })
                     .take(room)
-                    .map(|h| h.moved(ox, oy)),
+                    .map(|h| {
+                        let mut out = h.moved(ox, oy);
+                        out.stop = h.stop.zip(base).map(|((p, s), b)| (p.saturating_add(b), s));
+                        out
+                    }),
             );
         }
     }
@@ -1348,6 +1579,15 @@ impl Canvas {
         let ih = img.height() as f32;
         if iw <= 0.0 || ih <= 0.0 || w <= 0.0 || h <= 0.0 {
             return;
+        }
+        if self.place != Place::default() {
+            let Place { flip, dx } = self.place;
+            let at = if flip {
+                dx - finite(x) - finite(w)
+            } else {
+                finite(x) + dx
+            };
+            return self.placed(|cv| cv.image(img, at, y, w, h, opacity));
         }
         if self.recording() && opacity > 0.0 {
             self.push(
@@ -1695,6 +1935,38 @@ mod tests {
         assert!(svg_path("M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z").is_some());
         assert!(svg_path("").is_none());
         assert!(svg_path("M1").is_none());
+    }
+
+    /// What a PDF is written from is turned as the pixels are, layers included.
+    #[test]
+    fn a_mirrored_canvas_records_its_shapes_in_the_mirror() {
+        let _recording = VectorScope::new();
+        let mut cv = Canvas::new(100.0, 20.0, 1.0).expect("canvas");
+        cv.set_mirrored(true);
+        let mut inner = cv.layer(10.0, 0.0, 50.0, 20.0).expect("layer");
+        inner.rect(5.0, 0.0, 10.0, 10.0, Rgb(255, 0, 0), 1.0);
+        cv.draw(&inner, 10.0, 0.0, 1.0);
+        let left =
+            |cv: &Canvas| (0..cv.pm.width()).find(|x| cv.pm.pixel(*x, 5).is_some_and(|p| p.alpha() > 0));
+        assert_eq!(left(&cv), Some(75), "100 - (10 + 5 + 10)");
+        let Some((LayerBody::Vector(ops), _)) = cv.take_ops() else {
+            panic!("no shapes recorded");
+        };
+        let [
+            Op::Layer {
+                x,
+                body: LayerBody::Vector(inner),
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            panic!("one layer");
+        };
+        let [Op::Fill { path, tf, .. }] = inner.as_slice() else {
+            panic!("one rectangle");
+        };
+        let shown = path.clone().transform(*tf).expect("a rectangle").bounds();
+        assert_eq!(x + shown.left(), 75.0);
     }
 
     #[test]

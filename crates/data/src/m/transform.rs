@@ -12,7 +12,7 @@
 //! here: BIcraft writes the English names, or its own French ones, `step_names.rs`).
 
 use super::catalog::identifier;
-use super::eval::MS_PER_DAY;
+use crate::value::MS_PER_DAY;
 
 /// `name` as an M identifier: as written when regular, else `#"…"` with the text escapes
 /// (`""`, `#(#)`, `#(lf)`), which quoted identifiers share with text literals.
@@ -36,7 +36,7 @@ pub enum Literal {
     Date(i32, u32, u32),
     /// `#datetime(year, month, day, hour, minute, second)`.
     DateTime(i32, u32, u32, u32, u32, u32),
-    /// `#duration(days, hours, minutes, seconds)`, in milliseconds (the evaluator's unit).
+    /// `#duration(days, hours, minutes, seconds)`, in milliseconds.
     Duration(i64),
 }
 

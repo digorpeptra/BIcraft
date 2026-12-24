@@ -264,3 +264,24 @@ fn ctrl_right_opens_a_dropdown_slicers_list_of_radio_buttons() {
     assert!(h.state().popup.is_none());
     assert_eq!(focused(&h), Some(crate::visual_focus::id("drop")));
 }
+
+/// From right to left (G256) the next tile is at the left, and so is the key that goes to it.
+#[test]
+fn the_left_arrow_goes_on_in_a_slicer_read_from_right_to_left() {
+    let mut h = app_of(tiles_session);
+    let page = page(&h);
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "page.set_direction",
+            params: json!({"page": page, "visual": "tiles", "direction": "rtl"}),
+        },
+        crate::app::Then::Nothing,
+    );
+    settle(&mut h);
+    enter(&mut h, "tiles");
+    assert_eq!(focused(&h), Some(crate::slicer_items::id("tiles", 0)));
+    press(&mut h, Key::ArrowLeft, Modifiers::NONE);
+    assert_eq!(focused(&h), Some(crate::slicer_items::id("tiles", 1)));
+    press(&mut h, Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(focused(&h), Some(crate::slicer_items::id("tiles", 0)));
+}

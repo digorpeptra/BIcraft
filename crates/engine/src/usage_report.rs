@@ -231,6 +231,20 @@ fn walk_doc(v: &Value, class: &Class, f: &mut dyn FnMut(ReportRef, &Class)) {
     walk(v, &mut scope, class, 0, f);
 }
 
+/// Calls `f` with the table, hierarchy and level of every hierarchy level `v` names.
+pub(crate) fn level_refs(v: &Value, f: &mut dyn FnMut(&str, &str, &str)) {
+    walk_doc(v, &Class::Default, &mut |r, _| {
+        if let ReportRef::Level {
+            table,
+            hierarchy,
+            level,
+        } = &r
+        {
+            f(table, hierarchy, level);
+        }
+    });
+}
+
 /// Calls `f` for every model reference of `r` (report-level measures excepted) with its usage
 /// (`report` names the report in each usage).
 pub(crate) fn report_refs(report: &str, r: &Report, f: &mut dyn FnMut(ReportRef, Value)) {
@@ -307,6 +321,14 @@ pub(crate) fn report_refs(report: &str, r: &Report, f: &mut dyn FnMut(ReportRef,
                 emit(f, scope, None, v, Class::Filter);
             }
             for (k, v) in visual.visual_extra.iter().chain(visual.extra.iter()) {
+                // the stored query of a visual whose fields were edited is replaced when the
+                // report is written: what it no longer has is no use
+                if k == "query"
+                    && let Some(now) = bicraft_report::query::effective(visual)
+                {
+                    emit(f, scope, None, &now, descend(&Class::Default, k));
+                    continue;
+                }
                 emit(f, scope, None, v, descend(&Class::Default, k));
             }
         }

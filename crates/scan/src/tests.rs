@@ -1218,3 +1218,44 @@ fn a_union_counts_the_same_by_bitmap_and_by_sorting() {
         "{marked} by bitmap, {sorted} by sorting"
     );
 }
+
+#[test]
+fn value_counts_match_a_naive_count() {
+    let mut seed = 11u64;
+    let mut next = |n: u64| {
+        seed = splitmix(seed);
+        seed % n
+    };
+    // (rows over several tasks, few and many groups, a group without rows)
+    for (n, groups, card) in [
+        (0usize, 3u64, 5u64),
+        (5000, 1, 7),
+        (150_000, 40, 90_000),
+        (150_000, 3000, 50),
+    ] {
+        let keys: Vec<u32> = (0..n).map(|_| next(groups) as u32).collect();
+        let vals: Vec<u32> = (0..n).map(|_| next(card) as u32).collect();
+        let packed = pack(&vals, 4096);
+        let kept: Vec<bool> = (0..n).map(|_| next(10) > 0).collect();
+        let key = Key::new(vec![KeyPart {
+            codes: Col::Plain(&keys),
+            lut: None,
+            card: groups as usize + 1,
+        }])
+        .unwrap();
+        for filtered in [false, true] {
+            let mut sel = Selection::all(n);
+            if filtered {
+                sel.masks.push(&kept);
+            }
+            let got = value_counts(&sel, &key, Col::Packed(&packed)).unwrap();
+            let mut want = std::collections::BTreeMap::new();
+            for i in (0..n).filter(|i| !filtered || kept[*i]) {
+                *want.entry((keys[i] as usize, vals[i])).or_insert(0u64) += 1;
+            }
+            let of = |g: usize| got.group(g).map(move |(c, k)| ((g, c), k));
+            let got: Vec<_> = (0..=groups as usize).flat_map(of).collect();
+            assert_eq!(got, want.into_iter().collect::<Vec<_>>());
+        }
+    }
+}

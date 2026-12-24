@@ -73,7 +73,11 @@ pub struct Tokens {
     pub canvas: Color32,
     pub text: Color32,
     pub text_dim: Color32,
+    /// Hints, counts, shortcuts, the names of hidden objects: the lightest text to read.
     pub text_faint: Color32,
+    /// The text and the marks of a greyed control, and nothing else: below the contrast of a text.
+    pub disabled: Color32,
+    /// The outline of fields, lists and check boxes: 3:1 on what is around them.
     pub border: Color32,
     pub separator: Color32,
     pub hover: Color32,
@@ -129,8 +133,9 @@ impl Tokens {
             canvas: rgb(0xf0f0f0),
             text: rgb(0x242424),
             text_dim: rgb(0x5c5c5c),
-            text_faint: rgb(0x999999),
-            border: rgb(0xd6d6d6),
+            text_faint: rgb(0x666666),
+            disabled: rgb(0x999999),
+            border: rgb(0x858585),
             separator: rgb(0xe1e1e1),
             hover: rgb(0xebebeb),
             pressed: rgb(0xdedede),
@@ -146,7 +151,7 @@ impl Tokens {
             accent_pressed: DARK_AMBER,
             accent_text: SLATE,
             contextual: rgb(0x9a5a00),
-            ring: DARK_AMBER,
+            ring: rgb(0xc87609),
             focus: rgb(0x0b57d0),
             accent_soft: rgba(0xf2a516, 40),
             guide: AMBER,
@@ -174,8 +179,9 @@ impl Tokens {
             canvas: rgb(0x1e1e1e),
             text: rgb(0xeeeeee),
             text_dim: rgb(0xbbbbbb),
-            text_faint: rgb(0x888888),
-            border: rgb(0x4a4a4a),
+            text_faint: rgb(0xb4b4b4),
+            disabled: rgb(0x888888),
+            border: rgb(0x8c8c8c),
             separator: rgb(0x484848),
             hover: rgb(0x404040),
             pressed: rgb(0x4c4c4c),
@@ -222,6 +228,7 @@ impl Tokens {
             text: rgb(0xffffff),
             text_dim: rgb(0xe6e6e6),
             text_faint: rgb(0xb3b3b3),
+            disabled: rgb(0xb3b3b3),
             border: rgb(0xffffff),
             separator: rgb(0xb3b3b3),
             hover: rgb(0x333333),
@@ -298,6 +305,8 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
     v.warn_fg_color = t.warn;
     v.error_fg_color = t.err;
     v.override_text_color = Some(t.text);
+    // the hints of empty fields, and egui's weak text
+    v.weak_text_color = Some(t.text_faint);
     v.text_cursor.stroke = Stroke::new(2.0, t.text);
     for w in [
         &mut v.widgets.noninteractive,
@@ -453,6 +462,7 @@ mod tests {
             for (fg, what) in [
                 (t.text, "text"),
                 (t.text_dim, "text_dim"),
+                (t.text_faint, "text_faint"),
                 (t.contextual, "contextual"),
                 (t.err, "err"),
                 (t.warn, "warn"),
@@ -482,7 +492,7 @@ mod tests {
             }
             assert!(contrast(t.err_text, t.err_soft.to_opaque()) >= 4.5 || t.dark);
             let ring = contrast(t.ring, t.card);
-            assert!(ring >= 2.9, "{name}: ring on card is {ring:.2}:1");
+            assert!(ring >= 3.0, "{name}: ring on card is {ring:.2}:1");
         }
         // white on amber does not read: the reason for slate text
         assert!(contrast(Color32::WHITE, AMBER) < 3.0);

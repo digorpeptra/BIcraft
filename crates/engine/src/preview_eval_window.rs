@@ -147,7 +147,7 @@ fn order_cmp(lang: TextOrder, a: &V, b: &V, desc: bool, blanks: Blanks) -> Order
                     // blank text (or boolean) before every value
                     let before = match other {
                         V::Num(x) | V::Date(x) => *x >= 0.0,
-                        V::Cur(n) => *n >= 0,
+                        V::Cur(n) | V::Whole(n) => *n >= 0,
                         _ => true,
                     };
                     before != desc

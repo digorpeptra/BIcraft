@@ -160,7 +160,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ui.label(l.t("Group", "Groupe"));
             ui.horizontal(|ui| {
                 let group = ui.add(
-                    egui::TextEdit::singleline(&mut app.sync.group)
+                    crate::text_box::TextEdit::singleline(&mut app.sync.group)
                         .desired_width((ui.available_width() - 40.0).max(60.0))
                         .hint_text(l.t("Group name", "Nom du groupe")),
                 );

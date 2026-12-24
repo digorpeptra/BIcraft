@@ -51,7 +51,9 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+            return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
+        }
         Literal::Text(t) => text_literal(t),
         Literal::Date { year, month, day } => {
             if !(1..=9999).contains(year) {
@@ -369,5 +371,51 @@ mod tests {
             "SELECT CAST(SUM(`id`) AS SIGNED) AS `s` FROM t HAVING COUNT(*) > 0"
         );
         assert!(select(&q, "t", &cols(), &[]).is_err());
+    }
+
+    /// The groups filtered, sorted and cut around the grouping's statement, and a joined table cut.
+    #[test]
+    fn groups_are_filtered_sorted_and_cut() {
+        let q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec!["name".into()],
+                aggregates: vec![Aggregate {
+                    name: "s".into(),
+                    function: AggFn::Sum("big".into()),
+                }],
+            }),
+            joins: vec![Join {
+                table: vec!["shop.c".into()],
+                filter: vec![Pred::NotNull("cid".into())],
+                keys: vec![JoinKey {
+                    left: "id".into(),
+                    right: "cid".into(),
+                    alias: "bicraft_join0_key0".into(),
+                    collation: None,
+                    upper: None,
+                }],
+                columns: vec![("name".into(), "name".into())],
+            }],
+            join_limits: vec![(0, 9)],
+            having: vec![Pred::Compare {
+                column: "s".into(),
+                op: CmpOp::Ge,
+                value: Literal::Int(5),
+            }],
+            sort: vec![SortKey {
+                column: "s".into(),
+                descending: true,
+            }],
+            limit: Some(3),
+            ..Default::default()
+        };
+        let c = vec![col("cid", RemoteType::Int32), col("name", RemoteType::Text)];
+        assert_eq!(
+            select(&q, "t", &cols(), &[("c".into(), c)]).unwrap(),
+            "SELECT `name`, `s` FROM (SELECT `name`, CAST(SUM(`big`) AS SIGNED) AS `s` FROM t LEFT JOIN \
+             (SELECT `cid` AS `bicraft_join0_key0`, `name` AS `name` FROM c WHERE `cid` IS NOT NULL LIMIT 9) \
+             AS `bicraft_join0` ON `id` = `bicraft_join0_key0` GROUP BY `name`) AS `bicraft_groups` \
+             WHERE `s` >= 5 ORDER BY `s` DESC LIMIT 3"
+        );
     }
 }

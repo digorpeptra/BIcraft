@@ -21,8 +21,8 @@ const MAX_SCROLLED: usize = 10_000;
 
 /// The reader's scroll positions `scroll` of an export's params: `{visual name: first item
 /// shown}` (a table's or matrix's body row, a chart's category or step, a slicer's item, a small
-/// multiple; a grid's first column under `bicraft_render::hits::across_key`), as the app keeps
-/// them. Empty when absent.
+/// multiple; a grid's first column under `bicraft_render::hits::across_key`, a legend's first entry
+/// under `legend_key`), as the app keeps them. Empty when absent.
 pub(crate) fn scroll_param(p: &Value) -> Result<HashMap<String, usize>, String> {
     let bad = || {
         format!(

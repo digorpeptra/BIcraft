@@ -62,14 +62,59 @@ embedded and are embedded on first use (docs/community-visuals.md "Built in by d
 
 **BIcraft never runs a custom visual's JavaScript.** The Visualizations pane lists each embedded
 visual with the icon from its `.pbiviz.json` (`content.iconBase64`); a visual of that type is drawn
-as a labelled placeholder: the icon above the visual's display name and title (`bicraft_render`,
-docs/render.md). The snapshot carries both (`report.custom_visuals`, a visual's `custom_visual`,
+as a labelled placeholder: the icon above the visual's display name, its title and the fields it
+holds, a line per data role (`bicraft_render`, docs/render.md). The snapshot carries them (`report.custom_visuals`, a visual's `custom_visual`,
 docs/view-snapshot.md). The BIcraft Spec visual is the exception: BIcraft wrote its script and draws its
 spec with the renderer's own layout ([spec-visual.md](spec-visual.md)).
 
 Not checked against Desktop: a package whose `.pbiviz.json` is not named `<guid>.pbiviz.json` (its
 item path then names its own file), and Desktop's own import dialog (whether it replaces a visual
 of the same guid without asking).
+
+## Data roles
+
+Sources (Microsoft Learn, read 2026-12-23): [Capabilities and properties of Power BI
+visuals](https://learn.microsoft.com/en-us/power-bi/developer/visuals/capabilities)
+(`dataRoles`), [Understand data view mapping in Power BI
+visuals](https://learn.microsoft.com/en-us/power-bi/developer/visuals/dataview-mappings)
+(`conditions`), [Add drill-down support in Power
+BI](https://learn.microsoft.com/en-us/power-bi/developer/visuals/drill-down-support)
+(`drilldown`), [Add the locale in Power BI for Power BI
+visuals](https://learn.microsoft.com/en-us/power-bi/developer/visuals/localization)
+(`displayNameKey`); the names of the keys, with `descriptionKey`, `kind` and `areHierarchicallyRelated` of a condition,
+from `schema.capabilities.json` of the MIT `powerbi-visuals-api` 5.11.2.
+
+What a visual takes is said by `capabilities` of its `.pbiviz.json`:
+
+| Key | What it says |
+|---|---|
+| `dataRoles[]` | the field wells: `name` (used by everything else), `displayName` (what the pane shows), `kind` (`Grouping`: columns; `Measure`: values; `GroupingOrMeasure`: either), `description` |
+| `displayNameKey`, `descriptionKey` | the key of the same text in `stringResources`, by locale |
+| `dataViewMappings[].conditions[]` | how many fields each role takes: `{role: {min, max, kind}}`. A mapping is valid when the fields meet **one** of its conditions; a role a condition does not name takes any number; a mapping without conditions takes any fields; each valid mapping gives the visual a data view |
+| `dataViewMappings[].single` | a single value: one measure field, and no data view with a second one |
+| `drilldown.roles[]` | roles that take several fields as the levels of a drill, their `max` staying 1 |
+
+BIcraft (`crates/engine/src/custom_visual_roles.rs`, 2026-12-23) reads them from the package a
+report embeds, as hostile input (64 roles, 256 conditions, texts capped), and never reads the
+script for it:
+
+- The Build pane shows a well per role, in the package's order, under its `displayName` in the
+  window's language (the locale, else another of the same language, else the plain text). Pointing
+  at the caption gives the description, what the role takes, the most fields and the role's name.
+  The most fields of a role is the largest `max` among the conditions, none when one of them does
+  not limit it.
+- `visual.add`, `visual.bind`, `visual.move_field`, `visual.set_aggregation`,
+  `visual.bind_hierarchy` and `report.apply` check a binding as for a built-in visual
+  (docs/mcp.md "Roles"): an unknown role, a measure in a `Grouping` role, or more fields than any
+  condition takes are refused unless `force`; too few are a warning. `visual.set_type` moves the
+  fields to the roles that take them. The query and the projections are written as a built-in
+  visual's.
+- `report.validate` only warns of such fields: the rules are the documentation's, and what
+  Desktop accepts beyond them was not observed. A package that declares no role, or whose role
+  names do not read, is not checked.
+- `report.custom_visuals` lists `roles` and `role_conditions` of each embedded visual.
+
+`requiredTypes` and `preferredTypes` (a value of another type becomes null) are not read.
 
 ## Visual projects
 
@@ -84,7 +129,7 @@ A project is a folder that `pbiviz package` turns into a `.pbiviz`:
 
 | File | What BIcraft reads or writes |
 |---|---|
-| `pbiviz.json` | `visual` (`name`, `displayName`, `guid`, `visualClassName`, `version`, `description`, `supportUrl`, `gitHubUrl`), `apiVersion`, `author` (`name`, `email`), `assets.icon`, `style`, `capabilities` (the paths of those files) |
+| `pbiviz.json` | `visual` (`name`, `displayName`, `guid`, `visualClassName`, `version`, `description`, `supportUrl`, `gitHubUrl`), `apiVersion`, `author` (`name`, `email`), `assets.icon`, `style`, `capabilities` (the paths of those files), `externalJS` and `stringResources` (lists of paths, below) |
 | `capabilities.json` | `dataRoles` (`name`, `displayName`, `kind`: `Grouping`, `Measure`, `GroupingOrMeasure`), `dataViewMappings`, `objects` (format objects: `displayName`, `properties` with a `type` such as `{bool: true}`, `{numeric: true}`, `{text: true}`, `{fill: {solid: {color: true}}}`), `privileges` |
 | `src/*.ts` | the visual's TypeScript; the entry is `tsconfig.json` `files[0]`, else `src/visual.ts`, and exports the class `visualClassName` |
 | `style/visual.css` | its styles (`pbiviz.json` `style`) |
@@ -98,10 +143,33 @@ package's `.pbiviz.json` as `stringResources: {"<locale>": {key: text}}`, where 
 `powerbi-visuals-webpack-plugin` writes them (`src/extractor/localization.js` and
 `getVisualConfig` in `src/index.js`, commit 8abcf7a5): a locale folder is ASCII letters, digits
 and `-`, at most 64 locales and 2,000 texts each; values that are not texts are left out, and a
-locale folder without its file is skipped with a warning. Since 2026-11-24 BIcraft's nine
+locale folder without its file is skipped with a warning. The files `pbiviz.json` `stringResources`
+names ("Power BI visual project structure"; each `{"locale": "fr-FR", "values": {key: text}}`,
+`schema.stringResources.json` of the MIT `powerbi-visuals-api`) are read first, and a folder's text replaces a file's of the same key, as in the plugin's
+`localization.js` (npm 5.0.4). A locale outside the page's table of supported languages is packed
+with a warning. Since 2026-11-24 BIcraft's nine
 visuals carry `en-US` and `fr-FR` texts for every data role and format name
-([bicraft-visuals.md](bicraft-visuals.md) "Names in English and French"); not yet seen in a
+([bicraft-visuals.md](bicraft-visuals.md) "Names in seven languages"); not yet seen in a
 French Desktop.
+
+### `externalJS`
+
+`externalJS` lists JavaScript libraries the visual uses, by path. Learn's [Power BI visual project
+structure](https://learn.microsoft.com/en-us/power-bi/developer/visuals/visual-project-structure)
+says that the `pbiviz` tool no longer takes them from its version 3; version 2.6.0 (npm,
+MIT, `lib/TypescriptCompiler.js`) put the files before the visual's script, in the order of the
+list, so they run as a page's own scripts and their global names are there for the visual
+(`declare const d3: any;` in its TypeScript). BIcraft does the same with files of the project:
+
+- a path under `node_modules` (an npm package), a web address, a path out of the folder and a file
+  that is not `.js` are refused at their line of `pbiviz.json`; at most 64 files, 4 MB each,
+  counted with the sources in the 16 MB;
+- a script that only Node can load is refused at its line: `import` / `export`, or a
+  `module.exports`, `exports.x` or `require("…")` outside any function. A library that tests for
+  Node first (UMD) passes, and finds a page;
+- each script stands on its own: a `;` before it, so that no call runs into the next script and a
+  first `"use strict"` holds for none of the others, and its last line naming a source map is
+  dropped.
 
 The host page runs the package's script, which registers the visual in
 `window.powerbi.visuals.plugins[<guid>]` as an `IVisualPlugin`: `name` (the guid), `displayName`,
@@ -118,22 +186,39 @@ The host page runs the package's script, which registers the visual in
   `metadata.objects` and offered to the format pane by `getFormattingModel`: a card per object, a
   slice per property with the `ToggleSwitch`, `ColorPicker`, `NumUpDown` or `TextInput` control),
   `style/visual.css` and an icon BIcraft draws (three bars on a tile).
-- `visual.build {folder, out?}` compiles the TypeScript with swc (`bicraft_tsbuild`): the `.ts`
+- `visual.build {folder, out?, minify?, source_map?}` compiles the TypeScript with swc (`bicraft_tsbuild`): the `.ts`
   and `.js` files under `src/` are read in memory (capped: 512 files, 4 MB each, 16 MB in all,
   brackets nested at most 500 deep; links and `node_modules` skipped), types are stripped
   (type-only imports such as `powerbi-visuals-api` go with them; types are not checked), the
   relative imports are bundled with a registration module of BIcraft's into one script wrapped in
-  a function, written to `dist/visual.js` by default. Refused, with the reason: a package import
-  that is still there after the strip (npm packages: there is no `node_modules`), an import cycle,
-  a `.tsx` or LESS file, a path in `pbiviz.json` that leaves the folder, an entry that does not
-  export the class.
-- `visual.pack {folder, out?}` builds the same way and writes `dist/<guid>.<version>.pbiviz`:
+  a function, after the `externalJS` scripts, written to `dist/visual.js` by default. Refused, with
+  the file, the line and the column: a package import
+  that is still there after the strip (npm packages: there is no `node_modules`), a `require("…")`
+  of the module itself, an `import("…")` of a file or a package, an import cycle,
+  a `.tsx` file, LESS, a path in `pbiviz.json` that leaves the folder. An entry that does not
+  export the class is refused too.
+- `minify` and `source_map` (off by default, as BIcraft's own packages are written) are the
+  counterparts of the `pbiviz` tool's `--no-minify` and of its `inline-source-map`:
+  - **`minify`** (`crates/tsbuild/src/minify.rs`): local names become one or two letters
+    (the `name` of a function or class changes with it); comments, line ends and spaces go. Global names, property names and what a direct `eval` or a `with` could
+    read stay, and so do the comments of `externalJS` that state a licence (`/*!`, `@license`,
+    `@preserve`, a copyright line). No code is dropped or rewritten, unlike with Terser. A library
+    that is no smaller for it is kept as it is. The style sheet loses its comments and spaces
+    (`css.rs`) and the package's JSON its indentation. Three libraries of 1.31 MB put before a
+    small visual (d3 7.9.0, lodash 4.17.21, moment 2.30.1) make a script of 0.43 MB (measured
+    2026-12-23), which answered a few calls of each in Node as the script that is not minified does.
+  - **`source_map`** (`srcmap.rs`): a version 3 source map (ECMA-426) with the project's files and
+    their text, in the last line of the script as a `data:` URL: the tool's change log (7.2.2,
+    "6.2.0") says that Power BI loads no `.map` file. It leads back to the TypeScript through the
+    type strip, the bundling and the minification; a library that is not minified is mapped line
+    by line. The package then holds the visual's sources.
+- `visual.pack {folder, out?, minify?, source_map?}` builds the same way and writes `dist/<guid>.<version>.pbiviz`:
   `package.json` (`version`, `visual`, `author`, `resources: [{resourceId: "rId0", sourceType: 5,
   file: "resources/<guid>.pbiviz.json"}]`, `metadata.pbivizjson.resourceId`) and the
   `.pbiviz.json` (`visual`, `apiVersion`, `author`, `capabilities`, `content`: `js`, `css`,
   `iconBase64`). `visual.import_custom` reads it back (tested, and through PBIP and PBIX round
   trips).
-- `bicraft-cli visual new|build|pack` run these commands from the command line; Insert › Visuals ›
+- `bicraft-cli visual new|build|pack` (`--minify`, `--source-map`) run these commands from the command line; Insert › Visuals ›
   New visual project, Compile a visual and Package a visual open their forms in the app.
 - `visual.export_bicraft_visual {name, out}` (M12.5) writes the package of one of BIcraft's own
   visuals, the same bytes BIcraft embeds in a report, for Power BI Desktop's Import a visual from
@@ -174,5 +259,6 @@ read.
   need the asynchronous form on the main thread.
 
 Not checked against Desktop: Desktop's own import dialog given a `visual.pack` package (only a
-package embedded by BIcraft was opened), the format pane's cards, and `package.json`'s `build`
+package embedded by BIcraft was opened), a package with `externalJS`, `minify` or `source_map`, the
+fields BIcraft binds by a package's `capabilities`, the format pane's cards, and `package.json`'s `build`
 field, which `pbiviz package` writes (the tools' version) and BIcraft leaves out.

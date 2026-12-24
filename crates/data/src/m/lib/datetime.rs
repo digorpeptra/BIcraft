@@ -5,8 +5,12 @@
 //! Role: evaluate date
 
 use super::{Builtin, arg, b, conv_err, culture_arg, int, number, opt_number, opt_text};
-use crate::m::convert::{self, CultureInfo, days_in_month, make_date, split_ms, weekday, ymd};
-use crate::m::eval::{Interp, MS_PER_DAY, date_ms, whole};
+use crate::m::convert::{self, CultureInfo, days_in_month, make_date, split_ticks, weekday, ymd};
+use crate::m::eval::{
+    Interp, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_MS, TICKS_PER_SECOND, date_ticks,
+    whole,
+};
+use crate::m::hijri;
 use crate::m::value::{Kind, MType, Res, Value, err, expr_err, unsupported};
 
 pub(crate) static FUNCS: &[Builtin] = &[
@@ -60,7 +64,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("DateTimeZone.UtcNow", 0, 0, utc_now),
     b("DateTimeZone.FixedUtcNow", 0, 0, utc_now),
     b("DateTimeZone.From", 1, 2, dtz_from),
-    b("DateTimeZone.FromText", 1, 2, dtz_from),
+    b("DateTimeZone.FromText", 1, 2, dtz_from_text),
     b("DateTimeZone.ToText", 1, 3, to_text),
     b("DateTimeZone.RemoveZone", 1, 1, remove_zone),
     b("DateTimeZone.ZoneHours", 1, 1, zone_hours),
@@ -95,7 +99,7 @@ pub(crate) fn clock(_: &mut Interp, _: &[Value]) -> Res<Value> {
 /// The UTC clock, when the caller gave one (`SourceOptions::clock_utc_ms`, set by a refresh).
 fn utc_now(interp: &mut Interp, _: &[Value]) -> Res<Value> {
     match interp.clock_utc_ms() {
-        Some(ms) => super::super::eval::in_range(Value::DateTimeZone(ms, 0)),
+        Some(ms) => super::super::eval::in_range(Value::DateTimeZone(ms.saturating_mul(TICKS_PER_MS), 0)),
         None => clock(interp, &[]),
     }
 }
@@ -103,29 +107,30 @@ fn utc_now(interp: &mut Interp, _: &[Value]) -> Res<Value> {
 /// The local clock: the UTC clock plus the caller's offset (`SourceOptions::clock_local_offset_minutes`),
 /// as a `datetime`.
 fn local_now(interp: &mut Interp, _: &[Value]) -> Res<Value> {
-    match local_ms(interp) {
-        Some(ms) => super::super::eval::in_range(Value::DateTime(ms)),
+    match local_ticks(interp) {
+        Some(t) => super::super::eval::in_range(Value::DateTime(t)),
         None => clock(interp, &[]),
     }
 }
 
 /// The local clock as a `datetimezone` with the offset.
 fn local_now_zone(interp: &mut Interp, _: &[Value]) -> Res<Value> {
-    match (local_ms(interp), interp.clock_local_offset_minutes()) {
-        (Some(ms), Some(off)) => super::super::eval::in_range(Value::DateTimeZone(ms, off)),
+    match (local_ticks(interp), interp.clock_local_offset_minutes()) {
+        (Some(t), Some(off)) => super::super::eval::in_range(Value::DateTimeZone(t, off)),
         _ => clock(interp, &[]),
     }
 }
 
-pub(crate) fn local_ms(interp: &Interp) -> Option<i64> {
+pub(crate) fn local_ticks(interp: &Interp) -> Option<i64> {
     let off = interp.clock_local_offset_minutes()?;
     interp
         .clock_utc_ms()?
-        .checked_add(i64::from(off).checked_mul(60_000)?)
+        .checked_mul(TICKS_PER_MS)?
+        .checked_add(i64::from(off).checked_mul(TICKS_PER_MINUTE)?)
 }
 
-/// Hours, minutes and (fractional) seconds → ms of day.
-fn clock_ms(h: f64, mi: f64, s: f64) -> Res<i64> {
+/// Hours, minutes and (fractional) seconds → ticks of the day.
+fn clock_ticks(h: f64, mi: f64, s: f64) -> Res<i64> {
     let (Some(h), Some(mi)) = (whole(h), whole(mi)) else {
         return expr_err("Hours and minutes must be whole numbers.");
     };
@@ -133,8 +138,8 @@ fn clock_ms(h: f64, mi: f64, s: f64) -> Res<i64> {
         return expr_err(format!("The seconds value {s} is out of range."));
     }
     let whole_s = s.trunc();
-    let ms = ((s - whole_s) * 1000.0).round().min(999.0);
-    crate::value::time_ms(h, mi, whole_s as i64, ms as i64).or_else(expr_err)
+    let fraction = ((s - whole_s) * TICKS_PER_SECOND as f64).round() as i64;
+    convert::time_ticks(h, mi, whole_s as i64, fraction.min(TICKS_PER_SECOND - 1)).or_else(expr_err)
 }
 
 fn ints3(a: &[Value]) -> Res<(i64, i64, i64)> {
@@ -149,24 +154,27 @@ fn hash_date(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn hash_datetime(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let (y, m, d) = ints3(a)?;
     let day = make_date(y, m, d)?;
-    let ms = clock_ms(number(arg(a, 3))?, number(arg(a, 4))?, number(arg(a, 5))?)?;
-    Ok(Value::DateTime(date_ms(day)? + ms))
+    let ticks = clock_ticks(number(arg(a, 3))?, number(arg(a, 4))?, number(arg(a, 5))?)?;
+    Ok(Value::DateTime(date_ticks(day)? + ticks))
 }
 
 fn hash_datetimezone(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let (y, m, d) = ints3(a)?;
     let day = make_date(y, m, d)?;
-    let ms = clock_ms(number(arg(a, 3))?, number(arg(a, 4))?, number(arg(a, 5))?)?;
+    let ticks = clock_ticks(number(arg(a, 3))?, number(arg(a, 4))?, number(arg(a, 5))?)?;
     let oh = int(arg(a, 6))?;
     let om = int(arg(a, 7))?;
     if oh.abs() > 14 || om.abs() > 59 {
         return expr_err(format!("The time zone offset {oh}:{om} is out of range."));
     }
-    Ok(Value::DateTimeZone(date_ms(day)? + ms, (oh * 60 + om) as i32))
+    Ok(Value::DateTimeZone(
+        date_ticks(day)? + ticks,
+        (oh * 60 + om) as i32,
+    ))
 }
 
 fn hash_time(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    Ok(Value::Time(clock_ms(
+    Ok(Value::Time(clock_ticks(
         number(arg(a, 0))?,
         number(arg(a, 1))?,
         number(arg(a, 2))?,
@@ -174,11 +182,20 @@ fn hash_time(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn hash_duration(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let total = number(arg(a, 0))? * MS_PER_DAY as f64
-        + number(arg(a, 1))? * 3_600_000.0
-        + number(arg(a, 2))? * 60_000.0
-        + number(arg(a, 3))? * 1000.0;
-    Ok(Value::Duration(crate::m::eval::ms_from_f64(total)?))
+    let units = [TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND];
+    let mut total = 0i128;
+    for (i, unit) in units.into_iter().enumerate() {
+        let n = number(arg(a, i))?;
+        // a whole number is counted exactly: a long duration has more ticks than a double's digits
+        total += match whole(n) {
+            Some(n) => i128::from(n) * i128::from(unit),
+            None => i128::from(crate::m::eval::ticks_from_f64(n * unit as f64)?),
+        };
+    }
+    match i64::try_from(total) {
+        Ok(t) => Ok(Value::Duration(t)),
+        Err(_) => expr_err("The duration is out of range."),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -191,31 +208,31 @@ enum DKind {
     Zone(i32),
 }
 
-/// (OLE day, ms of day, kind) of a date, datetime or datetimezone.
+/// (OLE day, ticks of the day, kind) of a date, datetime or datetimezone.
 fn parts(v: &Value) -> Res<Option<(i64, i64, DKind)>> {
     Ok(Some(match v {
         Value::Null => return Ok(None),
         Value::Date(d) => (*d, 0, DKind::Date),
-        Value::DateTime(ms) => {
-            let (d, t) = split_ms(*ms);
+        Value::DateTime(ticks) => {
+            let (d, t) = split_ticks(*ticks);
             (d, t, DKind::DateTime)
         }
-        Value::DateTimeZone(ms, o) => {
-            let (d, t) = split_ms(*ms);
+        Value::DateTimeZone(ticks, o) => {
+            let (d, t) = split_ticks(*ticks);
             (d, t, DKind::Zone(*o))
         }
         other => return conv_err(other, "Date"),
     }))
 }
 
-fn rebuild(day: i64, ms: i64, k: DKind) -> Res<Value> {
+fn rebuild(day: i64, ticks: i64, k: DKind) -> Res<Value> {
     if !(crate::m::eval::MIN_DAY..=crate::m::eval::MAX_DAY).contains(&day) {
         return err("Expression.Error", "The date is out of range.");
     }
     Ok(match k {
         DKind::Date => Value::Date(day),
-        DKind::DateTime => Value::DateTime(date_ms(day)? + ms),
-        DKind::Zone(o) => Value::DateTimeZone(date_ms(day)? + ms, o),
+        DKind::DateTime => Value::DateTime(date_ticks(day)? + ticks),
+        DKind::Zone(o) => Value::DateTimeZone(date_ticks(day)? + ticks, o),
     })
 }
 
@@ -320,11 +337,11 @@ fn shift_days(a: &[Value], per: i64) -> Res<Value> {
     let n = int(arg(a, 1))?;
     match parts(arg(a, 0))? {
         None => Ok(Value::Null),
-        Some((d, ms, k)) => {
+        Some((d, ticks, k)) => {
             let Some(nd) = n.checked_mul(per).and_then(|x| x.checked_add(d)) else {
                 return err("Expression.Error", "The date is out of range.");
             };
-            rebuild(nd, ms, k)
+            rebuild(nd, ticks, k)
         }
     }
 }
@@ -341,7 +358,7 @@ fn shift_months(a: &[Value], per: i64) -> Res<Value> {
     let n = int(arg(a, 1))?;
     match parts(arg(a, 0))? {
         None => Ok(Value::Null),
-        Some((d, ms, k)) => {
+        Some((d, ticks, k)) => {
             let (y, m, dd) = ymd(d);
             let Some(total) = n.checked_mul(per).and_then(|x| x.checked_add(y * 12 + m - 1)) else {
                 return err("Expression.Error", "The date is out of range.");
@@ -351,7 +368,7 @@ fn shift_months(a: &[Value], per: i64) -> Res<Value> {
                 return err("Expression.Error", "The date is out of range.");
             }
             let nd = dd.min(days_in_month(ny, nm));
-            rebuild(make_date(ny, nm, nd)?, ms, k)
+            rebuild(make_date(ny, nm, nd)?, ticks, k)
         }
     }
 }
@@ -375,8 +392,8 @@ fn boundary(a: &[Value], end: bool, f: impl FnOnce(i64, i64, i64, i64) -> Res<i6
         Some((d, _, k)) => {
             let (y, m, dd) = ymd(d);
             let nd = f(d, y, m, dd)?;
-            let ms = if end { MS_PER_DAY - 1 } else { 0 };
-            rebuild(nd, ms, k)
+            let ticks = if end { TICKS_PER_DAY - 1 } else { 0 };
+            rebuild(nd, ticks, k)
         }
     }
 }
@@ -443,15 +460,15 @@ fn date_to_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn datetime_to_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
     match parts(arg(a, 0))? {
         None => Ok(Value::Null),
-        Some((d, ms, _)) => {
+        Some((d, ticks, _)) => {
             let (y, m, dd) = ymd(d);
             Ok(Value::record(vec![
                 ("Year", Value::num(y as f64)),
                 ("Month", Value::num(m as f64)),
                 ("Day", Value::num(dd as f64)),
-                ("Hour", Value::num((ms / 3_600_000) as f64)),
-                ("Minute", Value::num((ms / 60_000 % 60) as f64)),
-                ("Second", Value::num((ms % 60_000) as f64 / 1000.0)),
+                ("Hour", Value::num((ticks / TICKS_PER_HOUR) as f64)),
+                ("Minute", Value::num((ticks / TICKS_PER_MINUTE % 60) as f64)),
+                ("Second", Value::num(clock_seconds(ticks))),
             ]))
         }
     }
@@ -473,7 +490,7 @@ fn options(interp: &Interp, a: &[Value], parse: bool) -> Res<(Option<String>, Cu
                 _ => None,
             };
             let c = match r.get("Culture") {
-                Some(Value::Text(t)) => CultureInfo::from_name(t),
+                Some(Value::Text(t)) => interp.culture.named(t),
                 _ => interp.culture.clone(),
             };
             Ok((fmt, c))
@@ -497,6 +514,10 @@ fn date_from(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn datetime_from(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    // a time is on the day 0 of OLE Automation dates
+    if let Value::Time(ticks) = arg(a, 0) {
+        return Ok(Value::DateTime(*ticks));
+    }
     convert_value(interp, arg(a, 0), Kind::DateTime, arg(a, 1))
 }
 
@@ -504,21 +525,61 @@ fn time_from(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     convert_value(interp, arg(a, 0), Kind::Time, arg(a, 1))
 }
 
+/// `DateTimeZone.From(value, culture)`: a value without an offset has the local one, when the
+/// caller gave it (`SourceOptions::clock_local_offset_minutes`); without it, it is refused.
 fn dtz_from(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    convert_value(interp, arg(a, 0), Kind::DateTimeZone, &Value::Null)
+    if let Value::Text(_) = arg(a, 0) {
+        return dtz_from_text(interp, a);
+    }
+    convert_value(interp, arg(a, 0), Kind::DateTimeZone, arg(a, 1))
+}
+
+fn dtz_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    let (ticks, offset) = match text_to_ticks(interp, a)? {
+        None => return Ok(Value::Null),
+        Some(Some(parsed)) => parsed,
+        Some(None) => {
+            return err(
+                "DataFormat.Error",
+                "We couldn't parse the input provided as a DateTimeZone value.",
+            );
+        }
+    };
+    match offset.or_else(|| super::clock::local_offset(interp)) {
+        Some(o) => super::super::eval::in_range(Value::DateTimeZone(ticks, o)),
+        None => unsupported(
+            "a conversion to datetimezone without an explicit offset (depends on the machine's time zone)",
+        ),
+    }
 }
 
 fn duration_from(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     convert_value(interp, arg(a, 0), Kind::Duration, &Value::Null)
 }
 
-/// Parses text with a .NET custom format (`dd/MM/yyyy`, `yyyyMMdd HH:mm`, …).
-fn parse_with_format(s: &str, fmt: &str, c: &CultureInfo) -> Option<i64> {
-    let f: Vec<char> = fmt.chars().collect();
+/// The seconds of a time of day, with their fraction.
+fn clock_seconds(t: i64) -> f64 {
+    (t % TICKS_PER_MINUTE) as f64 / TICKS_PER_SECOND as f64
+}
+
+/// Parses text with a .NET custom format (`dd/MM/yyyy`, `yyyyMMdd HH:mm`, …) or a standard one: the ticks, and
+/// the offset a `z` or a `K` read.
+fn parse_with_format(s: &str, fmt: &str, c: &CultureInfo) -> Option<(i64, Option<i32>)> {
+    // a letter alone is a standard format
+    let standard = match fmt {
+        "o" | "O" => Some("yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffK".to_string()),
+        _ => bicraft_locale::datefmt::standard_pattern(fmt, c.loc),
+    };
+    // the round-trip and sortable formats are Gregorian in every culture
+    let hijri = c.hijri && !matches!(fmt, "o" | "O" | "s" | "u");
+    let months = if hijri { &hijri::MONTHS } else { &c.months };
+    let f: Vec<char> = standard.as_deref().unwrap_or(fmt).chars().collect();
     let t: Vec<char> = s.trim().chars().collect();
     let (mut i, mut j) = (0usize, 0usize);
-    let (mut y, mut mo, mut d, mut h, mut mi, mut sec, mut ms) = (1i64, 1i64, 1i64, 0i64, 0i64, 0i64, 0i64);
+    let (mut y, mut mo, mut d, mut h, mut mi, mut sec, mut fraction) =
+        (1i64, 1i64, 1i64, 0i64, 0i64, 0i64, 0i64);
     let mut pm: Option<bool> = None;
+    let mut offset: Option<i32> = None;
     let digits = |j: &mut usize, min: usize, max: usize| -> Option<i64> {
         let start = *j;
         while *j < t.len() && *j - start < max && t.get(*j).is_some_and(char::is_ascii_digit) {
@@ -537,7 +598,12 @@ fn parse_with_format(s: &str, fmt: &str, c: &CultureInfo) -> Option<i64> {
         match ch {
             'y' => {
                 y = digits(&mut j, n.min(4), if n <= 2 { 2 } else { 4 })?;
-                y = if n <= 2 {
+                y = if hijri && n <= 2 {
+                    // the hundred years to 1451 (ours: .NET documents that there is a last year, not which)
+                    y + if y <= 51 { 1400 } else { 1300 }
+                } else if hijri {
+                    y
+                } else if n <= 2 {
                     c.loc.two_digit_year(y)
                 } else {
                     c.loc.gregorian_year(y)
@@ -547,8 +613,8 @@ fn parse_with_format(s: &str, fmt: &str, c: &CultureInfo) -> Option<i64> {
                 let rest: String = t.get(j..)?.iter().collect();
                 let lower = rest.to_lowercase();
                 let mut hit = None;
-                for (k, name) in c.months.iter().enumerate() {
-                    let cand = if n == 3 {
+                for (k, name) in months.iter().enumerate() {
+                    let cand = if n == 3 && !hijri {
                         name.chars().take(3).collect::<String>()
                     } else {
                         name.to_string()
@@ -573,13 +639,11 @@ fn parse_with_format(s: &str, fmt: &str, c: &CultureInfo) -> Option<i64> {
             'm' => mi = digits(&mut j, n.min(2), 2)?,
             's' => sec = digits(&mut j, n.min(2), 2)?,
             'f' | 'F' => {
-                let v = digits(&mut j, 1, n)?;
-                let scale = 10i64.pow(3u32.saturating_sub(n.min(3) as u32));
-                ms = if n >= 3 {
-                    v / 10i64.pow((n - 3) as u32)
-                } else {
-                    v * scale
-                };
+                // the letters say how many digits may be there; fewer count as tenths, hundredths, …
+                let from = j;
+                digits(&mut j, 1, n)?;
+                let read: String = t.get(from..j)?.iter().collect();
+                fraction = convert::fraction_ticks(&read);
             }
             't' => {
                 let rest: String = t.get(j..)?.iter().collect::<String>().to_ascii_uppercase();
@@ -591,6 +655,34 @@ fn parse_with_format(s: &str, fmt: &str, c: &CultureInfo) -> Option<i64> {
                     return None;
                 }
                 j += if n == 1 { 1 } else { 2 };
+            }
+            'K' if matches!(t.get(j), Some('Z' | 'z')) => {
+                offset = Some(0);
+                j += 1;
+            }
+            // no offset written
+            'K' if j == t.len() => {}
+            'z' | 'K' => {
+                let sign = match t.get(j)? {
+                    '+' => 1,
+                    '-' => -1,
+                    _ => return None,
+                };
+                j += 1;
+                let hours = digits(&mut j, n.min(2), 2)?;
+                let minutes = if ch == 'K' || n >= 3 {
+                    if t.get(j) != Some(&':') {
+                        return None;
+                    }
+                    j += 1;
+                    digits(&mut j, 2, 2)?
+                } else {
+                    0
+                };
+                if hours > 14 || minutes > 59 {
+                    return None;
+                }
+                offset = Some(sign * (hours * 60 + minutes) as i32);
             }
             '\'' | '"' => {
                 i += 1;
@@ -629,30 +721,34 @@ fn parse_with_format(s: &str, fmt: &str, c: &CultureInfo) -> Option<i64> {
     if let Some(pm) = pm {
         h = if pm { h % 12 + 12 } else { h % 12 };
     }
-    let day = crate::value::ole_date(y, mo, d).ok()?;
-    let t = crate::value::time_ms(h, mi, sec, ms).ok()?;
-    day.checked_mul(MS_PER_DAY)?.checked_add(t)
+    let day = if hijri {
+        hijri::to_serial(y, mo, d)?
+    } else {
+        crate::value::ole_date(y, mo, d).ok()?
+    };
+    let t = convert::time_ticks(h, mi, sec, fraction).ok()?;
+    Some((day.checked_mul(TICKS_PER_DAY)?.checked_add(t)?, offset))
 }
 
-/// Milliseconds and optional offset parsed from text.
+/// Ticks and optional offset parsed from text.
 type Parsed = Option<(i64, Option<i32>)>;
 
 /// `None` for a null input; `Some(None)` when the text does not parse.
-fn text_to_ms(interp: &Interp, a: &[Value]) -> Res<Option<Parsed>> {
+fn text_to_ticks(interp: &Interp, a: &[Value]) -> Res<Option<Parsed>> {
     let Some(s) = opt_text(arg(a, 0))? else {
         return Ok(None);
     };
     let (fmt, c) = options(interp, a, true)?;
     Ok(Some(match fmt {
-        Some(f) => parse_with_format(s, &f, &c).map(|ms| (ms, None)),
+        Some(f) => parse_with_format(s, &f, &c),
         None => convert::datetime_from_text(s, &c),
     }))
 }
 
 fn date_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    match text_to_ms(interp, a)? {
+    match text_to_ticks(interp, a)? {
         None => Ok(Value::Null),
-        Some(Some((ms, _))) => Ok(Value::Date(split_ms(ms).0)),
+        Some(Some((ticks, _))) => Ok(Value::Date(split_ticks(ticks).0)),
         Some(None) => err(
             "DataFormat.Error",
             "We couldn't parse the input provided as a Date value.",
@@ -661,9 +757,9 @@ fn date_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn datetime_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    match text_to_ms(interp, a)? {
+    match text_to_ticks(interp, a)? {
         None => Ok(Value::Null),
-        Some(Some((ms, _))) => Ok(Value::DateTime(ms)),
+        Some(Some((ticks, _))) => Ok(Value::DateTime(ticks)),
         Some(None) => err(
             "DataFormat.Error",
             "We couldn't parse the input provided as a DateTime value.",
@@ -677,11 +773,11 @@ fn time_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     };
     let (fmt, c) = options(interp, a, true)?;
     let r = match fmt {
-        Some(f) => parse_with_format(s, &f, &c).map(|ms| split_ms(ms).1),
+        Some(f) => parse_with_format(s, &f, &c).map(|(ticks, _)| split_ticks(ticks).1),
         None => convert::time_from_text(s),
     };
     match r {
-        Some(ms) => Ok(Value::Time(ms)),
+        Some(ticks) => Ok(Value::Time(ticks)),
         None => err(
             "DataFormat.Error",
             "We couldn't parse the input provided as a Time value.",
@@ -715,7 +811,7 @@ fn datetime_date(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn datetime_time(_: &mut Interp, a: &[Value]) -> Res<Value> {
     match parts(arg(a, 0))? {
         None => Ok(Value::Null),
-        Some((_, ms, _)) => Ok(Value::Time(ms)),
+        Some((_, ticks, _)) => Ok(Value::Time(ticks)),
     }
 }
 
@@ -733,8 +829,8 @@ fn add_zone(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let o = offset_arg(a)?;
     match arg(a, 0) {
         Value::Null => Ok(Value::Null),
-        Value::DateTime(ms) => Ok(Value::DateTimeZone(*ms, o)),
-        Value::Date(d) => Ok(Value::DateTimeZone(date_ms(*d)?, o)),
+        Value::DateTime(ticks) => Ok(Value::DateTimeZone(*ticks, o)),
+        Value::Date(d) => Ok(Value::DateTimeZone(date_ticks(*d)?, o)),
         other => conv_err(other, "DateTime"),
     }
 }
@@ -742,7 +838,7 @@ fn add_zone(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn remove_zone(_: &mut Interp, a: &[Value]) -> Res<Value> {
     match arg(a, 0) {
         Value::Null => Ok(Value::Null),
-        Value::DateTimeZone(ms, _) => Ok(Value::DateTime(*ms)),
+        Value::DateTimeZone(ticks, _) => Ok(Value::DateTime(*ticks)),
         other => conv_err(other, "DateTimeZone"),
     }
 }
@@ -766,9 +862,10 @@ fn zone_minutes(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn to_utc(_: &mut Interp, a: &[Value]) -> Res<Value> {
     match arg(a, 0) {
         Value::Null => Ok(Value::Null),
-        Value::DateTimeZone(ms, o) => {
-            crate::m::eval::in_range(Value::DateTimeZone(ms.saturating_sub(i64::from(*o) * 60_000), 0))
-        }
+        Value::DateTimeZone(ticks, o) => crate::m::eval::in_range(Value::DateTimeZone(
+            ticks.saturating_sub(i64::from(*o) * TICKS_PER_MINUTE),
+            0,
+        )),
         other => conv_err(other, "DateTimeZone"),
     }
 }
@@ -777,9 +874,10 @@ fn switch_zone(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let o = offset_arg(a)?;
     match arg(a, 0) {
         Value::Null => Ok(Value::Null),
-        Value::DateTimeZone(ms, old) => crate::m::eval::in_range(Value::DateTimeZone(
-            ms.saturating_sub(i64::from(*old) * 60_000)
-                .saturating_add(i64::from(o) * 60_000),
+        Value::DateTimeZone(ticks, old) => crate::m::eval::in_range(Value::DateTimeZone(
+            ticks
+                .saturating_sub(i64::from(*old) * TICKS_PER_MINUTE)
+                .saturating_add(i64::from(o) * TICKS_PER_MINUTE),
             o,
         )),
         other => conv_err(other, "DateTimeZone"),
@@ -789,30 +887,32 @@ fn switch_zone(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn time_part(a: &[Value]) -> Res<Option<i64>> {
     Ok(match arg(a, 0) {
         Value::Null => None,
-        Value::Time(ms) => Some(*ms),
-        Value::DateTime(ms) | Value::DateTimeZone(ms, _) => Some(split_ms(*ms).1),
+        Value::Time(ticks) => Some(*ticks),
+        Value::DateTime(ticks) | Value::DateTimeZone(ticks, _) => Some(split_ticks(*ticks).1),
         other => return conv_err(other, "Time"),
     })
 }
 
 fn hour(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    Ok(time_part(a)?.map_or(Value::Null, |ms| Value::num((ms / 3_600_000) as f64)))
+    Ok(time_part(a)?.map_or(Value::Null, |ticks| Value::num((ticks / TICKS_PER_HOUR) as f64)))
 }
 
 fn minute(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    Ok(time_part(a)?.map_or(Value::Null, |ms| Value::num((ms / 60_000 % 60) as f64)))
+    Ok(time_part(a)?.map_or(Value::Null, |ticks| {
+        Value::num((ticks / TICKS_PER_MINUTE % 60) as f64)
+    }))
 }
 
 fn second(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    Ok(time_part(a)?.map_or(Value::Null, |ms| Value::num((ms % 60_000) as f64 / 1000.0)))
+    Ok(time_part(a)?.map_or(Value::Null, |ticks| Value::num(clock_seconds(ticks))))
 }
 
 fn start_of_hour(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(match arg(a, 0) {
         Value::Null => Value::Null,
-        Value::Time(ms) => Value::Time(ms - ms % 3_600_000),
-        Value::DateTime(ms) => Value::DateTime(ms - ms.rem_euclid(3_600_000)),
-        Value::DateTimeZone(ms, o) => Value::DateTimeZone(ms - ms.rem_euclid(3_600_000), *o),
+        Value::Time(ticks) => Value::Time(ticks - ticks % TICKS_PER_HOUR),
+        Value::DateTime(ticks) => Value::DateTime(ticks - ticks.rem_euclid(TICKS_PER_HOUR)),
+        Value::DateTimeZone(ticks, o) => Value::DateTimeZone(ticks - ticks.rem_euclid(TICKS_PER_HOUR), *o),
         other => return conv_err(other, "Time"),
     })
 }
@@ -820,9 +920,13 @@ fn start_of_hour(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn end_of_hour(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(match arg(a, 0) {
         Value::Null => Value::Null,
-        Value::Time(ms) => Value::Time(ms - ms % 3_600_000 + 3_599_999),
-        Value::DateTime(ms) => Value::DateTime(ms - ms.rem_euclid(3_600_000) + 3_599_999),
-        Value::DateTimeZone(ms, o) => Value::DateTimeZone(ms - ms.rem_euclid(3_600_000) + 3_599_999, *o),
+        Value::Time(ticks) => Value::Time(ticks - ticks % TICKS_PER_HOUR + TICKS_PER_HOUR - 1),
+        Value::DateTime(ticks) => {
+            Value::DateTime(ticks - ticks.rem_euclid(TICKS_PER_HOUR) + TICKS_PER_HOUR - 1)
+        }
+        Value::DateTimeZone(ticks, o) => {
+            Value::DateTimeZone(ticks - ticks.rem_euclid(TICKS_PER_HOUR) + TICKS_PER_HOUR - 1, *o)
+        }
         other => return conv_err(other, "Time"),
     })
 }
@@ -831,7 +935,7 @@ fn duration_from_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
     match opt_text(arg(a, 0))? {
         None => Ok(Value::Null),
         Some(s) => match convert::duration_from_text(s) {
-            Some(ms) => Ok(Value::Duration(ms)),
+            Some(ticks) => Ok(Value::Duration(ticks)),
             None => err(
                 "DataFormat.Error",
                 "We couldn't parse the input provided as a Duration value.",
@@ -841,9 +945,12 @@ fn duration_from_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn duration_to_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
+    if !arg(a, 1).is_null() {
+        return expr_err("Duration.ToText takes no format.");
+    }
     match arg(a, 0) {
         Value::Null => Ok(Value::Null),
-        Value::Duration(ms) => Ok(Value::text(convert::duration_text(*ms))),
+        Value::Duration(ticks) => Ok(Value::text(convert::duration_text(*ticks))),
         other => conv_err(other, "Duration"),
     }
 }
@@ -851,39 +958,45 @@ fn duration_to_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn dur(a: &[Value], f: impl FnOnce(i64) -> f64) -> Res<Value> {
     match arg(a, 0) {
         Value::Null => Ok(Value::Null),
-        Value::Duration(ms) => Ok(Value::num(f(*ms))),
+        Value::Duration(ticks) => Ok(Value::num(f(*ticks))),
         other => conv_err(other, "Duration"),
     }
 }
 
 fn duration_days(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    dur(a, |ms| (ms / MS_PER_DAY) as f64)
+    dur(a, |ticks| (ticks / TICKS_PER_DAY) as f64)
 }
 
 fn duration_hours(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    dur(a, |ms| (ms % MS_PER_DAY / 3_600_000) as f64)
+    dur(a, |ticks| (ticks % TICKS_PER_DAY / TICKS_PER_HOUR) as f64)
 }
 
 fn duration_minutes(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    dur(a, |ms| (ms % 3_600_000 / 60_000) as f64)
+    dur(a, |ticks| (ticks % TICKS_PER_HOUR / TICKS_PER_MINUTE) as f64)
 }
 
 fn duration_seconds(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    dur(a, |ms| (ms % 60_000) as f64 / 1000.0)
+    dur(a, clock_seconds)
+}
+
+/// A duration in `unit`s: the ticks times the unit's reciprocal, whose last digit is the one of
+/// `Duration.TotalHours`' page (124.05055555555555 for 5.04:03:02, where the quotient ends in 6).
+fn total(a: &[Value], unit: i64) -> Res<Value> {
+    dur(a, |t| t as f64 * (1.0 / unit as f64))
 }
 
 fn total_days(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    dur(a, |ms| ms as f64 / MS_PER_DAY as f64)
+    total(a, TICKS_PER_DAY)
 }
 
 fn total_hours(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    dur(a, |ms| ms as f64 / 3_600_000.0)
+    total(a, TICKS_PER_HOUR)
 }
 
 fn total_minutes(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    dur(a, |ms| ms as f64 / 60_000.0)
+    total(a, TICKS_PER_MINUTE)
 }
 
 fn total_seconds(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    dur(a, |ms| ms as f64 / 1000.0)
+    total(a, TICKS_PER_SECOND)
 }

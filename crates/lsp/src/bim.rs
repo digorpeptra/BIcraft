@@ -1,4 +1,4 @@
-//! Where a `model.bim` declares its tables, columns and measures: the line of each one's `name`,
+//! Where a `model.bim` declares its tables, columns, measures and functions: the line of each one's `name`,
 //! for go to definition, and the position where a text that is not TMSL breaks. A JSON reader
 //! gives no positions for what it reads, so the lines are found by walking the text's strings and
 //! brackets, on a text the TMSL reader has already read.
@@ -40,7 +40,7 @@ fn string_end(bytes: &[u8], from: usize) -> usize {
     bytes.len()
 }
 
-/// The tables, columns and measures of a `model.bim` text, with their lines.
+/// The tables, columns, measures and functions of a `model.bim` text, with their lines.
 pub fn places(text: &str) -> Vec<Place> {
     let lines: Vec<&str> = text.split('\n').collect();
     let place = |kind, table: &str, name: &str, line: usize| {
@@ -88,6 +88,9 @@ pub fn places(text: &str) -> Vec<Place> {
                         for (kind, member, at) in &closed.members {
                             out.push(place(*kind, &name, member, *at));
                         }
+                    }
+                    ([_, "model", "functions"], Some((name, at))) => {
+                        out.push(place(Kind::Function, "", &name, at));
                     }
                     ([_, "model", "tables", _, list], Some((name, at))) => {
                         let kind = match *list {

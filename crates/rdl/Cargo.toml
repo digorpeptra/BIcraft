@@ -13,6 +13,8 @@ categories = ["parser-implementations"]
 
 [dependencies]
 roxmltree = "0.21"
+# the size check before an XML text is parsed
+bicraft-opc.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

@@ -5,8 +5,11 @@
 //! `data.column_levels`): Desktop 2.158 shows a matrix collapsed to its top level unless its
 //! `expansionStates` expand the levels below.
 
+use std::collections::{HashMap, HashSet};
+
 use bicraft_report::Visual;
-use serde_json::{Value, json};
+use bicraft_vertipaq::system::{EquivalenceKey, TextStorage};
+use serde_json::{Map, Value, json};
 
 use super::{Ctx, Fail, Item, Miss, Plan, Query, finish_data, format, general, grid, viscalc};
 
@@ -182,6 +185,45 @@ impl Expansion {
     }
 }
 
+/// Writes the toggled members of `row_expansion` and `column_expansion` as the rows of `data` spell
+/// them: the renderer and the page find a member by its text, where the report may name it by
+/// another spelling the model stores as the same value.
+pub(super) fn respell_expansion(data: &mut Map<String, Value>, keys: &TextStorage) {
+    for (key, role) in [("row_expansion", "Rows"), ("column_expansion", "Columns")] {
+        let mut toggled = match data.get(key).and_then(|e| e.get("toggled")) {
+            Some(Value::Array(l)) if !l.is_empty() => l.clone(),
+            _ => continue,
+        };
+        let list = |k: &str| data.get(k).and_then(Value::as_array).into_iter().flatten();
+        let columns = list("columns").enumerate().filter(|(_, c)| {
+            c.get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.eq_ignore_ascii_case(role))
+        });
+        for (level, (c, _)) in columns.take(MAX_DEPTH).enumerate() {
+            let mut texts: HashSet<&str> = HashSet::new();
+            let mut first: HashMap<EquivalenceKey, &str> = HashMap::new();
+            for t in list("rows").filter_map(|r| r.get(c)?.as_str()) {
+                if texts.insert(t) {
+                    first.entry(keys.equivalence_key(t)).or_insert(t);
+                }
+            }
+            for x in toggled.iter_mut().filter_map(|p| p.get_mut(level)) {
+                let spelled = x
+                    .as_str()
+                    .filter(|t| !texts.contains(t))
+                    .and_then(|t| first.get(&keys.equivalence_key(t)));
+                if let Some(t) = spelled {
+                    *x = json!(t);
+                }
+            }
+        }
+        if let Some(e) = data.get_mut(key).and_then(Value::as_object_mut) {
+            e.insert("toggled".into(), Value::Array(toggled));
+        }
+    }
+}
+
 /// Displayed levels of the `role` hierarchy (`n` levels) when it is expanded level by level:
 /// the top one, plus each following level under an open one (`data.row_levels`).
 pub(super) fn shown_levels(v: &Visual, role: &str, n: usize) -> usize {
@@ -192,8 +234,12 @@ pub(super) fn shown_levels(v: &Visual, role: &str, n: usize) -> usize {
     open.saturating_add(1).min(n)
 }
 
-/// Levels the engine evaluates for `role`: as deep as any member can be expanded.
+/// Levels the engine evaluates for `role`: as deep as any member can be expanded. BIcraft's own
+/// matrix shows every level of its columns, which Power BI does not collapse for a custom visual.
 fn reach(v: &Visual, role: &str, n: usize) -> usize {
+    if role == "Columns" && v.visual_type.as_deref() != Some("pivotTable") && super::is_matrix(v) {
+        return n;
+    }
     Expansion::of(v, role, n).map_or(usize::from(n > 0), |e| e.reach(n))
 }
 

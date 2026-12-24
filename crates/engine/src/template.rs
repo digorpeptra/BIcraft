@@ -5,9 +5,11 @@
 //!
 //! A template is a batch of engine commands with its data typed in (`table.enter_data`) up to
 //! the template's `as_of` date. So that a new report never shows old data, `template.new` moves
-//! every date of that data forward by whole calendar months, until the as-of date falls in the
-//! last complete month before today ([`shift_months`]): each date keeps its day of the month
-//! (clipped to the target month's length), date tables are rebuilt over the moved range, and
+//! every date of that data forward until it ends in the last complete month before today
+//! ([`shift_months`]), in the steps the template asks for ([`bicraft_templates::Dates`],
+//! [`Plan`]): whole months (each date keeps its day, clipped to the target month's length),
+//! whole weeks (each date keeps its weekday), or whole years with the rows of the months to come
+//! left out (each month stays itself). Date tables are rebuilt over the moved range, and
 //! the columns derived from a date (year, quarter, month and weekday names and numbers, week
 //! numbers, month and week starts) are computed again, in the template's language. The measures
 //! read the data's last date, so the report's periods, texts and targets follow. The model's
@@ -17,7 +19,7 @@
 //! Role: create report model (locale)
 
 use bicraft_locale::calendar;
-use bicraft_templates::{Lang, Template};
+use bicraft_templates::{Dates, Lang, Template};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -60,7 +62,7 @@ pub(crate) fn template_list(s: &Session, p: &Value) -> Result<Value, String> {
         .into_iter()
         .map(|t| {
             let thumbnail = if thumbs {
-                bicraft_templates::thumbnail(&t.id)
+                bicraft_templates::thumbnail(&t.id, lang)
                     .map(|png| format!("data:image/png;base64,{}", crate::render::base64(&png)))
             } else {
                 None
@@ -117,6 +119,10 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
     };
     let anchor = parse_date(&t.as_of).ok_or("the template has no as-of date")?;
     let months = shift_months(anchor, today);
+    let plan = Plan::new(&t, anchor, months)?;
+    let quarters = plan.quarters(&t);
+    // the quarters renamed in the data: the report's colours name them too
+    let mut renamed: Vec<(String, String)> = Vec::new();
     let text = bicraft_templates::batch(id, lang, variant).ok_or("the template's batch is missing")?;
     let raw: Vec<Value> = serde_json::from_str(&text).map_err(|e| format!("the template's batch: {e}"))?;
     if raw.len() > MAX_STEPS {
@@ -142,9 +148,17 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
                 // the visuals draw numbers and dates in the model culture: the template's language
                 o.insert("culture".into(), json!(lang.culture()));
             }
-            if cmd == "table.enter_data" && months != 0 {
-                shift_table(o, months);
+            if cmd == "table.enter_data" {
+                plan.table(o);
+                for (table, column, sort) in &t.quarters {
+                    if quarters != 0 && o.get("name").and_then(Value::as_str) == Some(table.as_str()) {
+                        renamed.extend(shift_quarters(o, column, sort, quarters));
+                    }
+                }
             }
+        }
+        if cmd != "table.enter_data" && !renamed.is_empty() {
+            rename(&mut params, &renamed);
         }
         steps.push((cmd, params));
     }
@@ -168,7 +182,7 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
         "steps": count,
         "ran": results.len(),
         "shifted_months": months,
-        "as_of": format_date(calendar::add_months_clip(anchor, months)),
+        "as_of": format_date(plan.as_of(anchor)),
     }))
 }
 
@@ -211,31 +225,43 @@ fn embed_images(id: &str, cmd: &str, o: &mut Map<String, Value>) -> Result<(), S
     Ok(())
 }
 
-/// A `visual` written `@step:N` (in a step's params, or in the objects of a list in them, as
-/// `visual.mobile {visuals}`) is the visual step `N` added: its name is drawn when it is added.
+/// A `visual` written `@step:N` (in a step's params, in the objects of a list in them, as
+/// `visual.mobile {visuals}`, or as a text of that list, as `visual.tab_order {visuals}`) is the
+/// visual step `N` added: its name is drawn when it is added.
 fn resolve_added(params: &mut Value, done: &[Value]) -> Result<(), String> {
     let Some(o) = params.as_object_mut() else {
         return Ok(());
     };
     for (k, v) in o.iter_mut() {
         if k == "visual" {
-            if let Some(n) = v.as_str().and_then(|s| s.strip_prefix("@step:")) {
-                let name = n
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| done.get(i))
-                    .and_then(|r| r.get("visual"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("`@step:{n}` names no visual added before it"))?
-                    .to_string();
-                *v = json!(name);
-            }
+            resolve_name(v, done)?;
         } else if let Value::Array(a) = v {
-            for x in a.iter_mut().filter(|x| x.is_object()) {
-                resolve_added(x, done)?;
+            for x in a.iter_mut() {
+                if x.is_object() {
+                    resolve_added(x, done)?;
+                } else if k == "visuals" {
+                    resolve_name(x, done)?;
+                }
             }
         }
     }
+    Ok(())
+}
+
+/// The name `v` stands for when it is written `@step:N`.
+fn resolve_name(v: &mut Value, done: &[Value]) -> Result<(), String> {
+    let Some(n) = v.as_str().and_then(|s| s.strip_prefix("@step:")) else {
+        return Ok(());
+    };
+    let name = n
+        .parse::<usize>()
+        .ok()
+        .and_then(|i| done.get(i))
+        .and_then(|r| r.get("visual"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("`@step:{n}` names no visual added before it"))?
+        .to_string();
+    *v = json!(name);
     Ok(())
 }
 
@@ -345,8 +371,197 @@ fn derive(name: &str, typ: &str, d: i64, old: &Value, start: i64, fr: bool) -> V
     }
 }
 
-/// Moves the dates of one `table.enter_data` by `months` (see the module docs).
-pub(crate) fn shift_table(p: &mut Map<String, Value>, months: i64) {
+/// How far a table's dates move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Move {
+    Months(i64),
+    Days(i64),
+}
+
+impl Move {
+    fn of(self, d: i64) -> i64 {
+        match self {
+            Move::Months(m) => calendar::add_months_clip(d, m),
+            Move::Days(n) => d.saturating_add(n),
+        }
+    }
+}
+
+/// The last day of the month `m` months after date `d`'s.
+fn month_end(d: i64, m: i64) -> i64 {
+    let (y, mo, _) = calendar::civil_from_serial(d);
+    calendar::add_months_clip(calendar::serial_from_civil(y, mo, 1), m.saturating_add(1)).saturating_sub(1)
+}
+
+/// How the dates of a template move (`bicraft_templates::Dates`).
+struct Plan {
+    /// The dates' move in general.
+    main: Move,
+    /// The whole months to the last complete month, for the tables in `by_months`.
+    months: i64,
+    by_months: Vec<String>,
+    /// The tables whose rows after `last` are left out.
+    cut: Vec<String>,
+    last: i64,
+}
+
+impl Plan {
+    /// The plan of `t`, whose data moves from `anchor` to the month `months` later.
+    fn new(t: &Template, anchor: i64, months: i64) -> Result<Plan, String> {
+        let last = month_end(anchor, months);
+        let mut plan = Plan {
+            main: Move::Months(months),
+            months,
+            by_months: Vec::new(),
+            cut: Vec::new(),
+            last,
+        };
+        match &t.dates {
+            Dates::Months => {}
+            Dates::Weeks if months == 0 => {}
+            Dates::Weeks => {
+                plan.main = Move::Days(last.saturating_sub(anchor).div_euclid(7).saturating_mul(7))
+            }
+            Dates::Years { until, cut, months } => {
+                let until = parse_date(until).ok_or("the template's data has no last date")?;
+                let past = calendar::month_index(last).saturating_sub(calendar::month_index(until));
+                // the fewest years that bring the data to the last complete month
+                let years = past.max(0).saturating_add(11).div_euclid(12);
+                plan.main = Move::Months(years.saturating_mul(12));
+                plan.cut.clone_from(cut);
+                plan.by_months.clone_from(months);
+            }
+        }
+        Ok(plan)
+    }
+
+    /// The date the moved data describes, the template's own being `anchor`.
+    fn as_of(&self, anchor: i64) -> i64 {
+        match self.main {
+            Move::Days(_) => self.main.of(anchor),
+            Move::Months(_) => calendar::add_months_clip(anchor, self.months),
+        }
+    }
+
+    /// The whole quarters the template's quarters move by.
+    fn quarters(&self, t: &Template) -> i64 {
+        if t.quarters.is_empty() {
+            0
+        } else {
+            self.months.div_euclid(3)
+        }
+    }
+
+    /// Moves the dates of one `table.enter_data`, and leaves out its rows to come.
+    fn table(&self, p: &mut Map<String, Value>) {
+        let name = p.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let by = if self.by_months.contains(&name) {
+            Move::Months(self.months)
+        } else {
+            self.main
+        };
+        if by != Move::Months(0) {
+            shift_table(p, by);
+        }
+        if !self.cut.contains(&name) {
+            return;
+        }
+        let date = p.get("columns").and_then(Value::as_array).and_then(|c| {
+            c.iter()
+                .position(|c| c.get("type").and_then(Value::as_str) == Some("date"))
+        });
+        if let (Some(i), Some(Value::Array(rows))) = (date, p.get_mut("rows")) {
+            rows.retain(|r| {
+                r.get(i)
+                    .and_then(Value::as_str)
+                    .and_then(parse_date)
+                    .is_none_or(|d| d <= self.last)
+            });
+        }
+    }
+}
+
+/// `2026 Q2` moved by `n` quarters, with its number (`20262`).
+fn move_quarter(text: &str, n: i64) -> Option<(String, i64)> {
+    let (y, q) = text.split_once(' ')?;
+    let letter = q.chars().next()?;
+    let q: i64 = q.get(letter.len_utf8()..)?.parse().ok()?;
+    let at = y
+        .parse::<i64>()
+        .ok()?
+        .checked_mul(4)?
+        .checked_add(q)?
+        .checked_sub(1)?
+        .checked_add(n)?;
+    let (y, q) = (at.div_euclid(4), at.rem_euclid(4) + 1);
+    Some((format!("{y} {letter}{q}"), y.checked_mul(10)?.checked_add(q)?))
+}
+
+/// Moves column `column` of a typed-in table, whose texts name quarters, by `n` quarters with
+/// the column `sort` that orders it. Returns the names as a report refers to them
+/// (`Table[Column]=2026 Q2`), before and after.
+fn shift_quarters(p: &mut Map<String, Value>, column: &str, sort: &str, n: i64) -> Vec<(String, String)> {
+    let table = p.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    let at = |name: &str| {
+        p.get("columns")?
+            .as_array()?
+            .iter()
+            .position(|c| c.get("name").and_then(Value::as_str) == Some(name))
+    };
+    let (Some(c), Some(s)) = (at(column), at(sort)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<(String, String)> = Vec::new();
+    let Some(Value::Array(rows)) = p.get_mut("rows") else {
+        return names;
+    };
+    for r in rows.iter_mut() {
+        let Some(old) = r.get(c).and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let Some((new, no)) = move_quarter(&old, n) else {
+            continue;
+        };
+        let pair = (
+            format!("{table}[{column}]={old}"),
+            format!("{table}[{column}]={new}"),
+        );
+        if !names.contains(&pair) {
+            names.push(pair);
+        }
+        if let Some(x) = r.get_mut(c) {
+            *x = json!(new);
+        }
+        if let Some(x) = r.get_mut(s) {
+            *x = json!(no);
+        }
+    }
+    names
+}
+
+/// Replaces the texts of `v`, keys included, that are the first of a pair by the second.
+fn rename(v: &mut Value, pairs: &[(String, String)]) {
+    let new = |s: &str| pairs.iter().find(|(a, _)| a == s).map(|(_, b)| b.clone());
+    match v {
+        Value::String(s) => {
+            if let Some(n) = new(s) {
+                *s = n;
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| rename(x, pairs)),
+        Value::Object(o) => {
+            let old = std::mem::take(o);
+            for (k, mut x) in old {
+                rename(&mut x, pairs);
+                o.insert(new(&k).unwrap_or(k), x);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Moves the dates of one `table.enter_data` (see the module docs).
+pub(crate) fn shift_table(p: &mut Map<String, Value>, by: Move) {
     let cols: Vec<(String, String)> = p
         .get("columns")
         .and_then(Value::as_array)
@@ -397,10 +612,7 @@ pub(crate) fn shift_table(p: &mut Map<String, Value>, months: i64) {
         let (Some(Some(a)), Some(Some(b))) = (old.first(), old.last()) else {
             return;
         };
-        let (s, e) = (
-            calendar::add_months_clip(*a, months),
-            calendar::add_months_clip(*b, months),
-        );
+        let (s, e) = (by.of(*a), by.of(*b));
         let tmpl = rows.first().cloned().unwrap_or(Value::Null);
         let mut new = Vec::new();
         let mut d = s;
@@ -429,10 +641,7 @@ pub(crate) fn shift_table(p: &mut Map<String, Value>, months: i64) {
                 && let Some(d) = parse_date(text)
             {
                 let rest = text.get(10..).unwrap_or("");
-                *c = json!(format!(
-                    "{}{rest}",
-                    format_date(calendar::add_months_clip(d, months))
-                ));
+                *c = json!(format!("{}{rest}", format_date(by.of(d))));
             }
         }
     }

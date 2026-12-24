@@ -862,6 +862,10 @@ impl Source for MySqlSource {
             .collect())
     }
 
+    fn may_hold_binary(&self) -> bool {
+        true
+    }
+
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         let name = self.table(path)?;
         self.table_columns(&name)
@@ -937,6 +941,16 @@ impl Source for MySqlSource {
 
     fn folds_products(&self) -> bool {
         true
+    }
+
+    fn folds_having(&self) -> bool {
+        true
+    }
+
+    /// A joined table with a limit is not merged into the statement: the server keeps its rows
+    /// and indexes them by the key, whether the table has an index or not.
+    fn folds_join_limit(&self) -> bool {
+        self.query.is_none()
     }
 
     /// The `_bin` collations order by code point (`utf8mb4_bin` padding with spaces).

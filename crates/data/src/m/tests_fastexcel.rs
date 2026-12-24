@@ -108,6 +108,15 @@ pub(super) fn compare(fast: Fast, expr: &str, opts: &SourceOptions, may_fall_bac
         (Ok((f, _)), Some(Ok((columns, rows)))) => {
             assert_eq!(rows, f.row_count(), "{expr}");
             assert_eq!(columns.row_count(), 0, "{expr}");
+            let shape = |t: &TableData| -> Vec<_> {
+                let kinds = (0..t.columns().len()).map(|i| t.date_kind(i));
+                let cols = t.columns().iter().map(|c| (c.name.clone(), c.data_type));
+                cols.zip(kinds).collect()
+            };
+            for (t, _) in &chunks {
+                assert_eq!(shape(t), shape(f), "{expr}");
+            }
+            assert_eq!(shape(&columns), shape(f), "{expr}");
             let mut all: Vec<Vec<CellValue>> = f.columns().iter().map(|_| Vec::new()).collect();
             let mut errors = vec![0usize; f.columns().len()];
             for (t, e) in &chunks {
@@ -119,7 +128,9 @@ pub(super) fn compare(fast: Fast, expr: &str, opts: &SourceOptions, may_fall_bac
                 }
             }
             for (a, c) in all.iter().zip(f.columns()) {
-                assert!(a == &c.values, "chunked column {} differs\n{expr}", c.name);
+                // Debug where they differ, since a NaN is not equal to itself
+                let same = a == &c.values || format!("{a:?}") == format!("{:?}", c.values);
+                assert!(same, "chunked column {} differs\n{expr}", c.name);
             }
             let t = evaluate_table(expr, opts).unwrap();
             assert_eq!(errors, error_counts(&t), "{expr}");
@@ -140,14 +151,14 @@ pub(super) fn excel_fast(
 }
 
 /// A worksheet: its name, the XML of its `sheetData` rows and its tables (name, range).
-struct SheetSpec {
-    name: String,
-    rows: String,
-    tables: Vec<(String, String)>,
+pub(super) struct SheetSpec {
+    pub(super) name: String,
+    pub(super) rows: String,
+    pub(super) tables: Vec<(String, String)>,
 }
 
 /// An `.xlsx` package of `sheets`, with `shared` strings, date and other number formats.
-fn xlsx(sheets: &[SheetSpec], shared: &[&str], date1904: bool) -> Vec<u8> {
+pub(super) fn xlsx(sheets: &[SheetSpec], shared: &[&str], date1904: bool) -> Vec<u8> {
     let mut pkg = bicraft_opc::Package::default();
     let mut list = String::new();
     let mut rels = String::new();
@@ -223,7 +234,7 @@ fn xlsx(sheets: &[SheetSpec], shared: &[&str], date1904: bool) -> Vec<u8> {
     pkg.to_bytes().unwrap()
 }
 
-const SHARED: &[&str] = &[
+pub(super) const SHARED: &[&str] = &[
     "<t>Name</t>",
     "<t>Qty</t>",
     "<t xml:space=\"preserve\"> padded </t>",
@@ -265,7 +276,7 @@ const NUMBERS: &[&str] = &[
     "1e10",
 ];
 
-fn col_name(c: usize) -> String {
+pub(super) fn col_name(c: usize) -> String {
     let mut c = c + 1;
     let mut s = Vec::new();
     while c > 0 {
@@ -277,7 +288,7 @@ fn col_name(c: usize) -> String {
 }
 
 /// One cell's XML at (row, col), 0-based; `r` writes its reference.
-fn cell(rng: &mut Rng, row: usize, col: usize, r: bool) -> String {
+pub(super) fn cell(rng: &mut Rng, row: usize, col: usize, r: bool) -> String {
     let at = if r {
         format!(" r=\"{}{}\"", col_name(col), row + 1)
     } else {
@@ -330,7 +341,7 @@ fn cell(rng: &mut Rng, row: usize, col: usize, r: bool) -> String {
 /// A sheet of `cols` columns from (`r0`, `c0`): a header row, then `rows` rows, some blank.
 /// `odd` adds a layout the fast path may not take (a cell outside the header's columns, a row
 /// written out of order).
-fn sheet_rows(
+pub(super) fn sheet_rows(
     rng: &mut Rng,
     r0: usize,
     c0: usize,
@@ -455,7 +466,7 @@ fn options(dir: &TempDir, culture: Option<&str>, strict: bool) -> SourceOptions 
 }
 
 /// The Navigator's query of an item, with or without its header and type steps.
-fn query(
+pub(super) fn query(
     p: &str,
     headers: &str,
     key: &str,

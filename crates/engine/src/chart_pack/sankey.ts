@@ -12,8 +12,9 @@
 // bars, labels bolder in Bold. The TypeScript twin of crates/render/src/chart_pack/sankey.rs.
 "use strict";
 
-import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, highlighted, hlNum, lookOfInput, optBool, optColor, optNum, optionsOf, poly, rect, rowsOf, shownOr, text, textIn } from "./kit";
+import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, highlighted, hlNum, langOf, lookOfInput, optBool, optColor, optNum, optionsOf, poly, rect, rowsOf, shownOr, text, textIn } from "./kit";
 import { bar, bold, color as colorOf, dim, part, pushCard, textW } from "./runtime/style";
+import { word } from "./runtime/strings";
 
 /** Most link rows read. */
 export const MAX_ROWS = 3000;
@@ -192,11 +193,8 @@ function reorder(nodes: SNode[], links: Seg[], list: number[], by: number[][], i
 }
 
 /** The note under a drawing that left links out. */
-function note(n: number, fr: boolean): string {
-    if (fr) {
-        return n === 1 ? "1 lien en boucle non dessiné" : `${n} liens en boucle non dessinés`;
-    }
-    return n === 1 ? "1 link in a cycle not drawn" : `${n} links in cycles not drawn`;
+function note(n: number, lang: string): string {
+    return n === 1 ? word(lang, "1 link in a cycle not drawn") : word(lang, "{0} links in cycles not drawn", n);
 }
 
 /**
@@ -240,7 +238,7 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     const opacity = optNum(o, "linkOpacity", 5, 100, 40) / 100;
     const mode = o.linkColor === "destination" ? "destination" : o.linkColor === "fixed" ? "fixed" : "source";
     const fixed = optColor(o, "linkFill", FIXED_LINK);
-    const fr = !!input && input.lang === "fr";
+    const lang = langOf(input);
     const k = lookOfInput(input);
     // the nodes' names: 11 in Minimal, a step larger with the modern look's value labels
     const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, 11 + k.value - 10), k.label);
@@ -675,7 +673,7 @@ export function layoutSankey(input: any, w: number, h: number): Out {
         }
     }
     if (withNote) {
-        const msg = fit(note(broken, fr), k.tick, iw);
+        const msg = fit(note(broken, lang), k.tick, iw);
         if (msg !== "") {
             p.push(text(PAD, h - PAD - 5, msg, k.tick, k.text, "start"));
         }

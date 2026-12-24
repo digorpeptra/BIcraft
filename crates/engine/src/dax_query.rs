@@ -12,8 +12,11 @@
 //! refused with its diagnostics. Query definitions:
 //! - `MEASURE T[m]` is added to a copy of the model (replacing a model measure of that name);
 //! - `COLUMN T[c]` is computed once per row of `T` before the first `EVALUATE`;
-//! - `VAR` and `TABLE` are evaluated in order, in an empty filter context, and visible to the
-//!   `EVALUATE` statements (not to measures);
+//! - `TABLE … WITH VISUAL SHAPE` gets its densified rows and its `COLUMN`s, which are visual
+//!   calculations, when it is evaluated (`preview_viscalc_shape.rs`);
+//! - `VAR` and `TABLE` are evaluated in order, in an empty filter context. A variable is visible to
+//!   the `EVALUATE` statements (not to measures); a table is one more table of the query, with its
+//!   columns `T[c]` (`preview_eval_query_tables.rs`);
 //! - `FUNCTION` (user-defined functions) joins the model's functions for the query (replacing
 //!   one of the same name); calls of user-defined functions are expanded in place before the
 //!   query runs (`bicraft_dax::udf::inline_calls`: `val` parameters as variables, `expr`
@@ -32,7 +35,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bicraft_dax::ast::{Define, EvaluateStatement, Expr};
+use bicraft_dax::ast::{Define, EvaluateStatement, Expr, VisualShape};
 use bicraft_dax::{Context, Severity};
 use bicraft_locale::collation::TextOrder;
 use bicraft_model::{DataType, Measure, SemanticModel};
@@ -40,10 +43,9 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
 
 use super::super::store::{ColData, Miss};
-use super::super::{Fail, PreviewLimits, State, cache_abf};
-use super::{
-    Bind, ColInfo, Engine, Env, FCtx, RowB, Scope, TCol, Tab, V, currency, order_vals, push_row, ymd,
-};
+use super::super::{Fail, PreviewLimits, State, cache_abf, whole};
+use super::tables::sort_cmp;
+use super::{Bind, ColInfo, Engine, Env, FCtx, RowB, Scope, TCol, Tab, V, currency, push_row, ymd};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::{Session, Source};
 
@@ -127,6 +129,61 @@ fn noted(mut t: String, blocked: bool) -> String {
     t
 }
 
+/// What to do when a query finds no data in a file whose tables were never loaded.
+const REFRESH_FIRST: &str = "the file holds no loaded data yet: refresh it first (model.refresh, or \
+                             `bicraft-cli refresh PATH`), then run the query again";
+
+/// A data error of a file that keeps its data beside its model and has none yet advises a
+/// refresh.
+fn advised(s: &Session, t: String) -> String {
+    let empty = match &s.source {
+        Some(Source::Package { package, .. }) => package.get(bicraft_pbix::DATA_MODEL).is_none(),
+        Some(Source::Project { .. }) => data_source(s, true) == "partitions",
+        _ => false,
+    };
+    // (a DirectQuery table is read from its source: a refresh loads nothing into it)
+    let direct = s.model.as_ref().is_some_and(|m| {
+        m.tables
+            .iter()
+            .filter(|x| crate::storage_mode::is_direct_query(m, x))
+            .any(|x| t.contains(&format!("'{}'", x.name)))
+    });
+    if empty && !direct && t.contains(DATA_UNAVAILABLE) {
+        format!("{t}; {REFRESH_FIRST}")
+    } else {
+        t
+    }
+}
+
+/// Whether `results` hold nothing (no row, or blanks only) and every import table of the file's
+/// stored data is empty.
+fn never_loaded(model: &SemanticModel, st: &State, results: &[Value]) -> bool {
+    let blank = |r: &Value| match r {
+        Value::Object(o) => o.values().all(Value::is_null),
+        Value::Array(a) => a.iter().all(Value::is_null),
+        _ => false,
+    };
+    let nothing = results.iter().all(|r| {
+        r.get("rows")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| rows.iter().all(blank))
+    });
+    let Some(Ok(store)) = st.store.as_ref().filter(|_| nothing) else {
+        return false;
+    };
+    let mut rows = model
+        .tables
+        .iter()
+        .filter(|t| {
+            t.partitions
+                .iter()
+                .any(|p| p.source_type.eq_ignore_ascii_case("m"))
+        })
+        .filter_map(|t| store.row_count(&t.name))
+        .peekable();
+    rows.peek().is_some() && rows.all(|n| n == 0)
+}
+
 /// Where the query's data comes from (for the result).
 fn data_source(s: &Session, allow_abf: bool) -> &'static str {
     match &s.source {
@@ -136,21 +193,6 @@ fn data_source(s: &Session, allow_abf: bool) -> &'static str {
         Some(Source::Project { .. }) if crate::refresh::active_snapshot(s).is_some() => "bicraft-data",
         Some(Source::Project { .. }) if allow_abf && cache_abf(s).is_some() => "cache.abf",
         _ => "partitions",
-    }
-}
-
-/// DAX sort order: blank first, then numbers (and dates; NaN before the others), text (without
-/// case, in the order of the model's language), booleans.
-fn sort_cmp(lang: TextOrder, a: &V, b: &V) -> Ordering {
-    let rank = |v: &V| match v {
-        V::Blank => 0,
-        V::Num(_) | V::Cur(_) | V::Date(_) => 1,
-        V::Text(_) => 2,
-        V::Bool(_) => 3,
-    };
-    match rank(a).cmp(&rank(b)) {
-        Ordering::Equal => order_vals(lang, a, b).unwrap_or(Ordering::Equal),
-        o => o,
     }
 }
 
@@ -207,6 +249,7 @@ fn cell_json(v: &V, ty: &str) -> Value {
     match v {
         V::Blank => Value::Null,
         V::Num(x) => num_json(*x, ty == "int64"),
+        V::Whole(n) => json!(n),
         V::Cur(n) => num_json(currency::to_f64(*n), false),
         V::Date(x) => iso_date(*x),
         V::Text(t) => Value::String(t.clone()),
@@ -220,6 +263,7 @@ fn type_of_values(rows: &[Vec<V>], i: usize) -> &'static str {
         let t = match r.get(i) {
             None | Some(V::Blank) => continue,
             Some(V::Num(_)) => "double",
+            Some(V::Whole(_)) => "int64",
             Some(V::Cur(_)) => "decimal",
             Some(V::Date(_)) => "dateTime",
             Some(V::Text(_)) => "string",
@@ -228,7 +272,7 @@ fn type_of_values(rows: &[Vec<V>], i: usize) -> &'static str {
         ty = Some(match ty {
             None => t,
             Some(prev) if prev == t => t,
-            Some("decimal" | "double") if matches!(t, "decimal" | "double") => "double",
+            Some("int64" | "decimal" | "double") if matches!(t, "int64" | "decimal" | "double") => "double",
             _ => "variant",
         });
     }
@@ -489,6 +533,7 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
             (owned.as_str(), q2, qm2)
         }
     };
+    super::query_tables::check_hidden(&q, &qm, text)?;
 
     let started = Instant::now();
     let timeout = Duration::from_millis(timeout_ms);
@@ -553,12 +598,13 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     // (what the measures say is kept by the session for its own model)
     eng.shadow = text.to_ascii_uppercase().contains("ALLSELECTED") || eng.measure_facts().allselected;
 
-    let run = run_query(&mut eng, &q, timeout_ms, blocked, max_rows);
+    let run = run_query(&mut eng, &q, text, timeout_ms, blocked, max_rows);
     drop(eng);
     // the detail is taken whatever happened: it never outlives the query
     let trace = ctx.st.trace.take();
     let elapsed = started.elapsed();
-    let results = run?;
+    let results = run.map_err(|e| advised(s, e))?;
+    let unloaded = never_loaded(model, ctx.st, &results);
     // codes that could not be unpacked under the memory limit: no answer from them (lot 5)
     if let Some(e) = ctx.st.memory.unpack_refused.take() {
         return Err(e);
@@ -576,6 +622,9 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
         "elapsed_ms".into(),
         json!(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
     );
+    if unloaded {
+        o.insert("warnings".into(), json!([REFRESH_FIRST]));
+    }
     if let Some(tr) = &trace {
         o.insert("detail".into(), tr.to_json(Some(elapsed)));
     }
@@ -585,10 +634,11 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
-/// The query's definitions, then each `EVALUATE`: their results.
+/// The query's definitions (`text`: its text), then each `EVALUATE`: their results.
 fn run_query(
     eng: &mut Engine<'_, '_>,
     q: &bicraft_dax::ast::Query,
+    text: &str,
     timeout_ms: u64,
     blocked: bool,
     max_rows: usize,
@@ -615,6 +665,7 @@ fn run_query(
                         expr: expr.clone(),
                         env: env.clone(),
                         cell: std::cell::OnceCell::new(),
+                        fact: None,
                     })))
                 } else if eng.is_table_expr(expr, &env) {
                     eng.table(expr, &scope).map(Bind::T)
@@ -623,7 +674,20 @@ fn run_query(
                 };
                 Some((name, b))
             }
-            Define::Table { name, expr, .. } => Some((name, query_table(eng, expr, &scope).map(Bind::T))),
+            Define::Table {
+                name, expr, shape, ..
+            } => {
+                let t = match shape {
+                    None => eng.table(expr, &scope),
+                    Some(shape) => shaped_table(eng, name, expr, shape, &q.defines, text, &scope),
+                };
+                t.and_then(|t| eng.add_query_table(name, &t))
+                    .map_err(|f| format!("TABLE {name}: {}", noted(fail_text(f, timeout_ms), blocked)))?;
+                eng.heed_measure_names(name, q, text);
+                None
+            }
+            // evaluated with its table
+            Define::Column { table, .. } if shaped(&q.defines, table) => None,
             Define::Column {
                 table, name, expr, ..
             } => {
@@ -633,6 +697,7 @@ fn run_query(
                         noted(fail_text(f, timeout_ms), blocked)
                     )
                 })?;
+                eng.heed_measure_names(table, q, text);
                 None
             }
             Define::Measure { .. } | Define::Function { .. } => None,
@@ -672,25 +737,166 @@ fn run_query(
     Ok(results)
 }
 
-/// A query `TABLE`: a new table, like a calculated table, so its columns lose the lineage of
-/// the model columns they come from (`SUMX(T, Sales[Amount])` over it fails as in the engine).
-fn query_table(eng: &mut Engine<'_, '_>, expr: &Expr, scope: &Scope<'_>) -> Result<Tab, Fail> {
+/// Whether `table` is a query table with a visual shape.
+fn shaped(defines: &[Define], table: &str) -> bool {
+    defines
+        .iter()
+        .any(|d| matches!(d, Define::Table { name, shape: Some(_), .. } if name.eq_ignore_ascii_case(table)))
+}
+
+/// A query `TABLE … WITH VISUAL SHAPE`: its calculations (the `COLUMN`s `defines` gives it), then
+/// its expression's columns, then the one `DENSIFY` names, as the engine returns them (Desktop
+/// 2.160.1233.0, `tests/visual_calculations`).
+fn shaped_table(
+    eng: &mut Engine<'_, '_>,
+    table: &str,
+    expr: &Expr,
+    shape: &VisualShape,
+    defines: &[Define],
+    text: &str,
+    scope: &Scope<'_>,
+) -> Result<Tab, Fail> {
+    use super::super::viscalc::shape;
     let t = eng.table(expr, scope)?;
-    let cols: Vec<TCol> = eng
+    let rows = eng.tab_values(&t)?;
+    // new columns, without the lineage of those they come from
+    let base: Vec<TCol> = eng
         .tab_cols(&t)
         .iter()
-        .map(|c| {
-            TCol::named(
-                eng.tcol_name(c),
-                c.ty.or_else(|| c.lin.and_then(|l| eng.col_type(l))),
-            )
+        .enumerate()
+        .map(|(i, c)| {
+            let ty = c.ty.or_else(|| c.lin.and_then(|l| eng.col_type(l)));
+            TCol::named(eng.tcol_name(c), ty.or_else(|| type_held(&rows, i)))
         })
         .collect();
-    let rows = eng.tab_values(&t)?;
+    let names: Vec<String> = base.iter().map(|c| eng.tcol_name(c)).collect();
+    let mut calcs = Vec::new();
+    let mut exprs = Vec::new();
+    for d in defines {
+        let Define::Column {
+            table: of,
+            name,
+            expr,
+            expr_span,
+            ..
+        } = d
+        else {
+            continue;
+        };
+        if of.eq_ignore_ascii_case(table) {
+            calcs.push(shape::Column {
+                name: name.clone(),
+                expression: text
+                    .get(expr_span.start..expr_span.end)
+                    .unwrap_or_default()
+                    .to_string(),
+            });
+            exprs.push(expr);
+        }
+    }
+    // the calculations' types, each after those it reads
+    let mut known: Vec<TCol> = base.clone();
+    known.extend(
+        shape
+            .densify
+            .iter()
+            .map(|c| TCol::named(c.name.clone(), Some(DataType::Boolean))),
+    );
+    let mut types: Vec<Option<DataType>> = vec![None; calcs.len()];
+    let refs: Vec<(String, Vec<String>)> = calcs
+        .iter()
+        .map(|c| {
+            let all: Vec<&str> = calcs.iter().map(|x| x.name.as_str()).collect();
+            let found = bicraft_dax::visual_calc::check(&c.expression, &all, &c.name);
+            (c.name.clone(), found.refs)
+        })
+        .collect();
+    let order = match bicraft_dax::visual_calc::order(&refs) {
+        Ok(o) => o,
+        Err(why) => return super::dax_error(why),
+    };
+    for k in order {
+        let (Some(c), Some(e)) = (calcs.get(k), exprs.get(k)) else {
+            continue;
+        };
+        let ty = eng.calculation_type(e, &known).map_err(|f| match f {
+            Fail::Unsupported(why) => Fail::Unsupported(format!("COLUMN [{}]: {why}", c.name)),
+            other => other,
+        })?;
+        if let Some(slot) = types.get_mut(k) {
+            *slot = ty;
+        }
+        known.push(TCol::named(c.name.clone(), ty));
+    }
+
+    let width = names.len().saturating_add(calcs.len()).saturating_add(1);
+    let n = rows.len();
+    let _charge = eng.charge_bytes(
+        &move || format!("the visual matrix of {n} rows"),
+        n.saturating_mul(super::mem::row_bytes(width)),
+    )?;
+    let whole = |c: &TCol| c.ty.map(|t| matches!(t, DataType::Int64 | DataType::Boolean));
+    let out = shape::evaluate_shape(
+        &names,
+        base.iter().map(whole).collect(),
+        rows.to_vec(),
+        shape,
+        &calcs,
+        eng.lang,
+        eng.text_keys(),
+    )?;
+    eng.tick(out.rows.len().saturating_mul(width))?;
+
+    let mut cols: Vec<TCol> = calcs
+        .iter()
+        .zip(&types)
+        .map(|(c, ty)| TCol::named(c.name.clone(), *ty))
+        .collect();
+    cols.extend(base);
+    if let Some(c) = &shape.densify {
+        cols.push(TCol::named(c.name.clone(), Some(DataType::Boolean)));
+    }
+    let mut values: Vec<_> = out.values.into_iter().map(Vec::into_iter).collect();
+    let mut all = Vec::with_capacity(out.rows.len());
+    for (i, r) in out.rows.into_iter().enumerate() {
+        let mut row = Vec::with_capacity(cols.len());
+        for (v, ty) in values.iter_mut().zip(&types) {
+            row.push(typed(v.next().unwrap_or(V::Blank), *ty)?);
+        }
+        row.extend(r);
+        if shape.densify.is_some() {
+            row.push(V::Bool(i >= out.own));
+        }
+        all.push(row);
+    }
     Ok(Tab::Tuples {
         cols: Arc::new(cols),
-        rows,
+        rows: all.into(),
         levels: None,
+    })
+}
+
+/// The type the values of column `i` share, when they share one.
+fn type_held(rows: &[Vec<V>], i: usize) -> Option<DataType> {
+    match type_of_values(rows, i) {
+        "dateTime" => Some(DataType::DateTime),
+        "decimal" => Some(DataType::Decimal),
+        "double" => Some(DataType::Double),
+        "string" => Some(DataType::String),
+        "boolean" => Some(DataType::Boolean),
+        _ => None,
+    }
+}
+
+/// A number the visual calculations give, as the calculation's type stores it.
+fn typed(v: V, ty: Option<DataType>) -> Result<V, Fail> {
+    Ok(match (v, ty) {
+        (V::Num(x), Some(DataType::DateTime)) => V::Date(x),
+        (V::Num(x), Some(DataType::Decimal)) => match currency::from_f64(x) {
+            Some(n) => V::Cur(n),
+            None => return super::dax_error("a Currency value out of its range"),
+        },
+        (v, _) => v,
     })
 }
 
@@ -745,6 +951,7 @@ fn define_column(
         };
         values.push(eng.scalar(expr, &scope)?.to_cell());
     }
+    whole::one_kind(&mut values);
     let date = values.iter().any(|v| matches!(v, CellValue::DateTime(_)))
         && values
             .iter()
@@ -781,7 +988,8 @@ fn define_column(
     Ok(())
 }
 
-/// The result name of a column: `Table[Column]` for a model column, `[Name]` otherwise.
+/// The result name of a column: `Table[Column]` for a column of a model table or of a query's own,
+/// `[Name]` otherwise.
 fn result_name(eng: &Engine<'_, '_>, c: &TCol) -> String {
     match (&c.name, c.lin.and_then(|l| eng.cols.get(l))) {
         (None, Some(info)) => {

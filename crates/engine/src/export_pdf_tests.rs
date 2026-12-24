@@ -10,10 +10,8 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
         .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
 }
 
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("bicraft-export-pdf-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&d);
-    d.join(name)
+fn tmp(name: &str) -> crate::tempdir::TempPath {
+    crate::tempdir::TempPath::new("export-pdf", name)
 }
 
 /// A model with a measure and a report of three pages (`Overview`, `Hidden` hidden, `Last`),
@@ -168,11 +166,12 @@ fn current_page_ranges_and_lists() {
 #[test]
 fn hostile_and_empty_params_are_errors() {
     let mut s = session();
-    let o = tmp("bad.pdf").display().to_string();
+    let dir = crate::tempdir::TempDir::new("export-pdf");
+    let o = dir.join("bad.pdf").display().to_string();
     for p in [
         json!({"out": ""}),
         json!({"out": "   "}),
-        json!({"out": std::env::temp_dir().display().to_string()}),
+        json!({"out": dir.display().to_string()}),
         json!({"out": o, "pages": "9-12"}),
         json!({"out": o, "pages": "0-1"}),
         json!({"out": o, "pages": "Nope"}),
@@ -212,6 +211,8 @@ fn recording(s: &mut Session) -> std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>> 
 fn print_writes_the_pages_to_a_pdf_and_hands_it_to_the_os() {
     let mut s = session();
     let seen = recording(&mut s);
+    let folder = crate::tempdir::TempDir::new("print");
+    s.print_dir = Some(folder.to_path_buf());
     // the current page, to the print folder, opened
     let r = run(
         &mut s,
@@ -220,10 +221,7 @@ fn print_writes_the_pages_to_a_pdf_and_hands_it_to_the_os() {
     );
     assert_eq!(r["opened"], true);
     let path = PathBuf::from(r["path"].as_str().unwrap());
-    assert!(
-        path.starts_with(std::env::temp_dir().join("bicraft-print")),
-        "{path:?}"
-    );
+    assert!(path.starts_with(&folder), "{path:?}");
     assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("Shop_ Q4.pdf"));
     assert_eq!(seen.lock().unwrap().as_slice(), std::slice::from_ref(&path));
     let info = bicraft_render::pdf_read::inspect(&std::fs::read(&path).unwrap()).unwrap();
@@ -274,14 +272,28 @@ fn print_writes_the_pages_to_a_pdf_and_hands_it_to_the_os() {
             .is_err()
     );
     assert!(crate::desktop_open::open_pdf_with_default_app(&tmp("missing.pdf")).is_err());
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(&o);
+}
+
+/// A printed PDF stays for the application that prints it, for a day; the next print then
+/// removes it, and nothing else in the folder.
+#[test]
+fn old_prints_are_removed_by_a_later_one() {
+    let dir = crate::tempdir::TempDir::new("old-prints");
+    for f in ["a.pdf", "notes.txt"] {
+        std::fs::write(dir.join(f), "x").unwrap();
+    }
+    std::fs::create_dir(dir.join("sub.pdf")).unwrap();
+    let now = SystemTime::now();
+    remove_old_prints(&dir, now);
+    assert!(dir.join("a.pdf").is_file(), "the print of today stays");
+    remove_old_prints(&dir, now + PRINT_KEPT * 2);
+    assert!(!dir.join("a.pdf").exists());
+    assert!(dir.join("notes.txt").is_file() && dir.join("sub.pdf").is_dir());
 }
 
 #[test]
 fn print_on_a_server_writes_the_workspace_file_and_opens_nothing() {
-    let dir = tmp("print-server");
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = crate::tempdir::TempDir::new("print-server");
     let mut s = session();
     s.server = Some(crate::ServerConfig::new(&dir).unwrap());
     let seen = recording(&mut s);
@@ -291,7 +303,6 @@ fn print_on_a_server_writes_the_workspace_file_and_opens_nothing() {
     assert_eq!(r["opened"], false);
     assert!(seen.lock().unwrap().is_empty());
     assert!(dir.join("printed.pdf").is_file());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The alt text set on a visual is saved in the PBIR and PBIX files and comes back as the PDF's
@@ -306,9 +317,7 @@ fn alt_text_round_trips_through_pbir_and_pbix_into_the_pdf_figure() {
         json!({"page": "Overview", "visual": v, "alt_text": "Bars of total sales per region"}),
     );
     for (name, ext) in [("alt-pbip", "pbip"), ("alt-pbix", "pbix")] {
-        let dir = tmp(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tempdir::TempDir::new(name);
         let path = dir.join(format!("Shop.{ext}"));
         run(
             &mut s,

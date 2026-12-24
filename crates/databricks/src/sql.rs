@@ -109,7 +109,9 @@ fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
         Literal::Int(n) => st.param(n.to_string(), "BIGINT"),
         Literal::Text(t) => st.param(t.clone(), "STRING"),
         Literal::Date { year, month, day } => st.param(format!("{year:04}-{month:02}-{day:02}"), "DATE"),
-        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+            return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
+        }
     })
 }
 

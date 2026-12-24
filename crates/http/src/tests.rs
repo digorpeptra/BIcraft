@@ -340,8 +340,7 @@ fn query_strings_are_kept_apart_from_the_path() {
 
 #[test]
 fn owner_only_files_replace_what_was_there() {
-    let dir = std::env::temp_dir().join(format!("bicraft-http-owner-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::tempdir::TempDir::new("http-owner");
     let path = dir.join("sub").join("control.json");
     write_owner_only(&path, b"one").unwrap();
     write_owner_only(&path, b"two").unwrap();
@@ -354,7 +353,6 @@ fn owner_only_files_replace_what_was_there() {
     }
     // a folder in the way is an error, never a panic
     assert!(write_owner_only(&dir.join("sub"), b"x").is_err());
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The desktop's control file is read as soon as it appears (`bicraft-cli ui`, the release smoke
@@ -363,8 +361,7 @@ fn owner_only_files_replace_what_was_there() {
 fn a_reader_never_finds_an_owner_only_file_empty_or_half_written() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    let dir = std::env::temp_dir().join(format!("bicraft-http-whole-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::tempdir::TempDir::new("http-whole");
     let path = dir.join("control.json");
     let body: &[u8] = br#"{"kind": "desktop", "addr": "127.0.0.1:1", "token": "t"}"#;
     let done = Arc::new(AtomicBool::new(false));
@@ -400,7 +397,6 @@ fn a_reader_never_finds_an_owner_only_file_empty_or_half_written() {
         .map(|e| e.file_name())
         .collect();
     assert_eq!(names, ["control.json"]);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -462,8 +458,7 @@ D:PAI(A;;FA;;;LA)
 #[cfg(windows)]
 #[test]
 fn owner_only_files_have_an_owner_only_acl_on_windows() {
-    let dir = std::env::temp_dir().join(format!("bicraft-http-acl-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::tempdir::TempDir::new("http-acl");
     let path = dir.join("control.json");
     write_owner_only(&path, b"{\"token\": \"t\"}").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"{\"token\": \"t\"}");
@@ -490,7 +485,6 @@ fn owner_only_files_have_an_owner_only_acl_on_windows() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).matches(":(").count(), 1);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Windows: in a folder whose entries are not inheritable (as on CI runners), a new file gets the
@@ -507,9 +501,7 @@ fn owner_only_files_drop_explicit_default_entries_on_windows() {
     let sid = current_sid(&String::from_utf8_lossy(&whoami.stdout))
         .unwrap()
         .to_string();
-    let dir = std::env::temp_dir().join(format!("bicraft-http-acl-noinherit-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("http-acl-noinherit");
     let status = std::process::Command::new(system.join("icacls.exe"))
         .arg(&dir)
         .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(F)"), "/q"])
@@ -526,7 +518,6 @@ fn owner_only_files_drop_explicit_default_entries_on_windows() {
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert_eq!(text.matches(":(").count(), 1, "one access entry only:\n{text}");
     assert!(text.contains("(F)"), "full control for the owner:\n{text}");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

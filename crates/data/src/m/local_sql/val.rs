@@ -121,8 +121,10 @@ pub(crate) enum Val {
     /// Microseconds since 1970-01-01 00:00.
     Ts(i64),
     TsTz(i64),
+    /// DuckDB INTERVAL: months, days and microseconds.
+    Interval([i64; 3]),
     /// A value the evaluator passes through but does not compute with (DuckDB's nested values,
-    /// intervals, UUIDs, ENUMs, TIMESTAMP_NS, unreadable cells), as its M value.
+    /// UUIDs, ENUMs, TIMESTAMP_NS, unreadable cells), as its M value.
     Other(Value, &'static str),
 }
 
@@ -153,6 +155,7 @@ impl Val {
             (Val::Time(_), _) => "TIME",
             (Val::Ts(_), _) => "TIMESTAMP",
             (Val::TsTz(_), _) => "TIMESTAMP WITH TIME ZONE",
+            (Val::Interval(_), _) => "INTERVAL",
             (Val::Other(_, n), _) => n,
         }
     }
@@ -273,6 +276,7 @@ pub(crate) fn compare(a: &Val, b: &Val, d: Dialect) -> VRes<Ordering> {
         (Blob(x), Blob(y)) => x.cmp(y),
         (Bool(x), Bool(y)) => x.cmp(y),
         (Date(x), Date(y)) => x.cmp(y),
+        (Interval(x), Interval(y)) => interval_order(*x).cmp(&interval_order(*y)),
         (Time(x), Time(y)) | (Ts(x), Ts(y)) | (TsTz(x), TsTz(y)) => x.cmp(y),
         _ if d == Dialect::Sqlite && !matches!(a, Other(..)) && !matches!(b, Other(..)) => {
             sqlite_rank(a).cmp(&sqlite_rank(b))
@@ -288,6 +292,14 @@ pub(crate) fn compare(a: &Val, b: &Val, d: Dialect) -> VRes<Ordering> {
     Ok(o)
 }
 
+/// An INTERVAL as DuckDB orders it: 24 hours carried into a day, then 30 days into a month, each
+/// toward zero.
+fn interval_order([months, days, us]: [i64; 3]) -> [i64; 3] {
+    let day = 86_400_000_000;
+    let days = days + us / day;
+    [months + days / 30, days % 30, us % day]
+}
+
 /// A key equal for values that compare equal (DISTINCT, GROUP BY).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
@@ -299,6 +311,7 @@ pub(crate) enum Key {
     Blob(Rc<[u8]>),
     Bool(bool),
     Time(u8, i64),
+    Interval([i64; 3]),
 }
 
 pub(crate) fn key(v: &Val, d: Dialect) -> VRes<Key> {
@@ -331,6 +344,7 @@ pub(crate) fn key(v: &Val, d: Dialect) -> VRes<Key> {
         Val::Time(x) => Key::Time(1, *x),
         Val::Ts(x) => Key::Time(2, *x),
         Val::TsTz(x) => Key::Time(3, *x),
+        Val::Interval(x) => Key::Interval(interval_order(*x)),
         Val::Other(_, n) => {
             return Err(format!(
                 "BIcraft's SQL subset does not group or compare {n} values ({} dialect).",
@@ -455,6 +469,23 @@ pub(crate) fn sqlite_text_affinity(v: Val) -> VRes<Val> {
         Val::Int(..) | Val::Real(_) => Ok(sqlite_text(&v)?.map_or(Val::Null, Val::Text)),
         _ => Ok(v),
     }
+}
+
+/// SQLite's affinity of a column (by its letter, [`sqlite_affinity`]) applied to a value stored in
+/// it, or computed for it: a text that is a number becomes it in a numeric column, a whole REAL an
+/// integer in an INTEGER or NUMERIC one, an integer a REAL in a REAL one, a number its text in a
+/// TEXT one.
+pub(crate) fn sqlite_column_affinity(v: Val, letter: char) -> VRes<Val> {
+    let v = match letter {
+        't' => return sqlite_text_affinity(v),
+        'i' | 'n' | 'r' => sqlite_numeric_affinity(v),
+        _ => return Ok(v),
+    };
+    Ok(match (letter, v) {
+        ('r', Val::Int(i, ..)) => Val::Real(i as f64),
+        ('i' | 'n', Val::Real(x)) if x.trunc() == x && x.abs() < 9_007_199_254_740_992.0 => int64(x as i64),
+        (_, v) => v,
+    })
 }
 
 fn sqlite_arith(op: Op, a: &Val, b: &Val) -> VRes<Val> {
@@ -605,16 +636,14 @@ fn sqlite_cast(v: &Val, ty: &str) -> VRes<Val> {
             Val::Blob(_) => v.clone(),
             _ => Val::Blob(Rc::from(as_text(v)?.as_bytes())),
         },
-        _ => {
-            let n = match v {
-                Val::Int(..) | Val::Real(_) => v.clone(),
-                _ => sqlite_prefix(&as_number_text(v)?).0,
-            };
-            match n {
+        _ => match v {
+            // a number stays as it is, a whole REAL too
+            Val::Int(..) | Val::Real(_) => v.clone(),
+            _ => match sqlite_prefix(&as_number_text(v)?).0 {
                 Val::Real(f) if f.fract() == 0.0 && f.abs() < 9.2e18 => int64(f as i64),
                 other => other,
-            }
-        }
+            },
+        },
     })
 }
 
@@ -755,6 +784,9 @@ pub(crate) fn negate(v: &Val, d: Dialect) -> VRes<Val> {
         },
         (Val::Real(f), _) => Ok(Val::Real(-f)),
         (Val::Dec(x, s), Dialect::Duckdb) => Ok(Val::Dec(-x, *s)),
+        (Val::Interval(_), Dialect::Duckdb) => {
+            super::funcs::duck_calendar(super::funcs::Calendar::Spans(true), &Val::Interval([0; 3]), v)
+        }
         (_, Dialect::Sqlite) => sqlite_arith(Op::Sub, &int64(0), v),
         _ => Err(format!(
             "BIcraft's SQL subset does not negate {} values.",
@@ -775,6 +807,15 @@ pub(crate) fn duck_text(v: &Val) -> VRes<Option<Rc<str>>> {
             Some(t) => Rc::from(t),
             None => return Err("BIcraft's SQL subset does not print this DATE.".into()),
         },
+        Val::Time(us) => Rc::from(clock_text(*us)),
+        Val::Ts(us) => {
+            let day = i32::try_from(us.div_euclid(86_400_000_000)).ok();
+            match day.and_then(date_text) {
+                Some(d) => Rc::from(format!("{d} {}", clock_text(us.rem_euclid(86_400_000_000)))),
+                None => return Err("BIcraft's SQL subset does not print this TIMESTAMP.".into()),
+            }
+        }
+        Val::Interval(x) => Rc::from(interval_shown(*x)),
         Val::Other(Value::Text(t), _) => Rc::clone(t),
         other => {
             return Err(format!(
@@ -783,6 +824,33 @@ pub(crate) fn duck_text(v: &Val) -> VRes<Option<Rc<str>>> {
             ));
         }
     }))
+}
+
+/// Microseconds as `HH:MM:SS[.ffffff]`, zeros at the end of the fraction left out.
+fn clock_text(us: i64) -> String {
+    let n = us.unsigned_abs();
+    let (s, fraction) = (n / 1_000_000, n % 1_000_000);
+    let sign = if us < 0 { "-" } else { "" };
+    let mut out = format!("{sign}{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+    if fraction != 0 {
+        out.push_str(format!(".{fraction:06}").trim_end_matches('0'));
+    }
+    out
+}
+
+/// An INTERVAL as DuckDB prints it: `1 year 2 months 3 days 04:05:06`.
+fn interval_shown([months, days, us]: [i64; 3]) -> String {
+    let mut parts = Vec::new();
+    for (n, unit) in [(months / 12, "year"), (months % 12, "month"), (days, "day")] {
+        if n != 0 {
+            let s = if n.unsigned_abs() == 1 { "" } else { "s" };
+            parts.push(format!("{n} {unit}{s}"));
+        }
+    }
+    if us != 0 || parts.is_empty() {
+        parts.push(clock_text(us));
+    }
+    parts.join(" ")
 }
 
 fn dec_text(x: i128, s: u8) -> String {
@@ -832,32 +900,38 @@ pub(crate) fn parse_timestamp(s: &str) -> Option<i64> {
     let micros = if rest.is_empty() {
         0
     } else {
-        let t = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('T'))?;
-        let (hms, frac) = match t.split_once('.') {
-            Some((a, f)) => (a, f),
-            None => (t, ""),
-        };
-        let p: Vec<&str> = hms.split(':').collect();
-        let [h, m, sec] = p.as_slice() else {
-            return None;
-        };
-        let n = |x: &str| {
-            (x.len() == 2 && x.bytes().all(|c| c.is_ascii_digit()))
-                .then(|| x.parse::<i64>().ok())
-                .flatten()
-        };
-        let (h, m, sec) = (n(h)?, n(m)?, n(sec)?);
-        if h > 23 || m > 59 || sec > 59 || frac.len() > 6 || !frac.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let f = if frac.is_empty() {
-            0
-        } else {
-            format!("{frac:0<6}").parse::<i64>().ok()?
-        };
-        ((h * 60 + m) * 60 + sec) * 1_000_000 + f
+        parse_clock(rest.strip_prefix(' ').or_else(|| rest.strip_prefix('T'))?)?
     };
     days.checked_mul(86_400_000_000)?.checked_add(micros)
+}
+
+/// `HH:MM[:SS[.ffffff]]` as microseconds since midnight.
+fn parse_clock(t: &str) -> Option<i64> {
+    let (hms, frac) = match t.split_once('.') {
+        Some((a, f)) => (a, f),
+        None => (t, ""),
+    };
+    let p: Vec<&str> = hms.split(':').collect();
+    let (h, m, sec) = match p.as_slice() {
+        [h, m, sec] => (h, m, *sec),
+        [h, m] if hms.len() == t.len() => (h, m, "00"),
+        _ => return None,
+    };
+    let n = |x: &str| {
+        (x.len() == 2 && x.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| x.parse::<i64>().ok())
+            .flatten()
+    };
+    let (h, m, sec) = (n(h)?, n(m)?, n(sec)?);
+    if h > 23 || m > 59 || sec > 59 || frac.len() > 6 || !frac.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let f = if frac.is_empty() {
+        0
+    } else {
+        format!("{frac:0<6}").parse::<i64>().ok()?
+    };
+    Some(((h * 60 + m) * 60 + sec) * 1_000_000 + f)
 }
 
 /// An exact decimal from text (`-12.50`): the unscaled value and the scale.
@@ -896,6 +970,9 @@ pub(crate) enum DuckTy {
     Bool,
     Dec(u8, u8),
     Date,
+    Time,
+    Ts,
+    Interval,
 }
 
 pub(crate) fn duck_type(name: &str, args: &[u32]) -> Option<DuckTy> {
@@ -909,6 +986,9 @@ pub(crate) fn duck_type(name: &str, args: &[u32]) -> Option<DuckTy> {
         "VARCHAR" | "TEXT" | "STRING" | "CHAR" | "BPCHAR" | "NVARCHAR" => DuckTy::Text,
         "BOOLEAN" | "BOOL" | "LOGICAL" => DuckTy::Bool,
         "DATE" => DuckTy::Date,
+        "TIME" if args.is_empty() => DuckTy::Time,
+        "TIMESTAMP" | "DATETIME" if args.is_empty() => DuckTy::Ts,
+        "INTERVAL" => DuckTy::Interval,
         "DECIMAL" | "NUMERIC" | "DEC" => {
             let (p, s) = match args {
                 [] => (18, 3),
@@ -1015,6 +1095,34 @@ fn duck_cast(v: &Val, ty: DuckTy) -> VRes<Val> {
             },
             _ => fail("DATE"),
         },
+        DuckTy::Time => match v {
+            Time(_) => Ok(v.clone()),
+            Ts(us) => Ok(Time(us.rem_euclid(86_400_000_000))),
+            Text(t) => match parse_clock(t.trim()) {
+                Some(us) => Ok(Time(us)),
+                None => fail("TIME"),
+            },
+            _ => fail("TIME"),
+        },
+        DuckTy::Ts => match v {
+            Ts(_) => Ok(v.clone()),
+            Date(d) => Ok(Ts(i64::from(*d)
+                .checked_mul(86_400_000_000)
+                .ok_or("A DATE is out of range for TIMESTAMP.")?)),
+            Text(t) => match parse_timestamp(t.trim()) {
+                Some(us) => Ok(Ts(us)),
+                None => fail("TIMESTAMP"),
+            },
+            _ => fail("TIMESTAMP"),
+        },
+        DuckTy::Interval => match v {
+            Interval(_) => Ok(v.clone()),
+            Text(t) => match super::funcs::interval_text(t) {
+                Some(x) => Ok(Interval(x)),
+                None => fail("INTERVAL"),
+            },
+            _ => fail("INTERVAL"),
+        },
     }
 }
 
@@ -1041,6 +1149,8 @@ pub(crate) fn duck_literal_as(text: &str, other: &Val) -> VRes<Val> {
         },
         Val::Bool(_) => duck_cast(&s, DuckTy::Bool),
         Val::Date(_) => duck_cast(&s, DuckTy::Date),
+        Val::Time(_) => duck_cast(&s, DuckTy::Time),
+        Val::Interval(_) => duck_cast(&s, DuckTy::Interval),
         Val::Ts(_) | Val::TsTz(_) => match parse_timestamp(text.trim()) {
             Some(us) if matches!(other, Val::Ts(_)) => Ok(Val::Ts(us)),
             Some(us) => Ok(Val::TsTz(us)),
@@ -1241,7 +1351,7 @@ pub(crate) fn round(x: &Val, n: i64, d: Dialect) -> VRes<Val> {
                     Some((k, i)) => {
                         let q = i / k;
                         let r = i % k;
-                        let q = if r.abs() * 2 >= k { q + i.signum() } else { q };
+                        let q = if r.abs() >= k - r.abs() { q + i.signum() } else { q };
                         match q.checked_mul(k) {
                             Some(v) if t.fits(v) => Ok(Val::Int(v, *t, false)),
                             _ => Err(format!("Overflow in ROUND of {} values.", t.name())),
@@ -1256,8 +1366,8 @@ pub(crate) fn round(x: &Val, n: i64, d: Dialect) -> VRes<Val> {
                     let v = (f * k).round() / k;
                     if v.is_finite() { v } else { *f }
                 } else {
-                    let k = 10f64.powi(i32::try_from(-n).unwrap_or(i32::MAX));
-                    (f / k).round() * k
+                    let k = 10f64.powi(i32::try_from(n.unsigned_abs()).unwrap_or(i32::MAX));
+                    if k.is_finite() { (f / k).round() * k } else { 0.0 }
                 };
                 Ok(Val::Real(r))
             }

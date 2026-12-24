@@ -137,10 +137,11 @@ pub fn show(
                 .min_scrolled_height(h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    egui::TextEdit::multiline(&mut b.text)
+                    crate::text_box::TextEdit::multiline(&mut b.text)
                         .id(id)
                         .font(formula::mono())
                         .code_editor()
+                        .lock_focus(false)
                         .frame(egui::Frame::NONE)
                         .desired_width(f32::INFINITY)
                         .desired_rows(rows.max(1))

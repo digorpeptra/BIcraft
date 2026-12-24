@@ -14,7 +14,7 @@ enforces it from the table in `xtask/src/layers.rs`, where every new crate is re
 
 | Layer | Crates (`bicraft-*`) | Responsibility |
 |---|---|---|
-| below L0 | `env`, `mem`, `collation` | `BICRAFT_*` environment variables; the process memory pool; the engine's text order and text identity, shared by the DAX evaluator and the VertiPaq writer. No workspace dependency |
+| below L0 | `env`, `mem`, `collation` | `BICRAFT_*` environment variables and the temporary folders (`scratch.rs`); the process memory pool; the engine's text order and text identity, shared by the DAX evaluator and the VertiPaq writer. No workspace dependency |
 | L0 | `opc`, `locale`, `xpress9`, `xpress8`, `sqlite`, `abf`, `vertipaq`, `scan`, `versions`, `mlang`, `tsbuild`, `http`, `auth` | Primitives: ZIP/OPC and UTF-16LE text, cultures and calendars, the XPress9 and Plain LZ77 codecs, SQLite, ABF backups, VertiPaq storage and scans, M language services, the custom visuals' TypeScript build, HTTP plumbing, authentication |
 | L1 | `model`, `report`, `visuals` | The in-memory semantic model and report shared by every format, and the catalog of visual types |
 | L2 | `dax`, `data` | DAX lexer → parser → binder → diagnostics; table data and Power Query |

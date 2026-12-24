@@ -105,7 +105,9 @@ pub(crate) fn path(names: &[String]) -> String {
 fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+            return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
+        }
         Literal::Int(n) => st.bind("FIXED", n.to_string()).to_string(),
         Literal::Text(t) => st.bind("TEXT", t.clone()).to_string(),
         Literal::Date { year, month, day } => {

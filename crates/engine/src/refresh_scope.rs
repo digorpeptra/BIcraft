@@ -120,7 +120,6 @@ fn model_type(kind: &str, type_name: &str) -> Result<(Option<DataType>, Option<D
         "time" => (Some(DataType::DateTime), Some(DateKind::Time)),
         "logical" => (Some(DataType::Boolean), None),
         "duration" => (Some(DataType::Double), Some(DateKind::Duration)),
-        "binary" => (Some(DataType::Binary), None),
         other => return Err(format!("columns of type `{other}` cannot be loaded")),
     })
 }
@@ -151,6 +150,10 @@ pub(crate) fn query_schema(
     let mut out = Vec::with_capacity(names.len());
     for (i, n) in names.iter().enumerate() {
         let name = text_of(Some(n));
+        // a model holds no binary column: a load leaves it out
+        if text_of(kinds.get(i)) == "binary" {
+            continue;
+        }
         let (data_type, date_kind) = model_type(&text_of(kinds.get(i)), &text_of(types.get(i)))
             .map_err(|e| format!("column `{name}`: {e}"))?;
         out.push(SchemaColumn {

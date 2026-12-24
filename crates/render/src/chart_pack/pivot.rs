@@ -1,0 +1,344 @@
+//! BIcraft Matrix over a report's data (docs/formats/table-pack.md "Matrix"): the engine's rows and
+//! subtotal levels as the layout's rows and columns (`super::matrix`), as `matrix_visual.ts`
+//! reads Power BI's matrix data view, and what a click on each of its marks does.
+//!
+//! Role: convert matrix
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{Value, json};
+
+use super::matrix::{MAX_COLS, MAX_LEVELS, MAX_ROWS, MAX_VALUES, TOTAL};
+use super::table::{role_cols, value_text};
+use super::{Out, lang_of, opt_bool, options_of};
+use crate::canvas::Canvas;
+use crate::data::{Ctx, Dataset};
+use crate::hits::{HitAction, Point};
+use crate::own_hits::Target;
+use crate::tables::{Cube, RowKind, member_levels, outline, path_key, prefix, row_open};
+use crate::visual_words::word;
+
+/// The rows and columns the layout draws, by their members.
+pub(crate) struct Pivot {
+    /// The data's row, column and value columns.
+    r_i: Vec<usize>,
+    c_i: Vec<usize>,
+    v_i: Vec<usize>,
+    /// Each row's member path (empty: the grand total, or the only row), and whether it is open
+    /// (none: it has no members below).
+    rows: Vec<(Vec<Value>, Option<bool>)>,
+    /// Each column's member path and its value's place in `v_i`.
+    cols: Vec<(Vec<Value>, usize)>,
+    /// What the totals are called.
+    total: String,
+}
+
+/// The column member paths in the data, `d` deep, in the order the rows give them once sorted by
+/// the columns' own order.
+fn members(ds: &Dataset, c_i: &[usize], d: usize, ctx: &Ctx<'_>) -> Vec<Vec<Value>> {
+    let mut seen = HashSet::new();
+    let mut out: Vec<Vec<Value>> = ds
+        .rows
+        .iter()
+        .map(|r| prefix(r, c_i, d))
+        .filter(|p| seen.insert(path_key(p.iter())))
+        .take(MAX_COLS)
+        .collect();
+    out.sort_by(|a, b| {
+        a.iter()
+            .zip(b)
+            .enumerate()
+            .map(|(l, (x, y))| {
+                crate::data::cmp_col(ctx.order, c_i.get(l).and_then(|i| ds.cols.get(*i)), x, y)
+            })
+            .find(|o| o.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+impl Pivot {
+    /// Adds the layout's `body`, `cols`, `names`, `formats` and `rowName` to `input`, from `ds`.
+    pub(crate) fn read(input: &mut Value, ds: &Dataset, ctx: &Ctx<'_>) -> Pivot {
+        let r_i = role_cols(ds, "rows", MAX_LEVELS);
+        let c_i = role_cols(ds, "columns", MAX_LEVELS);
+        let v_i = role_cols(ds, "values", MAX_VALUES);
+        let (nr, nc) = (r_i.len(), c_i.len());
+        let o = options_of(input).clone();
+        let lang = lang_of(input);
+        // the totals' name: the reader's own word, else Total
+        let total = o.get("totalLabel").and_then(Value::as_str).unwrap_or("");
+        let total = match super::table::line_of(total, 200).trim() {
+            "" => word(lang, "Total").to_string(),
+            t => t.to_string(),
+        };
+        let cube = Cube::new(ds, &r_i, &c_i, &v_i, (nr, nc));
+        // a member's name, written with its column's format
+        let name = |c: &[usize], l: usize, x: &Value| {
+            let f = c
+                .get(l)
+                .and_then(|i| ds.cols.get(*i))
+                .map_or("", |c| c.fmt.as_str());
+            let one = json!({"formats": [f], "lang": lang});
+            if x.is_null() {
+                word(lang, "(Blank)").to_string()
+            } else {
+                value_text(&one, 0, Some(x), None)
+            }
+        };
+        // the columns: every member with its own members, then its subtotal, the grand total last
+        let subtotals = opt_bool(&o, "columnSubtotals", true);
+        let levels: Vec<Vec<Vec<Value>>> = (1..=nc).map(|d| members(ds, &c_i, d, ctx)).collect();
+        let mut slots: Vec<(Vec<Value>, bool)> = Vec::new();
+        let mut stack: Vec<(Vec<Value>, bool)> = Vec::new();
+        if nc == 0 {
+            slots.push((Vec::new(), false));
+        } else {
+            if subtotals {
+                stack.push((Vec::new(), true));
+            }
+            stack.extend(
+                levels
+                    .first()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .map(|p| (p.clone(), false)),
+            );
+        }
+        while let Some((p, closing)) = stack.pop() {
+            if slots.len() >= MAX_COLS {
+                break;
+            }
+            if closing || p.len() >= nc {
+                slots.push((p, closing));
+                continue;
+            }
+            if subtotals {
+                stack.push((p.clone(), true));
+            }
+            let below = levels.get(p.len()).into_iter().flatten();
+            let below: Vec<_> = below.filter(|c| c.starts_with(&p)).cloned().collect();
+            stack.extend(below.into_iter().rev().map(|p| (p, false)));
+        }
+        let mut numbers: HashMap<String, usize> = HashMap::new();
+        let mut cols = Vec::new();
+        let mut heads: Vec<Value> = Vec::new();
+        for (p, closing) in slots {
+            let mut path: Vec<String> = p.iter().enumerate().map(|(l, x)| name(&c_i, l, x)).collect();
+            let mut ids: Vec<usize> = Vec::new();
+            for d in 1..=p.len() {
+                let next = numbers.len();
+                let key = path_key(p.iter().take(d));
+                ids.push(*numbers.entry(format!("{d}\u{2}{key}")).or_insert(next));
+            }
+            if closing {
+                path.push(total.clone());
+                ids.push(TOTAL);
+            }
+            for v in 0..v_i.len() {
+                heads.push(json!({"path": path, "ids": ids, "v": v}));
+                cols.push((p.clone(), v));
+            }
+        }
+        // the rows: a member before its own members, its subtotal on its row, the grand total last
+        let data: Vec<&[Value]> = ds.rows.iter().map(Vec::as_slice).collect();
+        let open = |p: &[Value]| row_open(ds.row_exp.as_ref(), ds.row_levels, nr, p);
+        let below = member_levels(&data, &cube.order, &r_i, MAX_ROWS);
+        let mut rows: Vec<(Vec<Value>, Option<bool>)> = outline(&below, &open, &|_| false, MAX_ROWS - 1)
+            .into_iter()
+            .map(|(p, kind)| {
+                let state = (p.len() < nr).then_some(kind == RowKind::Open);
+                (p, state)
+            })
+            .collect();
+        let keys: Vec<String> = cols.iter().map(|(p, _)| path_key(p.iter())).collect();
+        // a row's values, and the format strings of those that are not their column's (dynamic)
+        let cells = |p: &[Value]| -> (Vec<Value>, Vec<Value>) {
+            let row = path_key(p.iter());
+            cols.iter()
+                .zip(&keys)
+                .map(|((c, v), col)| {
+                    let key = match (p.is_empty(), c.is_empty()) {
+                        (true, _) => col.clone(),
+                        (_, true) => row.clone(),
+                        _ => format!("{row}\u{1}{col}"),
+                    };
+                    let at = cube.get(p.len(), c.len(), key).zip(v_i.get(*v));
+                    let value = at.and_then(|(r, i)| r.cells.get(*i)).cloned();
+                    let own = at.and_then(|(r, i)| {
+                        let f = r.cf(ds, *i)?.fmt;
+                        (ds.cols.get(*i)?.fmt != f).then(|| json!(f))
+                    });
+                    (value.unwrap_or(Value::Null), own.unwrap_or(Value::Null))
+                })
+                .unzip()
+        };
+        let line = |depth: usize, label: &str, state: &str, total: bool, p: &[Value]| {
+            let (values, own) = cells(p);
+            let mut r =
+                json!({"depth": depth, "label": label, "state": state, "total": total, "cells": values});
+            if own.iter().any(|f| !f.is_null()) {
+                r["formats"] = Value::Array(own);
+            }
+            r
+        };
+        let mut body: Vec<Value> = rows
+            .iter()
+            .map(|(p, state)| {
+                let l = p.len().saturating_sub(1);
+                let state = match state {
+                    Some(true) => "open",
+                    Some(false) => "closed",
+                    None => "",
+                };
+                let label = p.last().map(|x| name(&r_i, l, x)).unwrap_or_default();
+                line(l, &label, state, false, p)
+            })
+            .collect();
+        let all = nr > 0 && opt_bool(&o, "rowSubtotals", true);
+        if !ds.rows.is_empty() && !v_i.is_empty() && (all || nr == 0) {
+            let label = if all { total.as_str() } else { "" };
+            body.push(line(0, label, "", all, &[]));
+            rows.push((Vec::new(), None));
+        }
+        let of = |f: &dyn Fn(&crate::data::Col) -> String| -> Vec<String> {
+            v_i.iter().filter_map(|i| ds.cols.get(*i)).map(f).collect()
+        };
+        input["body"] = Value::Array(body);
+        input["cols"] = Value::Array(if v_i.is_empty() { Vec::new() } else { heads });
+        input["names"] = json!(of(&|c| c.name.clone()));
+        input["formats"] = json!(of(&|c| c.fmt.clone()));
+        input["rowName"] = json!(
+            r_i.first()
+                .and_then(|i| ds.cols.get(*i))
+                .map_or("", |c| c.name.as_str())
+        );
+        Pivot {
+            r_i,
+            c_i,
+            v_i,
+            rows,
+            cols,
+            total,
+        }
+    }
+
+    /// Draws the layout `out` and records what a click on each of its marks does: a member or a
+    /// cell selects its row and column members, a row's button expands or collapses it, a row's
+    /// name opens its menu on the right click (the built-in matrix's actions).
+    pub(crate) fn draw(
+        &self,
+        cv: &mut Canvas,
+        input: &Value,
+        out: &Out,
+        v: &Value,
+        ds: &Dataset,
+        ctx: &Ctx<'_>,
+    ) {
+        let at = |h: &Value, k: &str| {
+            h.get(k)
+                .and_then(Value::as_u64)
+                .and_then(|x| usize::try_from(x).ok())
+        };
+        let mut faded = Vec::new();
+        let mut hits = Vec::new();
+        for h in &out.hits {
+            let part = h.get("part").and_then(Value::as_str).unwrap_or("");
+            let level = at(h, "level").unwrap_or(0);
+            let row = at(h, "r").and_then(|r| self.rows.get(r));
+            let col = at(h, "c").and_then(|c| self.cols.get(c));
+            let mut point: Point = Vec::new();
+            let mut tip: Vec<(String, String)> = Vec::new();
+            let mut add = |c: &[usize], p: &[Value], total: bool| {
+                for (i, x) in c.iter().zip(p) {
+                    point.push((*i, x.clone()));
+                    if let Some(col) = ds.cols.get(*i) {
+                        let t = if x.is_null() {
+                            ctx.blank()
+                        } else {
+                            crate::hits::cell(x, col, ctx)
+                        };
+                        tip.push((crate::data::clip(&col.name, 120), t));
+                    }
+                }
+                if total {
+                    tip.push((String::new(), self.total.clone()));
+                }
+            };
+            if let Some((p, _)) = row {
+                let total = p.is_empty() && !self.r_i.is_empty();
+                add(&self.r_i, p, total);
+            }
+            if let Some((p, _)) = col {
+                let n = if part == "col" {
+                    level.saturating_add(1)
+                } else {
+                    MAX_LEVELS
+                };
+                let total = p.len() < self.c_i.len() && p.len() < n;
+                add(&self.c_i, p.get(..n).unwrap_or(p), total);
+            }
+            let measure = col.and_then(|(_, v)| self.v_i.get(*v)).copied();
+            let prims: Vec<usize> = h
+                .get("with")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok()))
+                .collect();
+            if part != "toggle" && ctx.ix.selected(&point) == Some(false) {
+                faded.push(Target {
+                    prims,
+                    faded: true,
+                    ..Target::default()
+                });
+            }
+            let action = match (part, row) {
+                ("toggle", Some((path, Some(open)))) => {
+                    let (page, visual) = ctx.ix.page_visual();
+                    tip.clear();
+                    ctx.ix.plain(json!({
+                        "action": if *open { "matrix_collapse" } else { "matrix_expand" },
+                        "page": page, "visual": visual, "path": path,
+                    }))
+                }
+                ("row", Some((path, state))) if !path.is_empty() => {
+                    let mut info = json!({"path": path, "open": state});
+                    if let HitAction::Send { action, .. } = ctx.ix.select(&point) {
+                        info["select"] = action;
+                    }
+                    ctx.ix.menu("matrix_row", info)
+                }
+                ("cell", _) => {
+                    let of = |k: &str| {
+                        input
+                            .get("body")
+                            .and_then(|b| b.get(at(h, "r")?)?.get(k)?.get(at(h, "c")?))
+                    };
+                    if let (Some(x), Some(col)) = (of("cells"), measure.and_then(|m| ds.cols.get(m))) {
+                        let mut f = col.cf();
+                        if let Some(own) = of("formats").and_then(Value::as_str) {
+                            f.fmt = own.to_string();
+                        }
+                        let t = crate::hits::cell_as(x, &f, ctx);
+                        tip.push((crate::data::clip(&col.name, 120), t));
+                    }
+                    ctx.ix.select_value(&point, measure)
+                }
+                _ => ctx.ix.select(&point),
+            };
+            hits.push((at(h, "prim"), action, tip));
+        }
+        crate::own_hits::draw(cv, &out.prims, &faded, v, ds, &[], ctx);
+        for (prim, action, tip) in hits {
+            for s in prim
+                .and_then(|i| out.prims.get(i))
+                .map(crate::own_hits::shapes_of)
+                .unwrap_or_default()
+            {
+                cv.hit(ctx.ix.hit(s, action.clone(), tip.clone()));
+            }
+        }
+    }
+}

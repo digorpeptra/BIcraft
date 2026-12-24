@@ -178,13 +178,13 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
 
 /// Draws the confirmation when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut c) = app.cmd.storage.clone() else {
+    let Some(mut c) = app.cmd.storage.take() else {
         return;
     };
     let l = app.lang;
     let mut open = true;
     let mut go = false;
-    let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut cancel = crate::keyboard::escape(ctx);
     egui::Window::new(l.t("Storage mode", "Mode de stockage"))
         .id(egui::Id::unique("bicraft-storage-mode-confirm"))
         .collapsible(false)
@@ -244,7 +244,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             cancel |= footer.cancel.clicked();
         });
     if go {
-        app.cmd.storage = None;
         let p =
             json!({"table": c.table, "mode": "import", "dual_related": c.dual && !c.candidates.is_empty()});
         app.run(
@@ -254,9 +253,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             },
             Then::Nothing,
         );
-    } else if cancel || !open {
-        app.cmd.storage = None;
-    } else {
+    } else if !cancel && open {
         app.cmd.storage = Some(c);
     }
 }

@@ -157,7 +157,9 @@ pub(in crate::preview) fn first_rows(
     }
     let mut ignored = Vec::new();
     let base = eng.outer_ctx(q.filters, &mut ignored)?;
-    let Some(mut walk) = Walk::new(&mut eng, &base, &groups, &order, n)? else {
+    let valued = fields.iter().take(shown).any(|f| !matches!(f, Field::Group(_)));
+    let walk = eng.listing(valued, |eng| Walk::new(eng, &base, &groups, &order, n))?;
+    let Some(mut walk) = walk else {
         return Ok(None);
     };
     // the groups come in the visual's order: every grouping column but the last changes slower

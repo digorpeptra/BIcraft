@@ -97,6 +97,114 @@ fn a_source_file_changed_on_disk_is_read_again() {
     assert_eq!(after, load_m_with(&preview(&dir, DOUBLED), &plain).unwrap());
 }
 
+/// G244: the rows a group by reads are kept though they take more than one table's share, so an edit
+/// of the group by, or of a step just above it, does not read the file again; within the budget, and
+/// without dropping the small tables below.
+#[test]
+fn an_edit_of_a_group_by_starts_from_the_large_table_above_it() {
+    let dir = folder(20_000);
+    let query = |last: &str, sum: &str| {
+        let steps = "Net = Table.AddColumn(Typed, \"Net\", each [Qty] * 2, type number), \
+                     Named = Table.RenameColumns(Net, {{\"Net\", \"Value\"}}), \
+                     Known = Table.SelectRows(Named, each [Qty] > 1), Grouped =";
+        preview(&dir, last)
+            .replace("Grouped =", steps)
+            .replace("Table.Group(Typed", "Table.Group(Known")
+            .replace("List.Sum([Qty])", sum)
+    };
+    // the rows of `Known` take 320 kB, over a quarter of the budget; with the columns `Named`, `Net`
+    // and `Typed` share, 800 kB, under three quarters of it
+    let budget = 1_200_000;
+    let store = Arc::new(StepStore::new(budget));
+    let show = |m: &str| {
+        let (opts, reuse) = options(&dir, &store);
+        let got = load_m_with(m, &opts).unwrap();
+        let plain = SourceOptions {
+            file_roots: vec![dir.to_path_buf()],
+            ..SourceOptions::default()
+        };
+        assert_eq!(got, load_m_with(m, &plain).unwrap(), "{m}");
+        assert!(store.bytes() <= budget, "{} bytes kept", store.bytes());
+        assert_eq!(store.bytes(), store.recount());
+        reuse.report()
+    };
+    let first = show(&query(DOUBLED, "List.Sum([Qty])"));
+    assert!(first.kept.is_empty(), "{first:?}");
+    let sum = show(&query(DOUBLED, "List.Max([Value])"));
+    assert_eq!(sum.kept, ["Known"], "{sum:?}");
+    assert_eq!(sum.evaluated, ["Last", "Sorted", "Grouped"], "{sum:?}");
+    let above = show(&query(DOUBLED, "List.Max([Value])").replace("[Qty] > 1", "[Qty] > 2"));
+    assert_eq!(above.kept, ["Named"], "{above:?}");
+    // the small tables are still there
+    let below = show(&query(TRIPLED, "List.Sum([Qty])"));
+    assert_eq!(below.kept, ["Sorted"], "{below:?}");
+    // a budget whose three quarters hold `Known` but not `Named` too
+    let store = Arc::new(StepStore::new(1_000_000));
+    let shown = |m: &str| {
+        let (opts, reuse) = options(&dir, &store);
+        load_m_with(m, &opts).unwrap();
+        reuse.report()
+    };
+    shown(&query(DOUBLED, "List.Sum([Qty])"));
+    let sum = shown(&query(DOUBLED, "List.Max([Value])"));
+    assert_eq!(sum.kept, ["Known"], "{sum:?}");
+    let above = shown(&query(DOUBLED, "List.Max([Value])").replace("[Qty] > 1", "[Qty] > 2"));
+    assert!(above.kept.is_empty(), "{above:?}");
+    // nothing small below the large tables: they are not kept
+    let store = Arc::new(StepStore::new(budget));
+    let (opts, _) = options(&dir, &store);
+    let long = "let __p = let Source = Table.FromColumns({List.Numbers(1, 90000)}, {\"a\"}), \
+                Last = Table.AddColumn(Source, \"b\", each [a] + 1) in Last in Table.RowCount(__p)";
+    let long = format!("let N = {long} in #table({{\"n\"}}, {{{{N}}}})");
+    load_m_with(&long, &opts).unwrap();
+    assert_eq!(store.len(), 0);
+}
+
+/// Whatever is kept, read and dropped, the bytes counted are those of the tables held, a column that
+/// several of them share counted once, and never more than the budget.
+#[test]
+fn the_bytes_kept_are_counted_once_and_bounded() {
+    let mut r = Rng(0x0f0f_1234_5678_9abc);
+    let budget = 60_000;
+    let store = Arc::new(StepStore::new(budget));
+    let (mut most, mut dropped) = (0, 0);
+    for _ in 0..150 {
+        let rows = 50 + r.below(500);
+        let steps = owned(&[
+            ("Source", "#table({\"a\"}, List.Transform({1..ROWS}, each {_}))"),
+            (
+                "Text",
+                "Table.AddColumn(Source, \"t\", each \"t\" & Text.From(Number.Mod(_[a], K)))",
+            ),
+            ("Same", "Table.RenameColumns(Text, {{\"t\", \"u\"}})"),
+            ("Some", "Table.SelectRows(Same, each [a] > K)"),
+            (
+                "Small",
+                "Table.Group(Some, {\"u\"}, {{\"n\", each Table.RowCount(_)}})",
+            ),
+        ]);
+        let k = 1 + r.below(9);
+        let steps: Vec<(String, String)> = steps
+            .into_iter()
+            .map(|(n, e)| {
+                (
+                    n,
+                    e.replace("ROWS", &rows.to_string()).replace('K', &k.to_string()),
+                )
+            })
+            .collect();
+        let m = wrapped(&steps, "Small");
+        assert_eq!(reused(&m, &[], &store).0, evaluated(&m, &[]));
+        assert!(store.bytes() <= budget, "{}", store.bytes());
+        assert_eq!(store.bytes(), store.recount());
+        dropped += usize::from(store.len() < most);
+        most = most.max(store.len());
+    }
+    assert!(dropped > 10, "{dropped}");
+    store.clear();
+    assert_eq!((store.bytes(), store.recount()), (0, 0));
+}
+
 fn cancelled(r: Result<TableData, Error>) -> bool {
     matches!(r, Err(Error::LimitExceeded(m)) if m == CANCELLED)
 }

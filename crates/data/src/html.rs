@@ -1039,7 +1039,23 @@ enum AttrOp {
     Dash(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl AttrOp {
+    /// The test with its text in lower case (ASCII).
+    fn lower(&self) -> Self {
+        let l = |x: &String| x.to_ascii_lowercase();
+        match self {
+            AttrOp::Exists => AttrOp::Exists,
+            AttrOp::Equals(x) => AttrOp::Equals(l(x)),
+            AttrOp::Word(x) => AttrOp::Word(l(x)),
+            AttrOp::Prefix(x) => AttrOp::Prefix(l(x)),
+            AttrOp::Suffix(x) => AttrOp::Suffix(l(x)),
+            AttrOp::Contains(x) => AttrOp::Contains(l(x)),
+            AttrOp::Dash(x) => AttrOp::Dash(l(x)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Pseudo {
     /// `:nth-child(an+b)`, `:first-child`
     Child(i64, i64),
@@ -1047,6 +1063,11 @@ enum Pseudo {
     LastChild(i64, i64),
     OfType(i64, i64),
     LastOfType(i64, i64),
+    /// `:not(a, b)` (`false`) and `:is(a, b)`, `:where(a, b)` (`true`): whether the element is
+    /// one of these compounds
+    Is(bool, Vec<Compound>),
+    /// `:empty`: no element and no text inside
+    Empty,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1054,14 +1075,16 @@ struct Compound {
     tag: Option<String>,
     ids: Vec<String>,
     classes: Vec<String>,
-    attrs: Vec<(String, AttrOp)>,
+    /// The name, the test and whether it ignores ASCII case (the `i` flag).
+    attrs: Vec<(String, AttrOp, bool)>,
     pseudos: Vec<Pseudo>,
 }
 
 /// A parsed selector list (`a, b`): compound selectors joined by descendant, `>`, `+` and `~`
 /// combinators; type, `*`, `#id`, `.class`, `[attr]`, `[attr=v]` (and `~= ^= $= *= |=`),
 /// `:nth-child`, `:nth-last-child`, `:nth-of-type`, `:nth-last-of-type`, `:first-child`,
-/// `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`.
+/// `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:empty`,
+/// and `:not(…)`, `:is(…)` and `:where(…)` of compound selectors (no combinator inside).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selector {
     /// Each alternative: compounds left to right, each with the combinator to its left.
@@ -1170,7 +1193,26 @@ impl SelParser<'_> {
         })
     }
 
-    fn compound(&mut self) -> Result<Option<Compound>, Error> {
+    /// The compounds of `:not(…)`, after its `(`, to its `)`.
+    fn compounds(&mut self) -> Result<Vec<Compound>, Error> {
+        let mut out = Vec::new();
+        loop {
+            self.spaces();
+            match self.compound(true)? {
+                Some(c) => out.push(c),
+                None => return Err(Error::Selector("nothing to match in `(…)`".into())),
+            }
+            self.spaces();
+            match self.chars.next() {
+                Some(',') => {}
+                Some(')') => return Ok(out),
+                _ => return Err(Error::Selector("a combinator or an unclosed `(` in `(…)`".into())),
+            }
+        }
+    }
+
+    /// One compound selector (`nested`: inside `:not(…)`, where another one is not read).
+    fn compound(&mut self, nested: bool) -> Result<Option<Compound>, Error> {
         let mut c = Compound::default();
         let mut any = false;
         match self.chars.peek().copied() {
@@ -1201,7 +1243,7 @@ impl SelParser<'_> {
                     self.spaces();
                     let op = match self.chars.next() {
                         Some(']') => {
-                            c.attrs.push((name, AttrOp::Exists));
+                            c.attrs.push((name, AttrOp::Exists, false));
                             any = true;
                             continue;
                         }
@@ -1213,7 +1255,8 @@ impl SelParser<'_> {
                     let v = self.value()?;
                     self.spaces();
                     // the case-sensitivity flags `i` and `s`
-                    if matches!(self.chars.peek(), Some('i' | 'I' | 's' | 'S')) {
+                    let any_case = matches!(self.chars.peek(), Some('i' | 'I'));
+                    if any_case || matches!(self.chars.peek(), Some('s' | 'S')) {
                         self.chars.next();
                         self.spaces();
                     }
@@ -1230,11 +1273,20 @@ impl SelParser<'_> {
                             '*' => AttrOp::Contains(v),
                             _ => AttrOp::Dash(v),
                         },
+                        any_case,
                     ));
                 }
                 Some(':') => {
                     self.chars.next();
                     let name = self.ident().to_ascii_lowercase();
+                    if matches!(name.as_str(), "not" | "is" | "where") {
+                        if self.chars.next() != Some('(') || nested {
+                            return Err(Error::Selector(format!("`:{name}` here")));
+                        }
+                        c.pseudos.push(Pseudo::Is(name != "not", self.compounds()?));
+                        any = true;
+                        continue;
+                    }
                     let args = if self.chars.peek() == Some(&'(') {
                         self.chars.next();
                         Some(self.nth()?)
@@ -1254,6 +1306,11 @@ impl SelParser<'_> {
                             c.pseudos.push(Pseudo::Child(0, 1));
                             Pseudo::LastChild(0, 1)
                         }
+                        ("only-of-type", None) => {
+                            c.pseudos.push(Pseudo::OfType(0, 1));
+                            Pseudo::LastOfType(0, 1)
+                        }
+                        ("empty", None) => Pseudo::Empty,
                         _ => return Err(Error::Selector(format!("`:{name}`"))),
                     };
                     c.pseudos.push(p);
@@ -1307,7 +1364,7 @@ impl Selector {
                 _ if spaced && !cur.is_empty() => comb = Comb::Descendant,
                 _ => {}
             }
-            match p.compound()? {
+            match p.compound(false)? {
                 Some(c) => {
                     if cur.len() >= MAX_COMPOUNDS {
                         return Err(Error::Selector(format!("more than {MAX_COMPOUNDS} parts")));
@@ -1358,8 +1415,14 @@ fn compound_matches(doc: &Document, el: usize, c: &Compound) -> bool {
     {
         return false;
     }
-    for (n, op) in &c.attrs {
+    for (n, op, any_case) in &c.attrs {
         let Some(v) = doc.attr(el, n) else { return false };
+        let (lower, op) = if *any_case {
+            (Some(v.to_ascii_lowercase()), &op.lower())
+        } else {
+            (None, op)
+        };
+        let v = lower.as_deref().unwrap_or(v);
         let ok = match op {
             AttrOp::Exists => true,
             AttrOp::Equals(x) => v == x,
@@ -1381,11 +1444,13 @@ fn compound_matches(doc: &Document, el: usize, c: &Compound) -> bool {
     let same: Vec<usize> = sibs.iter().copied().filter(|&s| doc.name(s) == name).collect();
     let at_type = same.iter().position(|&s| s == el).unwrap_or(0);
     let pos = |i: usize| i64::try_from(i).unwrap_or(i64::MAX - 1) + 1;
-    c.pseudos.iter().all(|p| match *p {
-        Pseudo::Child(a, b) => nth_fits(a, b, pos(at)),
-        Pseudo::LastChild(a, b) => nth_fits(a, b, pos(sibs.len().saturating_sub(at + 1))),
-        Pseudo::OfType(a, b) => nth_fits(a, b, pos(at_type)),
-        Pseudo::LastOfType(a, b) => nth_fits(a, b, pos(same.len().saturating_sub(at_type + 1))),
+    c.pseudos.iter().all(|p| match p {
+        Pseudo::Is(yes, list) => list.iter().any(|c| compound_matches(doc, el, c)) == *yes,
+        Pseudo::Empty => doc.children(el).is_empty(),
+        Pseudo::Child(a, b) => nth_fits(*a, *b, pos(at)),
+        Pseudo::LastChild(a, b) => nth_fits(*a, *b, pos(sibs.len().saturating_sub(at + 1))),
+        Pseudo::OfType(a, b) => nth_fits(*a, *b, pos(at_type)),
+        Pseudo::LastOfType(a, b) => nth_fits(*a, *b, pos(same.len().saturating_sub(at_type + 1))),
     })
 }
 

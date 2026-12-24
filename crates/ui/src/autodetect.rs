@@ -160,7 +160,7 @@ pub fn call(d: &Dialog) -> Option<Call> {
 
 /// Draws the dialog when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.autodetect.clone() else {
+    let Some(mut d) = app.cmd.autodetect.take() else {
         return;
     };
     let l = app.lang;
@@ -181,7 +181,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         widgets::dialog_body(ui, "bicraft-autodetect-body", |ui| body(ui, &mut d, l));
         go = footer(ui, &mut d, l, &mut close);
     });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     let keep = open && !close;

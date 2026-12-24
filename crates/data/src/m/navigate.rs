@@ -3822,11 +3822,42 @@ fn nav_expr(steps: &[(String, String)]) -> String {
     let_text(steps, last)
 }
 
+/// The fields of the record `steps` end at that a table of a model can hold: not its nested
+/// records, tables and lists.
+fn singleton_fields(steps: &[(String, String)], opts: &SourceOptions) -> Result<Vec<String>, Error> {
+    let record = nav_expr(steps);
+    let t = super::load_m_with(
+        &format!(
+            "let R = {record}, N = List.Select(Record.FieldNames(R), (n) => let v = Record.Field(R, n) in \
+             not (v is record or v is table or v is list or v is binary)) in \
+             Table.FromColumns({{N}}, {{\"Field\"}})"
+        ),
+        opts,
+    )?;
+    let fields: Vec<String> = t
+        .column("Field")
+        .into_iter()
+        .flat_map(|c| &c.values)
+        .filter_map(|v| match v {
+            crate::CellValue::Text(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    if fields.is_empty() {
+        return Err(Error::UnsupportedSource(
+            "the singleton has no field a table can hold".into(),
+        ));
+    }
+    Ok(fields)
+}
+
 /// The Navigator of an OData feed (docs/formats/odata.md, *Navigation*): the service's entity
-/// sets (not its singletons and function imports), each with the query `Source = OData.Feed(…)`, then the
-/// `{[Name = …, Signature = "table"]}[Data]` step named `name_table`; a feed that is an entity
+/// sets and singletons (not its functions), each with the query `Source = OData.Feed(…)`, then the
+/// `{[Name = …, Signature = "table"]}[Data]` step named `name_table`; a singleton's goes on with
+/// a table of one row; a feed that is an entity
 /// set itself is one item whose query is the source call. The listing runs through the connector
-/// `opts.connectors` holds (it must handle `OData.Feed`); nothing is previewed here.
+/// `opts.connectors` holds (it must handle `OData.Feed`); nothing is previewed
+/// here, but a singleton is read for the names of its fields.
 pub fn odata(url: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
     let source = odata_source(url);
     let names = super::load_m_with(
@@ -3855,11 +3886,11 @@ pub fn odata(url: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
             error: None,
         }]);
     }
-    // the tables: a singleton (a record) and a function import (a function) are reached in M
+    // a function (`Signature` its type) is reached in M
     let listing = super::load_m_with(
         &format!(
             "Table.SelectRows(Table.SelectColumns({source}, {{\"Name\", \"Signature\", \"Kind\"}}), \
-             each [Signature] = \"table\")"
+             each [Signature] = \"table\" or [Signature] = \"record\")"
         ),
         opts,
     )?;
@@ -3872,8 +3903,8 @@ pub fn odata(url: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
     let mut out = Vec::new();
     for i in 0..listing.row_count().min(MAX_ITEMS) {
         let (name, signature) = (text("Name", i), text("Signature", i));
-        let step = m_field(&format!("{name}_{signature}"));
-        let steps = vec![
+        let mut step = m_field(&format!("{name}_{signature}"));
+        let mut steps = vec![
             ("Source".to_string(), source.clone()),
             (
                 step.clone(),
@@ -3884,12 +3915,28 @@ pub fn odata(url: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
                 ),
             ),
         ];
+        let mut error = None;
+        if signature == "record" {
+            match singleton_fields(&steps, opts) {
+                Ok(fields) => {
+                    let record = std::mem::replace(&mut step, m_field(&format!("{name}_table")));
+                    steps.push((
+                        step.clone(),
+                        format!(
+                            "Table.FromRecords({{Record.SelectFields({record}, {{{}}})}})",
+                            fields.iter().map(|f| m_literal(f)).collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
+                }
+                Err(e) => error = Some(e.to_string()),
+            }
+        }
         out.push(NavItem {
             name,
             kind: text("Kind", i),
             m: let_text(&steps, &step),
             hidden: false,
-            error: None,
+            error,
         });
     }
     Ok(out)

@@ -88,6 +88,22 @@ pub struct Reply {
     pub body: Vec<u8>,
     /// More response headers (`Retry-After`).
     pub headers: Vec<(String, String)>,
+    /// How the body is sent.
+    pub framing: Framing,
+}
+
+/// How a [`Reply`]'s body is sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Framing {
+    /// With its length.
+    #[default]
+    Length,
+    /// In chunks of a few bytes.
+    Chunked,
+    /// With its length, then the connection ends half way.
+    CutLength,
+    /// In chunks, then the connection ends half way.
+    CutChunked,
 }
 
 impl Reply {
@@ -97,11 +113,19 @@ impl Reply {
             content_type: content_type.into(),
             body: body.into(),
             headers: Vec::new(),
+            framing: Framing::Length,
         }
     }
 
     pub fn json(body: impl Into<String>) -> Self {
         Self::new(200, "application/json", body.into())
+    }
+
+    /// This answer with one more header.
+    #[must_use]
+    pub fn with(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
     }
 
     pub fn status(status: u16) -> Self {
@@ -230,12 +254,17 @@ fn serve(conn: TcpStream, h: &Handler, seen: &Mutex<Vec<Request>>, base: &str) -
     }
     let reply = h(&req, base);
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nConnection: close\r\n",
         reply.status,
         reason(reply.status),
         reply.content_type,
-        reply.body.len()
     );
+    let chunked = matches!(reply.framing, Framing::Chunked | Framing::CutChunked);
+    if chunked {
+        head.push_str("Transfer-Encoding: chunked\r\n");
+    } else {
+        head.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
+    }
     if (300..400).contains(&reply.status) {
         head.push_str(&format!("Location: {}\r\n", String::from_utf8_lossy(&reply.body)));
     }
@@ -244,7 +273,25 @@ fn serve(conn: TcpStream, h: &Handler, seen: &Mutex<Vec<Request>>, base: &str) -
     }
     head.push_str("\r\n");
     out.write_all(head.as_bytes())?;
-    out.write_all(&reply.body)?;
+    let cut = matches!(reply.framing, Framing::CutLength | Framing::CutChunked);
+    let sent = if cut {
+        reply.body.len() / 2
+    } else {
+        reply.body.len()
+    };
+    let body = reply.body.get(..sent).unwrap_or_default();
+    if chunked {
+        for c in body.chunks(7) {
+            out.write_all(format!("{:x}\r\n", c.len()).as_bytes())?;
+            out.write_all(c)?;
+            out.write_all(b"\r\n")?;
+        }
+        if !cut {
+            out.write_all(b"0\r\n\r\n")?;
+        }
+    } else {
+        out.write_all(body)?;
+    }
     out.flush()
 }
 
@@ -316,6 +363,7 @@ fn instant(s: &str) -> Option<i64> {
 /// One `Col op n` comparison of a `$filter` (whole numbers, dates and date-time offsets,
 /// `null`), `and`ed.
 fn keep(e: &serde_json::Value, filter: &str) -> bool {
+    let span = |s: &str| crate::odata::duration(s).map(|ms| ms as f64);
     filter.split(" and ").all(|c| {
         let c = c.trim_matches(|x| x == '(' || x == ')' || x == ' ');
         let mut it = c.split(' ');
@@ -323,7 +371,11 @@ fn keep(e: &serde_json::Value, filter: &str) -> bool {
             return false;
         };
         let v = e.get(col).and_then(|v| match v {
-            serde_json::Value::String(s) => s.parse::<f64>().ok().or_else(|| instant(s).map(|i| i as f64)),
+            serde_json::Value::String(s) => s
+                .parse::<f64>()
+                .ok()
+                .or_else(|| instant(s).map(|i| i as f64))
+                .or_else(|| span(s)),
             other => other.as_f64(),
         });
         if lit == "null" {
@@ -333,7 +385,11 @@ fn keep(e: &serde_json::Value, filter: &str) -> bool {
                 _ => false,
             };
         }
-        let n = lit.parse::<f64>().ok().or_else(|| instant(lit).map(|i| i as f64));
+        let n = lit
+            .parse::<f64>()
+            .ok()
+            .or_else(|| instant(lit).map(|i| i as f64))
+            .or_else(|| span(lit.strip_prefix("duration'")?.strip_suffix('\'')?));
         let (Some(v), Some(n)) = (v, n) else {
             return op == "ne";
         };
@@ -683,7 +739,9 @@ pub fn start_shop() -> std::io::Result<FakeHttp> {
 /// `Orders` and `Customer` link back and forth without end); the singleton `Me` (customer 1);
 /// the function imports `TopCustomers(Count)`, `CustomerByName(Name)`, `OrderTotal(Customer)`
 /// and its overload `OrderTotal(Customer, Min)`, `AddressOf(Customer)`, `AllTags()`,
-/// `AverageWait()`, and the action import `Reset`.
+/// `AverageWait()`, `Echo(At, For, Clock, Mark)` (the text of its arguments), and the action
+/// import `Reset`; the functions `Orders()` bound to a customer and `Cheapest(Count)` bound to a
+/// set of orders, and the action `Close` bound to an order.
 pub const SALES_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
   <edmx:DataServices>
@@ -745,7 +803,20 @@ pub const SALES_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
         <Parameter Name="c" Type="Sales.Customer"/>
         <ReturnType Type="Collection(Sales.Order)"/>
       </Function>
+      <Function Name="Cheapest" IsBound="true">
+        <Parameter Name="orders" Type="Collection(Sales.Order)"/>
+        <Parameter Name="Count" Type="Edm.Int32" Nullable="false"/>
+        <ReturnType Type="Collection(Sales.Order)"/>
+      </Function>
+      <Function Name="Echo">
+        <Parameter Name="At" Type="Edm.DateTimeOffset"/>
+        <Parameter Name="For" Type="Edm.Duration"/>
+        <Parameter Name="Clock" Type="Edm.TimeOfDay"/>
+        <Parameter Name="Mark" Type="Edm.Binary"/>
+        <ReturnType Type="Edm.String"/>
+      </Function>
       <Action Name="Reset"/>
+      <Action Name="Close" IsBound="true"><Parameter Name="o" Type="Sales.Order"/></Action>
       <EntityContainer Name="Container">
         <EntitySet Name="Customers" EntityType="Sales.Customer">
           <NavigationPropertyBinding Path="Orders" Target="Orders"/>
@@ -763,6 +834,7 @@ pub const SALES_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
         <FunctionImport Name="AddressOf" Function="Sales.AddressOf"/>
         <FunctionImport Name="AllTags" Function="Sales.AllTags"/>
         <FunctionImport Name="AverageWait" Function="Sales.AverageWait"/>
+        <FunctionImport Name="Echo" Function="Sales.Echo"/>
         <ActionImport Name="Reset" Action="Sales.Reset"/>
       </EntityContainer>
     </Schema>
@@ -1011,6 +1083,7 @@ fn sales_function(base: &str, r: &Request, segment: &str) -> Option<Reply> {
             Reply::json(a.to_string())
         }
         ("AllTags", 0) => value("Collection(Edm.String)", serde_json::json!(["vip", "eu", "new"])),
+        ("Echo", 4) => value("Edm.String", serde_json::json!(args)),
         ("AverageWait", 0) => value("Edm.Duration", serde_json::json!("PT45M")),
         _ => return None,
     })
@@ -1054,6 +1127,23 @@ fn sales(r: &Request, base: &str) -> Reply {
         _ => {}
     }
     let context = format!("{base}/sales/$metadata");
+    // the bound functions: `Orders` of a customer, `Cheapest` of the orders
+    let decoded = decode(path);
+    let orders = |ids: Vec<i64>| {
+        let all = ids.into_iter().filter_map(sales_order).collect();
+        entity_set_at(r, base, &format!("{context}#Orders"), all)
+    };
+    if let Some(on) = decoded.strip_suffix("/Sales.Orders()") {
+        return match sales_walk(on) {
+            Some(SalesTarget::Customer(c)) => orders(sales_orders_of(c)),
+            _ => Reply::status(404),
+        };
+    }
+    if let Some(count) = decoded.strip_prefix("/Orders/Sales.Cheapest(Count=") {
+        let mut ids = [12, 11, 10].to_vec();
+        ids.truncate(count.trim_end_matches(')').parse().unwrap_or(0));
+        return orders(ids);
+    }
     if let Some(segment) = path.strip_prefix('/').filter(|p| !p.contains('/'))
         && segment.contains('(')
         && !segment.starts_with("Customers(")

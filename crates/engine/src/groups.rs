@@ -14,6 +14,7 @@
 
 use bicraft_dax::ast::Expr;
 use bicraft_model::{Column, DataType, SemanticModel};
+use bicraft_vertipaq::system::{EquivalenceKey, TextStorage};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -287,17 +288,28 @@ fn parse_groups(p: &Value) -> Result<Vec<Group>, String> {
     Ok(out)
 }
 
-/// The key that tells two listed values apart (texts without their ASCII case, which every
-/// culture ignores in a column; en-US stores `Ωmega` beside `ωmega`).
-fn value_key(v: &Value) -> String {
+/// What tells two listed values apart: texts as the model stores them (docs/text-order.md).
+#[derive(PartialEq, Eq, Hash)]
+enum ValueKey {
+    Text(EquivalenceKey),
+    Other(String),
+}
+
+fn value_key(v: &Value, keys: &TextStorage) -> ValueKey {
     match v {
-        Value::String(s) => format!("s:{}", s.to_ascii_lowercase()),
-        other => other.to_string(),
+        Value::String(s) => ValueKey::Text(keys.equivalence_key(s)),
+        other => ValueKey::Other(other.to_string()),
     }
 }
 
 /// `SWITCH(TRUE, â€¦)` of a list group.
-fn list_expression(c: &str, dt: DataType, groups: &[Group], other: bool) -> Result<String, String> {
+fn list_expression(
+    c: &str,
+    dt: DataType,
+    groups: &[Group],
+    other: bool,
+    keys: &TextStorage,
+) -> Result<String, String> {
     let mut seen = std::collections::HashSet::new();
     let mut branches: Vec<(String, String)> = Vec::new();
     let mut blank_grouped = false;
@@ -305,7 +317,7 @@ fn list_expression(c: &str, dt: DataType, groups: &[Group], other: bool) -> Resu
         let mut lits = Vec::new();
         let mut blank = false;
         for v in &g.values {
-            if !seen.insert(value_key(v)) {
+            if !seen.insert(value_key(v, keys)) {
                 return Err(format!("the value {v} is in more than one group"));
             }
             match literal(v, dt)? {
@@ -474,7 +486,8 @@ pub(crate) fn group(s: &mut Session, p: &Value) -> Result<Value, String> {
         }
         let other = opt_bool(p, "other")?.unwrap_or(true);
         result.insert("other".into(), json!(other));
-        let e = list_expression(&c, dt, &groups, other)?;
+        let keys = crate::datasrc::member_keys(s.model.as_ref());
+        let e = list_expression(&c, dt, &groups, other, &keys)?;
         design = design_state(&table, &column, dt, &groups, other);
         (e, DataType::String, None)
     } else {
@@ -676,11 +689,12 @@ fn joined_name(values: &[Value], dt: DataType) -> String {
 
 /// The key that tells two values of a `dt` column apart as the group's DAX compares them (a date
 /// and its midnight alike).
-fn member_key(v: &Value, dt: DataType) -> String {
+fn member_key(v: &Value, dt: DataType, keys: &TextStorage) -> ValueKey {
     match literal(v, dt) {
-        Ok(Some(l)) => l.to_ascii_lowercase(),
-        Ok(None) => "\u{0}blank".to_string(),
-        Err(_) => value_key(v),
+        Ok(Some(_)) if v.is_string() && dt == DataType::String => value_key(v, keys),
+        Ok(Some(l)) => ValueKey::Other(l.to_ascii_lowercase()),
+        Ok(None) => ValueKey::Other("\u{0}blank".to_string()),
+        Err(_) => value_key(v, keys),
     }
 }
 
@@ -874,7 +888,8 @@ pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> 
         None => joined_name(&values, dt),
     };
     let other = opt_bool(p, "other")?;
-    let keys: std::collections::HashSet<String> = values.iter().map(|v| member_key(v, dt)).collect();
+    let same = crate::datasrc::member_keys(s.model.as_ref());
+    let keys: std::collections::HashSet<ValueKey> = values.iter().map(|v| member_key(v, dt, &same)).collect();
     let (groups, other, replace) = match existing {
         // a new group column (a column that is not a group: column.group refuses the name)
         None | Some((_, None)) => (
@@ -902,7 +917,7 @@ pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> 
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
-                    .filter(|v| !keys.contains(&member_key(v, dt)))
+                    .filter(|v| !keys.contains(&member_key(v, dt, &same)))
                     .cloned()
                     .collect();
                 if gname.eq_ignore_ascii_case(&group_name) {

@@ -1,5 +1,7 @@
 //! Varints and the record format that encodes a row's values.
 
+use std::borrow::Cow;
+
 use crate::header::TextEncoding;
 use crate::{Result, corrupt};
 
@@ -52,6 +54,41 @@ impl Value {
     }
 }
 
+/// A value read in place: [`Value`] with its text and bytes borrowed where they can be.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum ValueRef<'r> {
+    #[default]
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(Cow<'r, str>),
+    Blob(&'r [u8]),
+}
+
+impl ValueRef<'_> {
+    pub fn to_value(&self) -> Value {
+        match self {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(i) => Value::Integer(*i),
+            ValueRef::Real(r) => Value::Real(*r),
+            ValueRef::Text(t) => Value::Text(t.to_string()),
+            ValueRef::Blob(b) => Value::Blob(b.to_vec()),
+        }
+    }
+}
+
+impl<'r> From<&'r Value> for ValueRef<'r> {
+    fn from(v: &'r Value) -> Self {
+        match v {
+            Value::Null => ValueRef::Null,
+            Value::Integer(i) => ValueRef::Integer(*i),
+            Value::Real(r) => ValueRef::Real(*r),
+            Value::Text(t) => ValueRef::Text(Cow::Borrowed(t)),
+            Value::Blob(b) => ValueRef::Blob(b),
+        }
+    }
+}
+
 /// One row of a rowid table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
@@ -85,6 +122,18 @@ pub(crate) fn read_varint(b: &[u8], at: usize) -> Result<(u64, usize)> {
 
 /// Decode a record (the payload of a table b-tree leaf cell) into its values.
 pub(crate) fn decode_record(payload: &[u8], enc: TextEncoding) -> Result<Vec<Value>> {
+    let mut values = Vec::new();
+    decode_refs(payload, enc, &mut values)?;
+    Ok(values.iter().map(ValueRef::to_value).collect())
+}
+
+/// [`decode_record`] in place, into `values` (emptied first).
+pub(crate) fn decode_refs<'p>(
+    payload: &'p [u8],
+    enc: TextEncoding,
+    values: &mut Vec<ValueRef<'p>>,
+) -> Result<()> {
+    values.clear();
     let (header_size, mut hpos) = read_varint(payload, 0)?;
     let header_size = usize::try_from(header_size).map_err(|_| corrupt("record header size overflow"))?;
     if header_size < hpos || header_size > payload.len() {
@@ -97,7 +146,6 @@ pub(crate) fn decode_record(payload: &[u8], enc: TextEncoding) -> Result<Vec<Val
         .get(..header_size)
         .ok_or_else(|| corrupt("record header out of bounds"))?;
     let mut body = header_size;
-    let mut values = Vec::new();
     while hpos < header_size {
         let (serial, n) = read_varint(header, hpos)?;
         hpos += n;
@@ -112,7 +160,7 @@ pub(crate) fn decode_record(payload: &[u8], enc: TextEncoding) -> Result<Vec<Val
         values.push(decode_value(serial, data, enc)?);
         body = end;
     }
-    Ok(values)
+    Ok(())
 }
 
 fn serial_len(serial: u64) -> Result<usize> {
@@ -130,20 +178,23 @@ fn serial_len(serial: u64) -> Result<usize> {
     usize::try_from(len).map_err(|_| corrupt("record value length overflow"))
 }
 
-fn decode_value(serial: u64, data: &[u8], enc: TextEncoding) -> Result<Value> {
+fn decode_value(serial: u64, data: &[u8], enc: TextEncoding) -> Result<ValueRef<'_>> {
     Ok(match serial {
-        0 => Value::Null,
-        1..=6 => Value::Integer(be_signed(data)),
+        0 => ValueRef::Null,
+        1..=6 => ValueRef::Integer(be_signed(data)),
         7 => {
             let mut a = [0u8; 8];
             let s = data.get(..8).ok_or_else(|| corrupt("short real"))?;
             a.copy_from_slice(s);
-            Value::Real(f64::from_be_bytes(a))
+            ValueRef::Real(f64::from_be_bytes(a))
         }
-        8 => Value::Integer(0),
-        9 => Value::Integer(1),
-        n if n % 2 == 0 => Value::Blob(data.to_vec()),
-        _ => Value::Text(decode_text(data, enc)),
+        8 => ValueRef::Integer(0),
+        9 => ValueRef::Integer(1),
+        n if n % 2 == 0 => ValueRef::Blob(data),
+        _ => ValueRef::Text(match enc {
+            TextEncoding::Utf8 => String::from_utf8_lossy(data),
+            enc => Cow::Owned(decode_text(data, enc)),
+        }),
     })
 }
 

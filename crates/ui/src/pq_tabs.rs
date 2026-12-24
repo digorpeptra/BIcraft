@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::i18n::Lang;
 use crate::icons::Icon;
 use crate::pq_editor::{CondRule, Editor, Field, FieldKind, Form};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// What a tab's click asks for.
 pub enum TabAct {
@@ -288,7 +288,7 @@ pub fn reduce_rows(ui: &mut Ui, e: &Editor, ready: bool, l: Lang, acts: &mut Vec
             "Conserve les premières, les dernières ou une plage de lignes, ou les lignes en erreur",
         ),
         ready,
-        "",
+        crate::pq_editor::not_ready(e, l),
         |ui| {
             if item(ui, l.t("Keep top rows", "Conserver les premières lignes")) {
                 acts.push(params(
@@ -327,7 +327,7 @@ pub fn reduce_rows(ui: &mut Ui, e: &Editor, ready: bool, l: Lang, acts: &mut Vec
             "Supprime les premières, les dernières, une ligne sur n ou les lignes vides ou en erreur",
         ),
         ready,
-        "",
+        crate::pq_editor::not_ready(e, l),
         |ui| {
             if item(ui, l.t("Remove top rows", "Supprimer les premières lignes")) {
                 acts.push(params(
@@ -388,22 +388,28 @@ pub fn reduce_rows(ui: &mut Ui, e: &Editor, ready: bool, l: Lang, acts: &mut Vec
 pub fn transform_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>) {
     let ready = !e.busy && e.step.is_some() && e.advanced.is_none();
     let col_ok = ready && !e.columns.is_empty();
-    let pick1 = l.t(
-        "Click a column header first.",
-        "Cliquez d'abord sur un en-tête de colonne.",
-    );
-    let pick2: &str = &crate::chord_label::label(
-        l.t(
-            "Click two column headers or more first (Ctrl+click).",
-            "Cliquez d'abord sur au moins deux en-têtes de colonne (Ctrl+clic).",
-        ),
-        ui.ctx().os(),
-    );
+    let not_ready = crate::pq_editor::not_ready(e, l);
+    let (pick1, pick2) = if ready {
+        (
+            l.t(
+                "Click a column header first.",
+                "Cliquez d'abord sur un en-tête de colonne.",
+            ),
+            l.t(
+                "Click two column headers or more first (Ctrl+click).",
+                "Cliquez d'abord sur au moins deux en-têtes de colonne (Ctrl+clic).",
+            ),
+        )
+    } else {
+        (not_ready, not_ready)
+    };
+    let pick2: &str = &crate::chord_label::label(pick2, ui.ctx().os());
     ui.horizontal(|ui| {
         // Table
         widgets::group(ui, l, crate::registry::group_text("Table", l), |ui| {
             widgets::rows(ui, |ui| {
                 if widgets::small_button(ui, Icon::Move, l.t("Transpose", "Transposer"), ready, false)
+                    .why(ready, not_ready)
                     .on_hover_text(l.t(
                         "Rows become columns and columns rows",
                         "Les lignes deviennent des colonnes et inversement",
@@ -420,6 +426,7 @@ pub fn transform_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>
                     ready,
                     false,
                 )
+                .why(ready, not_ready)
                 .on_hover_text(l.t("The last row first", "La dernière ligne en premier"))
                 .clicked()
                     && ready
@@ -433,6 +440,7 @@ pub fn transform_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>
                     ready,
                     false,
                 )
+                .why(ready, not_ready)
                 .on_hover_text(l.t(
                     "The column names become the first row",
                     "Les noms de colonnes deviennent la première ligne",
@@ -747,17 +755,22 @@ fn text_number_date(
 pub fn add_column_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>) {
     let ready = !e.busy && e.step.is_some() && e.advanced.is_none();
     let col_ok = ready && !e.columns.is_empty();
-    let pick1 = l.t(
-        "Click a column header first.",
-        "Cliquez d'abord sur un en-tête de colonne.",
-    );
-    let pick2: &str = &crate::chord_label::label(
-        l.t(
-            "Click two column headers or more first (Ctrl+click).",
-            "Cliquez d'abord sur au moins deux en-têtes de colonne (Ctrl+clic).",
-        ),
-        ui.ctx().os(),
-    );
+    let not_ready = crate::pq_editor::not_ready(e, l);
+    let (pick1, pick2) = if ready {
+        (
+            l.t(
+                "Click a column header first.",
+                "Cliquez d'abord sur un en-tête de colonne.",
+            ),
+            l.t(
+                "Click two column headers or more first (Ctrl+click).",
+                "Cliquez d'abord sur au moins deux en-têtes de colonne (Ctrl+clic).",
+            ),
+        )
+    } else {
+        (not_ready, not_ready)
+    };
+    let pick2: &str = &crate::chord_label::label(pick2, ui.ctx().os());
     let first = e.columns.first().cloned().unwrap_or_default();
     ui.horizontal(|ui| {
         // General
@@ -768,6 +781,7 @@ pub fn add_column_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct
                 l.t("Custom\ncolumn", "Colonne\npersonnalisée"),
                 ready,
             )
+            .why(ready, not_ready)
             .clicked()
                 && ready
             {
@@ -785,6 +799,7 @@ pub fn add_column_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct
                     ready,
                     false,
                 )
+                .why(ready, not_ready)
                 .on_hover_text(l.t(
                     "A value chosen by if … then … else rules",
                     "Une valeur choisie par des règles si … alors … sinon",
@@ -808,7 +823,7 @@ pub fn add_column_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct
                     (Icon::List, l.t("Index column", "Colonne d'index")),
                     l.t("Number the rows", "Numérote les lignes"),
                     ready,
-                    "",
+                    not_ready,
                     |ui| {
                         if item(ui, l.t("From 0", "À partir de 0")) {
                             acts.push(TabAct::Run(json!({"kind": "add_index", "start": 0})));

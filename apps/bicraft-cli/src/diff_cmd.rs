@@ -161,27 +161,6 @@ fn run(
 
 // ---- --git ----------------------------------------------------------------------------------
 
-/// A temporary folder removed on drop.
-struct TempTree(PathBuf);
-
-impl TempTree {
-    fn new() -> Result<TempTree, Failure> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("bicraft-diff-{}-{nanos}", std::process::id()));
-        std::fs::create_dir(&dir).map_err(|e| (USAGE_ERROR, format!("{}: {e}", dir.display())))?;
-        Ok(TempTree(dir))
-    }
-}
-
-impl Drop for TempTree {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// A read-only git command (in `dir`), its stdout.
 fn git(dir: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, Failure> {
     let mut cmd = Command::new("git");
@@ -260,12 +239,13 @@ fn git_diff(rev1: &str, rev2: Option<&str>, path: &str, opts: &Opts) -> Result<u
         return Err(usage("diff --git needs a PATH below the repository root"));
     }
     let top = PathBuf::from(&top);
-    let tmp = TempTree::new()?;
-    let a = materialize(&top, rev1, &full, &tmp.0.join("a"))?;
+    let tmp = bicraft_env::scratch::Scratch::new("diff")
+        .map_err(|e| (USAGE_ERROR, format!("cannot create a temporary folder: {e}")))?;
+    let a = materialize(&top, rev1, &full, &tmp.join("a"))?;
     let a_label = format!("{rev1}:{full}");
     let (b, b_label) = match rev2 {
         Some(r) => (
-            materialize(&top, r, &full, &tmp.0.join("b"))?,
+            materialize(&top, r, &full, &tmp.join("b"))?,
             format!("{r}:{full}"),
         ),
         None => {

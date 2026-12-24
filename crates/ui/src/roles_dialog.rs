@@ -27,7 +27,7 @@ use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::role_filter::{self, Cond, Join, Op, Ty};
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 pub const COMMAND: &str = "role.set_permission";
 /// Most tables and columns the dialog lists.
@@ -359,7 +359,7 @@ struct Complete {
 
 /// Draws the dialog when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(mut d) = app.cmd.roles.clone() else {
+    let Some(mut d) = app.cmd.roles.take() else {
         return;
     };
     let l = app.lang;
@@ -426,7 +426,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let footer = widgets::dialog_footer(ui, None, l.t("Close", "Fermer"), |_| {});
             close |= footer.cancel.clicked();
         });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::keyboard::escape(ctx) {
         close = true;
     }
     app.cmd.roles = (open && !close).then_some(d);
@@ -502,7 +502,7 @@ fn roles_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
             Some(name) => {
                 let text = crate::tr!(l, "New name of {role}", "Nouveau nom de {role}", role);
                 let r = ui.add(
-                    egui::TextEdit::singleline(name)
+                    crate::text_box::TextEdit::singleline(name)
                         .char_limit(256)
                         .desired_width(ROLES_W - 10.0),
                 );
@@ -515,6 +515,13 @@ fn roles_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
                 ui.horizontal(|ui| {
                     apply = ui
                         .add_enabled(ok, egui::Button::new(l.t("Apply", "Appliquer")))
+                        .why(
+                            ok,
+                            l.t(
+                                "Type another name, without a comma.",
+                                "Saisissez un autre nom, sans virgule.",
+                            ),
+                        )
                         .clicked();
                     cancel = ui.button(l.t("Cancel", "Annuler")).clicked();
                 });
@@ -553,7 +560,7 @@ fn roles_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
     ui.add_space(6.0);
     let label = ui.label(RichText::new(l.t("New role name", "Nom du nouveau rôle")).color(t.text_dim));
     ui.add(
-        egui::TextEdit::singleline(&mut cx.d.new_name)
+        crate::text_box::TextEdit::singleline(&mut cx.d.new_name)
             .char_limit(256)
             .desired_width(ROLES_W - 10.0),
     )
@@ -563,6 +570,10 @@ fn roles_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
         .add_enabled(
             !name.is_empty() && !name.contains(','),
             egui::Button::new(l.t("New", "Nouveau")),
+        )
+        .why(
+            !name.is_empty() && !name.contains(','),
+            l.t("Type a name, without a comma.", "Saisissez un nom, sans virgule."),
         )
         .clicked()
     {
@@ -709,6 +720,13 @@ fn editor_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
         };
         if ui
             .add_enabled(!e.confirm_switch, egui::Button::new(label))
+            .why(
+                !e.confirm_switch,
+                l.t(
+                    "Answer the question below first.",
+                    "Répondez d'abord à la question ci-dessous.",
+                ),
+            )
             .clicked()
         {
             match to {
@@ -849,8 +867,15 @@ fn editor_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
             "Enregistrer le filtre {table}",
             table = row.table
         );
-        let b = widgets::primary(ui, l.t("Save", "Enregistrer"), dirty && !e.saving, "");
-        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, dirty, &save_label));
+        let can_save = dirty && !e.saving;
+        let why = if e.saving {
+            l.t("Saving…", "Enregistrement…")
+        } else {
+            l.t("Nothing has changed.", "Rien n'a changé.")
+        };
+        let b = widgets::primary(ui, l.t("Save", "Enregistrer"), can_save, "");
+        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_save, &save_label));
+        let b = b.why(can_save, why);
         if b.clicked() {
             e.edit = e.edit.wrapping_add(1);
             e.saving = true;
@@ -940,7 +965,7 @@ fn conditions_ui(ui: &mut Ui, e: &mut Editor, columns: &[String], row: &TableRow
                     if c.op.has_value() {
                         let label = crate::tr!(l, "Value of condition {n}", "Valeur de la condition {n}", n);
                         let r = ui.add(
-                            egui::TextEdit::singleline(&mut c.value)
+                            crate::text_box::TextEdit::singleline(&mut c.value)
                                 .char_limit(4096)
                                 .hint_text(l.t("Value", "Valeur"))
                                 .desired_width(100.0),
@@ -963,6 +988,20 @@ fn conditions_ui(ui: &mut Ui, e: &mut Editor, columns: &[String], row: &TableRow
     let add = widgets::small_button(ui, Icon::Plus, l.t("New", "Nouveau"), can_add, false);
     let add_label = l.t("New condition", "Nouvelle condition");
     add.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_add, add_label));
+    let add = add.why(
+        can_add,
+        if columns.is_empty() {
+            l.t("The table has no column.", "La table n'a pas de colonne.")
+                .to_string()
+        } else {
+            crate::tr!(
+                l,
+                "At most {max} conditions.",
+                "Au plus {max} conditions.",
+                max = MAX_CONDITIONS
+            )
+        },
+    );
     if add.clicked() {
         e.rows.push(Cond {
             column: columns.first().cloned().unwrap_or_default(),

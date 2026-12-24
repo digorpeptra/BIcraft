@@ -88,7 +88,7 @@ pub fn table_model_items(table: &str, hidden: bool, l: Lang) -> Vec<Item> {
             json!({"name": table, "hidden": !hidden}),
             hide_text(hidden, l),
         ),
-        // the form asks for the date column
+        // its dialog asks for the date column
         item(
             "table.set",
             json!({"name": table, "data_category": "Time"}),
@@ -257,7 +257,7 @@ pub fn owns(id: &str, params: &Value) -> bool {
         || params.get("data_category").is_some()
 }
 
-/// Runs an item: Hide and Unhide at once, Mark as date table through its form (for the date
+/// Runs an item: Hide and Unhide at once, Mark as date table in its dialog (for the date
 /// column), New column in the formula bar, Edit query in the Power Query editor on the table's
 /// query, Properties in the Edit relationship window; the others as their buttons do (New
 /// measure in the formula bar, New group in the Groups dialog, Refresh data at once).
@@ -274,7 +274,9 @@ pub fn run(app: &mut App, id: &'static str, params: Value) {
         _ if id == crate::panes::UNHIDE || params.get("hidden").is_some() => {
             app.run(crate::actions::Call { id, params }, crate::app::Then::Nothing);
         }
-        _ if params.get("data_category").is_some() => crate::form::open(app, id, params),
+        _ if params.get("data_category").is_some() => {
+            crate::mark_date_dialog::open(app, params.get("name").and_then(Value::as_str));
+        }
         _ => crate::ribbon::invoke(app, id, params),
     }
 }
@@ -290,6 +292,8 @@ pub enum Extra {
     Properties(Sel),
     /// A display folder's item ([`crate::folder_menu`]).
     Folder(crate::folder_menu::FolderAct),
+    /// `tmdl.script`'s params: the script goes to the clipboard.
+    CopyTmdl(Value),
 }
 
 /// A table's Unhide all, when it has hidden columns, measures or hierarchies; greyed with the
@@ -347,5 +351,6 @@ pub fn run_extra(app: &mut App, x: Extra) {
             app.show_tab(crate::app::Tab::Model);
         }
         Extra::Folder(act) => crate::folder_menu::run(app, act),
+        Extra::CopyTmdl(p) => crate::tmdl_view::copy_script(app, p),
     }
 }

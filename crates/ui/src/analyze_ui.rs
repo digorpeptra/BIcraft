@@ -1,7 +1,8 @@
 //! Best practices (`model.analyze`): the report findings at the top of its answer window, one
 //! row each with its severity (icon and word), its message, a Go to button that shows the
 //! visual (or page) on the canvas, and a Fix button when the finding names a command that
-//! removes the stale reference. Fix runs that command, then the analysis again.
+//! removes the stale reference. Fix runs that command, then the analysis again; a fix that
+//! changes what readers see says so beside its button (`fix_changes`).
 //!
 //! Remove unused (`model.remove_unused`): its button lists the unused objects (`model.unused`)
 //! in the answer window, one box each, before anything is removed ([`unused_ui`]).
@@ -106,6 +107,9 @@ pub fn show(ui: &mut Ui, v: &Value, l: Lang, t: &Tokens) -> Option<Act> {
                                     command: command.to_string(),
                                     params: fix.get("params").cloned().unwrap_or_else(|| json!({})),
                                 });
+                            }
+                            if let Some(changes) = f.get("fix_changes").and_then(Value::as_str) {
+                                ui.label(RichText::new(format!("⚠ {changes}")).color(t.text_dim));
                             }
                         }
                         if let Some(sug) = f.get("suggestion").and_then(Value::as_str) {

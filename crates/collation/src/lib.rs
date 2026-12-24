@@ -6,7 +6,8 @@
 //!   VertiPaq writer stores them (`docs/formats/vertipaq-system-tables.md` §5), with the
 //!   culture's [`Tailoring`] and French accents;
 //! - [`desktop`]: DAX's `<` and `=` between texts and a stored column's own sort, as the DAX
-//!   evaluator compares them (`docs/formats/export-data.md`, "Text order").
+//!   evaluator compares them (`docs/formats/export-data.md`, "Text order");
+//! - [`TextIdentity`]: which texts of a column are one value in the model's language.
 //!
 //! A foundation crate: no workspace dependency, so the DAX evaluator's `bicraft-locale` and the
 //! writer's `bicraft-vertipaq`, both layer 0, share it (`cargo xtask layers`).
@@ -21,8 +22,10 @@
 )]
 
 pub mod desktop;
+mod identity;
 mod linguistic;
 mod tailoring;
 
+pub use identity::TextIdentity;
 pub use linguistic::{Collation, EquivalenceKey, SortKey};
 pub use tailoring::Tailoring;

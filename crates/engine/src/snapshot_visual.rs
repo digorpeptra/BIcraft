@@ -1010,6 +1010,7 @@ fn literal_json(text: &str) -> Value {
         crate::visual_props::Lit::Null => Value::Null,
         crate::visual_props::Lit::Bool(b) => json!(b),
         crate::visual_props::Lit::Num(n, _) => number(n),
+        crate::visual_props::Lit::Whole(n) => json!(n),
         crate::visual_props::Lit::Text(t) => json!(t),
         crate::visual_props::Lit::Date(d) => json!(d.strip_suffix("T00:00:00").unwrap_or(&d)),
         crate::visual_props::Lit::Other(o) => json!(o),
@@ -1152,7 +1153,7 @@ fn column_of_text(v: &Visual, text: &str, model: Option<&SemanticModel>) -> Opti
 /// style?, width?, transparency?, label?, data_label?, position?}]`, error bars' options,
 /// symmetry shading's colours and anomaly detection's options; hidden and unreadable lines are
 /// left out.
-fn reference_lines(v: &Visual, props: &Value, model: Option<&SemanticModel>) -> Vec<Value> {
+pub(crate) fn reference_lines(v: &Visual, props: &Value, model: Option<&SemanticModel>) -> Vec<Value> {
     let mut out = Vec::new();
     for l in props
         .get("analytics")
@@ -1167,7 +1168,7 @@ fn reference_lines(v: &Visual, props: &Value, model: Option<&SemanticModel>) -> 
         let Some(kind) = o.get("kind").and_then(Value::as_str) else {
             continue;
         };
-        if o.get("show") == Some(&Value::Bool(false)) || kind == "forecast" {
+        if o.get("show") == Some(&Value::Bool(false)) {
             continue;
         }
         let mut item = Map::new();
@@ -1197,12 +1198,16 @@ fn reference_lines(v: &Visual, props: &Value, model: Option<&SemanticModel>) -> 
             "band",
             "band_style",
             "band_color",
+            "marker_size",
+            "label_format",
+            "label_color",
+            "tooltip",
+            "tooltip_format",
             // symmetry shading
             "upper_color",
             "lower_color",
             // anomaly detection (its values are in `data.anomalies`)
             "sensitivity",
-            "marker_size",
             "marker_color",
             "marker_transparency",
         ] {

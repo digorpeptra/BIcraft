@@ -624,6 +624,32 @@ change in turn, five runs each, same checksums:
   recognised; columns are one machine number per row, or texts and codes; the file is read in
   blocks of 4 MiB that are used again, instead of regions of 64 MiB, by a thread of its own.
 
+### JSON, Excel and database files into packed columns (2026-12-23)
+
+`load_bench` over the same columns and a text of 500 distinct values, generated for the measure, on
+a shared cloud machine of 4 threads (Linux; release build without link-time optimisation).
+Without and with the change in turn, five runs each, median (range), same checksums
+([formats/data-sources.md](formats/data-sources.md), *Fast Excel and JSON loading*):
+
+| Source | Rows × columns | Before | After | Peak memory |
+|---|---:|---:|---:|---:|
+| JSON list of records, 125 MB | 1 M × 7 | 1.31 s (1.23–1.40) | 0.28 s (0.26–0.30) | 458 → 299 MB |
+| Worksheet | 0.5 M × 7 | 0.74 s (0.71–0.78) | 0.36 s (0.35–0.42) | 166 → 62 MB |
+| Connector handing over rows of values (made by the bench, counted) | 2 M × 6 | 1.34 s (1.29–1.70) | 0.93 s (0.92–1.11) | 367 → 108 MB |
+| SQLite table | 1 M × 7 | 2.98 s (2.45–3.16) | 0.68 s (0.62–0.73) | 638 → 137 MB |
+| DuckDB table | 1 M × 7 | 2.09 s (1.89–2.15) | 0.91 s (0.89–0.95) | 455 → 163 MB |
+
+- **Where the time went** (instructions counted on 40,000 rows). JSON: a decimal parsed for each
+  number and the UTF-8 of each text checked again, all on one thread. Excel: the tokens of each cell,
+  searched one character at a time. SQLite and DuckDB: a value, an M value and a loaded cell for each
+  cell, each allocated and freed, then a code looked up by blocks.
+- **Into a PBIX** (`refresh_bench`, the last of two refreshes, one run of each build): JSON 2.49 → 0.70 s,
+  worksheet 1.19 → 0.71 s, SQLite 2.71 → 1.08 s, DuckDB 2.37 → 1.03 s. The column files are the same byte
+  for byte, as are those of a filtered JSON list and of the `rows`, `wide`, `merge` and `shape`
+  queries of `m_steps_bench`.
+- **Not changed.** `table.import {csv}`: reading 100,000 rows of the CSV file takes 0.13 s, and reading
+  back the `#table` literal made of them 1.31 s (one run).
+
 ### Parquet pages decoded straight into the columns (2026-12-23)
 
 The same program over a Parquet file of the same rows (laid out as files usually are: Snappy, a
@@ -645,6 +671,23 @@ checksums ([formats/parquet.md](formats/parquet.md), *Large files*):
 - **What is left.** The process spends 0.39–0.41 s in the system over its whole run (new memory for the
   320 MB of columns, the copy of the file, the memory given back). The two columns whose values
   hardly repeat take more than half of the rest, much of it Snappy.
+
+### Tables of DuckDB and SQLite files (2026-12-23)
+
+A table of 10 M rows and six columns loaded through the Navigator's query (`load_m_chunks`, every
+chunk dropped), on a machine of 4 threads (Linux, a cloud container) with nothing else running, without and with the change
+in turn, five runs each, medians with ranges. DuckDB: a date, two whole numbers, a DECIMAL(18,2), a text of five
+values and a double (160 MB, written by DuckDB 2.0.1). SQLite: a rowid key, two whole numbers, a REAL, a text
+and a NUMERIC (366 MB). Every cell of both loads hashes the same.
+
+| File | Time before → after | Peak memory |
+|---|---|---:|
+| DuckDB | 10.35 s (10.17–10.61) → 0.29 s (0.28–0.31) | 4.07 GB → 0.22 GB |
+| SQLite | 12.86 s (12.77–12.95) → 0.76 s (0.73–0.77) | 5.16 GB → 0.42 GB |
+
+- **What changed.** The rows no longer go through a value per cell on one thread: blocks of the file
+  are decoded and packed by every thread ([formats/data-sources.md](formats/data-sources.md#fast-loading-of-database-files)).
+- **What is left.** The file is read whole first, on one thread, and stays in memory: most of the SQLite peak.
 
 ### A CSV file into a PBIX (2026-12-23)
 
@@ -672,9 +715,27 @@ build stores are the same byte for byte.
   distinct ids were then looked for by hashing the id of every row. The comparison now gives them:
   0.09 to 0.72 s a column for 10 M rows, one thread, no longer spent. The numbers of a hierarchy
   are sorted on their bits: 0.94 s → 0.32 s for the 999,961.
-- **What is left** (G262), from a refresh of the file, which gives its phases: 1.2 s of loading, 4.1 s of
+- **What was left**, from a refresh of the file, which gives its phases: 1.2 s of loading, 4.1 s of
   encoding, 1.1 s of it compressing the 124 MB of the data model and checking it, and 0.8 s of writing and
   reading back.
+
+### A CSV file into a PBIX, encoded by segment (2026-12-23)
+
+The same command and data (`engine-bench gen`), before and after G262, on another machine of 4 threads (a
+shared virtual machine, Linux), release builds, runs alternated. Medians [lowest–highest]:
+
+| Rows | Build | Time | Processor time | Peak memory |
+|---:|---|---:|---:|---:|
+| 10 M (7 runs) | Before | 3.49 s [3.33–3.75] | 7.9 s | 1,224 MB |
+| 10 M (7 runs) | After | 2.38 s [2.20–2.44] (×1.5) | 6.1 s | 1,016 MB |
+| 1 M (9 runs) | Before | 0.44 s [0.41–0.49] | 0.97 s | 355 MB |
+| 1 M (9 runs) | After | 0.36 s [0.32–0.39] (×1.2) | 0.86 s | 325 MB |
+
+- **Same bytes.** Of the 140 files of the backup, 136 are the same in both; the others hold times and
+  random ids (`metadata.sqlitedb`, the database's XML, its key, the log). The metadata's
+  rows differ only there too.
+- **What changed** is in [G262](gaps-open.md#g262-a-large-import-waits-for-its-widest-column-2026-12-23), with what
+  is left.
 
 ## PBIX refresh (2026-11-06)
 
@@ -1342,6 +1403,25 @@ and an emptied cache for each case but the two `TOPN`, which share one (indicati
 
 Before and after alike, the next `MIN` or `MAX` of the column is immediate.
 
+### One order of texts, G253 and G233 (2026-12-23)
+
+`cargo run -p bicraft-engine --example text_order_bench`: a CSV of 1,000,000 rows, one distinct text each (a
+first name, three in eight with an accent, a hexadecimal number and the row's), before and after, each run a new
+process, the two in turn. Test-profile builds (opt-level 1) on a cloud machine of 4 cores with nothing else
+running. Medians of 5 runs, ranges in brackets, in ms.
+
+| Case | en-US before | en-US after | fr-FR before | fr-FR after |
+|---|---:|---:|---:|---:|
+| Data view sorted by the text | 1,122 (1,077–1,592) | 806 (774–840) | 8,068 (6,999–8,526) | 945 (891–1,168) |
+| The column's list of values | 1,104 (898–1,151) | 1,045 (1,009–1,157) | 2,298 (2,273–2,693) | 1,202 (1,186–1,397) |
+| `MIN` over a tenth of the rows | 2,474 (2,130–2,964) | 17 (17–19) | 2,472 (2,344–2,600) | 59 (55–68) |
+| `ORDER BY` a computed text | 3,254 (3,043–3,655) | 1,988 (1,942–2,007) | 3,041 (2,904–3,315) | 2,367 (2,216–2,497) |
+| `COUNTROWS` of a `SUMMARIZE` of 60,000 groups | 2,577 (2,499–3,197) | 191 (186–199) | 3,965 (3,765–4,151) | 270 (249–276) |
+
+The en-US lists went by lower case before, a cheaper order than the language's. `MIN` before made the
+column's ranks, which the next query then found: `MIN` by group took 2 ms after it, and takes 706–786 ms now that
+it makes them itself.
+
 ### After G240, sets of customers kept as codes (2026-12-22)
 
 New, returning and best customers were sets of values: each customer was looked up by key, and its
@@ -1465,6 +1545,57 @@ each, same laptop beside other sessions' builds; M alone, no file written.
 |---|---:|---:|---:|---:|
 | `shape`, preview | 20.0–22.4 s | 15.9–16.5 s | 1.69–1.73 s | 23 / 18 % |
 | `shape`, whole | 21.6–28.6 s | 19.6–20.9 s | 2.1–2.4 s | same |
+
+### The remaining steps (2026-12-23)
+
+G248, fifth lot. One kind of step at a time (`ONE_STEP` of `m_steps_bench`) over 200,000 typed orders
+of 40,000 clients, the whole table, the time of reading and typing the CSV file (about 0.08 s)
+included. Same release build settings (without LTO), before then after, 3 runs each, a shared cloud
+machine of 4 threads (Linux); M alone, no file written. A function without a compiled form is run by
+the workers' own evaluators, so its gain follows the number of threads; the first four rows are
+compiled.
+
+| Step | Row by row | Before | After |
+|---|---:|---:|---:|
+| `catch`: `try … catch (e) => -1` | 0.76–0.87 s | 0.23–0.25 s | 0.10 s |
+| `tried`: `let t = try … in if t[HasError] …` | — | 0.35–0.51 s | 0.09 s |
+| `calls`: a function of the query | 0.76–1.01 s | 0.25–0.26 s | 0.09–0.11 s |
+| `lists`: `List.Max({…})`, then `Text.Combine({…}, "-")` | 1.35–1.89 s | 0.80–1.54 s | 0.22–0.26 s |
+| `parts`: `Text.Split(…){0}` | 1.03–1.18 s | 0.52–0.54 s | 0.18–0.29 s |
+| `ratio`: a group's `List.Sum(…) / List.Sum(…)` and `Max − Min` | 0.92–0.94 s | 0.28–0.29 s | 0.13–0.14 s |
+| `inner`: `List.Sum(List.Transform(…))` | 0.69–0.79 s | 0.20–0.28 s | 0.10–0.11 s |
+| `texts`: `Text.Combine([Order], ", ")` | 0.78–1.51 s | 0.18–0.26 s | 0.11–0.14 s |
+| `picked`: `List.Sum(Table.SelectRows(_, …)[Value])` | 0.72–0.94 s | 0.21–0.22 s | 0.15–0.20 s |
+| `nocase`: a group by, texts whatever their case | 0.95–0.99 s | 0.37–0.43 s | 0.12–0.15 s |
+| `alike`: `Table.Distinct`, texts whatever their case | 0.87–0.98 s | 0.26–0.34 s | 0.12–0.14 s |
+| `lengths`: split by positions and by lengths | 1.20–1.46 s | 0.23–0.26 s | 0.23–0.24 s |
+| `ends`: split from the end, by repeated lengths | 1.21–2.38 s | 1.15–1.35 s | 0.22–0.23 s |
+| `merged`: `Table.CombineColumns` by a function | 0.85–0.90 s | 0.49–0.55 s | 0.16–0.17 s |
+| `local`: a local group by of 40,000 runs | 0.74–0.77 s | 0.22–0.34 s | 0.05–0.06 s |
+| `records`: a record a row, then expanded | 0.97–1.03 s | 0.38–0.40 s | 0.28–0.41 s |
+
+Splitting by positions and lengths from the start of the text ran by blocks already. A record a row
+gains nothing measurable: making the records takes the time. `group`, compiled before, takes about as
+long (3 % more instructions under callgrind on 40,000 rows, one worker).
+
+A Parquet file and a connector's rows give columns to a query with more steps than the fast paths
+take (a filter, an added column, a group by). 300,000 rows of six columns, 3 runs each in turn, same
+machine:
+
+| Source | Before | After | Peak memory |
+|---|---:|---:|---:|
+| Parquet | 0.37–0.38 s | 0.22–0.24 s | 141 → 99 MB |
+| Connector handing rows of values | 0.42–0.44 s | 0.25–0.26 s | 105 → 43 MB |
+| Workbook (tried, not kept) | 0.66–0.82 s | 0.51–0.64 s | 190 → 141 MB |
+
+Refresh of `names`, 1,000,000 distinct texts, 3 runs each in turn, same machine; the column files are
+the same byte for byte:
+
+| Phase | Before | After |
+|---|---:|---:|
+| M, its codes and the canonical form of its texts | 2.92–3.82 s | 1.19–1.48 s |
+| Encoding | 2.37–2.88 s | 2.59–2.93 s |
+| Total | 6.17–7.30 s | 4.12–4.71 s |
 
 ## The DAX engine bench
 
@@ -1955,6 +2086,51 @@ that range (2 and 30 sorted lists, best of 9 runs), how many times as fast the b
 Keeping the bitmap from one period to the next gained little where the ids are many (the marking
 is the cost there), so each union makes its own.
 
+### Standard deviations and medians by group (2026-12-23)
+
+G241 ([storage engine](storage-engine.md#requests-preview_eval_storagers)): the data and method of
+[the margins below](#margins-over-doubles-and-divisions-2026-12-23) (10 M sales, Linux, 4 threads,
+no build running, five runs in turns). The results were the same bits in every run.
+
+| Query | Before | After |
+|---|---:|---:|
+| `STDEV.P(Ventes[Montant])` by store (200) | 5.7 s (5.4–5.9) | 0.30 s (0.25–0.32) |
+| `VAR.S(Ventes[PrixU])`, doubles, by store | 4.9 s (4.7–5.0) | 0.20 s (0.19–0.24) |
+| `MEDIAN(Ventes[Montant])` by store | 5.9 s (5.3–5.9) | 0.39 s (0.36–0.43) |
+| `STDEV.S(Ventes[Montant])` by month (60) | 2.4 s (2.3–2.6) | 0.21 s (0.21–0.23) |
+| `MEDIAN(Ventes[Montant])` by product (1,000) | 7.4 s (6.7–8.1) | 0.16 s (0.15–0.21) |
+
+### Margins over doubles and divisions (2026-12-23)
+
+G234 ([storage engine](storage-engine.md#row-expressions-by-blocks-preview_eval_blocksrs-2026-12-23-g234)):
+10 M sales with a price and a discount in doubles (synthetic, one file), `dax.evaluate` timed at the
+client of `bicraft-cli mcp`, optimized builds before and after run in turns, five runs each after one
+not counted, `dax.clear_cache` before each. A shared Linux machine of 4 threads, no build running.
+Medians, ranges in parentheses; the results were the same bits in every run.
+
+| Row expression of a `SUMX(Ventes, …)` | Before | After |
+|---|---:|---:|
+| `Quantite * (PrixU - RELATED(CoutU))`, alone | 13.2 s (11.8–13.8) | 0.23 s (0.22–0.27) |
+| the same by month (60 cells) | 15.4 s (15.1–16.2) | 0.26 s (0.25–0.27) |
+| `DIVIDE(Montant - Quantite * RELATED(PrixCatalogue), Montant)` by month | 21.0 s (20.4–22.2) | 0.58 s (0.57–0.59) |
+| `VAR c = Quantite * RELATED(CoutU) RETURN Montant - c` by category | 16.6 s (16.2–17.5) | 0.44 s (0.43–0.45) |
+| `Montant * (1 - Remise)` by category | 5.0 s (4.5–5.6) | 0.34 s (0.34–0.43) |
+
+### Conditions with variables, outer rows and `RELATED` (2026-12-23)
+
+G235 ([storage engine](storage-engine.md#conditions-of-a-filter-preview_eval_oncers-2026-12-22-g235)):
+the data and method of [the margins](#margins-over-doubles-and-divisions-2026-12-23) (10 M sales,
+Linux, 4 threads, no build running, five runs in turns); each is the filter of a `CALCULATE([CA], …)`.
+Same answers.
+
+| Filter | Cells | Before | After |
+|---|---|---:|---:|
+| `FILTER(ALL(Calendrier), VAR m = MAX(Calendrier[Date]) RETURN Calendrier[Date] <= m)` | 1,826 days | 7.8 s (6.4–9.1) | 0.41 s (0.32–0.42) |
+| the same over `ALL(Calendrier[Date])` | 1,826 days | 8.2 s (5.1–9.4) | 0.25 s (0.24–0.32) |
+| `FILTER(ALL(Ventes), RELATED(Calendrier[Date]) <= MAX(Calendrier[Date]))` | 1,826 days | 4.0 s (3.0–4.3) | 0.51 s (0.46–0.62) |
+| `FILTER(ALL(Calendrier), Calendrier[AnneeMois] <= 202100 + Produit[ProduitKey] / 2)`, an outer row | 1,000 products | 1.20 s (1.07–1.30) | 0.67 s (0.60–0.76) |
+| `FILTER(ALL(Calendrier[Date]), Calendrier[Date] <= DATE(2021, 1, 1) + Produit[ProduitKey])` | 1,000 products | 0.58 s (0.53–0.88) | 0.23 s (0.22–0.25) |
+
 ### Filters over the fact table (2026-12-23)
 
 G239 ([storage engine](storage-engine.md#filters-over-the-fact-table-preview_eval_factrowsrs-2026-12-23-g239)),
@@ -1972,6 +2148,20 @@ before each; other sessions were building on the machine (processor 35–100 %).
 
 By month, a cell took some 75 ms in the scan and the hash of its filters, and 65 ms in the list of
 rows and the mask of each table.
+
+**The other conditions** (2026-12-23, second step): the data and method of
+[the margins](#margins-over-doubles-and-divisions-2026-12-23) (Linux, 4 threads, no build running,
+five runs in turns), by month (60 cells) but the second row (by year). Same answers.
+
+| Filter | Before | After |
+|---|---:|---:|
+| `FILTER(Ventes, [CA] > 1000)`, a measure | stopped at 9 s | 0.36 s (0.33–0.39) |
+| `FILTER(Ventes, CALCULATE(SUM(Ventes[Montant])) > 1000)` | not run | 0.33 s (0.31–0.38) |
+| `… Quantite * Remise > MAX(Calendrier[MoisNum]) / 10`, 310 combinations | 11.1 s (10.6–11.7) | 0.06 s (0.06–0.06) |
+| `… Montant * Quantite > MAX(Calendrier[MoisNum]) * 100`, millions of them | 18.5 s (one run) | 2.8 s (2.6–3.0) |
+| `VAR f = FILTER(Ventes, Ventes[Montant] > 1000) RETURN CALCULATE([CA], f)` | 10.6 s (10.5–10.9) | 0.06 s (0.06–0.07) |
+| `FILTER(Commande, Commande[Frais] > 10)`, 500,000 orders | 0.86 s (0.77–0.93) | 0.04 s (0.03–0.04) |
+| `… Montant > 1000 \|\| Ventes[Quantite] > 2` | 0.91 s (0.87–1.00) | 0.21 s (0.20–0.23) |
 
 ### Composite measures and detail tables (2026-12-22)
 
@@ -2008,6 +2198,42 @@ ones among them take 10 ms or less, one past them 4.2 to 16.2 s. The table by cu
 than the memory kept for windows, so each of its windows is evaluated again (3.6 to 13.1 s). The
 same detail table sorted by its sales is refused as before, and as its export is: it has more than
 8,000,000 groups.
+
+### Tables iterated in the cells (2026-12-23)
+
+G238, G240, G235 and G233 ([storage
+engine](storage-engine.md#tables-iterated-in-the-cells-preview_eval_overrs-2026-12-23-g238)): 2 M sales, 200,000
+customers in 2,000 cities, 1,000 products, 50 stores, 1,827 days; a shared cloud machine of 4 threads
+(Linux) with nothing else of ours running. Release builds of the commit before and after, without
+link-time optimisation, three rounds in turns, `dax.clear_cache` before each query; medians (lowest and
+highest). "Refused" is past a limit of 9 s. `[Price]` is `DIVIDE([Amt], [Units])`, `[Growth]` this
+year's sales against last year's. Where both give an answer it is the same.
+
+| Value | By | Before | After |
+|---|---|---:|---:|
+| `RANKX(ALLSELECTED(Cust[Name]), [Amt])` | customer | refused | 0.52 s (0.52–0.57) |
+| `RANKX(ALLSELECTED(Prod[Name]), [Price])` | product, year | refused | 0.01 s |
+| the same | product | 4.9 s (4.7–4.9) | 0.01 s |
+| `RANKX(ALL(Cust[Name]), [Price])` | customer | 1.36 s (1.30–1.42) | 0.32 s (0.32–0.33) |
+| `AVERAGEX(VALUES(Store[Name]), [Price])` | product, year | 1.72 s (1.45–1.72) | 0.14 s (0.12–0.16) |
+| `AVERAGEX(VALUES(Cust[Name]), [Price])` | year | 6.2 s (6.0–6.3) | 0.25 s (0.22–0.28) |
+| `AVERAGEX(VALUES(Cust[Id]), [Price])` | city | refused | 0.67 s (0.63–0.68) |
+| `MAXX(VALUES(Cal[Ym]), [Growth])` | product | 2.7 s (2.6–2.9) | 0.27 s (0.22–0.28) |
+| `COUNTROWS(FILTER(VALUES(Cal[Ym]), [Growth] > 0))` | product | 2.7 s (2.5–3.0) | 0.25 s (0.23–0.25) |
+| `SUMX(TOPN(10, VALUES(Prod[Name]), [Price]), [Amt])` | month | 0.33 s (0.32–0.41) | 0.04 s (0.03–0.04) |
+| `ADDCOLUMNS(VALUES(Cust[Name]), "p", [Price])` | – | 1.26 s (1.19–1.44) | 0.22 s (0.18–0.24) |
+| `TOPN(20, …)` of it | – | 1.19 s (1.06–1.26) | 0.15 s (0.13–0.17) |
+| `SELECTEDVALUE(Cust[City])` | customer | refused | 0.24 s (0.23–0.32) |
+| a running total whose condition is `VAR d = Cal[Date] VAR m = MAX(Cal[Date]) RETURN d <= m` | day | 6.3 s (5.3–6.7) | 0.20 s (0.15–0.20) |
+| one from `CALCULATE(MIN(Cal[Date]), ALLSELECTED(Cal))` on | day | refused | 0.21 s (0.18–0.25) |
+
+`MIN` and `MAX` of a text of 1 M distinct values by group, for one month of 60, the column loaded and not
+ranked yet (two new processes of each in turns, a build running beside): by product 1.53–1.72 → 0.19–0.22 s, by
+customer 1.88–1.93 → 0.43–0.50 s.
+
+Level, as expected: a running total over `ALLSELECTED(Cal[Date])` (0.18 → 0.17 s), `RANKX` over a `FILTER`
+evaluated for each product (0.43 → 0.36 s, ranges overlapping), `MIN` of a text of 1 M values by product
+without a filter (0.79 → 0.83 s: the column is ranked, once).
 
 ### Filters, running totals and rankings (2026-12-23)
 
@@ -2050,7 +2276,79 @@ The same builds and machine: a new process for each query opens the 106 MB file 
   3.2 times faster, depending on how many there are.
 - **Peak memory** after the first answer (median): 296 → 333 MB. The compressed part is held twice,
   which takes more than the decompressed backup did.
-- **What is left** is G263.
+- **What was left** is G263, below.
+
+### The first answer with the part left in the file (2026-12-23)
+
+A new process opens the file of 10 M rows and answers once, before and after G263, on the shared machine of
+4 threads above, the file in the system's cache: 15 runs of each, alternated, the same answers. Both are
+release builds without link-time optimisation of a program that runs `file.open`, then `dax.evaluate`.
+Medians [lowest–highest]:
+
+| Query | Before | After | Peak memory |
+|---|---:|---:|---:|
+| Q15, sum under a filter on the fact | 152 ms [135–167] | 135 ms [123–148] | 309 → 117 MB |
+| Q10, running total by month | 188 ms [181–198] | 175 ms [160–190] | 326 → 146 MB |
+| Q13, rank of 1,000 products | 182 ms [166–219] | 168 ms [149–181] | 331 → 147 MB |
+| Q09, two filters, sums by region | 293 ms [274–317] | 279 ms [269–292] | 367 → 188 MB |
+
+Over 1 M rows (9 runs): Q15 51 → 46 ms, Q09 66 → 64 ms, peak memory 69 → 50 MB and 75 → 57 MB.
+
+### DirectQuery on a real PostgreSQL and a real MariaDB (2026-12-23)
+
+A synthetic star schema on loopback: 5,000,000 sales, 500 products, 100,000 customers and 1,096 days, in
+PostgreSQL 16.16 (1 GB of shared buffers) and MariaDB 10.11.14 (a 1 GB buffer pool, its other settings
+the defaults), on a machine of 4 cores (Intel Xeon at 2.1 GHz, Linux) with nothing else running.
+Table visuals of one measure, the source read again each time, in ms: the median of five runs (lowest
+to highest), one process each, the builds before and after G10's lot of that day in turns. Release
+builds without link-time optimisation. `live_queries_sent` (`direct_query_live_tests.rs`) times them.
+*Unit price* is `DIVIDE([Sales Amount], [Units])`, *last year* `CALCULATE([Sales Amount],
+SAMEPERIODLASTYEAR(Calendar[Day]))`.
+
+| Visual | PostgreSQL before → after | MariaDB before → after | Rows sent before → after |
+|---|---:|---:|---:|
+| Units by category and year | 3,835 (3,825–4,005) → 534 (480–583) | 67,835 → 5,519 (one run) | 549,033 → 1,515 groups |
+| Units by customer | 2,369 (2,221–2,739) → 1,548 (1,427–1,609) | 45,843 → 3,036 (one run) | 100,000 groups |
+| Units, total | 158 (146–177) → 155 (153–160) | 666 → 667 (one run) | 1 group |
+| Unit price by category and year | 6,576 (6,239–8,071) → 565 (519–667) | 6,756 (6,490–6,934) → 6,104 (6,066–6,217) | 5,000,000 rows → 1,515 groups |
+| Unit price by customer | 7,481 (6,954–8,155) → 2,476 (2,258–2,804) | 7,430 (7,167–7,603) → 4,004 (3,777–4,423) | 5,000,000 rows → 100,000 groups |
+| Unit price, total | 6,273 (6,021–6,995) → 234 (227–296) | 6,464 (6,330–6,631) → 930 (910–949) | 5,000,000 rows → 1 group |
+| Last year by category and year | 6,443 (5,837–7,179) → 783 (741–1,178) | 6,394 (6,353–7,719) → 6,699 (6,662–6,874) | 5,000,000 rows → 7,672 groups (MariaDB 6,576) |
+| Last year, total | 6,134 (6,069–6,500) → 348 (327–458) | 6,356 (6,292–6,631) → 1,740 (1,718–2,410) | 5,000,000 rows → 1,096 groups |
+| Last year by customer (refused: too many combinations) | 6,337 (6,047–7,165) → 6,446 (6,250–7,114) | 6,650 (6,412–6,921) → 7,089 (6,966–7,308) | 5,000,000 rows |
+
+- **What it hides.** The rows cross loopback here; over a network the 5,000,000 rows cost more. With the
+  default `max_rows` (1,000,000) every visual that reads them is refused.
+- **On MariaDB** a join of every sale on a primary key takes about 4 s for each table and a grouping by a
+  text 5 s more, so two dimensions joined cost what reading the rows does (G281).
+
+### DirectQuery: measure filters, two facts and joins (2026-12-23)
+
+The star schema above with 5,000,000 sales and a second fact of 1,000,000 returns, synthetic, on
+loopback: PostgreSQL 16 (Ubuntu's settings) and MariaDB 10.11.14 (a 1 GB buffer pool), on a cloud machine
+of 4 cores with nothing else running, about half as fast as the one above on MariaDB. Median of three
+evaluations (lowest to highest), in ms, the source read again each time, the build of `next` then this
+lot's; test builds (`opt-level = 1`), so BIcraft's own part is slower than in a release.
+`live_visuals_timed` (`direct_query_live_tests.rs`) times them.
+
+| Visual | PostgreSQL before → after | MariaDB before → after | Sales sent before → after |
+|---|---:|---:|---:|
+| Units by category and year | 3,090 (3,007–3,103) → 562 (472–565) | 14,172 (13,145–14,199) → 6,450 (5,902–7,419) | 1,515 groups |
+| Units by country (100,000 customers) and year | 3,803 (3,465–4,146) → 862 (852–962) | 15,973 (15,547–16,079) → 9,948 (9,643–10,391) | 5,480 groups |
+| Units and orders by year, over a date | 389 (330–414) → 273 (253–298) | 4,122 (4,027–4,130) → 4,497 (4,072–4,506) | 1,096 groups, the same statement |
+| Units by customer key, above 1,400 | refused (too many combinations) → 696 (588–785) | refused → 5,919 (5,524–5,940) | 100,000 groups → 659 (MariaDB 1,596) |
+| Units by year, the ten best customers | 3,739 (3,442–3,744) → 2,037 (1,963–2,352) | 5,500 (5,385–5,789) → 6,377 (6,363–6,490) | 5,000,000 rows → 36 groups and a query of 110 values (MariaDB: the rows) |
+| Units and returned units by category | 2,913 (2,903–3,308) → 379 (343–408) | 5,305 (4,974–5,393) → 5,122 (4,470–5,257) | 5,000,000 rows → 505 groups |
+
+- **The first two rows** also read the returns whole before, for the blank row of the products and the
+  days: about 2.5 s here.
+- **On MariaDB** the third row's difference is the machine's: its statement did not change. The ten best
+  customers still read the rows (grouping 100,000 names there takes over a minute), after one more query
+  that counts the names. The two facts are grouped, but over loopback grouping 5,000,000 sales takes the
+  server as long as sending them. A joined
+  table kept by the server as its own (a `LIMIT` in it) halves a join; see G281 in
+  [gaps-done.md](history/gaps-done.md#g281-a-visual-over-several-joined-tables-is-slow-on-mariadb-2026-12-23-closed-2026-12-23)
+  for the statements tried.
 
 ### Engine changes, before and after (2026-10-24 to 2026-10-25)
 

@@ -6,8 +6,11 @@
 //! It also decides where BIcraft keeps its per-user folders ([`app_dir`]): the user's profile,
 //! or, in portable mode, a `data` folder next to the executable ([`Placement`]).
 //!
+//! And it makes the temporary folders BIcraft works in ([`scratch`]).
+//!
 //! A foundation crate: no workspace dependency, usable by every layer (`cargo xtask layers`).
 
+pub mod scratch;
 pub mod timings;
 
 use std::env::VarError;

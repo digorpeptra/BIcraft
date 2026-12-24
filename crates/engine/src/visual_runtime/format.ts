@@ -5,45 +5,10 @@
 // before the decimal point, at the end of the digits or right after the last decimal), `%`, `‰`, exponents `E+0`/`E-0`, sections `positive;negative;zero`,
 // quoted and escaped literals; the date and time format strings of DAX `FORMAT` (`dd/mm/yyyy`,
 // `mmmm yyyy`, `hh:nn`, `AM/PM`, …) and the named formats General Number, Fixed, Standard,
-// Percent, Short Date, Long Date, General Date… English and French separators and names.
+// Percent, Short Date, Long Date, General Date… The separators and names of each language's culture (`cultureOf`).
 "use strict";
 
-import { Lang, langOf, t } from "./strings";
-
-/** Separators and names of a language. */
-interface Culture {
-    lang: Lang;
-    group: string;
-    decimal: string;
-    months: string[];
-    days: string[];
-    am: string;
-    pm: string;
-}
-
-const EN_CULTURE: Culture = {
-    lang: "en",
-    group: ",",
-    decimal: ".",
-    months: ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"],
-    days: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
-    am: "AM",
-    pm: "PM",
-};
-
-const FR_CULTURE: Culture = {
-    lang: "fr",
-    group: " ",
-    decimal: ",",
-    months: ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"],
-    days: ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"],
-    am: "",
-    pm: "",
-};
-
-function cultureOf(locale: string | undefined | null): Culture {
-    return langOf(locale) === "fr" ? FR_CULTURE : EN_CULTURE;
-}
+import { Culture, cultureOf, word } from "./strings";
 
 /** Most characters of a format string read. */
 const MAX_FORMAT = 200;
@@ -53,11 +18,11 @@ const MAX_DECIMALS = 15;
 /** Writes `v` with `format` (a column's format string) in `locale`'s language. */
 export function formatValue(v: any, format?: string | null, locale?: string | null): string {
     if (v === null || v === undefined || v === "") {
-        return t(locale, "blank");
+        return word(locale, "(Blank)");
     }
     const f = typeof format === "string" ? format.slice(0, MAX_FORMAT) : "";
     if (typeof v === "boolean") {
-        return t(locale, v ? "true" : "false");
+        return word(locale, v ? "True" : "False");
     }
     if (v instanceof Date) {
         return isFinite(v.getTime()) ? formatDate(v, f, locale) : "";
@@ -373,7 +338,7 @@ export function formatNumber(v: number, format: string, locale?: string | null):
 // ---------------------------------------------------------------------------------------------
 // Dates: the twin of BIcraft's Rust date formatting (the DAX `FORMAT` date rules of
 // crates/locale/src/vb.rs and the named formats of crates/render/src/fmt.rs `date_label`) for
-// English (en-US) and French (fr-FR), so a visual's labels read the same in Power BI and in
+// the culture of each language, so a visual's labels read the same in Power BI and in
 // BIcraft's renderer; the engine's tests hold both equal on a corpus of formats.
 // ---------------------------------------------------------------------------------------------
 
@@ -390,66 +355,12 @@ export interface DateParts {
     timeOnly: boolean;
 }
 
-/** The names and patterns of a language's dates (bicraft_locale's en-US and fr-FR data). */
-interface DateCulture {
-    months: string[];
-    monthsAbbr: string[];
-    days: string[];
-    daysAbbr: string[];
-    am: string;
-    pm: string;
-    shortDate: string;
-    longDate: string;
-    longTime: string;
-    mediumDate: string;
-    mediumTime: string;
-    /** First day of the week (0 = Sunday) and week-1 rule of `w` and `ww`. */
-    firstDay: number;
-    firstWeek: number;
-}
-
-const EN_DATES: DateCulture = {
-    months: EN_CULTURE.months,
-    monthsAbbr: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
-    days: EN_CULTURE.days,
-    daysAbbr: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
-    am: "AM",
-    pm: "PM",
-    shortDate: "M/d/yyyy",
-    longDate: "dddd', 'MMMM' 'd', 'yyyy",
-    longTime: "h:mm:ss' 'tt",
-    mediumDate: "dd'-'MMM'-'yy",
-    mediumTime: "hh:mm' 'tt",
-    firstDay: 0,
-    firstWeek: 0,
-};
-
-const FR_DATES: DateCulture = {
-    months: FR_CULTURE.months,
-    monthsAbbr: ["janv", "févr", "mars", "avr", "mai", "juin", "juil", "août", "sept", "oct", "nov", "déc"],
-    days: FR_CULTURE.days,
-    daysAbbr: ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."],
-    am: "",
-    pm: "",
-    shortDate: "dd/MM/yyyy",
-    longDate: "dddd' 'd' 'MMMM' 'yyyy",
-    longTime: "HH:mm:ss",
-    mediumDate: "dd'-'MMM'-'yy",
-    mediumTime: "hh:mm' '",
-    firstDay: 1,
-    firstWeek: 2,
-};
-
 /** Longest date format read, and most characters written. */
 const MAX_DATE_FORMAT = 1024;
 const MAX_DATE_OUT = 8192;
 const MS_PER_DAY = 86400000;
 /** 1970-01-01 as an OLE date serial. */
 const OLE_1970 = 25569;
-
-function dateCultureOf(locale: string | undefined | null): DateCulture {
-    return langOf(locale) === "fr" ? FR_DATES : EN_DATES;
-}
 
 function pad2(n: number, w: number): string {
     let s = String(Math.abs(n));
@@ -517,7 +428,7 @@ export function datePartsOfMs(ms: number): DateParts | null {
 }
 
 /** A .NET custom pattern of the culture's own (`dddd d MMMM yyyy`, `h:mm:ss tt`). */
-function datePattern(p: DateParts, pat: string, c: DateCulture): string {
+function datePattern(p: DateParts, pat: string, c: Culture): string {
     const ch = Array.from(pat);
     let out = "";
     let i = 0;
@@ -530,10 +441,10 @@ function datePattern(p: DateParts, pat: string, c: DateCulture): string {
         const h12 = p.H % 12 === 0 ? 12 : p.H % 12;
         switch (x) {
             case "d":
-                out += n <= 2 ? pad2(p.d, n) : n === 3 ? c.daysAbbr[p.w] : c.days[p.w];
+                out += n <= 2 ? pad2(p.d, n) : n === 3 ? c.names.daysAbbr[p.w] : c.names.days[p.w];
                 break;
             case "M":
-                out += n <= 2 ? pad2(p.M, n) : n === 3 ? c.monthsAbbr[p.M - 1] : c.months[p.M - 1];
+                out += n <= 2 ? pad2(p.M, n) : n === 3 ? c.names.monthsAbbr[p.M - 1] : c.names.months[p.M - 1];
                 break;
             case "y":
                 out += n <= 2 ? pad2(((p.y % 100) + 100) % 100, n) : pad2(p.y, Math.min(n, 9));
@@ -581,6 +492,12 @@ function datePattern(p: DateParts, pat: string, c: DateCulture): string {
             case "%":
                 i += 1;
                 continue;
+            case "/":
+                out += c.dateSep.repeat(n);
+                break;
+            case ":":
+                out += c.timeSep.repeat(n);
+                break;
             default:
                 for (let k = 0; k < n; k++) {
                     out += x;
@@ -615,7 +532,7 @@ function weekOfYear(p: DateParts, first: number, rule: number): number {
 }
 
 /** `General Date` (`c`): the short date, the long time, or both. */
-function generalDate(p: DateParts, c: DateCulture): string {
+function generalDate(p: DateParts, c: Culture): string {
     if (p.timeOnly) {
         return datePattern(p, c.longTime, c);
     }
@@ -624,7 +541,7 @@ function generalDate(p: DateParts, c: DateCulture): string {
 }
 
 /** A DAX `FORMAT` date/time format string (tokens in any case: `dd/mm/yyyy`, `hh:nn`, `mmm yy`, `AM/PM`); null for a broken one. */
-function vbDate(p: DateParts, f: string, c: DateCulture): string | null {
+function vbDate(p: DateParts, f: string, c: Culture): string | null {
     if (f.length > MAX_DATE_FORMAT) {
         return null;
     }
@@ -677,7 +594,7 @@ function vbDate(p: DateParts, f: string, c: DateCulture): string | null {
             }
             case "d": {
                 const n = Math.min(run(i, "d"), 6);
-                out += n === 1 ? String(p.d) : n === 2 ? pad2(p.d, 2) : n === 3 ? c.daysAbbr[p.w] : n === 4 ? c.days[p.w] : datePattern(p, n === 5 ? c.shortDate : c.longDate, c);
+                out += n === 1 ? String(p.d) : n === 2 ? pad2(p.d, 2) : n === 3 ? c.tokens.daysAbbr[p.w] : n === 4 ? c.tokens.days[p.w] : datePattern(p, n === 5 ? c.shortDate : c.longDate, c);
                 i += n;
                 afterHour = false;
                 continue;
@@ -695,7 +612,7 @@ function vbDate(p: DateParts, f: string, c: DateCulture): string | null {
                 if ((afterHour || nextIsS) && n <= 2) {
                     out += n === 1 ? String(p.m) : pad2(p.m, 2);
                 } else {
-                    out += n === 1 ? String(p.M) : n === 2 ? pad2(p.M, 2) : n === 3 ? c.monthsAbbr[p.M - 1] : c.months[p.M - 1];
+                    out += n === 1 ? String(p.M) : n === 2 ? pad2(p.M, 2) : n === 3 ? c.tokens.monthsAbbr[p.M - 1] : c.tokens.months[p.M - 1];
                 }
                 i += n;
                 afterHour = false;
@@ -770,10 +687,10 @@ function vbDate(p: DateParts, f: string, c: DateCulture): string | null {
                 break;
             }
             case "/":
-                out += "/";
+                out += c.dateSep;
                 break;
             case ":":
-                out += ":";
+                out += c.timeSep;
                 break;
             default:
                 out += x;
@@ -811,7 +728,7 @@ export function isDateFormat(f: string): boolean {
 }
 
 /** A named date format as Power BI's visuals draw it (`General Date` with its time, midnight included; Desktop's `d`, `D`, `G`, `T`, `t`); undefined for another format. */
-function namedDate(f: string, c: DateCulture, p: DateParts): string | null | undefined {
+function namedDate(f: string, c: Culture, p: DateParts): string | null | undefined {
     const letters: { [k: string]: string } = { d: "Short Date", D: "Long Date", G: "General Date", T: "Long Time", t: "Short Time" };
     const name = Object.prototype.hasOwnProperty.call(letters, f) ? letters[f] : f;
     switch (lowerAscii(name)) {
@@ -840,7 +757,7 @@ export function formatDateParts(p: DateParts, format: string, locale?: string | 
     if (f === "") {
         return null;
     }
-    const c = dateCultureOf(locale);
+    const c = cultureOf(locale);
     const named = namedDate(f, c, p);
     if (typeof named === "string") {
         return named;

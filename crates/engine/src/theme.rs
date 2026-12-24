@@ -50,12 +50,14 @@ pub(crate) struct Theme {
     classes: Map<String, Value>,
     /// `visualStyles` of the base then the custom theme (later entries win).
     styles: Vec<Value>,
+    /// Whether the last of `styles` is the custom theme's.
+    custom_styles: bool,
     /// A custom theme without a base theme: Desktop keeps the classic look under it (light grey
     /// regular titles; Power BI Desktop 2.159.1231.0, 2026-11-24).
     classic: bool,
     /// A Fluent 2 base theme (`Fluent2-…`): the renderer draws the parts no theme property sets
     /// (table rows and rules, list slicer items) as Desktop drew that theme.
-    fluent2: bool,
+    pub(crate) fluent2: bool,
 }
 
 /// The named colours [`Theme`] keeps (theme keys).
@@ -127,6 +129,7 @@ fn builtin(name: &str) -> Theme {
         text_classes: Map::new(),
         classes: Map::new(),
         styles: Vec::new(),
+        custom_styles: false,
         classic: false,
         fluent2: false,
     }
@@ -258,6 +261,83 @@ fn overlay(t: &mut Theme, doc: &Value) {
     }
 }
 
+/// The theme `doc` alone gives a report: its own values over Power BI's defaults.
+pub(crate) fn of_doc(doc: &Value) -> Theme {
+    let mut t = builtin("default");
+    overlay(&mut t, doc);
+    for (key, _) in COLOR_CLASSES {
+        if let Some(c) = color_text(doc.get(key)) {
+            t.classes.insert(key.into(), json!(c));
+        }
+    }
+    t
+}
+
+/// A text colour of a theme ([`Theme::texts`]).
+pub(crate) struct ThemeText {
+    /// The theme property that sets it (`textClasses.title`).
+    pub part: String,
+    pub color: String,
+    /// Its size in points and CSS weight, where the theme's text class gives them.
+    pub size: Option<f64>,
+    pub bold: bool,
+}
+
+impl Theme {
+    /// The colours the theme writes text in: its foregrounds and its text classes.
+    pub(crate) fn texts(&self) -> Vec<ThemeText> {
+        let plain = |part: &str, color: String| ThemeText {
+            part: part.into(),
+            color,
+            size: None,
+            bold: false,
+        };
+        let mut out = vec![plain("foreground", self.foreground.clone())];
+        for key in ["foregroundNeutralSecondary", "foregroundNeutralTertiary"] {
+            if let Some(c) = color_text(self.classes.get(key)) {
+                out.push(plain(key, c));
+            }
+        }
+        for (class, props) in &self.text_classes {
+            let Some(color) = color_text(props.get("color")) else {
+                continue;
+            };
+            let face = props.get("font_face").and_then(Value::as_str).unwrap_or_default();
+            let weight = props
+                .get("font_weight")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            out.push(ThemeText {
+                part: format!("textClasses.{class}"),
+                color,
+                size: props.get("font_size").and_then(Value::as_f64),
+                bold: face.to_ascii_lowercase().ends_with(" bold")
+                    || weight.eq_ignore_ascii_case("bold")
+                    || weight.parse::<u32>().is_ok_and(|w| w >= 700),
+            });
+        }
+        out
+    }
+
+    /// The colours the theme fills marks with: its data colours, the table accent, and the
+    /// sentiment and divergent colours it sets.
+    pub(crate) fn marks(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .data_colors
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (format!("dataColors[{i}]"), c.clone()))
+            .collect();
+        out.push(("tableAccent".into(), self.table_accent.clone()));
+        for key in NAMED_COLORS {
+            if let Some(c) = color_text(self.named.get(key)) {
+                out.push((key.into(), c));
+            }
+        }
+        out
+    }
+}
+
 /// The first family of a CSS font list (`'Segoe UI', wf_segoe-ui_normal, …` → `Segoe UI`).
 fn first_font(list: &str) -> Option<String> {
     let first = list.split(',').next()?.trim().trim_matches(['\'', '"']).trim();
@@ -325,6 +405,9 @@ pub(crate) fn resolve(r: &Report) -> Option<Theme> {
     for doc in base_doc.iter().chain(&custom_doc) {
         overlay(&mut t, doc);
     }
+    t.custom_styles = custom_doc
+        .as_ref()
+        .is_some_and(|d| d.get("visualStyles").is_some_and(Value::is_object));
     Some(t)
 }
 
@@ -685,6 +768,18 @@ fn object_json(v: &Visual, theme: Option<&Theme>, object: &str, props: &[(&str, 
     (!o.is_empty()).then_some(Value::Object(o))
 }
 
+/// The axis label size a custom theme over a Fluent 2 base theme gives visual `v`: its type's entry,
+/// else the `*` one.
+fn custom_axis_size(t: &Theme, v: &Visual, object: &str, names: &[&str]) -> Option<Value> {
+    let styles = t.styles.last().filter(|_| t.fluent2 && t.custom_styles)?;
+    [v.visual_type.as_deref().unwrap_or("*"), "*"]
+        .into_iter()
+        .filter_map(|ty| styles.get(ty)?.get("*")?.get(object)?.get(0))
+        .flat_map(|entry| names.iter().filter_map(|n| prop(entry, n, true, Some(t))))
+        .find(|p| matches!(p, Prop::Num(_)))
+        .map(|p| prop_json(&p))
+}
+
 /// The snapshot `format` of a visual, `null` when nothing is set.
 pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
     let mut o = Map::new();
@@ -813,18 +908,24 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
             o.insert(key.into(), x);
         }
     }
-    // Axis label sizes under a base theme come from the visual only: Desktop 2.158 ignored a
-    // theme's axis `fontSize` there (`*` and per-type `visualStyles` alike, docs/render.md).
-    // A custom theme without a base theme sets them: Desktop 2.160.1233.0 drew `*` categoryAxis
-    // and valueAxis sizes of 14 and 6 pt (2026-12-10, docs/formats/chart-labels.md).
+    // Axis label sizes: the visual's own, else the custom theme's when the report has no base theme
+    // (Desktop 2.160.1233.0 drew `*` categoryAxis and valueAxis sizes of 14 and 6 pt, 2026-12-10)
+    // or a Fluent 2 one (Desktop 2.161 drew the 10.5 pt of a custom theme's `*` categoryAxis over
+    // Fluent2-CY26SU11, G334; Desktop 2.158 ignored it), else the renderer's (a base theme's sizes
+    // were not observed to count, docs/formats/chart-labels.md).
     if !theme.is_some_and(|t| t.classic) {
         for (key, object, props) in objects {
             if !key.ends_with("_axis") {
                 continue;
             }
-            let own = object_json(v, None, object, props).and_then(|x| x.get("font_size").cloned());
+            let size = object_json(v, None, object, props)
+                .and_then(|x| x.get("font_size").cloned())
+                .or_else(|| {
+                    let names = props.iter().find(|(k, _)| *k == "font_size")?.1;
+                    custom_axis_size(theme?, v, object, names)
+                });
             if let Some(Value::Object(ax)) = o.get_mut(key) {
-                match own {
+                match size {
                     Some(size) => {
                         ax.insert("font_size".into(), size);
                     }
@@ -834,6 +935,17 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
                 }
             }
         }
+    }
+    // A theme's gridlines go with the value axis: on a visual whose own value axis is off, only
+    // the visual's own `gridlineShow` turns them on. Desktop 2.161 drew none on a column chart
+    // whose custom theme sets `*` valueAxis gridlineShow true (G334).
+    let own_grid = object_json(v, None, "valueAxis", axis).is_some_and(|x| x.get("gridlines").is_some());
+    if !own_grid
+        && let Some(Value::Object(ax)) = o.get_mut("y_axis")
+        && ax.get("show") == Some(&json!(false))
+        && ax.get("gridlines") == Some(&json!(true))
+    {
+        ax.remove("gridlines");
     }
     // buttons: the fill and text style, theme included (the snapshot `button` has the visual's own)
     if v.visual_type

@@ -1,0 +1,1 @@
+driver={PostgreSQL Unicode(x64)};servername=pg;port=5432;database=sales;uid=u;pwd={x;y}

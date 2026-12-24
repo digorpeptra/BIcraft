@@ -163,6 +163,9 @@ pub struct Interactions {
     /// table): `view.interact` `focus` / `show_table`. Display only: the data and display reports
     /// do not change, so it is left out of [`Interactions::is_empty`]; a page change leaves it.
     focus: Option<Focus>,
+    /// Where the reader puts the table of Show as a table: beside the visual, else under it
+    /// (`view.interact` `show_table` `layout`). Display only; kept from one visual to the next.
+    table_beside: bool,
     /// The visual in spotlight, (page, visual): `view.interact` `spotlight`. Display only (the
     /// renderer dims the page's other visuals); a page change leaves it ([`reader`]).
     spotlight: Option<(String, String)>,
@@ -255,6 +258,14 @@ impl Interactions {
     /// Whether key influencers visuals show BIcraft's estimate.
     pub(crate) fn key_influencers_estimate(&self) -> bool {
         self.key_influencers
+    }
+
+    /// The state of a reader who has touched nothing, under the roles of `view_as`.
+    pub(crate) fn untouched(view_as: Option<ViewAs>) -> Interactions {
+        Interactions {
+            view_as,
+            ..Interactions::default()
+        }
     }
 
     /// The View as state (`None`: the data as stored).
@@ -420,6 +431,7 @@ impl Interactions {
                     "bookmark": self.bookmark,
                     "focus": self.focus_json(r),
                     "show_table": self.focus_json(r).is_some() && self.focus.as_ref().is_some_and(|f| f.table),
+                    "table_layout": self.table_layout(),
                     "spotlight": reader::spotlight_json(self, r),
                     "view_as": self.view_as.as_ref().map(ViewAs::to_json),
                 }),
@@ -549,11 +561,17 @@ impl Interactions {
             "hidden": hidden,
             "bookmark_filters": bookmark_filters,
             "focus": self.focus.as_ref().map(|f| json!({"page": f.page, "visual": f.visual, "show_table": f.table})),
+            "table_layout": self.table_layout(),
             "spotlight": self.spotlight.as_ref().map(|(p, v)| json!({"page": p, "visual": v})),
             "sorts": reader::sorts_json(self),
             "gantt": reader::gantt_json(self),
             "key_influencers_selected": influencers,
         })
+    }
+
+    /// Where the table of Show as a table goes: `beside` the visual or `under` it.
+    fn table_layout(&self) -> &'static str {
+        if self.table_beside { "beside" } else { "under" }
     }
 
     /// The focused visual `{page, visual}` when it is still in `r` (`null` otherwise).
@@ -606,6 +624,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
     if action == "reset" {
         let changed = !current.is_empty()
             || current.focus.is_some()
+            || current.table_beside
             || current.spotlight.is_some()
             || current.view_as.is_some()
             || !current.influencer.is_empty();
@@ -1004,12 +1023,18 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
             result.insert("rows".into(), crate::visual_rows::rows_in(s, &next, &q)?);
         }
         "show_table" => {
-            crate::params::allow(p, &["action", "page", "visual", "on"])?;
+            crate::params::allow(p, &["action", "page", "visual", "on", "layout"])?;
             let on = match p.get("on") {
                 None | Some(Value::Null) => true,
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err("`on` must be true or false".into()),
             };
+            match p.get("layout") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) if s == "beside" => next.table_beside = true,
+                Some(Value::String(s)) if s == "under" => next.table_beside = false,
+                Some(_) => return Err("`layout` must be \"under\" or \"beside\"".into()),
+            }
             let (page, v) = focusable(report, p)?;
             if on {
                 next.focus = Some(Focus {
@@ -1024,8 +1049,18 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
         }
         "spotlight" => reader::spotlight(&mut next, report, p)?,
         "sort" => reader::sort(&mut next, report, s.model.as_ref(), p)?,
-        "tree_toggle" => reader::tree_toggle(&mut next, report, p)?,
-        "gantt_toggle" => reader::gantt_toggle(&mut next, report, p)?,
+        "tree_toggle" => reader::tree_toggle(
+            &mut next,
+            report,
+            p,
+            &crate::datasrc::member_keys(s.model.as_ref()),
+        )?,
+        "gantt_toggle" => reader::gantt_toggle(
+            &mut next,
+            report,
+            p,
+            &crate::datasrc::member_keys(s.model.as_ref()),
+        )?,
         "filter" | "filter_clear" => {
             reader::filter(&mut next, report, s.model.as_ref(), p, action == "filter_clear")?
         }
@@ -1345,6 +1380,7 @@ fn same_state(a: &Interactions, b: &Interactions) -> bool {
         && a.filters == b.filters
         && a.bookmark == b.bookmark
         && a.focus == b.focus
+        && a.table_beside == b.table_beside
         && a.spotlight == b.spotlight
         && a.sorts == b.sorts
         && a.nodes == b.nodes
@@ -2203,7 +2239,7 @@ fn put_first_items(s: &Session, r: &mut Report) -> Vec<(String, String, SlicerSt
 /// compare).
 fn same_value(a: &Value, b: &Value, keys: &TextStorage) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::Number(x), Value::Number(y)) => crate::preview::whole::same_number(x, y),
         // a date and its midnight are the same day (`2024-01-31`, `2024-01-31T00:00:00`)
         (Value::String(x), Value::String(y)) => {
             x == y || keys.equivalent(x, y) || iso_serial(x).is_some_and(|d| iso_serial(y) == Some(d))
@@ -3005,7 +3041,10 @@ fn value_literal(v: &Value, ty: DataType) -> String {
             let x = n.as_f64().unwrap_or(0.0);
             match ty {
                 DataType::String => quote(&n.to_string()),
-                DataType::Int64 => format!("{}L", x.trunc()),
+                DataType::Int64 => match n.as_i64() {
+                    Some(i) => format!("{i}L"),
+                    None => format!("{}L", x.trunc()),
+                },
                 DataType::Decimal => format!("{x}M"),
                 _ if n.is_i64() || n.is_u64() => format!("{n}L"),
                 _ => format!("{x}D"),
@@ -3037,7 +3076,7 @@ fn range_literal(v: &Value, ty: DataType, upper: bool) -> Result<(String, &'stat
     }
     let x = v.as_f64().ok_or("a number bound must be a number")?;
     let lit = match ty {
-        DataType::Int64 => format!("{x}L"),
+        DataType::Int64 => v.as_i64().map_or_else(|| format!("{x}L"), |n| format!("{n}L")),
         DataType::Decimal => format!("{x}M"),
         _ => format!("{x}D"),
     };
@@ -3174,6 +3213,8 @@ pub(crate) mod drill;
 pub(crate) mod expand;
 #[path = "interact_highlight.rs"]
 pub(crate) mod highlight;
+#[path = "interact_kept.rs"]
+mod kept;
 #[path = "interact_reader.rs"]
 pub(crate) mod reader;
 
@@ -3187,6 +3228,9 @@ mod filters_tests;
 #[cfg(test)]
 #[path = "interact_focus_tests.rs"]
 mod focus_tests;
+#[cfg(test)]
+#[path = "interact_kept_tests.rs"]
+mod kept_tests;
 #[cfg(test)]
 #[path = "interact_reader_tests.rs"]
 mod reader_tests;

@@ -27,6 +27,7 @@ use crate::i18n::Lang;
 use crate::icons::Icon;
 use crate::source::Loaded;
 use crate::widgets;
+use crate::widgets::Why;
 
 /// Zoom range (1 = the viewer's size).
 pub const MIN_ZOOM: f32 = 0.05;
@@ -73,6 +74,7 @@ pub enum Item {
 /// selection `ring`, `accent_ink` the accent-coloured text).
 #[derive(Debug, Clone, Copy)]
 struct Pal {
+    dark: bool,
     bg: Color32,
     surface: Color32,
     surface2: Color32,
@@ -83,6 +85,8 @@ struct Pal {
     accent: Color32,
     accent_soft: Color32,
     err: Color32,
+    /// The text on `err_soft`.
+    err_text: Color32,
     err_soft: Color32,
     shadow: Color32,
     accent_ink: Color32,
@@ -95,24 +99,22 @@ const fn rgb(v: u32) -> Color32 {
 }
 
 impl Pal {
-    fn of(dark: bool) -> Pal {
-        let t = if dark {
-            crate::theme::Tokens::dark()
-        } else {
-            crate::theme::Tokens::light()
-        };
+    fn of(t: &crate::theme::Tokens) -> Pal {
         Pal {
+            dark: t.dark,
             bg: t.canvas,
             surface: t.card,
             surface2: t.hover,
             text: t.text,
             muted: t.text_dim,
             faint: t.text_faint,
-            border: t.border,
+            // the frames of the cards and the panes: the fields have the outline token
+            border: t.card_border,
             accent: t.ring,
             accent_soft: t.accent_soft,
             err: t.err,
-            err_soft: if dark {
+            err_text: t.err_text,
+            err_soft: if t.dark {
                 t.err_soft
             } else {
                 Color32::from_rgba_unmultiplied(207, 52, 52, 26)
@@ -125,11 +127,16 @@ impl Pal {
     }
 }
 
-/// The viewer's type badge (`typeBadge`): the text and its colour.
-pub fn type_badge(dt: &str) -> (String, Option<Color32>) {
+/// The viewer's type badge (`typeBadge`): the text and its colour, readable on a card and on a
+/// header's fill, light or dark.
+pub fn type_badge(dt: &str, dark: bool) -> (String, Option<Color32>) {
     let s = dt.to_lowercase();
     let has = |w: &[&str]| w.iter().any(|x| s.contains(x));
-    let (num, text, date, boolean) = (rgb(0x2f7dd1), rgb(0xa0569f), rgb(0xc06a00), rgb(0x1d8a4c));
+    let (num, text, date, boolean) = if dark {
+        (rgb(0x7fb8f5), rgb(0xd69ad5), rgb(0xf5c26b), rgb(0x7ee0a1))
+    } else {
+        (rgb(0x1f63ad), rgb(0x8c3f8b), rgb(0x8a5300), rgb(0x0e7239))
+    };
     if has(&["int", "whole"]) {
         ("123".into(), Some(num))
     } else if has(&["double", "decimal", "currency", "number", "float"]) {
@@ -247,6 +254,9 @@ pub struct ModelView {
     pub shown_layout: Option<String>,
     /// The perspective the diagram is filtered to (pure view state; `None`: the whole model).
     pub perspective: Option<String>,
+    /// The source database of each table (`sources.list`), for the layouts whose cards show it:
+    /// the revision of the model they were asked for, and them.
+    pub databases: Option<(u64, HashMap<String, String>)>,
 }
 
 /// A layout tab of the snapshot's `model.diagram.layouts`.
@@ -385,8 +395,36 @@ impl Default for ModelView {
             view: None,
             shown_layout: None,
             perspective: None,
+            databases: None,
         }
     }
+}
+
+/// Each table's source database in the answer of `sources.list`: the literal database of the
+/// first source function its partitions name.
+pub fn databases_of(answer: &Value) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for x in answer
+        .get("sources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let table = x.pointer("/object/table").and_then(Value::as_str);
+        let database = x
+            .get("arguments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|a| s(a, "role") == "database")
+            .and_then(|a| a.get("value"))
+            .and_then(Value::as_str)
+            .filter(|d| !d.trim().is_empty());
+        if let (Some(t), Some(d)) = (table, database) {
+            out.entry(t.to_string()).or_insert_with(|| d.to_string());
+        }
+    }
+    out
 }
 
 impl ModelView {
@@ -565,6 +603,53 @@ impl ModelView {
         }
     }
 
+    /// The revision of the model whose tables' databases are to be read, when the layout shown
+    /// shows them and they were not asked for yet.
+    pub fn databases_wanted(&self, snap: &Value) -> Option<u64> {
+        let on = diagram::card_options(snap.get("model")?, self.shown_layout.as_deref()).database;
+        let now = snap.get("revision").and_then(Value::as_u64)?;
+        (on && self.databases.as_ref().is_none_or(|(read, _)| *read != now)).then_some(now)
+    }
+
+    /// The three card options as check boxes (the background's menu, the Properties pane with
+    /// nothing selected); each runs `diagram.set` on the layout shown.
+    fn card_options_ui(&mut self, ui: &mut egui::Ui, model: &Value, l: Lang) {
+        let o = diagram::card_options(model, self.shown_layout.as_deref());
+        for (key, on, text) in [
+            (
+                "show_database",
+                o.database,
+                l.t("Database in the header", "Base de données dans l'en-tête"),
+            ),
+            (
+                "related_when_collapsed",
+                o.related,
+                l.t(
+                    "Related columns in a collapsed card",
+                    "Colonnes liées dans une carte réduite",
+                ),
+            ),
+            (
+                "related_on_top",
+                o.on_top,
+                l.t("Related columns first", "Colonnes liées en premier"),
+            ),
+        ] {
+            let mut v = on;
+            let r = ui
+                .add_enabled(self.editable, egui::Checkbox::new(&mut v, text))
+                .why_disabled(l.t("This model is read-only.", "Ce modèle est en lecture seule."));
+            if r.changed() {
+                let mut p = serde_json::json!({ key: v });
+                if let Some(n) = &self.shown_layout {
+                    p["diagram"] = serde_json::json!(n);
+                }
+                self.run = Some(("diagram.set", p));
+                ui.close();
+            }
+        }
+    }
+
     /// Forgets the cards dropped but not saved (their command failed): they go back.
     pub fn drop_moved(&mut self) {
         self.moved = None;
@@ -679,7 +764,7 @@ impl ModelView {
         let Some(d) = self.diagram.as_ref().map(|d| d.2.clone()) else {
             return;
         };
-        let pal = Pal::of(ui.visuals().dark_mode);
+        let pal = Pal::of(&crate::theme::Tokens::get(ui.ctx()));
         let all_shown = shown
             .as_ref()
             .is_none_or(|n| tabs.iter().any(|t| t.name == *n && t.all));
@@ -767,9 +852,13 @@ impl ModelView {
             .default_size(360.0)
             .min_size(220.0)
             .show(ui, |ui| {
+                // a box of the pane's size: what is in it never widens the pane
+                let rect = ui.available_rect_before_wrap();
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| self.panel(ui, full, &snap, loaded.seq, l, pal));
+                    .show(&mut inner, |ui| self.panel(ui, full, &snap, loaded.seq, l, pal));
+                ui.advance_cursor_after_rect(rect);
             });
         self.panes.push(props.response.rect);
         // the layout tabs under the diagram
@@ -860,6 +949,10 @@ impl ModelView {
                 .add_enabled(self.editable, egui::Button::new("+").small())
                 .on_hover_text(tip);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, self.editable, tip));
+            let r = r.why(
+                self.editable,
+                l.t("This model is read-only.", "Ce modèle est en lecture seule."),
+            );
             if r.clicked() {
                 self.run = Some((
                     "diagram.add",
@@ -944,7 +1037,7 @@ impl ModelView {
                         ["{n} invalid measure", "{n} invalid measures"],
                         ["{n} mesure non valide", "{n} mesures non valides"]
                     ),
-                    pal.err,
+                    pal.err_text,
                     pal.err_soft,
                 );
             }
@@ -1051,7 +1144,7 @@ impl ModelView {
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         resp.widget_info(|| {
             egui::WidgetInfo::labeled(
-                egui::Role::Unknown,
+                egui::Role::Group,
                 true,
                 l.t("Model diagram", "Diagramme du modèle"),
             )
@@ -1208,6 +1301,10 @@ impl ModelView {
             {
                 self.extra = Some(x);
             }
+            if self.sel.is_none() {
+                ui.separator();
+                self.card_options_ui(ui, model, l);
+            }
         });
         // a double click's first click selected the object (the formula bar may have moved the
         // diagram under the second one)
@@ -1283,6 +1380,7 @@ impl ModelView {
         let tables = model.get("tables").and_then(Value::as_array);
         // a composite (or DirectQuery) model: every card shows its storage mode
         let composite = crate::storage_ui::composite(model);
+        let options = diagram::card_options(model, self.shown_layout.as_deref());
         for (k, card) in d.cards.iter().enumerate() {
             if !card.rect.intersects(visible) {
                 continue;
@@ -1290,7 +1388,7 @@ impl ModelView {
             let Some(t) = tables.and_then(|a| a.get(card.table)) else {
                 continue;
             };
-            self.draw_card(&painter, xf, k, card, t, visible, composite, l, pal);
+            self.draw_card(&painter, xf, k, card, t, visible, composite, options, l, pal);
             if let Some(strength) = self.changed.get(&card.name) {
                 crate::flash::outline(&painter, xf.r(card.rect), pal.accent, *strength);
             }
@@ -1408,6 +1506,7 @@ impl ModelView {
         t: &Value,
         visible: Rect,
         composite: bool,
+        options: diagram::CardOptions,
         l: Lang,
         pal: Pal,
     ) {
@@ -1531,10 +1630,29 @@ impl ModelView {
         };
         let name_x = ix + 22.0 * z;
         let name_w = (right - name_x) / z;
+        let database = options
+            .database
+            .then(|| self.databases.as_ref()?.1.get(&card.name))
+            .flatten();
+        let mut name_y = cy;
+        if let Some(d) = database {
+            name_y = cy - 6.0 * z;
+            text(
+                painter,
+                xf,
+                pos2(name_x, cy + 8.0 * z),
+                Align2::LEFT_CENTER,
+                d,
+                10.5,
+                Face::Regular,
+                fade(pal.muted, th),
+                name_w,
+            );
+        }
         text(
             painter,
             xf,
-            pos2(name_x, cy),
+            pos2(name_x, name_y),
             Align2::LEFT_CENTER,
             name,
             13.0,
@@ -1561,7 +1679,7 @@ impl ModelView {
                     table: card.name.clone(),
                     name: s(c, "name").to_string(),
                 });
-            let (badge, color) = type_badge(s(c, "data_type"));
+            let (badge, color) = type_badge(s(c, "data_type"), pal.dark);
             let right = yes(c, "calculated").then(|| ("ƒx".to_string(), pal.accent_ink, false, 10.5));
             self.draw_row(
                 painter,
@@ -1599,7 +1717,7 @@ impl ModelView {
             let fmt = s(m, "format_string");
             let right = (!fmt.is_empty()).then(|| (fmt.to_string(), pal.faint, true, 10.5));
             let (bc, bg, nc) = if bad {
-                (pal.err, pal.err_soft, pal.err)
+                (pal.err_text, pal.err_soft, pal.err_text)
             } else {
                 (pal.accent_ink, pal.accent_soft, pal.text)
             };
@@ -1867,6 +1985,10 @@ impl ModelView {
         };
         if !shown {
             summary_panel(ui, model, &tables, l, pal, &mut go);
+            if !tables.is_empty() {
+                section(ui, l.t("Cards", "Cartes"), pal);
+                self.card_options_ui(ui, model, l);
+            }
         }
         if let Some(next) = go {
             self.select(next);
@@ -2118,7 +2240,9 @@ fn pill(ui: &mut egui::Ui, t: &str, fg: Color32, bg: Color32) {
 fn header(ui: &mut egui::Ui, title: &str, sub: &str, pal: Pal, go: &mut Option<Option<Sel>>, l: Lang) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(clip(title, 200)).heading().strong());
+            // room for the close button
+            ui.set_max_width((ui.available_width() - 28.0).max(40.0));
+            ui.add(egui::Label::new(RichText::new(clip(title, 200)).heading().strong()).truncate());
             if !sub.is_empty() {
                 ui.label(RichText::new(sub).small().color(pal.muted));
             }
@@ -2133,6 +2257,14 @@ fn header(ui: &mut egui::Ui, title: &str, sub: &str, pal: Pal, go: &mut Option<O
             }
         });
     });
+}
+
+/// A line of the pane, its names cut where the pane ends.
+fn row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    ui.horizontal(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        add(ui)
+    })
 }
 
 fn section(ui: &mut egui::Ui, title: &str, pal: Pal) {
@@ -2151,7 +2283,7 @@ fn kv(ui: &mut egui::Ui, id: &str, rows: &[(&str, String)], pal: Pal) {
         .show(ui, |ui| {
             for (k, v) in rows {
                 ui.label(RichText::new(*k).color(pal.muted));
-                ui.label(clip(v, 200));
+                ui.add(egui::Label::new(clip(v, 200)).truncate());
                 ui.end_row();
             }
         });
@@ -2162,7 +2294,12 @@ fn or_dash(t: &str) -> String {
 }
 
 fn table_link(ui: &mut egui::Ui, name: &str, go: &mut Option<Option<Sel>>) {
-    if ui.link(clip(name, 120)).clicked() {
+    let link = |ui: &mut egui::Ui| {
+        // cut where the pane ends
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        ui.link(clip(name, 120)).clicked()
+    };
+    if ui.scope(link).inner {
         *go = Some(Some(Sel::Table(name.to_string())));
     }
 }
@@ -2219,12 +2356,14 @@ fn expression(ui: &mut egui::Ui, e: &str, l: Lang, pal: Pal) {
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.add(
-                egui::TextEdit::multiline(&mut shown)
+                crate::text_box::TextEdit::multiline(&mut shown)
                     .code_editor()
+                    .lock_focus(false)
                     .frame(egui::Frame::NONE)
                     .desired_rows(1)
                     .desired_width(f32::INFINITY),
-            );
+            )
+            .accessible_name(l.t("Expression", "Expression"));
         });
 }
 
@@ -2240,7 +2379,7 @@ fn mentions_section(
     }
     section(ui, l.t("Mentioned in measures", "Cité dans les mesures"), pal);
     for (t, n) in m {
-        ui.horizontal(|ui| {
+        row(ui, |ui| {
             ui.label(RichText::new("Σ").color(pal.accent_ink));
             if ui.selectable_label(false, clip(n, 120)).clicked() {
                 *go = Some(Some(Sel::Measure {
@@ -2261,10 +2400,12 @@ fn raw_json(ui: &mut egui::Ui, id: &str, v: &Value, l: Lang) {
             let t = clip(&serde_json::to_string_pretty(v).unwrap_or_default(), 60_000);
             let mut t: &str = &t;
             ui.add(
-                egui::TextEdit::multiline(&mut t)
+                crate::text_box::TextEdit::multiline(&mut t)
                     .code_editor()
+                    .lock_focus(false)
                     .desired_width(f32::INFINITY),
-            );
+            )
+            .accessible_name(l.t("Raw JSON", "JSON brut"));
         });
 }
 
@@ -2326,7 +2467,7 @@ fn measure_panel(
     props: &mut crate::props_pane::Props<'_>,
 ) {
     header(ui, s(m, "name"), "", pal, go, l);
-    ui.horizontal(|ui| {
+    row(ui, |ui| {
         ui.label(
             RichText::new(l.t("Measure in", "Mesure dans"))
                 .small()
@@ -2335,7 +2476,12 @@ fn measure_panel(
         table_link(ui, table, go);
     });
     match m.get("valid").and_then(Value::as_bool) {
-        Some(false) => pill(ui, l.t("invalid DAX", "DAX non valide"), pal.err, pal.err_soft),
+        Some(false) => pill(
+            ui,
+            l.t("invalid DAX", "DAX non valide"),
+            pal.err_text,
+            pal.err_soft,
+        ),
         Some(true) => pill(ui, l.t("valid", "valide"), pal.ok, pal.ok.gamma_multiply(0.15)),
         None => pill(ui, l.t("not validated", "non validée"), pal.muted, pal.surface2),
     }
@@ -2363,7 +2509,7 @@ fn column_panel(
     let table = s(t, "name");
     let name = s(c, "name");
     header(ui, name, "", pal, go, l);
-    ui.horizontal(|ui| {
+    row(ui, |ui| {
         let what = if yes(c, "calculated") {
             l.t("Calculated column in", "Colonne calculée dans")
         } else {
@@ -2424,8 +2570,8 @@ fn table_panel(
             break;
         }
         shown += 1;
-        let (badge, color) = type_badge(s(c, "data_type"));
-        ui.horizontal(|ui| {
+        let (badge, color) = type_badge(s(c, "data_type"), pal.dark);
+        row(ui, |ui| {
             ui.label(
                 RichText::new(format!("{badge:>4}"))
                     .monospace()
@@ -2453,7 +2599,7 @@ fn table_panel(
         }
         shown += 1;
         let bad = m.get("valid").and_then(Value::as_bool) == Some(false);
-        ui.horizontal(|ui| {
+        row(ui, |ui| {
             ui.label(
                 RichText::new(if bad { "   !" } else { "   Σ" })
                     .monospace()
@@ -2471,7 +2617,7 @@ fn table_panel(
                 }));
             }
             if bad {
-                pill(ui, l.t("invalid", "non valide"), pal.err, pal.err_soft);
+                pill(ui, l.t("invalid", "non valide"), pal.err_text, pal.err_soft);
             }
         });
     }
@@ -2512,7 +2658,7 @@ fn rels_section(
     }
     section(ui, l.t("Relationships", "Relations"), pal);
     for (i, r) in list {
-        ui.horizontal(|ui| {
+        row(ui, |ui| {
             let t = format!(
                 "{}[{}] → {}[{}]",
                 s(r, "from_table"),
@@ -2564,7 +2710,8 @@ fn rel_panel(
                 table_link(ui, s(r, &format!("{side}_table")), go);
                 ui.end_row();
                 ui.label(RichText::new(l.t("column", "colonne")).color(pal.muted));
-                ui.label(clip(s(r, &format!("{side}_column")), 120));
+                let column = clip(s(r, &format!("{side}_column")), 120);
+                ui.add(egui::Label::new(column).truncate());
                 ui.end_row();
             });
     }
@@ -2622,7 +2769,7 @@ fn item_panel(
     header(ui, name, sub, pal, go, l);
     match item {
         Item::CalcItem { group, .. } | Item::Hierarchy { table: group, .. } => {
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 ui.label(RichText::new(l.t("In", "Dans")).small().color(pal.muted));
                 table_link(ui, group, go);
             });
@@ -2697,7 +2844,7 @@ fn summary_panel(
     if !bad.is_empty() {
         section(ui, l.t("Invalid measures", "Mesures non valides"), pal);
         for (t, m) in bad {
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 ui.label(RichText::new("!").monospace().color(pal.err));
                 if ui.selectable_label(false, clip(m, 120)).clicked() {
                     *go = Some(Some(Sel::Measure {
@@ -2715,7 +2862,7 @@ fn summary_panel(
     }
     for t in tables.iter().take(MAX_LIST) {
         let n = s(t, "name");
-        ui.horizontal(|ui| {
+        row(ui, |ui| {
             // a nameless table (a damaged snapshot) still shows, and is named, as one
             let shown = if n.trim().is_empty() {
                 l.t("Table without a name", "Table sans nom").to_string()
@@ -2796,14 +2943,14 @@ mod tests {
 
     #[test]
     fn badges_follow_the_viewer() {
-        assert_eq!(type_badge("int64").0, "123");
-        assert_eq!(type_badge("double").0, "1.2");
-        assert_eq!(type_badge("string").0, "abc");
-        assert_eq!(type_badge("dateTime").0, "date");
-        assert_eq!(type_badge("boolean").0, "t/f");
-        assert_eq!(type_badge("binary").0, "bin");
-        assert_eq!(type_badge("").0, "?");
-        assert_eq!(type_badge("variant").0, "vari…");
+        assert_eq!(type_badge("int64", false).0, "123");
+        assert_eq!(type_badge("double", false).0, "1.2");
+        assert_eq!(type_badge("string", false).0, "abc");
+        assert_eq!(type_badge("dateTime", false).0, "date");
+        assert_eq!(type_badge("boolean", false).0, "t/f");
+        assert_eq!(type_badge("binary", false).0, "bin");
+        assert_eq!(type_badge("", false).0, "?");
+        assert_eq!(type_badge("variant", false).0, "vari…");
     }
 
     #[test]

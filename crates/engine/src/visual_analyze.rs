@@ -19,11 +19,14 @@
 //! Bounded: at most [`MAX_CANDIDATES`] fields, [`MAX_MEMBERS`] members each, [`MAX_ROWS`] rows a
 //! query, and a time budget ([`BUDGET`]); what is left out is listed in `skipped`.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_report::{FieldRef, Page, Report, Visual};
+use bicraft_vertipaq::system::{EquivalenceKey, TextStorage};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -70,10 +73,9 @@ fn sequential(ty: DataType) -> bool {
     )
 }
 
-/// Whether two cell values are the same member (text without case, as the engine groups).
+/// Whether two cell values are the same member (texts as [`Spellings`] made them one).
 fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::String(x), Value::String(y)) => x.to_lowercase() == y.to_lowercase(),
         (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
         (Value::Null, Value::String(s)) | (Value::String(s), Value::Null) => s.is_empty(),
         (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b)),
@@ -293,8 +295,52 @@ impl Cand {
     }
 }
 
+/// The texts read, each value of a column spelled as first read: two spellings of one value (as
+/// the model stores texts) are then equal texts, two values the language keeps apart are not.
+struct Spellings {
+    keys: TextStorage,
+    /// Per column: each spelling read, and the first one of each value.
+    read: RefCell<HashMap<String, ColumnSpellings>>,
+}
+
+#[derive(Default)]
+struct ColumnSpellings {
+    seen: HashMap<String, String>,
+    first: HashMap<EquivalenceKey, String>,
+}
+
+impl Spellings {
+    fn new(model: &SemanticModel) -> Spellings {
+        Spellings {
+            keys: crate::datasrc::relationship_keys(model),
+            read: RefCell::default(),
+        }
+    }
+
+    /// Spells `v`, a value of column `f`, as first read.
+    fn spell(&self, f: &FieldRef, v: &mut Value) {
+        let Value::String(s) = v else {
+            return;
+        };
+        let mut read = self.read.borrow_mut();
+        let of = read.entry(crate::refs::field_text(f)).or_default();
+        if let Some(t) = of.seen.get(s.as_str()) {
+            s.clone_from(t);
+            return;
+        }
+        let first = of
+            .first
+            .entry(self.keys.equivalence_key(s))
+            .or_insert_with(|| s.clone())
+            .clone();
+        of.seen.insert(s.clone(), first.clone());
+        *s = first;
+    }
+}
+
 /// Where the queries run.
 struct Scope<'a> {
+    texts: Spellings,
     s: &'a Session,
     report: &'a Report,
     page: &'a Page,
@@ -331,10 +377,15 @@ impl Scope<'_> {
         if d.get("truncated").and_then(Value::as_bool) == Some(true) {
             return Err(format!("more than {MAX_ROWS} rows"));
         }
-        Ok(d.get("rows")
+        let mut rows: Vec<Vec<Value>> = d
+            .get("rows")
             .and_then(Value::as_array)
             .map(|r| r.iter().filter_map(|x| x.as_array().cloned()).collect())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        for (f, x) in rows.iter_mut().flat_map(|r| groups.iter().zip(r)) {
+            self.texts.spell(f, x);
+        }
+        Ok(rows)
     }
 }
 
@@ -688,7 +739,7 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
     let report = effective.as_ref().map_or(base, |e| &e.data);
     let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
     let (page, v) = crate::interact::find_visual(report, p)?;
-    let point = match p.get("point").filter(|x| !x.is_null()) {
+    let mut point = match p.get("point").filter(|x| !x.is_null()) {
         Some(pt) => crate::interact::resolve_point(v, pt, Some(model))?,
         None => {
             return Err(
@@ -730,12 +781,18 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         }
     };
     let scope = Scope {
+        texts: Spellings::new(model),
         s,
         report,
         page,
         v,
         measure: &measure,
     };
+    // the point's texts as the rows spell them
+    let point_rows = scope.rows(&point_cols)?;
+    for (f, x) in point_cols.iter().zip(&mut point) {
+        scope.texts.spell(f, &mut x.value);
+    }
     let Some(x0) = point.get(axis).map(|x| x.value.clone()) else {
         return Err("the point has no value".into());
     };
@@ -752,12 +809,7 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         others: Vec::new(),
         bins,
     };
-    let axis_rows: Vec<Vec<Value>> = ctx
-        .scope
-        .rows(&ctx.point_cols)?
-        .into_iter()
-        .filter(|r| ctx.fixed(r))
-        .collect();
+    let axis_rows: Vec<Vec<Value>> = point_rows.into_iter().filter(|r| ctx.fixed(r)).collect();
     let n = ctx.point_cols.len();
     let total_at = |x: &Value| -> Option<f64> {
         axis_rows
@@ -1173,6 +1225,7 @@ pub(crate) fn visual_explain_anomaly(s: &Session, p: &Value) -> Result<Value, St
         .and_then(|(i, b)| matches!(b.field, FieldRef::Column { .. }).then(|| (i, b.field.clone())))
         .ok_or("the line chart's axis is not a column: there is no point to explain")?;
     let scope = Scope {
+        texts: Spellings::new(model),
         s,
         report,
         page,
@@ -1209,11 +1262,12 @@ pub(crate) fn visual_explain_anomaly(s: &Session, p: &Value) -> Result<Value, St
     let idx = match p.get("point").filter(|x| !x.is_null()) {
         Some(pt) => {
             let point = crate::interact::resolve_point(v, pt, Some(model))?;
-            let x0 = point
+            let mut x0 = point
                 .iter()
                 .find(|x| same_field_column(&axis, &x.table, &x.column))
                 .map(|x| x.value.clone())
                 .ok_or("the point has no value on the line chart's axis")?;
+            scope.texts.spell(&axis, &mut x0);
             xs.iter()
                 .position(|x| same(x, &x0))
                 .ok_or("the visual shows no value at this point")?

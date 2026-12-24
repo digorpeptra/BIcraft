@@ -5,6 +5,13 @@
 //! shared with the DAX evaluator; this module adds [`TextStorage`], which text values the engine
 //! stores as one dictionary entry.
 
+use std::collections::hash_map::{Entry, HashMap};
+use std::hash::BuildHasherDefault;
+
+use crate::coded::Prehashed;
+use crate::encode::on_threads;
+
+use bicraft_collation::TextIdentity;
 pub use bicraft_collation::{Collation, EquivalenceKey, SortKey, Tailoring};
 
 /// Which strings count as the same value, as a hashable key: a [`Collation`] (linguistic
@@ -42,16 +49,10 @@ fn removed_on_import(c: char) -> bool {
     matches!(c, '\u{0}'..='\u{8}' | '\u{B}' | '\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')
 }
 
-/// Which text values of a column the engine stores as one dictionary entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Identity {
-    /// Only identical strings.
-    Exact,
-    /// Strings equal up to the case of ASCII letters (en-US).
-    AsciiCase,
-    /// Strings equivalent under a collation ([`Collation::equivalent`]).
-    Collation(Collation),
-}
+/// Texts whose keys a thread makes at a time (few in tests).
+const KEYED: usize = if cfg!(test) { 4 } else { 1 << 13 };
+/// Shares of the keys looked for at once.
+const PARTS: usize = 16;
 
 /// How Analysis Services stores the text values of one column (observed on Power BI Desktop
 /// 2.158, see `docs/formats/vertipaq-system-tables.md` §5):
@@ -66,26 +67,31 @@ enum Identity {
 ///   DAX (calculated tables and columns) keep their trailing blanks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextStorage {
-    identity: Identity,
+    identity: TextIdentity,
     imported: bool,
+}
+
+impl Default for TextStorage {
+    /// The storage of a model without a language, en-US's, for texts already stored.
+    fn default() -> Self {
+        TextStorage::for_culture("en-US", false)
+    }
 }
 
 impl TextStorage {
     /// The storage of a column of a model whose culture is `culture` (e.g. `en-US`, `fr-FR`);
     /// `imported`: the column's values come from an import partition (not from DAX).
     pub fn for_culture(culture: &str, imported: bool) -> TextStorage {
-        let identity = if culture.trim().eq_ignore_ascii_case("en-US") {
-            Identity::AsciiCase
-        } else {
-            Identity::Collation(Collation::for_culture(culture))
-        };
-        TextStorage { identity, imported }
+        TextStorage {
+            identity: TextIdentity::for_culture(Some(culture)),
+            imported,
+        }
     }
 
     /// Every distinct string is its own value, stored as given.
     pub fn exact() -> TextStorage {
         TextStorage {
-            identity: Identity::Exact,
+            identity: TextIdentity::Exact,
             imported: false,
         }
     }
@@ -107,20 +113,7 @@ impl TextStorage {
 
     /// A key equal for two strings exactly when the engine stores them as one value.
     pub fn equivalence_key(&self, s: &str) -> EquivalenceKey {
-        let stored = self.stored(s);
-        let s: &str = &stored;
-        match self.identity {
-            Identity::Exact => EquivalenceKey::Ordinal(s.encode_utf16().collect()),
-            Identity::AsciiCase => EquivalenceKey::Ordinal(
-                s.encode_utf16()
-                    .map(|u| match u8::try_from(u) {
-                        Ok(b) if b.is_ascii_uppercase() => u16::from(b.to_ascii_lowercase()),
-                        _ => u,
-                    })
-                    .collect(),
-            ),
-            Identity::Collation(c) => c.equivalence_key(s),
-        }
+        self.identity.key(&self.stored(s))
     }
 
     /// True when the engine stores `a` and `b` as one value.
@@ -138,24 +131,35 @@ impl TextStorage {
     /// them as they are: no text is copied before one is known to change.
     pub(crate) fn changed(&self, distinct: &[crate::CellValue]) -> Option<Vec<crate::CellValue>> {
         use crate::CellValue;
-        use std::collections::hash_map::{Entry, HashMap};
-        // The first value of each key; for each value, the first one it equals.
-        let mut first: HashMap<EquivalenceKey, usize> = HashMap::new();
-        let mut same_as: Vec<usize> = Vec::with_capacity(distinct.len());
-        let mut changed = false;
-        for (i, v) in distinct.iter().enumerate() {
-            let CellValue::Text(s) = v else {
-                same_as.push(i);
-                continue;
-            };
-            changed |= self.stored(s).len() != s.len();
-            same_as.push(match first.entry(self.equivalence_key(s)) {
-                Entry::Vacant(e) => *e.insert(i),
-                Entry::Occupied(e) => {
-                    changed = true;
-                    *e.get()
+        // The hash of each text's key, and whether it is stored as it is, by blocks.
+        let by = std::hash::RandomState::new();
+        let blocks = distinct.len().div_ceil(KEYED);
+        let keyed = on_threads(blocks, |b| {
+            let from = b.saturating_mul(KEYED);
+            let values = distinct.get(from..from.saturating_add(KEYED).min(distinct.len()));
+            let mut kept = true;
+            let hash = |v: &CellValue| match v {
+                CellValue::Text(s) => {
+                    kept &= self.stored(s).len() == s.len();
+                    self.key_hash(s, &by)
                 }
-            });
+                _ => 0,
+            };
+            let hashes: Vec<u64> = values.unwrap_or_default().iter().map(hash).collect();
+            (hashes, kept)
+        });
+        let mut changed = keyed.iter().any(|(_, kept)| !kept);
+        let hashes: Vec<u64> = keyed.into_iter().flat_map(|(h, _)| h).collect();
+        // The values equal to one before them, and the first one they equal: each thread looks at the
+        // hashes of one remainder.
+        let parts = if blocks < 2 { 1 } else { PARTS };
+        let repeated = on_threads(parts, |p| self.repeated(distinct, &hashes, (p, parts)));
+        let mut same_as: Vec<usize> = (0..distinct.len()).collect();
+        for (i, first) in repeated.into_iter().flatten() {
+            changed = true;
+            if let Some(s) = same_as.get_mut(i) {
+                *s = first;
+            }
         }
         changed.then(|| {
             same_as
@@ -169,11 +173,68 @@ impl TextStorage {
         })
     }
 
+    /// Among the texts of `distinct` whose hash (`hashes`) has the remainder `part.0` by `part.1`, those
+    /// stored as one before them, each with the first such one.
+    fn repeated(
+        &self,
+        distinct: &[crate::CellValue],
+        hashes: &[u64],
+        part: (usize, usize),
+    ) -> Vec<(usize, usize)> {
+        use crate::CellValue;
+        let mut first: HashMap<u64, usize, BuildHasherDefault<Prehashed>> = HashMap::default();
+        // the texts whose hash is another's and whose key is not
+        let mut others: Vec<usize> = Vec::new();
+        let mut out = Vec::new();
+        for (i, (v, &h)) in distinct.iter().zip(hashes).enumerate() {
+            let CellValue::Text(s) = v else { continue };
+            if (h >> 32) as usize % part.1.max(1) != part.0 {
+                continue;
+            }
+            let same = |j: usize| match distinct.get(j) {
+                Some(CellValue::Text(t)) => self.equivalent(t, s),
+                _ => false,
+            };
+            match first.entry(h) {
+                Entry::Vacant(e) => {
+                    e.insert(i);
+                }
+                Entry::Occupied(e) if same(*e.get()) => out.push((i, *e.get())),
+                Entry::Occupied(_) => match others.iter().find(|j| same(**j)) {
+                    Some(&j) => out.push((i, j)),
+                    None => others.push(i),
+                },
+            }
+        }
+        out
+    }
+
+    /// A hash equal for two texts with the same [`Self::equivalence_key`].
+    fn key_hash(&self, s: &str, by: &std::hash::RandomState) -> u64 {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let stored = self.stored(s);
+        match self.identity {
+            TextIdentity::Exact => by.hash_one(&*stored),
+            TextIdentity::AsciiCase => {
+                let mut h = by.build_hasher();
+                let mut part = [0u8; 64];
+                for bytes in stored.as_bytes().chunks(part.len()) {
+                    if let Some(part) = part.get_mut(..bytes.len()) {
+                        part.copy_from_slice(bytes);
+                        part.make_ascii_lowercase();
+                        h.write(part);
+                    }
+                }
+                h.finish()
+            }
+            TextIdentity::Collation(c) => by.hash_one(c.equivalence_key(&stored)),
+        }
+    }
+
     /// The values as the engine stores them: every text replaced by the stored form of the first
     /// equivalent text of the column. Other values are unchanged.
     pub fn canonicalize(&self, values: &[crate::CellValue]) -> Vec<crate::CellValue> {
         use crate::CellValue;
-        use std::collections::HashMap;
         let mut first: HashMap<EquivalenceKey, String> = HashMap::new();
         // Exact text → stored text, so repeated values are keyed once.
         let mut seen: HashMap<&str, String> = HashMap::new();

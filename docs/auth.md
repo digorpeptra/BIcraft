@@ -499,7 +499,9 @@ without roles.
   or its configuration file with `custom_data`) name roles in the same way; its gateway computes a
   reader's roles, user name and custom data for each request and hands them to the workspace's pod,
   which applies them as below ([kubernetes.md](kubernetes.md#the-gateway)). A workspace's own
-  `spec.readers` names no roles, and lifts none another grant names.
+  `spec.readers` names roles too, since 2026-12-23: an entry is a subject, or `{subject, modelRoles,
+  customData?}` ([kubernetes.md](kubernetes.md#the-resource)); an entry without roles lifts none
+  another grant names.
 - **Which roles.** A reader's roles are those of every matching grant, united (a viewer in several
   roles sees what any of them keeps). A matching grant without `model_roles` adds none and never
   lifts the roles another grant names: a reader matched by `*` without roles and by a group with
@@ -577,7 +579,11 @@ without roles.
     a hidden object, the translations (captions, descriptions, display folders) of every object
     no longer listed, the linguistic metadata (Learn: Q&A is not supported on a model with
     object-level security), and every role (names, row filters, object security);
-  - **M text and annotations:** the shared expressions (queries, parameters) and the M text of a
+  - **query text (2026-12-23):** under the server's roles a reader gets the names of the queries,
+    parameters and partitions, never their text (M, or a calculated table's DAX), nor the values a
+    data group lists: row filters apply to a table's rows, not to the text that makes them;
+  - **M text and annotations under an author's View as**, where the text otherwise stays: the shared
+    expressions (queries, parameters) and the M text of a
     kept table's partitions (the partition stays, `INFO.PARTITIONS` shows no query text) that
     refer to a hidden object, read through BIcraft's M parser (2026-12-13): a comment naming a
     hidden table or column as a whole word, in any query (comments are the author's free text,
@@ -652,6 +658,32 @@ is useless once redeemed and expires in a minute. Why `Lax` and not `Strict`: a 
 from a chat or a mail is a cross-site navigation, and a `Strict` cookie set during it is not sent
 on the redirect to the page; the routes a `Lax` cookie reaches cross-site are `GET`s that change
 nothing, and the `POST` routes need the CSRF checks below.
+
+**What a reader's snapshot leaves out** (2026-12-23). A session is shared by its callers, so a
+reader's snapshot has no `last_command` and no `recovery`: they tell what someone else did. Of a
+filter card the author hid from readers it has the field and the flags, not the condition. The app
+never showed these to a reader; now the server does not send them.
+
+**A reader's report as they left it** (G41, 2026-12-23). A signed-in reader who comes back to a
+report finds the page, the slicers and the filters they had set
+([view-snapshot.md](view-snapshot.md), "Kept between visits"). The toolbar then says **Shown as you
+left it**, and **Reset view** goes back to the report as its author saved it, for this visit and the
+next ones.
+
+- **Whose.** The state belongs to one identity, on one file of one workspace, under the model roles,
+  user and custom data it had: nobody else is given it, and neither is the same person under other
+  roles. An editor, a frame (its embed token names no person the server knows) and the callers of a
+  server without authentication have none; nor has the HTML page (`--ui html`), which has no way
+  back. People who share one API token are one identity, and so share this too.
+- **What no longer applies.** Each part is checked against the report when it comes back: a page, a
+  slicer or a card that is gone, a slicer that shows another field, a column the model no longer has
+  or whose type changed, a filter the author has since locked or hidden is dropped, the rest
+  applies. Two windows of the same reader: the last change is the one kept.
+- **Where.** In memory, so a restart forgets it, unless `--viewer-logins-dir` is set: then also in
+  that folder, one owner-only file per state under `viewer-kept/`, written within 2 s of a change
+  and when the server stops. A file is named by a hash and holds the values the reader picked, not who
+  they are nor which report. 4096 states and 32 MiB at most, the oldest going first, each for 90 days
+  after its last change; one longer than 256 KiB is not kept.
 
 **Logins kept across restarts** (opt-in, 2026-12-11). With `--viewer-logins-dir DIR` the server
 writes its browser logins to `DIR/viewer-logins.json`: for each, the SHA-256 of the cookie value
@@ -736,7 +768,7 @@ Relative file names in it are relative to its folder.
 | `--owner-grant SUBJECT=WORKSPACES` | `BICRAFT_AUTH_OWNER_GRANTS` | owner grants (same form) |
 | `--rate-limit N[:B]` | | requests per minute per identity, bursts of `B` (default `N`); off by default |
 | `--auth-failure-limit N[:B]` | | failed sign-ins per minute per client address; off by default |
-| `--viewer-logins-dir DIR` | | keep the viewer's browser logins across restarts; off by default |
+| `--viewer-logins-dir DIR` | | keep the viewer's browser logins, the embed token lists and what readers left in their reports across restarts; off by default |
 
 Variables holding lists accept commas or spaces. A non-loopback `--listen` needs an
 authentication mode **and** `--public-url` or `--allow-host` (the `Host` names answered;

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::described::Meta;
 use super::eval::{Interp, title, whole};
 use super::value::{Facet, Func, Kind, MType, Native, Num, Record, Res, Table, Value, expr_err};
 
@@ -14,8 +15,11 @@ pub(crate) mod arrow;
 pub(crate) mod binfmt;
 pub(crate) mod clock;
 pub(crate) mod columns;
+pub(crate) mod criteria;
 pub(crate) mod cube;
 pub(crate) mod datetime;
+pub(crate) mod delta;
+pub(crate) mod delta_log;
 pub(crate) mod duckdb;
 pub(crate) mod exprtree;
 pub(crate) mod extra;
@@ -60,6 +64,15 @@ pub(crate) struct Builtin {
     pub max: usize,
     /// Called with exactly `max` arguments (missing optional ones are null).
     pub f: fn(&mut Interp, &[Value]) -> Res<Value>,
+    /// What it gets of its arguments' metadata.
+    pub meta: Meta,
+}
+
+impl Builtin {
+    /// The function, given `meta` of its arguments' metadata.
+    pub const fn with(self, meta: Meta) -> Self {
+        Self { meta, ..self }
+    }
 }
 
 impl std::fmt::Debug for Builtin {
@@ -75,7 +88,13 @@ pub(crate) const fn b(
     max: usize,
     f: fn(&mut Interp, &[Value]) -> Res<Value>,
 ) -> Builtin {
-    Builtin { name, min, max, f }
+    Builtin {
+        name,
+        min,
+        max,
+        f,
+        meta: Meta::Dropped,
+    }
 }
 
 pub(crate) fn table() -> HashMap<&'static str, &'static Builtin> {
@@ -119,6 +138,7 @@ pub(crate) fn table() -> HashMap<&'static str, &'static Builtin> {
         odbc::FUNCS,
         oledb::FUNCS,
         rdata::FUNCS,
+        delta::FUNCS,
     ] {
         for f in group {
             m.insert(f.name, f);
@@ -257,6 +277,42 @@ pub(crate) fn constant(name: &str, interp: &Interp) -> Option<Value> {
         "JoinKind.RightAnti" | "Day.Friday" | "Compression.Zstandard" => Some(num(5.0)),
         "Day.Saturday" | "JoinKind.LeftSemi" => Some(num(6.0)),
         "JoinKind.RightSemi" => Some(num(7.0)),
+        // the values the reference pages of these enumerations list
+        "RelativePosition.FromStart" | "JoinSide.Left" => Some(num(0.0)),
+        "RelativePosition.FromEnd"
+        | "JoinSide.Right"
+        | "BufferMode.Eager"
+        | "TraceLevel.Critical"
+        | "JoinAlgorithm.PairwiseHash" => Some(num(1.0)),
+        "BufferMode.Delayed" | "TraceLevel.Error" | "JoinAlgorithm.SortMerge" => Some(num(2.0)),
+        "JoinAlgorithm.LeftHash" => Some(num(3.0)),
+        "TraceLevel.Warning" | "JoinAlgorithm.RightHash" => Some(num(4.0)),
+        "JoinAlgorithm.LeftIndex" => Some(num(5.0)),
+        "JoinAlgorithm.RightIndex" => Some(num(6.0)),
+        "TraceLevel.Information" => Some(num(8.0)),
+        "TraceLevel.Verbose" => Some(num(16.0)),
+        "Compression.None" => Some(num(-1.0)),
+        "BinaryEncoding.Type"
+        | "BinaryOccurrence.Type"
+        | "BufferMode.Type"
+        | "ByteOrder.Type"
+        | "Compression.Type"
+        | "CsvStyle.Type"
+        | "Day.Type"
+        | "ExtraValues.Type"
+        | "GroupKind.Type"
+        | "JoinAlgorithm.Type"
+        | "JoinKind.Type"
+        | "JoinSide.Type"
+        | "MissingField.Type"
+        | "Occurrence.Type"
+        | "Order.Type"
+        | "Precision.Type"
+        | "QuoteStyle.Type"
+        | "RelativePosition.Type"
+        | "RoundingMode.Type"
+        | "TextEncoding.Type"
+        | "TraceLevel.Type" => ty(Kind::Number),
         "RankKind.Competition" => Some(num(0.0)),
         "RankKind.Dense" | "PercentileMode.ExcelInc" => Some(num(1.0)),
         "RankKind.Ordinal" | "PercentileMode.ExcelExc" => Some(num(2.0)),
@@ -284,11 +340,11 @@ pub(crate) fn constant(name: &str, interp: &Interp) -> Option<Value> {
         "Culture.Current" => Some(Value::text(interp.culture.name.as_str())),
         "Comparer.Ordinal" => Some(native(Native::Comparer {
             ignore_case: false,
-            ordinal: true,
+            culture: None,
         })),
         "Comparer.OrdinalIgnoreCase" => Some(native(Native::Comparer {
             ignore_case: true,
-            ordinal: true,
+            culture: None,
         })),
         "RowExpression.Row" | "ItemExpression.Item" => Some(exprtree::parameter_node()),
         "Any.Type" => ty(Kind::Any),
@@ -467,9 +523,9 @@ pub(crate) fn items(v: &Value) -> Res<Vec<Value>> {
 pub(crate) fn culture_arg(interp: &Interp, v: &Value) -> Res<super::convert::CultureInfo> {
     Ok(match v {
         Value::Null => interp.culture.clone(),
-        Value::Text(t) => super::convert::CultureInfo::from_name(t),
+        Value::Text(t) => interp.culture.named(t),
         Value::Record(r) => match r.get("Culture") {
-            Some(Value::Text(t)) => super::convert::CultureInfo::from_name(t),
+            Some(Value::Text(t)) => interp.culture.named(t),
             _ => interp.culture.clone(),
         },
         other => return conv_err(other, "Text"),

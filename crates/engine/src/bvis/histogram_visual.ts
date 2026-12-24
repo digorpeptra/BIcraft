@@ -8,19 +8,17 @@ import { Data, Unit, col, optColor, optFlag, optInt, optNum, textAt } from "./co
 import { paneText } from "./spec";
 import { Look, color as colorOf, lookOf, mix } from "./runtime/style";
 import { MAX_BINS, layout } from "./histogram";
-import { BVisual, Def, axisCard } from "./host";
+import { BVisual, Def, axisCard, outlineCard, plotCard, titlePane } from "./host";
 import { formatValue } from "./runtime/format";
 import { card, color, group, number, toggle } from "./runtime/formatting";
-import { pick } from "./runtime/strings";
+import { word } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
-
-const L = (locale: string, en: string, fr: string) => pick(locale, { en, fr });
 
 const DEF: Def = {
     title: "BIcraft Histogram",
     roles: [
-        { name: "values", en: "Values", fr: "Valeurs" },
-        { name: "frequency", en: "Frequency", fr: "Fréquence" },
+        { name: "values", label: "Values" },
+        { name: "frequency", label: "Frequency" },
     ],
     required: ["values"],
     idRole: "values",
@@ -29,15 +27,15 @@ const DEF: Def = {
         const vc = col(d, "values", 0);
         const fc = col(d, "frequency", 0);
         const f = vc ? vc.format : "";
-        const count = fc ? fc.name : L(locale, "Count", "Nombre");
+        const count = fc ? fc.name : word(locale, "Count");
         const cumulative = u.stats[3] === 1;
         const out: TooltipItem[] = [
-            { displayName: vc ? vc.name : L(locale, "Bin", "Intervalle"), value: `${formatValue(u.stats[0], f, locale)} – ${formatValue(u.stats[1], f, locale)}` },
-            { displayName: cumulative ? count + L(locale, " (cumulative)", " (cumulé)") : count, value: formatValue(u.stats[2], fc ? fc.format : "", locale) },
+            { displayName: vc ? vc.name : word(locale, "Bin"), value: `${formatValue(u.stats[0], f, locale)} – ${formatValue(u.stats[1], f, locale)}` },
+            { displayName: cumulative ? word(locale, "{0} (cumulative)", count) : count, value: formatValue(u.stats[2], fc ? fc.format : "", locale) },
         ];
         if (u.stats.length > 4) {
             // the bar's height under bins.density: a density, or a share of the total when cumulative
-            out.push({ displayName: cumulative ? L(locale, "Share of the total", "Part du total") : L(locale, "Density", "Densité"), value: formatValue(u.stats[4], "", locale) });
+            out.push({ displayName: cumulative ? word(locale, "Share of the total") : word(locale, "Density"), value: formatValue(u.stats[4], "", locale) });
         }
         return out;
     },
@@ -47,32 +45,36 @@ const DEF: Def = {
             labels: paneText(textAt(o, "labels", k.value, k.label), optFlag(o, "labels", "show", false), false),
             x: paneText(textAt(o, "x", k.tick, k.text), true, false),
             y: paneText(textAt(o, "y", k.tick, k.text), true, false),
+            xTitle: titlePane(o, "xTitle", "x", k, optFlag(o, "axis", "title", false)),
+            yTitle: titlePane(o, "yTitle", "y", k, false),
         };
     },
     cards(o: any, locale: string) {
         const k = lookOf(o.style, o.$theme);
         const fill = optColor(o, "colors", "fill", colorOf(k, 0));
         return [
-            card("bins", L(locale, "Bins", "Intervalles"), [
-                group("bins_group", L(locale, "Bins", "Intervalles"), [
-                    number("bins", "count", L(locale, "Number of bins", "Nombre d'intervalles"), optInt(o, "bins", "count", 10, 1, MAX_BINS), 1, MAX_BINS),
-                    number("bins", "size", L(locale, "Bin size (0: from the number of bins)", "Largeur d'un intervalle (0 : d'après leur nombre)"), optNum(o, "bins", "size", 0, 0, 1e15), 0),
-                    toggle("bins", "cumulative", L(locale, "Cumulative", "Cumulé"), optFlag(o, "bins", "cumulative", false)),
-                    toggle("bins", "density", L(locale, "Density", "Densité"), optFlag(o, "bins", "density", false)),
-                    toggle("bins", "curve", L(locale, "Density curve", "Courbe de densité"), optFlag(o, "bins", "curve", false)),
+            card("bins", word(locale, "Bins"), [
+                group("bins_group", word(locale, "Bins"), [
+                    number("bins", "count", word(locale, "Number of bins"), optInt(o, "bins", "count", 10, 1, MAX_BINS), 1, MAX_BINS),
+                    number("bins", "size", word(locale, "Bin size (0: from the number of bins)"), optNum(o, "bins", "size", 0, 0, 1e15), 0),
+                    toggle("bins", "cumulative", word(locale, "Cumulative"), optFlag(o, "bins", "cumulative", false)),
+                    toggle("bins", "density", word(locale, "Density"), optFlag(o, "bins", "density", false)),
+                    toggle("bins", "curve", word(locale, "Density curve"), optFlag(o, "bins", "curve", false)),
                 ]),
             ]),
-            card("colors", L(locale, "Colors", "Couleurs"), [
-                group("colors_group", L(locale, "Colors", "Couleurs"), [
-                    color("colors", "fill", L(locale, "Bars", "Barres"), fill),
-                    color("colors", "curve", L(locale, "Density curve", "Courbe de densité"), optColor(o, "colors", "curve", mix(fill, "#000000", 0.35))),
-                    color("colors", "grid", L(locale, "Gridlines", "Quadrillage"), optColor(o, "colors", "grid", k.grid)),
+            card("colors", word(locale, "Colors"), [
+                group("colors_group", word(locale, "Colors"), [
+                    color("colors", "fill", word(locale, "Bars"), fill),
+                    color("colors", "curve", word(locale, "Density curve"), optColor(o, "colors", "curve", mix(fill, "#000000", 0.35))),
+                    color("colors", "grid", word(locale, "Gridlines"), optColor(o, "colors", "grid", k.grid)),
                 ]),
             ]),
-            card("labels", L(locale, "Data labels", "Étiquettes de données"), [
-                group("labels_group", L(locale, "Data labels", "Étiquettes de données"), [toggle("labels", "show", L(locale, "Show", "Afficher"), optFlag(o, "labels", "show", false))]),
+            card("labels", word(locale, "Data labels"), [
+                group("labels_group", word(locale, "Data labels"), [toggle("labels", "show", word(locale, "Show"), optFlag(o, "labels", "show", false))]),
             ]),
-            axisCard(o, locale, true),
+            axisCard(o, locale),
+            plotCard(o, locale),
+            outlineCard(o, locale),
         ];
     },
 };

@@ -48,7 +48,8 @@ pub(crate) const ICON_SIDE: u32 = 20;
 /// `bicraft_visuals::icons`, rasterized once per process. The Visualizations pane paints the same
 /// drawing in the theme's ink; the package carries this PNG.
 pub(crate) fn icon_png(guid: &str) -> Result<Vec<u8>, String> {
-    static ICONS: [OnceLock<Result<Vec<u8>, String>>; 16] = [const { OnceLock::new() }; 16];
+    static ICONS: [OnceLock<Result<Vec<u8>, String>>; VISUALS.len()] =
+        [const { OnceLock::new() }; VISUALS.len()];
     let (i, b) = VISUALS
         .iter()
         .enumerate()
@@ -83,6 +84,9 @@ pub(crate) const VISUALS: &[BuiltinVisual] = &[
     pack(&crate::chart_pack::VISUALS[6]),
     pack(&crate::chart_pack::VISUALS[7]),
     pack(&crate::chart_pack::VISUALS[8]),
+    pack(&crate::chart_pack::VISUALS[9]),
+    pack(&crate::chart_pack::VISUALS[10]),
+    pack(&crate::chart_pack::VISUALS[11]),
 ];
 
 /// The registry entry of a chart visual of the first pack's part A.
@@ -127,6 +131,7 @@ pub(crate) fn highlights(v: &Visual) -> bool {
         return false;
     };
     b.roles().into_iter().any(|(_, k, _)| k == RoleKind::Measure)
+        && crate::chart_pack::def_of_type(b.guid).is_none_or(crate::chart_pack::highlights)
 }
 
 impl BuiltinVisual {
@@ -358,6 +363,9 @@ pub(crate) const EXPORT_NAMES: &[&str] = &[
     "bicraftLineAreaPlus",
     "bicraftWaterfallPlus",
     "bicraftGaugeKpi",
+    "bicraftCard",
+    "bicraftListSlicer",
+    "bicraftMatrix",
 ];
 
 /// Most names `visual.export_bicraft_visual` takes in one list.
@@ -509,7 +517,7 @@ mod tests {
             assert_eq!(b.role_names(), names, "{}", d.name);
             assert!((b.icon)(b.guid).is_ok());
         }
-        assert_eq!(VISUALS.len(), 14);
+        assert_eq!(VISUALS.len(), 17);
     }
 
     /// Every visual has its own icon (ROADMAP M12.4): a 20×20 PNG drawn from its drawing in

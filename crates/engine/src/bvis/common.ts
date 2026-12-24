@@ -3,10 +3,14 @@
 // browser, so BIcraft's golden tests run the layouts under Node.
 "use strict";
 
-import { Domain, Prim, TextOpts, clip, dateText, domain, dressed, est, fmtAuto, fmtFixed, localNum, parseIso, r2, shownOr, text, textOpts, tickDecimals, line, unitText } from "./spec";
-import { dateLabel } from "./runtime/format";
+import { Domain, GRID_STYLES, Prim, TextOpts, dateText, domain, dressed, est, fmtAuto, fmtFixed, localNum, parseIso, r2, rect, shownOr, styledLine, text, textOpts, tickDecimals, line, unitText } from "./spec";
+import { mirror, turned } from "./runtime/direction";
+import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
+import { inked } from "./runtime/contrast";
+import { LegendView, SWATCH, legendRowOf, mirrorLegend } from "./runtime/legend";
+import { rowFormat } from "./runtime/data";
 import { langOf } from "./runtime/strings";
-import { Look, swatch } from "./runtime/style";
+import { Look, clipTo, swatch } from "./runtime/style";
 import { Fills, fillsFromJson, fillsOf, rowColorIn } from "./runtime/fills";
 
 export const MAX_ROWS = 30000;
@@ -24,11 +28,13 @@ export interface Column {
     name: string;
     /** Its format string (the labels of dates are written with it). */
     format: string;
-    /** The labels' language: `en` or `fr` (`host.locale`'s). */
+    /** The labels' language: one of the catalogue's (`langOf` of `host.locale`). */
     lang: string;
     cells: Cell[];
     /** The highlighted part of each row (a value column's `highlights`: another visual's selection highlights this one, docs/formats/bicraft-visuals.md "Highlights"); null when nothing is highlighted. */
     hl: Cell[] | null;
+    /** Each row's own format string, when its measure's is dynamic; null without one. */
+    own: (string | null)[] | null;
     /** The data view's column (for selection ids); null in the golden tests. */
     source: any;
 }
@@ -64,6 +70,8 @@ export interface Out {
     outline?: number[];
     /** The units drawn dimmed because another visual's selection highlights none of their rows (`fade`), ascending. */
     faded?: number[];
+    /** The legend whose entries overflow its row. */
+    legend?: LegendView | null;
 }
 
 function cellText(s: string): string {
@@ -98,7 +106,7 @@ function formatOf(f: any): string {
     return typeof f === "string" ? cellText(f) : "";
 }
 
-/** The golden tests' form: `{locale?, columns: [{role, name?, format?, values}]}`. */
+/** The golden tests' form: `{locale?, columns: [{role, name?, format?, values, formats?}]}`. */
 export function dataFromJson(v: any): Data {
     const list: any[] = v && Array.isArray(v.columns) ? v.columns.slice(0, MAX_COLUMNS) : [];
     const lang = langOf(v && typeof v.locale === "string" ? v.locale : "");
@@ -110,6 +118,7 @@ export function dataFromJson(v: any): Data {
             lang,
             cells: c && Array.isArray(c.values) ? c.values.slice(0, MAX_ROWS).map(cellOf) : [],
             hl: c && Array.isArray(c.highlights) ? c.highlights.slice(0, MAX_ROWS).map(cellOf) : null,
+            own: c && Array.isArray(c.formats) ? c.formats.slice(0, MAX_ROWS).map((f: any) => (typeof f === "string" ? formatOf(f) : null)) : null,
             source: null,
         })),
         fills: fillsFromJson(v ? v.fills : undefined, MAX_ROWS),
@@ -136,6 +145,7 @@ export function dataOf(dataView: any, locale?: string): Data {
                     lang,
                     cells: values.map(cellOf),
                     hl: hl ? hl.map(cellOf) : null,
+                    own: value && c && Array.isArray(c.objects) ? values.map((_, i) => rowFormat(c, i)) : null,
                     source: c,
                 });
             }
@@ -212,6 +222,16 @@ export function fade(d: Data, out: Out): void {
         }
     }
     out.faded = f;
+}
+
+/** Row `i`'s number `v` written with its own format string (as `Column::own_text` in bvis.rs), null without one. */
+export function ownText(c: Column | null, i: number, v: number, lang: string): string | null {
+    const f = c && c.own ? c.own[i] : null;
+    if (typeof f !== "string" || f.trim() === "" || isDateFormat(f)) {
+        return null;
+    }
+    const s = formatNumber(v, f, lang);
+    return s !== "" ? s : null;
 }
 
 /** Row `i` as text (numbers as fmtAuto writes them, blanks empty). */
@@ -305,12 +325,13 @@ export interface Axis {
     title: boolean;
 }
 
-export function axisOf(o: any): Axis {
+/** The card's settings; `grid`: whether the visual draws gridlines when the option is not set. */
+export function axisOf(o: any, grid?: boolean): Axis {
     const bound = (p: string) => {
         const v = optGet(o, "axis", p);
         return typeof v === "number" && isFinite(v) ? v : null;
     };
-    return { start: bound("start"), end: bound("end"), gridlines: optFlag(o, "axis", "gridlines", true), title: optFlag(o, "axis", "title", false) };
+    return { start: bound("start"), end: bound("end"), gridlines: optFlag(o, "axis", "gridlines", grid !== false), title: optFlag(o, "axis", "title", false) };
 }
 
 /** The value axis's scale over `vals`: the card's start and end, each moved out where it would hide a value. */
@@ -324,8 +345,126 @@ export function axisDomain(a: Axis, vals: number[], zero: boolean): Domain {
     return domain(vals, zero, a.start === null ? null : Math.min(a.start, lo), a.end === null ? null : Math.max(a.end, hi), 5);
 }
 
+/** Whether the visual is read from right to left (the options' `style.direction` under the host's `locale`). */
+export function turnedOptions(o: any, locale: string): boolean {
+    return turned(optGet(o, "style", "direction"), locale);
+}
+
+/** A finished layout in the reading direction of its options, `w` pixels wide, with `out`'s legend. */
+export function turn(prims: Prim[], o: any, locale: string, w: number, out?: Out): Prim[] {
+    if (!turnedOptions(o, locale)) {
+        return prims;
+    }
+    if (out && out.legend) {
+        out.legend = mirrorLegend(out.legend, w);
+    }
+    return mirror(prims, w);
+}
+
 /** The height an axis title takes. */
 export const TITLE_H = 16;
+
+/** The lines and plot area around the data (the options `axis`, `colors.grid`, `plotArea`), by default the look's. */
+export interface Lines {
+    grid: string;
+    gridWidth: number;
+    gridStyle: string;
+    axis: string;
+    /** The plot area's background ("": none) and its opacity. */
+    plot: string;
+    plotOpacity: number;
+}
+
+export function linesOf(o: any, k: Look): Lines {
+    const style = optGet(o, "axis", "gridStyle");
+    return {
+        grid: optColor(o, "colors", "grid", k.grid),
+        gridWidth: optNum(o, "axis", "gridWidth", 1, 0.5, 10),
+        gridStyle: typeof style === "string" && GRID_STYLES.indexOf(style) >= 0 ? style : "solid",
+        axis: optColor(o, "axis", "color", k.axis),
+        plot: optColor(o, "plotArea", "color", ""),
+        plotOpacity: r2(1 - optNum(o, "plotArea", "transparency", 0, 0, 100) / 100),
+    };
+}
+
+/** The plot area's background, when one is set (`role: plot`: left out in high contrast). */
+export function plotBack(out: Prim[], l: Lines, left: number, right: number, top: number, bottom: number): void {
+    if (l.plot !== "") {
+        const p = rect(left, top, right - left, bottom - top, l.plot, l.plotOpacity);
+        p.role = "plot";
+        out.push(p);
+    }
+}
+
+/** Bar `p` with the border the options set (`outline`). */
+export function outlined(p: Prim, o: any, k: Look): Prim {
+    if (optFlag(o, "outline", "show", false)) {
+        p.stroke = optColor(o, "outline", "color", k.label);
+        p.sw = r2(optNum(o, "outline", "width", 1, 0.5, 10));
+    }
+    return p;
+}
+
+/** An axis title: its text ("": none), its settings and the height it takes. */
+export interface Title {
+    s: string;
+    t: TextOpts;
+    h: number;
+}
+
+/**
+ * The title `name` of the axis whose labels are text element `axis`: the settings of its own
+ * element (`xTitle`, `yTitle`), else the labels' font. Drawn when its show switch, else `show`, says so.
+ */
+export function titleOf(o: any, part: string, axis: string, k: Look, name: string, show: boolean): Title {
+    const all = o && o.$text && typeof o.$text === "object" ? o.$text : {};
+    const own = all[part] && typeof all[part] === "object" ? all[part] : {};
+    const base = all[axis] && typeof all[axis] === "object" ? all[axis] : {};
+    const t = textOpts({ t: Object.assign({}, base, { show: undefined }, own) }, "t", k.tick, k.text);
+    const s = shownOr(t, show) ? name : "";
+    // a size of its own takes the room it needs, the labels' keeps the row
+    const sized = textOpts({ t: own }, "t", 0, k.text).set.size;
+    return { s, t, h: s === "" ? 0 : Math.max(TITLE_H, sized + 5) };
+}
+
+/** Draws title `t` along the bottom, its row ending at `foot`. */
+export function titleBelow(out: Prim[], k: Look, t: Title, left: number, right: number, foot: number): void {
+    if (t.s !== "") {
+        axisTitle(out, k, t.s, (left + right) / 2, foot - t.h / 2, right - left, 0, t.t);
+    }
+}
+
+/** Draws title `t` at the left, read bottom to top. */
+export function titleBeside(out: Prim[], k: Look, t: Title, top: number, bottom: number): void {
+    if (t.s !== "") {
+        axisTitle(out, k, t.s, PAD + t.h / 2, (top + bottom) / 2, bottom - top, -90, t.t);
+    }
+}
+
+/** The names of the fields of `roles`, joined by commas (a value axis's title). */
+export function namesOf(d: Data, roles: string[]): string {
+    const out: string[] = [];
+    for (const r of roles) {
+        const c = col(d, r, 0);
+        if (c && c.name !== "") {
+            out.push(c.name);
+        }
+    }
+    return out.join(", ");
+}
+
+/** A value's label: with the format string of the first of `roles` that has one, else with up to two decimals (as `value_text` in bvis.rs). */
+export function valueText(d: Data, roles: string[], v: number, lang: string): string {
+    for (const role of roles) {
+        const c = col(d, role, 0);
+        const f = c ? c.format : "";
+        if (f && f.trim() !== "" && !isDateFormat(f)) {
+            const s = formatNumber(v, f, lang);
+            if (s !== "") return s;
+        }
+    }
+    return localNum(fmtAuto(v), lang);
+}
 
 /** An axis title: `s` centred on (x, y) in the axis text `t`, turned by `rotate`, clipped to `room`. */
 export function axisTitle(out: Prim[], k: Look, s: string, x: number, y: number, room: number, rotate: number, t: TextOpts): void {
@@ -435,15 +574,24 @@ export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number,
     }
 }
 
-export function yGrid(out: Prim[], k: Look, d: Domain, left: number, right: number, top: number, bottom: number, color?: string): void {
+/** Horizontal gridlines at the ticks of `d`. */
+export function yGrid(out: Prim[], l: Lines, d: Domain, left: number, right: number, top: number, bottom: number): void {
     for (const t of d.ticks) {
         const y = scale(d, bottom, top, t);
-        out.push(line(left, y, right, y, color || k.grid, 1));
+        styledLine(out, [left, y], [right, y], l.grid, l.gridWidth, l.gridStyle);
     }
 }
 
-export function xAxis(out: Prim[], k: Look, d: Domain, left: number, right: number, bottom: number, w: number, t: TextOpts, lang: string, sfx?: string): void {
-    out.push(line(left, bottom, right, bottom, k.axis, 1));
+/** Vertical gridlines at the ticks of `d`. */
+export function xGrid(out: Prim[], l: Lines, d: Domain, left: number, right: number, top: number, bottom: number): void {
+    for (const t of d.ticks) {
+        const x = scale(d, left, right, t);
+        styledLine(out, [x, top], [x, bottom], l.grid, l.gridWidth, l.gridStyle);
+    }
+}
+
+export function xAxis(out: Prim[], k: Look, ink: string, d: Domain, left: number, right: number, bottom: number, w: number, t: TextOpts, lang: string, sfx?: string): void {
+    out.push(line(left, bottom, right, bottom, ink, 1));
     if (!shownOr(t, true)) {
         return;
     }
@@ -476,20 +624,27 @@ export function rowExtra(k: Look, t: TextOpts): number {
     return shownOr(t, true) ? Math.max(t.set.size - k.tick, 0) : 0;
 }
 
-export function legend(out: Prim[], k: Look, items: string[][], w: number, t: TextOpts): void {
+/** The height of a legend row of text `t`. */
+export function legendRow(k: Look, t: TextOpts): number {
+    return 18 + Math.max(t.set.size - k.name, 0);
+}
+
+/** A legend row from `top`: the `items` (name, colour) from `first` with how many are out of view when they do not all fit; item `hollow` is a ring in high contrast. Returns the view of a row that overflows. */
+export function legend(out: Prim[], k: Look, items: string[][], top: number, w: number, t: TextOpts, hollow: number, first: number): LegendView | null {
     const size = t.set.size;
-    const cy = PAD + 9 + Math.max(size - k.name, 0) / 2;
-    let x = PAD;
-    for (let j = 0; j < items.length; j++) {
-        const name = clip(items[j][0], 30);
-        const wd = 14 + est(name, size) + 12;
-        if (j > 0 && x + wd - 12 > w - PAD) {
-            break;
-        }
-        out.push(swatch(k, x, cy - 5, 10, items[j][1]));
-        out.push(dressed(text(x + 14, cy, name, size, k.text, "start", 0), t));
-        x += wd;
+    const cy = top + 9 + Math.max(size - k.name, 0) / 2;
+    const height = legendRow(k, t);
+    const at = { x0: PAD, right: w - PAD, top, height, bar: top + height - 4, gap: 12, size };
+    const row = legendRowOf(items.map((i) => i[0]), (s) => clipTo(s, 30), at, first, k.text);
+    for (const e of row.entries) {
+        const s = swatch(k, e.x, cy - 5, 10, items[e.i][1]);
+        out.push(e.i === hollow ? inked(s, "hollow") : s);
+        out.push(dressed(text(e.x + SWATCH, cy, e.name, size, k.text, "start", 0), t));
     }
+    if (row.mark) {
+        out.push(dressed(text(row.mark.x, cy, row.mark.name, size, k.text, "start", 0), t));
+    }
+    return row.view;
 }
 
 export function labelWidth(labels: string[], size: number, max: number): number {
@@ -502,5 +657,5 @@ export function labelWidth(labels: string[], size: number, max: number): number 
 
 export function fit(s: string, width: number, size: number): string {
     const n = Math.min(Math.max(Math.floor(width / (size * 0.55)), 1), 60);
-    return clip(s, n);
+    return clipTo(s, n);
 }

@@ -192,13 +192,14 @@ impl Plan {
             if let Some(q) = r.get("QuoteStyle") {
                 quote_style = lib::opt_number(q)?.unwrap_or(1.0);
             }
-            if let Some(Value::Number(n)) = r.get("CsvStyle")
-                && n.f() != 0.0
+            if let Some(s) = r.get("CsvStyle")
+                && !matches!(s, Value::Null)
+                && !matches!(s, Value::Number(n) if n.f() == 0.0)
             {
                 return Ok(None);
             }
         }
-        // `Csv.Document` refuses these itself: let it say so
+        // the last column holds lists: the evaluator's
         if extra.map(|e| e as i64) == Some(0) {
             return Ok(None);
         }

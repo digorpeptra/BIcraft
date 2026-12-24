@@ -5,18 +5,21 @@
 // The TypeScript twin of crates/render/src/chart_pack/calendar.rs.
 "use strict";
 
-import { MS_PER_DAY, Out, PAD, Prim, cellNum, civilFromDays, daysFromCivil, dressed, est, fmtAuto, highlighted, localNum, hlNum, langOf, lerpColor, lookOfInput, optBool, optColor, optNum, optionsOf, parseIso, r2, rowsOf, shownOr, text, textOpts } from "./kit";
-import { Look, color, dim, minimal, mix, part, pushCard, textW, tile } from "./runtime/style";
+import { MS_PER_DAY, Out, PAD, Prim, cellNum, civilFromDays, daysFromCivil, dressed, est, fmtAuto, highlighted, localNum, hlNum, langOf, ownText, lerpColor, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, parseIso, r2, rowsOf, shownOr, text, textOpts, unitText } from "./kit";
+import { TextOpts } from "./spec";
+import { Look, color, dim, minimal, mix, onColor, part, pushCard, textW, tile } from "./runtime/style";
+import { inked } from "./runtime/contrast";
+import { cultureOf, word } from "./runtime/strings";
 
 export const MAX_ROWS = 4000;
 /** Most years drawn (the latest ones). */
 export const MAX_YEARS = 4;
 
-const MONTHS: { [lang: string]: string[] } = {
-    en: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
-    fr: ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."],
-};
-const WEEKDAYS: { [lang: string]: string[] } = { en: ["Mon", "Wed", "Fri"], fr: ["lun.", "mer.", "ven."] };
+/** The months' short names, and Monday's, Wednesday's and Friday's. */
+function namesIn(lang: string): { months: string[]; wds: string[] } {
+    const c = cultureOf(lang);
+    return { months: c.shortMonths, wds: [c.shortDays[1], c.shortDays[3], c.shortDays[5]] };
+}
 
 /** Monday 0 … Sunday 6 of a day number (1970-01-01 was a Thursday). */
 export function weekday(z: number): number {
@@ -52,7 +55,7 @@ function monthsOf(y: number, fm: number): number[][] {
 
 /** A year's heading: the year, or `FY2026` (`Ex. 2026`) for a fiscal year. */
 function yearLabel(y: number, fm: number, lang: string): string {
-    return fm > 1 ? (lang === "fr" ? `Ex. ${y}` : `FY${y}`) : String(y);
+    return fm > 1 ? word(lang, "FY{0}", y) : String(y);
 }
 
 function dayOf(v: any): number | null {
@@ -77,6 +80,8 @@ interface Grid {
     /** The first month of the year (1: calendar years). */
     fiscal: number;
     showLegend: boolean;
+    /** The legend is above the days. */
+    legendTop: boolean;
     vmin: number;
     vmax: number;
     low: string;
@@ -86,24 +91,49 @@ interface Grid {
     edge: string;
     /** The highlighted part of each day (null: nothing is highlighted). */
     parts: Map<number, number> | null;
+    /** The days' values (null: not written). */
+    values: Values | null;
     /** The text cards' settings (`{part: {key: value}}`): `x` the month and weekday names, `legend` its values. */
     text: any;
 }
 
+/** How the days' values are written: their text, the largest magnitude and the language. */
+interface Values {
+    t: TextOpts;
+    most: number;
+    lang: string;
+    /** The days one row gives, written with their value's own dynamic format. */
+    own: Map<number, string | null>;
+}
+
+/** Day `z`'s value `v` in the middle of a day's cell `b` coloured `c`, in an ink read on it, where it fits. */
+function dayValue(out: Out, lk: Look, b: number[], c: string, z: number, v: number, s: Values): void {
+    const [x, y, w, h] = b;
+    const size = s.t.set.size;
+    const own = s.own.get(z);
+    const label = unitText(s.t, v, s.most, s.lang, typeof own === "string" ? own : localNum(fmtAuto(v), s.lang));
+    if (est(label, size) + 2 <= w && size + 1 <= h) {
+        out.prims.push(dressed(text(x + w / 2, y + h / 2, label, size, onColor(lk, c, c), "middle"), s.t));
+    }
+}
+
 /**
- * Day `z`'s cell (`b`: x, y, w, h), coloured `c`, for its first row `row` and value `v`. When the
+ * Day `z`'s cell (`b`: x, y, w, h), coloured `c` (`scale`: its value from 0 to 1 between the lowest and the highest), for its first row `row` and value `v`. When the
  * visual is highlighted (`parts`), the full cell is dimmed and the day's highlighted part fills it
  * from its foot in proportion (docs/formats/bicraft-visuals.md "Highlights").
  */
-function dayCell(out: Out, lk: Look, b: number[], c: string, corner: number, z: number, row: number, v: number, parts: Map<number, number> | null): void {
+function dayCell(out: Out, lk: Look, b: number[], c: string, scale: number, corner: number, z: number, row: number, v: number, parts: Map<number, number> | null, values: Values | null): void {
     const [x, y, w, h] = b;
     out.hits.push({ row, prim: out.prims.length, day: z, value: v });
     const t = tile(lk, x, y, w, h, c, corner, false);
     if (!parts) {
-        out.prims.push(t);
+        out.prims.push(inked(t, "size", scale));
+        if (values) {
+            dayValue(out, lk, b, c, z, v, values);
+        }
         return;
     }
-    out.prims.push(dim(t));
+    out.prims.push(inked(dim(t), "empty"));
     const hv = parts.get(z);
     const p = part(v, hv === undefined ? null : hv);
     if (p !== null) {
@@ -131,7 +161,7 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     const tx = textOpts(g.text, "x", tick, lk.text);
     const tg = textOpts(g.text, "legend", tick, lk.text);
     const showX = shownOr(tx, true);
-    const wds = WEEKDAYS[lang];
+    const { months, wds } = namesIn(lang);
     let gutter = est(yearLabel(g.lastYear, g.fiscal, lang), lk.name) + 10;
     for (const s of showX ? wds : []) {
         gutter = Math.max(gutter, est(s, tx.set.size - 1) + 10);
@@ -155,9 +185,10 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     const blockH = hdr + 7 * ch;
     const total = years * blockH + (years - 1) * yearGap;
     const x0 = PAD + gutter + Math.max((aw - gw) / 2, 0);
-    const y0 = PAD + Math.max((h - 2 * PAD - legendH - total) / 2, 0);
+    // the legend's row is under the days, or above them
+    const head = PAD + Math.max((h - 2 * PAD - legendH - total) / 2, 0);
+    const y0 = head + (g.legendTop ? legendH : 0);
     pushCard(p, lk, w, h);
-    const months = MONTHS[lang];
     for (let y = g.firstYear; y <= g.lastYear; y++) {
         const top = y0 + (y - g.firstYear) * (blockH + yearGap);
         const ty = top + hdr;
@@ -200,8 +231,9 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
             const d = days.get(z);
             if (d) {
                 const t = g.vmax > g.vmin ? (d[0] - g.vmin) / (g.vmax - g.vmin) : 1;
-                dayCell(out, lk, [x, yy, cw - gap, ch - gap], lerpColor(g.low, g.high, t), corner, z, d[1], d[0], g.parts);
+                dayCell(out, lk, [x, yy, cw - gap, ch - gap], lerpColor(g.low, g.high, t), t, corner, z, d[1], d[0], g.parts, g.values);
             } else {
+                (out.hollow = out.hollow || []).push(p.length);
                 p.push(tile(lk, x, yy, cw - gap, ch - gap, g.empty, corner, false));
             }
         }
@@ -211,13 +243,13 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
         const minText = localNum(fmtAuto(g.vmin), lang);
         const maxText = localNum(fmtAuto(g.vmax), lang);
         const s = 12;
-        const ly = y0 + total + (legendH - s) / 2;
+        const ly = (g.legendTop ? head : y0 + total) + (legendH - s) / 2;
         const right = Math.min(x0 + gw - gap, w - PAD);
         const xs = right - est(maxText, tg.set.size) - 6 - 5 * (s + 3) + 3;
         if (xs - 6 - est(minText, tg.set.size) >= PAD) {
             p.push(dressed(text(xs - 6, ly + s / 2, minText, tg.set.size, lk.text, "end"), tg));
             for (let k = 0; k < 5; k++) {
-                p.push(tile(lk, xs + k * (s + 3), ly, s, s, lerpColor(g.low, g.high, k / 4), 3, false));
+                p.push(inked(tile(lk, xs + k * (s + 3), ly, s, s, lerpColor(g.low, g.high, k / 4), 3, false), "size", k / 4));
             }
             p.push(dressed(text(xs + 5 * (s + 3) - 3 + 6, ly + s / 2, maxText, tg.set.size, lk.text, "start"), tg));
         }
@@ -237,6 +269,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const tx9 = textOpts(text9, "x", 9, lk.text);
     const tg9 = textOpts(text9, "legend", 9, lk.text);
     const showX9 = shownOr(tx9, true);
+    const legendTop = optEnum(o, "legendPosition", ["Top", "Bottom"], "Bottom") === "Top";
     const monthsOnly = optBool(o, "monthsOnly", false);
     const sundayFirst = optBool(o, "sundayFirst", false);
     const weeksOnly = optBool(o, "weeksOnly", false);
@@ -248,6 +281,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const out: Out = { prims: [], hits: [] };
     // the value (summed) and first row of each day, and its highlighted part
     const days = new Map<number, number[]>();
+    const own = new Map<number, string | null>();
     const partOf = new Map<number, number>();
     const rows = rowsOf(input, MAX_ROWS);
     let maxDay = -Infinity;
@@ -260,8 +294,11 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
         const d = days.get(z);
         if (d) {
             d[0] += v;
+            // a sum of several rows has no format of its own
+            own.set(z, null);
         } else {
             days.set(z, [v, i]);
+            own.set(z, ownText(input, 1, i, v));
         }
         const hv = hlNum(input, i);
         if (hv !== null) {
@@ -291,6 +328,8 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
             minDay = Math.min(minDay, z);
         }
     });
+    const tl = textOpts(text9, "labels", lk.tick, lk.label);
+    const values: Values | null = shownOr(tl, false) ? { t: tl, most: Math.max(Math.abs(vmin), Math.abs(vmax)), lang, own } : null;
     // the days drawn: whole years, or from the first week (month) with data to the last
     const a = civilFromDays(minDay);
     const b = civilFromDays(maxDay);
@@ -319,7 +358,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     }
     if (!minimal(lk)) {
         // Modern and Bold: the cells fill the visual (calendar.rs `modern`)
-        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, showLegend, vmin, vmax, low, high, empty, edge: optColor(o, "monthEdge", lk.axis), parts, text: text9 };
+        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, showLegend, legendTop, vmin, vmax, low, high, empty, edge: optColor(o, "monthEdge", lk.axis), parts, values, text: text9 };
         modern(out, lk, g, days, row, span, lang, w, h);
         return out;
     }
@@ -333,10 +372,9 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const corner = Math.min(cs * 0.25, 3);
     const x0 = PAD + gutter;
     const p = out.prims;
-    const months = MONTHS[lang];
-    const wds = WEEKDAYS[lang];
+    const { months, wds } = namesIn(lang);
     for (let y = firstYear; y <= lastYear; y++) {
-        const top = PAD + (y - firstYear) * (14 + 7 * c + 8);
+        const top = PAD + (legendTop ? legendH : 0) + (y - firstYear) * (14 + 7 * c + 8);
         const [z0, z1] = span(y);
         const start = z0 - row(z0);
         p.push(text(PAD, top + 6, yearLabel(y, fiscal, lang), 11, lk.label, "start"));
@@ -361,21 +399,22 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
             const d = days.get(z);
             if (d) {
                 const t = vmax > vmin ? (d[0] - vmin) / (vmax - vmin) : 1;
-                dayCell(out, lk, [x, yy, cs, cs], lerpColor(low, high, t), corner, z, d[1], d[0], parts);
+                dayCell(out, lk, [x, yy, cs, cs], lerpColor(low, high, t), t, corner, z, d[1], d[0], parts, values);
             } else {
+                (out.hollow = out.hollow || []).push(p.length);
                 p.push(tile(lk, x, yy, cs, cs, empty, corner, false));
             }
         }
     }
     if (showLegend) {
-        const ly = h - PAD - 12;
+        const ly = legendTop ? PAD : h - PAD - 12;
         const minText = localNum(fmtAuto(vmin), lang);
         const maxText = localNum(fmtAuto(vmax), lang);
         const xs = w - PAD - est(maxText, tg9.set.size) - 4 - 5 * 12;
         if (xs - 4 - est(minText, tg9.set.size) >= PAD) {
             p.push(dressed(text(xs - 4, ly + 5, minText, tg9.set.size, lk.text, "end"), tg9));
             for (let k = 0; k < 5; k++) {
-                p.push(tile(lk, xs + k * 12, ly, 10, 10, lerpColor(low, high, k / 4), 2, false));
+                p.push(inked(tile(lk, xs + k * 12, ly, 10, 10, lerpColor(low, high, k / 4), 2, false), "size", k / 4));
             }
             p.push(dressed(text(xs + 5 * 12 + 2, ly + 5, maxText, tg9.set.size, lk.text, "start"), tg9));
         }

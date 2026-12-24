@@ -354,6 +354,7 @@ impl Look {
                 sw: 1.0,
                 shadow: if bold && self.shadow { 3.0 } else { 0.0 },
                 role: "",
+                ink: crate::inks::Ink::Plain,
             },
         )
     }
@@ -628,7 +629,7 @@ impl Look {
         };
         let mut ink = self.label.to_string();
         if self.pills {
-            let wd = s.chars().count() as f64 * size * 0.55 + 10.0;
+            let wd = width_units(&s) as f64 * size * 0.55 + 10.0;
             let ht = size + 6.0;
             let px = match anchor {
                 "start" => tx - 5.0,
@@ -771,6 +772,56 @@ fn lum(c: &str) -> f64 {
 pub fn contrast(a: &str, b: &str) -> f64 {
     let (x, y) = (lum(a), lum(b));
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// Code points East Asian fonts draw on a whole square (the Wide and Fullwidth ones of Unicode's
+/// East Asian Width, by block). The twin of `crates/engine/src/visual_runtime/style.ts` `WIDE`.
+const WIDE: [(u32, u32); 12] = [
+    (0x1100, 0x115f),
+    (0x2e80, 0x303e),
+    (0x3041, 0xa4cf),
+    (0xa960, 0xa97f),
+    (0xac00, 0xd7a3),
+    (0xf900, 0xfaff),
+    (0xfe30, 0xfe6f),
+    (0xff01, 0xff60),
+    (0xffe0, 0xffe6),
+    (0x1f300, 0x1f64f),
+    (0x1f900, 0x1f9ff),
+    (0x20000, 0x3fffd),
+];
+
+fn units_of(c: char) -> usize {
+    let p = u32::from(c);
+    if p >= 0x1100 && WIDE.iter().any(|(a, b)| (*a..=*b).contains(&p)) {
+        2
+    } else {
+        1
+    }
+}
+
+/// A text's length in average letters (0.55 of its size each): a Japanese or Chinese character
+/// counts two.
+pub(crate) fn width_units(s: &str) -> usize {
+    s.chars().map(units_of).sum()
+}
+
+/// `s` shortened with an ellipsis to `n` average letters ([`width_units`]).
+pub(crate) fn clip_to(s: &str, n: usize) -> String {
+    if width_units(s) <= n {
+        return s.to_string();
+    }
+    let mut left = n.saturating_sub(1);
+    let mut out = String::new();
+    for c in s.chars() {
+        let Some(rest) = left.checked_sub(units_of(c)) else {
+            break;
+        };
+        left = rest;
+        out.push(c);
+    }
+    out.push('…');
+    out
 }
 
 #[cfg(test)]

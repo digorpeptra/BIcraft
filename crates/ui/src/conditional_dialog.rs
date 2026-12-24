@@ -42,7 +42,7 @@ use crate::app::clip;
 use crate::i18n::Lang;
 use crate::ribbon::VisualSel;
 use crate::theme::{self, Tokens};
-use crate::widgets;
+use crate::widgets::{self, Why};
 
 /// The command the dialog runs.
 pub const COMMAND: &str = "visual.conditional";
@@ -1365,8 +1365,9 @@ fn preview_ui(ui: &mut Ui, d: &CfDialog, l: Lang) {
             let fg = match (d.kind(), d.target) {
                 (Kind::Color, "background" | "visual_background" | "title_background") => {
                     s.color.map_or(t.text, |c| {
-                        let lum = 0.299 * f32::from(c[0]) + 0.587 * f32::from(c[1]) + 0.114 * f32::from(c[2]);
-                        if lum > 140.0 {
+                        // black or white, the one that reads better
+                        let c = color32(c);
+                        if theme::contrast(Color32::BLACK, c) > theme::contrast(Color32::WHITE, c) {
                             Color32::BLACK
                         } else {
                             Color32::WHITE
@@ -1593,7 +1594,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, sel: &VisualSel, v: &Value, swat
             done = footer(ui, &d, &fields, &state, l);
         });
     match done {
-        Done::Keep if open => app.panes.format.cf = Some(d),
+        Done::Keep if open && !crate::keyboard::escape(ctx) => app.panes.format.cf = Some(d),
         Done::Keep | Done::Close => {}
         Done::Send(params) => crate::format_pane::send(app, sel, None, Value::Null, COMMAND, params),
     }
@@ -1653,7 +1654,7 @@ fn caption(ui: &mut Ui, text: &str) {
 /// A number box labelled `name`.
 fn number_box(ui: &mut Ui, text: &mut String, width: f32, name: &str) {
     let r = ui.add(
-        egui::TextEdit::singleline(text)
+        crate::text_box::TextEdit::singleline(text)
             .char_limit(40)
             .desired_width(width),
     );
@@ -1797,6 +1798,16 @@ fn body(
     }
 }
 
+/// Why no rule can be added.
+fn too_many(l: Lang) -> String {
+    crate::tr!(
+        l,
+        "At most {max} rules.",
+        "Au plus {max} règles.",
+        max = MAX_CASES
+    )
+}
+
 /// Why OK is refused, then Remove at the left, OK and Cancel; what the click asks for.
 fn footer(ui: &mut Ui, d: &CfDialog, fields: &[FieldChoice], state: &Result<(), String>, l: Lang) -> Done {
     let t = Tokens::get(ui.ctx());
@@ -1838,7 +1849,7 @@ fn footer(ui: &mut Ui, d: &CfDialog, fields: &[FieldChoice], state: &Result<(), 
                     "Supprimer la mise en forme conditionnelle",
                 )),
             );
-            if r.clicked() {
+            if crate::panes::reason(r, l, state).clicked() {
                 done = Done::Send(d.params(Value::Null));
             }
         }
@@ -2140,6 +2151,7 @@ fn rules_ui(ui: &mut Ui, d: &mut CfDialog, swatches: &[String], swatch: &mut Swa
         let can_add = d.cases.len() < MAX_CASES;
         if ui
             .add_enabled(can_add, egui::Button::new(l.t("+ New rule", "+ Nouvelle règle")))
+            .why(can_add, too_many(l))
             .clicked()
         {
             let color = swatches
@@ -2160,6 +2172,10 @@ fn reverse_button(ui: &mut Ui, d: &mut CfDialog, l: Lang) {
     };
     if ui
         .add_enabled(d.cases.len() > 1, egui::Button::new(label))
+        .why(
+            d.cases.len() > 1,
+            l.t("Add a second rule first.", "Ajoutez d'abord une seconde règle."),
+        )
         .clicked()
     {
         d.reverse();
@@ -2265,6 +2281,7 @@ fn icons_ui(ui: &mut Ui, d: &mut CfDialog, l: Lang) {
         let can_add = d.cases.len() < MAX_CASES;
         if ui
             .add_enabled(can_add, egui::Button::new(l.t("+ New rule", "+ Nouvelle règle")))
+            .why(can_add, too_many(l))
             .clicked()
         {
             d.cases.push(Case::new(">", "", "CircleHigh"));

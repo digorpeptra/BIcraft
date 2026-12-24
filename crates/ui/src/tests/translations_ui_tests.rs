@@ -88,9 +88,7 @@ fn last_sent(h: &Harness<'_, App>, id: &str) -> Option<Value> {
 
 #[test]
 fn export_writes_the_file_the_save_dialog_names() {
-    let dir = std::env::temp_dir().join(format!("bicraft-ui-translations-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::tempdir::TempDir::new("ui-translations");
     let out = dir.join("fr.csv");
     let mut h = app("en-US", Some(&out), None);
     super::ribbon_tests::pick(&mut h, "Export translations");
@@ -111,7 +109,6 @@ fn export_writes_the_file_the_save_dialog_names() {
         "{text}"
     );
     assert!(!text.contains("Ville"), "missing only: {text}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

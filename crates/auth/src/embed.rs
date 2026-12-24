@@ -493,6 +493,23 @@ impl RevokedIds {
         Ok(())
     }
 
+    /// Adds what another replica revoked, past [`MAX_REVOKED`] if it must (each list is under it):
+    /// the workspace and id of the tokens that were not known here.
+    pub fn merge(&mut self, other: &RevokedIds, now: u64) -> Vec<(String, String)> {
+        self.purge(now);
+        let mut new = Vec::new();
+        for (key, until) in other.ids.iter().filter(|(_, until)| now < **until) {
+            match self.ids.get_mut(key) {
+                Some(t) => *t = (*t).max(*until),
+                None => {
+                    self.ids.insert(key.clone(), *until);
+                    new.push(key.clone());
+                }
+            }
+        }
+        new
+    }
+
     /// Whether token `id` of `workspace` is revoked at `now`.
     pub fn contains(&self, workspace: &str, id: &str, now: u64) -> bool {
         self.ids
@@ -570,8 +587,8 @@ impl IssuedToken {
     }
 }
 
-/// The tokens a server process issued, by workspace, newest last, for the owner's list: kept
-/// in memory until each expires or is revoked, at most [`MAX_ISSUED`] and [`MAX_ISSUED_BYTES`]
+/// The tokens a server issued, by workspace, newest last, for the owner's list: kept
+/// until each expires or is revoked, at most [`MAX_ISSUED`] and [`MAX_ISSUED_BYTES`]
 /// a workspace (past that the one that expires first is left out of the list, which says so).
 #[derive(Debug, Default)]
 pub struct IssuedTokens {
@@ -613,6 +630,92 @@ impl IssuedTokens {
         };
         let tokens = listed.tokens.iter().rev().filter(|t| now < t.expires).collect();
         (tokens, listed.left_out_until <= now)
+    }
+
+    /// The list as JSON, to keep it across restarts: what an owner is shown of each token, by
+    /// workspace, and until when some were left out. No token, user name or custom data is in it.
+    pub fn to_json(&self) -> Value {
+        let mut names: Vec<&String> = self.by_workspace.keys().collect();
+        names.sort();
+        let workspaces: Vec<Value> = names
+            .into_iter()
+            .filter_map(|ws| {
+                let listed = self.by_workspace.get(ws)?;
+                let tokens: Vec<Value> = listed
+                    .tokens
+                    .iter()
+                    .map(|t| {
+                        json!({"id": t.id, "file": t.file, "roles": t.roles,
+                               "exports": t.exports.names(), "expires": t.expires})
+                    })
+                    .collect();
+                Some(json!({"workspace": ws, "tokens": tokens, "left_out_until": listed.left_out_until}))
+            })
+            .collect();
+        json!({"version": 1, "issued": workspaces})
+    }
+
+    /// The list [`Self::to_json`] wrote, without the tokens expired at `now` or malformed, under
+    /// the caps of [`Self::add`]; `None` when it is not such a document.
+    pub fn from_json(doc: &Value, now: u64) -> Option<IssuedTokens> {
+        let mut out = IssuedTokens::default();
+        for w in doc.get("issued")?.as_array()? {
+            let Some(ws) = w.get("workspace").and_then(Value::as_str) else {
+                continue;
+            };
+            let tokens = w.get("tokens").and_then(Value::as_array);
+            for t in tokens.into_iter().flatten() {
+                let token = || -> Option<IssuedToken> {
+                    let names: Vec<&str> = t
+                        .get("exports")?
+                        .as_array()?
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<_>>()?;
+                    Some(IssuedToken {
+                        id: t.get("id")?.as_str().filter(|i| valid_id(i))?.to_string(),
+                        file: t.get("file")?.as_str()?.to_string(),
+                        roles: t
+                            .get("roles")?
+                            .as_array()?
+                            .iter()
+                            .map(|r| r.as_str().map(str::to_string))
+                            .collect::<Option<_>>()?,
+                        exports: Exports::from_names(names)?,
+                        expires: t.get("expires")?.as_u64().filter(|e| now < *e)?,
+                    })
+                };
+                if let Some(t) = token() {
+                    out.add(ws, t, now);
+                }
+            }
+            if let Some(until) = w.get("left_out_until").and_then(Value::as_u64)
+                && now < until
+            {
+                let listed = out.by_workspace.entry(ws.to_string()).or_default();
+                listed.left_out_until = listed.left_out_until.max(until);
+            }
+        }
+        Some(out)
+    }
+
+    /// Adds the tokens another replica issued, under the caps of [`Self::add`]: theirs, then those
+    /// only this process knows.
+    pub fn merge(&mut self, other: IssuedTokens, now: u64) {
+        let mine = std::mem::replace(self, other);
+        for (ws, listed) in mine.by_workspace {
+            for t in listed.tokens.into_iter().filter(|t| now < t.expires) {
+                if self
+                    .by_workspace
+                    .get(&ws)
+                    .is_none_or(|l| l.tokens.iter().all(|x| x.id != t.id))
+                {
+                    self.add(&ws, t, now);
+                }
+            }
+            let here = self.by_workspace.entry(ws).or_default();
+            here.left_out_until = here.left_out_until.max(listed.left_out_until);
+        }
     }
 
     /// Forgets token `id` of `workspace` (revoked).

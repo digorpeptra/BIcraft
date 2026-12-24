@@ -5,7 +5,8 @@
 //! rules (`crate::report_lint`: references to the model that no longer resolve) run too unless
 //! `report_rules` is false, and so do BIcraft's model, Power Query and report-layout rules
 //! (`crate::model_lint`) unless `model_rules` (the model and query ones) or `report_rules` (the
-//! layout ones) is false.
+//! layout ones) is false. With a report open, the measures it uses are no finding of the rule on
+//! unnecessary measures (`UNNECESSARY_MEASURES`), as they are used for `model.unused`.
 
 use bicraft_bpa::{Options, Rule, RuleSet};
 use serde_json::{Value, json};
@@ -103,6 +104,11 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         rule_ids,
         severity_min,
         max_findings,
+        report_measures: s
+            .report
+            .as_ref()
+            .map(|r| crate::usage::measures_used_by_report(m, r))
+            .unwrap_or_default(),
     };
     let report_rules = opt_bool(p, "report_rules")?.unwrap_or(true);
     let model_rules = opt_bool(p, "model_rules")?.unwrap_or(true);
@@ -216,6 +222,14 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
             } else {
                 a.findings_omitted = a.findings_omitted.saturating_add(1);
             }
+        }
+    }
+    // a fix that changes a result says so beside it: no caller runs one unaware
+    for f in &mut findings {
+        if let Some(changes) = f.get("fix").and_then(crate::report_fix::fix_changes)
+            && let Some(o) = f.as_object_mut()
+        {
+            o.insert("fix_changes".into(), json!(changes));
         }
     }
     let count = |status: &str| {

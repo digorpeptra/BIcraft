@@ -376,6 +376,34 @@ fn credentials_do_not_follow_a_redirect_to_another_source() {
     assert!(e.contains("redirected more than"), "{e}");
 }
 
+/// A server that writes the query back into its `Location`, key included: the key is in no message, goes
+/// to no address it is not stored for, and once to one it is.
+#[test]
+fn a_key_echoed_by_a_redirect_is_not_repeated() {
+    let srv = fake::start(Arc::new(|r: &Request, _: &str| match r.path() {
+        "/key" => Reply::new(301, "text/plain", "/moved?api_key=k123&x=1"),
+        "/key/a" => Reply::new(301, "text/plain", "/key/b?api_key=k123&x=1"),
+        "/key/b" => Reply::json(format!("[{{\"via\": \"{}\"}}]", r.target)),
+        _ => Reply::status(404),
+    }))
+    .unwrap();
+    let store = Store::default();
+    store.set(
+        &srv.url("/key"),
+        Credential::Key {
+            key: Secret::new("k123"),
+            header: None,
+        },
+    );
+    let named = ", [ApiKeyName = \"api_key\"]";
+    let e = via(&store, &srv.url("/key"), named).unwrap_err().to_string();
+    assert!(e.contains("/moved") && !e.contains("k123"), "{e}");
+    assert_eq!(
+        via(&store, &srv.url("/key/a"), named).unwrap(),
+        "/key/b?x=1&api_key=k123"
+    );
+}
+
 #[test]
 fn hostile_answers_are_capped() {
     // a list whose next link never ends
@@ -423,4 +451,30 @@ fn hostile_answers_are_capped() {
     .unwrap_err()
     .to_string();
     assert!(e.contains("larger than"), "{e}");
+}
+
+/// A site that is busy (429, 503) is asked again after the wait it names, as `Web.Contents` does;
+/// its file listing loads without the contents and attributes.
+#[test]
+fn a_busy_site_is_asked_again_and_its_listing_loads() {
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let srv = fake::start(Arc::new(move |r: &Request, base: &str| {
+        let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match n {
+            0 => Reply::status(429).with("Retry-After", "1"),
+            2 => Reply::status(503).with("Retry-After", "1"),
+            _ => fake::sharepoint(r, base),
+        }
+    }))
+    .unwrap();
+    let store = Store::default();
+    bearer(&store, &site(&srv));
+    for function in ["Files", "Contents"] {
+        let m = format!("SharePoint.{function}({})", lit(&site(&srv)));
+        let t = load(&store, &m).unwrap();
+        assert!(t.row_count() > 0 && t.column("Name").is_some());
+        let mut left: Vec<&str> = t.left_out().iter().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["Attributes", "Content"], "{function}");
+    }
 }

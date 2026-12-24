@@ -13,19 +13,22 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import DataView = powerbi.DataView;
-import { Cat, Hit, Prim, Spec, SpecData, catOf, formatOf, layout, parseText, resolve, someTexts, textCell, textSet } from "./spec";
+import { Cat, Extra, Hit, Prim, Spec, SpecData, catOf, formatOf, layout, parseText, resolve, someTexts, textCell, textSet } from "./spec";
 import { Contrast, contrastOf, contrastPrim } from "./runtime/contrast";
-import { Table, boundRoles, tableOf } from "./runtime/data";
+import { Table, boundRoles, rowFormat, tableOf } from "./runtime/data";
+import { turnRoot, turned } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
-import { card, group, model, textArea, withLook } from "./runtime/formatting";
+import { card, dropdown, group, model, number, textArea, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
+import { LegendScroll } from "./runtime/legend";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
 import { categoryIds } from "./runtime/selection";
 import { lookOf, valueWeight } from "./runtime/style";
-import { TextShown, mergeText, textCards, textOf } from "./runtime/textsettings";
-import { langOf, pick } from "./runtime/strings";
+import { TextShown, mergeText, textOf, withText } from "./runtime/textsettings";
+import { langOf, word } from "./runtime/strings";
 import { tooltipItems, tooltipText } from "./runtime/tooltips";
+import { Unchanged } from "./runtime/unchanged";
 
 const SVG = "http://www.w3.org/2000/svg";
 /** Most primitives drawn (the layout's own bounds keep far below). */
@@ -33,12 +36,7 @@ const MAX_PRIMS = 20000;
 /** Radius of the invisible hit area around a line's or area's vertex. */
 const HIT_RADIUS = 6;
 
-const ROLE_NAMES = { en: ["Category", "Values"], fr: ["Catégorie", "Valeurs"] };
-const NO_SPEC = {
-    en: "This visual has no spec yet: set it with BIcraft (visual.set_spec).",
-    fr: "Ce visuel n'a pas encore de spécification : définissez-la avec BIcraft (visual.set_spec).",
-};
-const SPEC_ERROR = { en: "The spec cannot be drawn: ", fr: "La spécification ne peut pas être dessinée : " };
+const NO_SPEC = "This visual has no spec yet: set it with BIcraft (visual.set_spec).";
 
 /** The categories column bound to `role` (the data view's own object), else null. */
 function roleCategory(dataView: DataView | undefined, role: string): any {
@@ -73,17 +71,51 @@ function rowIds(host: any, category: any, facet: any, rows: number): any[] {
     return out;
 }
 
+/** The Y axis card's range and gridlines and the Legend card's position over the spec's own (as `over_spec` in spec_visual.rs). */
+function overSpec(spec: Spec, objects: any): void {
+    const y = objects && objects.valueAxis ? objects.valueAxis : {};
+    const bound = (v: any) => typeof v === "number" && isFinite(v) && Math.abs(v) <= 1e15;
+    if (bound(y.start)) {
+        spec.y.min = y.start;
+    }
+    if (bound(y.end)) {
+        spec.y.max = y.end;
+    }
+    if (typeof y.gridlineShow === "boolean") {
+        spec.y.grid = y.gridlineShow;
+    }
+    const place = objects && objects.legend ? objects.legend.position : undefined;
+    if (place === "Top" || place === "Bottom") {
+        spec.legendBelow = place === "Bottom";
+    }
+}
+
+/** What is wrong with a spec, in the locale's language: `spec.ts`'s faults from the catalogue, any other error as it says itself. */
+function faultText(locale: string, e: any): string {
+    if (!e || typeof e.key !== "string" || !Array.isArray(e.args)) {
+        return e && e.message ? e.message : String(e);
+    }
+    const said = word(locale, e.key, ...e.args);
+    return e.at === "" ? said : word(locale, "{0}: {1}", e.at, said);
+}
+
 export class Visual implements IVisual {
     private readonly root: HTMLElement;
     private readonly host: any;
     private readonly locale: string;
     private readonly interactions: Interactions;
+    private readonly legend: LegendScroll;
+    /** What the last update brought: a scrolled legend draws it again. */
+    private last: any = null;
+    private readonly unchanged = new Unchanged();
     private specText = "";
     /** The look's settings drawn with (the spec's, under the Style card's) and the host theme. */
     private style: any = {};
     private theme: { colors: string[]; background?: string } = { colors: [] };
     /** The text elements as drawn (the format pane's Data labels, X axis, Y axis and Legend cards). */
     private shown: { [part: string]: TextShown } = {};
+    /** The left axis's range and gridlines and the legend's place as drawn. */
+    private axis: { start: number | null; end: number | null; grid: boolean; below: boolean } = { start: null, end: null, grid: true, below: false };
 
     constructor(options: VisualConstructorOptions) {
         this.host = (options as any).host;
@@ -92,9 +124,15 @@ export class Visual implements IVisual {
         this.root.className = "bicraft-spec";
         options.element.appendChild(this.root);
         this.interactions = new Interactions(this.host, this.root);
+        this.legend = new LegendScroll(this.root, this.locale, () => this.draw(Object.assign({}, this.last, { type: 0 })));
     }
 
     public update(options: VisualUpdateOptions): void {
+        this.unchanged.update(options, this.host, () => this.draw(options), () => this.interactions.refresh());
+    }
+
+    private draw(options: VisualUpdateOptions): void {
+        this.last = options;
         const dataView: DataView | undefined = options.dataViews ? options.dataViews[0] : undefined;
         const objects: any = dataView && dataView.metadata ? dataView.metadata.objects : undefined;
         const text = objects && objects.spec && typeof objects.spec.json === "string" ? objects.spec.json : "";
@@ -105,15 +143,18 @@ export class Visual implements IVisual {
         this.root.style.setProperty("--bicraft-fg", contrast ? contrast.foreground : "");
         this.root.style.setProperty("--bicraft-focus", contrast ? contrast.selected : "");
         clear(this.root);
+        const own = objects && objects.style && typeof objects.style === "object" ? objects.style : {};
+        let rtl = turned(own.direction, this.locale);
+        turnRoot(this.root, rtl);
         const w = options.viewport ? options.viewport.width : 0;
         const h = options.viewport ? options.viewport.height : 0;
         if (boundRoles(dataView).length === 0) {
-            const roles = langOf(this.locale) === "fr" ? ROLE_NAMES.fr : ROLE_NAMES.en;
+            const roles = [word(this.locale, "Category"), word(this.locale, "Values")];
             showLanding(this.root, "BIcraft Spec", landingText(this.locale, roles));
             return;
         }
         if (text.trim() === "") {
-            showMessage(this.root, pick(this.locale, NO_SPEC));
+            showMessage(this.root, word(this.locale, NO_SPEC));
             return;
         }
         const table = tableOf(dataView);
@@ -131,13 +172,16 @@ export class Visual implements IVisual {
             ? [{ displayName: typeof facetSource.displayName === "string" ? facetSource.displayName : "", value: formatValue(facet.values[row], facetSource.format, this.locale) }]
             : []);
         const hits: Hit[] = [];
+        const extra: Extra = {};
         let prims: Prim[];
         let motion = false;
         try {
             const spec = parseText(text);
             // the Style card's settings over the spec's own
-            const own = objects && objects.style && typeof objects.style === "object" ? objects.style : {};
             spec.style = Object.assign({}, spec.style, own);
+            rtl = turned(spec.style.direction, this.locale);
+            overSpec(spec, objects);
+            this.axis = { start: spec.y.min, end: spec.y.max, grid: spec.y.grid, below: spec.legendBelow };
             // the text cards' settings over the spec's own `text`
             spec.text = mergeText(spec.text, textOf(objects));
             this.style = spec.style;
@@ -147,15 +191,16 @@ export class Visual implements IVisual {
             motion = look.motion;
             const data = this.data(dataView, category, facet);
             this.shown = this.textShown(spec, data, look);
-            prims = layout(spec, data, w, h, hits, theme);
+            data.legendFirst = this.legend.first;
+            prims = layout(spec, data, w, h, hits, theme, extra);
         } catch (e) {
-            showMessage(this.root, pick(this.locale, SPEC_ERROR) + (e && (e as any).message ? (e as any).message : String(e)));
+            showMessage(this.root, word(this.locale, "The spec cannot be drawn: {0}", faultText(this.locale, e)));
             return;
         }
         const svg = document.createElementNS(SVG, "svg");
         svg.setAttribute("width", String(w));
         svg.setAttribute("height", String(h));
-        lookSvg(svg, freshData(options) && motionAllowed(motion, contrast !== null));
+        lookSvg(svg, freshData(options) && motionAllowed(motion, contrast !== null), rtl);
         const drawn: (Element | null)[] = [];
         for (const p of prims.slice(0, MAX_PRIMS)) {
             const q = contrast ? contrastPrim(p, contrast) : p;
@@ -175,16 +220,29 @@ export class Visual implements IVisual {
             tooltip: (row) => tooltipItems(table, row, this.locale).concat(facetTip(row)),
             label: (row) => tooltipText(tooltipItems(table, row, this.locale).concat(facetTip(row))),
             contrast,
+            rtl,
         });
+        this.legend.show(svg, extra.legend, contrast ? contrast.foreground : undefined);
     }
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         // the reset button would erase the spec: the card has none
-        const name = pick(this.locale, { en: "Spec", fr: "Spécification" });
-        const json = pick(this.locale, { en: "Spec (JSON)", fr: "Spécification (JSON)" });
+        const name = word(this.locale, "Spec");
+        const json = word(this.locale, "Spec (JSON)");
         const spec = card("spec", name, [group("spec_group", name, [textArea("spec", "json", json, this.specText)])], false);
-        const cards = [spec].concat(textCards(this.locale, this.shown));
-        return model(withLook(cards, this.locale, lookOf(this.style, this.theme), this.style.palette)) as any;
+        const L = (text: string) => word(this.locale, text);
+        const a = this.axis;
+        const axis = card("valueAxis", L("Y axis"), [
+            group("valueAxis_range", L("Range"), [
+                number("valueAxis", "start", L("Start"), a.start === null ? (undefined as any) : a.start),
+                number("valueAxis", "end", L("End"), a.end === null ? (undefined as any) : a.end),
+                toggle("valueAxis", "gridlineShow", L("Gridlines"), a.grid),
+            ]),
+        ]);
+        const places = [{ value: "Top", displayName: L("Top") }, { value: "Bottom", displayName: L("Bottom") }];
+        const legend = card("legend", L("Legend"), [group("legend_place", L("Position"), [dropdown("legend", "position", L("Position"), a.below ? "Bottom" : "Top", places)])]);
+        const cards = withText([spec, axis, legend], this.locale, this.shown);
+        return model(withLook(cards, this.locale, lookOf(this.style, this.theme), this.style.palette, this.style.direction)) as any;
     }
 
     /** Each text element's settings as drawn, for the format pane. */
@@ -252,10 +310,12 @@ export class Visual implements IVisual {
                 highlights.push(hl.map(num));
             }
         }
+        // each value's own format string, for a measure whose format is dynamic
+        const formats = columns.slice(0, 16).map((c: any) => (c && Array.isArray(c.objects) && Array.isArray(c.values) ? c.values.map((_: any, i: number) => rowFormat(c, i)) : []));
         const source = category && category.source ? category.source : {};
         const names = columns.slice(0, 16).map((c: any) => (c && c.source && typeof c.source.displayName === "string" ? c.source.displayName : ""));
         const catName = typeof source.displayName === "string" ? source.displayName : "";
-        return { cats, values, highlights: highlights.length === values.length ? highlights : [], catFormat: formatOf(source.format), lang: langOf(this.locale), catName, names, facets, texts: someTexts(texts) };
+        return { cats, values, highlights: highlights.length === values.length ? highlights : [], catFormat: formatOf(source.format), lang: langOf(this.locale), locale: this.locale, catName, names, facets, texts: someTexts(texts), formats: someTexts(formats) };
     }
 
     private element(p: Prim): Element | null {
